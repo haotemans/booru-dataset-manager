@@ -784,6 +784,7 @@ impl SqliteCatalog {
         }
         Ok(true)
     }
+}
 
 pub struct LocalImportSpec {
     pub path: PathBuf,
