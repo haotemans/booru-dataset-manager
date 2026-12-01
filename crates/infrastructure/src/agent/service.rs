@@ -234,6 +234,7 @@ impl AgentService {
             "delete_rejected" => {
                 tools::delete_rejected(&mut repo, settings, args!(DeleteRejectedArgs))
             }
+            "import_local" => tools::import_local(&mut repo, settings, args!(ImportLocalArgs)),
             "work_next" | "work_apply_view" | "work_finish" => {
                 super::composite::dispatch(self, &mut repo, operation, input)
             }

@@ -745,6 +745,184 @@ fn delete_rejected_requires_confirm_and_reject_decision_and_preserves_survivor()
 }
 
 #[test]
+fn import_local_validates_inputs_imports_new_images_and_deduplicates_md5() {
+    let (f, _, m1) = fixture();
+    let local_path = f.directory.path().join("local_new.png");
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        800,
+        960,
+        image::Rgb([12, 34, 56]),
+    ))
+    .save(&local_path)
+    .unwrap();
+    let local_str = local_path.to_str().unwrap().to_owned();
+
+    // Read-only servers cannot import local files.
+    assert!(
+        service(&f, false)
+            .execute(
+                "import_local",
+                json!({
+                    "paths": [local_str],
+                    "collection_id": f.collection,
+                    "reason": "test",
+                    "model": "test-model",
+                }),
+            )
+            .is_error
+    );
+
+    let s = service(&f, true);
+    // Rejects invalid path combinations, missing files, internal paths, and duplicates.
+    let missing = f.directory.path().join("missing.png");
+    for bad in [
+        json!({"paths": [], "collection_id": f.collection, "reason": "test", "model": "m"}),
+        json!({
+            "paths": [local_str],
+            "collection_id": f.collection,
+            "collection": "x",
+            "reason": "test",
+            "model": "m"
+        }),
+        json!({"paths": [local_str], "reason": "test", "model": "m"}),
+        json!({
+            "paths": ["relative.png"],
+            "collection_id": f.collection,
+            "reason": "test",
+            "model": "m"
+        }),
+        json!({
+            "paths": [missing],
+            "collection_id": f.collection,
+            "reason": "test",
+            "model": "m"
+        }),
+        json!({
+            "paths": [m1.path],
+            "collection_id": f.collection,
+            "reason": "test",
+            "model": "m"
+        }),
+        json!({
+            "paths": [local_str, local_str],
+            "collection_id": f.collection,
+            "reason": "test",
+            "model": "m"
+        }),
+    ] {
+        assert!(s.execute("import_local", bad).is_error);
+    }
+
+    let imported = ok(
+        &s,
+        "import_local",
+        json!({
+            "paths": [local_str],
+            "collection_id": f.collection,
+            "character": "local_character",
+            "general_tags": "1girl solo",
+            "keep": true,
+            "reason": "Import local frame",
+            "model": "test-model",
+        }),
+    );
+    assert_eq!(imported["collection_id"], f.collection);
+    assert_eq!(imported["collection_created"], false);
+    assert_eq!(imported["imported_count"], 1);
+    assert_eq!(imported["duplicate_count"], 0);
+    assert_eq!(imported["items"][0]["status"], "imported");
+    assert_eq!(imported["items"][0]["dimensions"], json!([800, 960]));
+    assert_eq!(imported["items"][0]["keep"], true);
+
+    let new_id = imported["items"][0]["id"].as_i64().unwrap();
+    let stored = f.repo.media_by_id(new_id).unwrap().unwrap();
+    assert_eq!(stored.post.id, 0);
+    assert!(stored.post.file_url.is_none());
+    assert!(stored.path.is_file());
+    let sources: i64 = f
+        .repo
+        .connection
+        .query_row(
+            "SELECT count(*) FROM media_sources WHERE media_id=?1",
+            [new_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(sources, 0);
+
+    // Downstream view, 32-aligned crop, and annotation work cleanly on imported local media.
+    let viewed = ok(&s, "view", json!({"media_id": new_id}));
+    let sha = viewed["sha256"].as_str().unwrap().to_owned();
+    let preview = ok(
+        &s,
+        "crop",
+        json!({
+            "media_id": new_id,
+            "expected_sha256": sha,
+            "bbox_1000_xyxy": [0, 0, 1000, 1000],
+            "ratio": "1:1",
+            "apply": false,
+            "reason": "32-aligned crop",
+            "model": "test-model",
+        }),
+    );
+    let preview_sha = preview["preview_sha256"].as_str().unwrap().to_owned();
+    let applied = ok(
+        &s,
+        "crop",
+        json!({
+            "media_id": new_id,
+            "expected_sha256": sha,
+            "bbox_1000_xyxy": [0, 0, 1000, 1000],
+            "ratio": "1:1",
+            "preview_sha256": preview_sha,
+            "apply": true,
+            "reason": "32-aligned crop",
+            "model": "test-model",
+        }),
+    );
+    let cropped_sha = applied["media"]["sha256"].as_str().unwrap().to_owned();
+    ok(&s, "view", json!({"media_id": new_id}));
+    let saved = ok(
+        &s,
+        "annotate",
+        json!({
+            "media_id": new_id,
+            "expected_sha256": cropped_sha,
+            "caption": "A solo frame in dark blue tones.",
+            "tags": ["1girl", "solo"],
+            "text_regions": [],
+            "special_elements": [],
+            "visual_regions": [],
+            "reason": "Annotate imported local frame",
+            "model": "test-model",
+        }),
+    );
+    assert_eq!(saved["status"], "saved");
+
+    // Re-importing the exact same file into a new named collection deduplicates by MD5 and attaches it.
+    let dedup = ok(
+        &s,
+        "import_local",
+        json!({
+            "paths": [local_str],
+            "collection": "local_extra_batch",
+            "reason": "Attach duplicate to new collection",
+            "model": "test-model",
+        }),
+    );
+    assert_eq!(dedup["collection_created"], true);
+    assert_eq!(dedup["imported_count"], 0);
+    assert_eq!(dedup["duplicate_count"], 1);
+    assert_eq!(dedup["items"][0]["id"], new_id);
+    assert_eq!(dedup["items"][0]["status"], "duplicate_attached");
+    let extra_col = dedup["collection_id"].as_i64().unwrap();
+    let refreshed = f.repo.media_by_id(new_id).unwrap().unwrap();
+    assert!(refreshed.collections.contains(&f.collection));
+    assert!(refreshed.collections.contains(&extra_col));
+}
+
+#[test]
 fn safe_download_queue_keeps_its_route_on_resume_and_reuses_source_identity() {
     use bdm_domain::{
         catalog::{CollectionKind, SourceTag},

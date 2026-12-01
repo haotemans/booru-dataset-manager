@@ -147,6 +147,8 @@ fn operation_tool(operation: &str) -> &'static str {
         | "download_pixiv_submit"
         | "download_status"
         | "download_control" => "bdm_download",
+        "delete_rejected" => "bdm_delete_rejected",
+        "import_local" => "bdm_import_local",
         _ => "bdm_agent",
     }
 }
@@ -449,6 +451,19 @@ impl AgentServer {
     ) -> CallToolResult {
         self.task(false, move |repo, settings| {
             tools::delete_rejected(repo, settings, args)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Import 1..=64 local .png/.jpg/.jpeg/.webp image files from absolute paths outside library_root into a target collection (by collection_id or collection tag), deduplicating exact MD5 matches. Inspect imported images with bdm_view_image before cropping, assessing, or annotating."
+    )]
+    async fn bdm_import_local(
+        &self,
+        Parameters(args): Parameters<ImportLocalArgs>,
+    ) -> CallToolResult {
+        self.task(false, move |repo, settings| {
+            tools::import_local(repo, settings, args)
         })
         .await
     }

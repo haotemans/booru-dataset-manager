@@ -206,3 +206,39 @@ pub struct DeleteRejectedArgs {
     pub reason: String,
     pub model: String,
 }
+
+#[derive(Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImportLocalArgs {
+    /// 1..=64 distinct absolute paths to local .png/.jpg/.jpeg/.webp image files outside library_root.
+    pub paths: Vec<String>,
+    /// Existing target collection ID (mutually exclusive with collection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_id: Option<i64>,
+    /// Existing collection tag or new query collection tag (mutually exclusive with collection_id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection: Option<String>,
+    /// Optional space-separated artist tag(s) for newly imported images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    /// Optional space-separated character tag(s) for newly imported images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character: Option<String>,
+    /// Optional space-separated general tag(s) for newly imported images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub general_tags: Option<String>,
+    /// Optional rating: g, s, q, or e (default g).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating: Option<String>,
+    /// Minimum width and height in pixels (default 800, valid 1..=16384).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_short_side: Option<u32>,
+    /// Composite alpha onto white when importing transparent PNG/WebP (default true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flatten_transparency: Option<bool>,
+    /// Mark newly imported images as keep=true immediately (default false).
+    #[serde(default)]
+    pub keep: bool,
+    pub reason: String,
+    pub model: String,
+}

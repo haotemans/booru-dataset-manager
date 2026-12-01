@@ -383,8 +383,8 @@ impl SqliteCatalog {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
         )?;
         storage(tx.execute(
-            "INSERT OR IGNORE INTO media(md5,metadata) VALUES(?1,?2)",
-            params![media.post.md5, metadata],
+            "INSERT OR IGNORE INTO media(md5,metadata,keep) VALUES(?1,?2,?3)",
+            params![media.post.md5, metadata, media.keep],
         ))?;
         let id: i64 = storage(tx.query_row(
             "SELECT id FROM media WHERE md5=?1",
@@ -408,10 +408,12 @@ impl SqliteCatalog {
             persisted.artist_scope.extend(original.artist_scope);
             storage(tx.execute("UPDATE media SET metadata=json_set(metadata,'$.artist_scope',json(?2)) WHERE id=?1",params![id,storage(serde_json::to_string(&persisted.artist_scope))?]))?;
         }
-        storage(tx.execute(
-            "INSERT OR IGNORE INTO media_sources(post_id,media_id,metadata,provider) VALUES(?1,?2,?3,?4)",
-            params![media.post.id, id, source, media.post.provider.key()],
-        ))?;
+        if media.post.id > 0 {
+            storage(tx.execute(
+                "INSERT OR IGNORE INTO media_sources(post_id,media_id,metadata,provider) VALUES(?1,?2,?3,?4)",
+                params![media.post.id, id, source, media.post.provider.key()],
+            ))?;
+        }
         for collection in &media.collections {
             storage(tx.execute(
                 "INSERT OR IGNORE INTO collection_media VALUES(?1,?2)",
@@ -783,6 +785,120 @@ impl SqliteCatalog {
         Ok(true)
     }
 
+pub struct LocalImportSpec {
+    pub path: PathBuf,
+    pub collection_id: i64,
+    pub minimum_short_side: u32,
+    pub flatten_transparency: bool,
+    pub keep: bool,
+    pub artist: String,
+    pub character: String,
+    pub general_tags: String,
+    pub rating: String,
+}
+
+pub struct LocalImportOutcome {
+    pub media: StoredMedia,
+    pub imported: bool,
+}
+
+fn read_capped_bytes(path: &Path) -> Result<Vec<u8>, IngestError> {
+    let mut bytes = Vec::new();
+    storage(
+        BufReader::new(storage(fs::File::open(path))?)
+            .take(64 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes),
+    )?;
+    if bytes.is_empty() || bytes.len() > 64 * 1024 * 1024 {
+        return Err(IngestError::InvalidMedia);
+    }
+    Ok(bytes)
+}
+
+fn canonical_tag_list(raw: &str) -> String {
+    let mut seen = BTreeSet::new();
+    raw.split_whitespace()
+        .filter(|tag| !tag.is_empty() && seen.insert((*tag).to_owned()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+impl SqliteCatalog {
+    /// Import a local image file directly into `library_root/originals/<md5>/` and attach it
+    /// to `spec.collection_id` (deduplicating by MD5 when the exact image already exists).
+    pub fn import_local_file(
+        &mut self,
+        root: &Path,
+        spec: &LocalImportSpec,
+    ) -> Result<LocalImportOutcome, IngestError> {
+        if spec.collection_id <= 0
+            || !valid_minimum_short_side(spec.minimum_short_side)
+            || !matches!(spec.rating.as_str(), "g" | "s" | "q" | "e")
+        {
+            return Err(IngestError::InvalidMedia);
+        }
+        let extension = spec
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp") || !spec.path.is_file() {
+            return Err(IngestError::InvalidMedia);
+        }
+        let bytes = read_capped_bytes(&spec.path)?;
+        let format = image::guess_format(&bytes).map_err(|_| IngestError::InvalidMedia)?;
+        let file_ext = match format {
+            image::ImageFormat::Png => "png",
+            image::ImageFormat::Jpeg => "jpg",
+            image::ImageFormat::WebP => "webp",
+            _ => return Err(IngestError::InvalidMedia),
+        };
+        let mut reader = ImageReader::with_format(Cursor::new(&bytes), format);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(16384);
+        limits.max_image_height = Some(16384);
+        limits.max_alloc = Some(256 * 1024 * 1024);
+        reader.limits(limits);
+        let (image_width, image_height) = reader
+            .into_dimensions()
+            .map_err(|_| IngestError::InvalidMedia)?;
+        let artist = canonical_tag_list(&spec.artist);
+        let character = canonical_tag_list(&spec.character);
+        let general = canonical_tag_list(&spec.general_tags);
+        let all_tags = canonical_tag_list(&format!("{artist} {character} {general}"));
+        let post = SourcePost {
+            provider: bdm_domain::sources::SourceProvider::Danbooru,
+            id: 0,
+            md5: format!("{:x}", Md5::digest(&bytes)),
+            file_url: None,
+            file_ext: file_ext.into(),
+            file_size: bytes.len() as u64,
+            image_width,
+            image_height,
+            tag_string: all_tags,
+            tag_string_artist: artist,
+            tag_string_character: character,
+            tag_string_general: general,
+            tag_string_copyright: String::new(),
+            tag_string_meta: String::new(),
+            rating: spec.rating.clone(),
+            is_deleted: false,
+        };
+        let (media, imported) = self.stage_and_commit_bytes(
+            None,
+            bytes,
+            &post,
+            root,
+            spec.collection_id,
+            spec.minimum_short_side,
+            spec.flatten_transparency,
+            spec.keep,
+            true,
+        )?;
+        Ok(LocalImportOutcome { media, imported })
+    }
+
     // Explicit source and transfer options are part of the established ingest adapter contract.
     #[allow(clippy::too_many_arguments)]
     fn import_post(
@@ -818,16 +934,8 @@ impl SqliteCatalog {
         if cancel.load(Ordering::Relaxed) {
             return Err(IngestError::Cancelled);
         }
-        let mut bytes = Vec::new();
-        storage(
-            BufReader::new(storage(fs::File::open(&original))?)
-                .take(64 * 1024 * 1024 + 1)
-                .read_to_end(&mut bytes),
-        )?;
-        if (post.file_size != 0 && bytes.len() as u64 != post.file_size)
-            || bytes.is_empty()
-            || bytes.len() > 64 * 1024 * 1024
-        {
+        let bytes = read_capped_bytes(&original)?;
+        if post.file_size != 0 && bytes.len() as u64 != post.file_size {
             return Err(IngestError::InvalidMedia);
         }
         let md5 = format!("{:x}", Md5::digest(&bytes));
@@ -836,7 +944,41 @@ impl SqliteCatalog {
         }
         let mut verified_post = post.clone();
         verified_post.md5 = md5;
-        let post = &verified_post;
+        let (_, imported) = self.stage_and_commit_bytes(
+            Some(staging),
+            bytes,
+            &verified_post,
+            root,
+            collection,
+            minimum_short_side,
+            flatten_transparency,
+            false,
+            false,
+        )?;
+        Ok(imported)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_and_commit_bytes(
+        &mut self,
+        existing_staging: Option<tempfile::TempDir>,
+        bytes: Vec<u8>,
+        post: &SourcePost,
+        root: &Path,
+        collection: i64,
+        minimum_short_side: u32,
+        flatten_transparency: bool,
+        keep: bool,
+        preserve_existing_post: bool,
+    ) -> Result<(StoredMedia, bool), IngestError> {
+        storage(fs::create_dir_all(root.join("originals")))?;
+        let wrote_original = existing_staging.is_some();
+        let staging = match existing_staging {
+            Some(dir) => dir,
+            None => storage(tempfile::Builder::new().prefix(".import-").tempdir_in(root))?,
+        };
+        let filename = format!("original.{}", post.file_ext);
+        let original = staging.path().join(&filename);
         let decoded = validate(&bytes, post, minimum_short_side)?;
         let source_sha256 = format!("{:x}", Sha256::digest(&bytes));
         let (stored_image, stored_bytes) = if flatten_transparency && has_transparency(&decoded) {
@@ -854,6 +996,9 @@ impl SqliteCatalog {
             durable_write(&original, &stored_bytes)?;
             (flattened, stored_bytes)
         } else {
+            if !wrote_original {
+                durable_write(&original, &bytes)?;
+            }
             (decoded, bytes.clone())
         };
         // Prepare files privately before locking promotion/commit against dedup deletion.
@@ -886,20 +1031,27 @@ impl SqliteCatalog {
         durable_write(&staging.path().join("original.txt"), b"")?;
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
-        if self.has_source_locked(post, collection)? {
-            return Ok(false);
+        if post.id > 0 && self.has_source_locked(post, collection)? {
+            let id: i64 = storage(self.connection.query_row(
+                "SELECT media_id FROM media_sources WHERE post_id=?1 AND provider=?2",
+                params![post.id, post.provider.key()],
+                |r| r.get(0),
+            ))?;
+            let media = self.media_by_id(id)?.ok_or(IngestError::Storage)?;
+            return Ok((media, false));
         }
-        let existing: Option<String> = storage(
+        let existing: Option<(i64, String)> = storage(
             self.connection
                 .query_row(
-                    "SELECT metadata FROM media WHERE md5=?1",
+                    "SELECT id, metadata FROM media WHERE md5=?1",
                     [&post.md5],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional(),
         )?;
-        if let Some(json) = existing {
+        if let Some((existing_id, json)) = existing {
             let mut media: StoredMedia = storage(serde_json::from_str(&json))?;
+            media.id = existing_id;
             let expected_source = if media.source_sha256.is_empty() {
                 media.sha256.as_str()
             } else {
@@ -908,16 +1060,31 @@ impl SqliteCatalog {
             if source_sha256 != expected_source {
                 return Err(IngestError::Integrity);
             }
+            if preserve_existing_post {
+                if !media.path.is_file() {
+                    return Err(IngestError::Storage);
+                }
+                let tx = storage(
+                    self.connection
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
+                )?;
+                storage(tx.execute(
+                    "INSERT OR IGNORE INTO collection_media VALUES(?1,?2)",
+                    params![collection, existing_id],
+                ))?;
+                storage(tx.commit())?;
+                let refreshed = self.media_by_id(existing_id)?.ok_or(IngestError::Storage)?;
+                return Ok((refreshed, false));
+            }
             media.post = post.clone();
             media
                 .artist_scope
                 .extend(self.artist_scope_for_collection(collection)?);
             media.collections = self.associations(post, collection, &media.artist_scope)?;
             self.commit_media(&media)?;
-            if let Some(current) = self.media_by_id(media.id)? {
-                self.finish_import_tags(&current)?;
-            }
-            return Ok(false);
+            let current = self.media_by_id(media.id)?.ok_or(IngestError::Storage)?;
+            self.finish_import_tags(&current)?;
+            return Ok((current, false));
         }
         let directory = root.join("originals").join(&post.md5);
         let artist_scope = self.artist_scope_for_collection(collection)?;
@@ -930,7 +1097,7 @@ impl SqliteCatalog {
             source_sha256,
             collections: self.associations(post, collection, &artist_scope)?,
             artist_scope,
-            keep: false,
+            keep,
             minimum_short_side,
             flatten_transparency,
             edit: None,
@@ -956,7 +1123,8 @@ impl SqliteCatalog {
             |r| r.get(0),
         ))?;
         self.finish_import_tags(&imported)?;
-        Ok(true)
+        let final_media = self.media_by_id(imported.id)?.ok_or(IngestError::Storage)?;
+        Ok((final_media, true))
     }
 }
 

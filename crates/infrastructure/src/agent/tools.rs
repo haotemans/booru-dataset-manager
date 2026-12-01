@@ -2,7 +2,7 @@ use super::service::ServiceReply;
 use super::{params::*, state, Settings};
 use crate::{ai, catalog::SqliteCatalog, editing, ingest::storage};
 use bdm_domain::{editing::CropRect, ingest::StoredMedia};
-use bdm_ports::IngestError;
+use bdm_ports::{CollectionRepository, IngestError};
 use image::GenericImageView;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -1217,5 +1217,244 @@ pub(super) fn delete_rejected(
         "deleted_ids": deleted,
         "deleted_count": deleted.len(),
         "files_deleted": deleted.len(),
+    })))
+}
+
+fn validate_local_import_paths(
+    paths: &[String],
+    library_root: &Path,
+) -> Result<Vec<PathBuf>, IngestError> {
+    let mut validated = Vec::with_capacity(paths.len());
+    let mut seen_paths = std::collections::BTreeSet::new();
+    for raw in paths {
+        if raw.is_empty() || raw.contains('\0') || raw.chars().any(char::is_control) {
+            return Err(guidance_error(
+                "invalid_arguments",
+                "paths entries must be non-empty valid paths without control characters.",
+                json!({"action":"correct_request","fields":["paths"]}),
+            ));
+        }
+        let path = Path::new(raw);
+        if !path.is_absolute() {
+            return Err(guidance_error(
+                "invalid_arguments",
+                "Each path in paths must be an absolute path.",
+                json!({"action":"correct_request","fields":["paths"]}),
+            ));
+        }
+        if !path.is_file() {
+            return Err(guidance_error(
+                "file_not_found",
+                &format!("Local file does not exist or is not a regular file: {raw}"),
+                json!({"action":"correct_request","fields":["paths"]}),
+            ));
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+            return Err(guidance_error(
+                "unsupported_media_type",
+                &format!(
+                    "Unsupported local image extension for {raw}; expected png/jpg/jpeg/webp."
+                ),
+                json!({"action":"correct_request","fields":["paths"]}),
+            ));
+        }
+        let canonical = storage(fs::canonicalize(path))?;
+        if canonical.starts_with(library_root) {
+            return Err(guidance_error(
+                "invalid_arguments",
+                "Cannot import files from inside the configured library_root.",
+                json!({"action":"correct_request","fields":["paths"]}),
+            ));
+        }
+        if !seen_paths.insert(canonical.clone()) {
+            return Err(guidance_error(
+                "invalid_arguments",
+                "paths contains duplicate file paths.",
+                json!({"action":"correct_request","fields":["paths"]}),
+            ));
+        }
+        validated.push(canonical);
+    }
+    Ok(validated)
+}
+
+fn resolve_target_collection(
+    repo: &mut SqliteCatalog,
+    collection_id: Option<i64>,
+    collection: Option<String>,
+) -> Result<(i64, String, bool), IngestError> {
+    if let Some(id) = collection_id {
+        if id <= 0 {
+            return Err(guidance_error(
+                "invalid_arguments",
+                "collection_id must be a positive integer.",
+                json!({"action":"correct_request","fields":["collection_id"]}),
+            ));
+        }
+        let tag: Option<String> = storage(
+            repo.connection
+                .query_row("SELECT tag FROM collections WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })
+                .optional(),
+        )?;
+        let Some(tag) = tag else {
+            return Err(guidance_error(
+                "collection_not_found",
+                "No collection found with this collection_id.",
+                json!({"tool":"bdm_collections"}),
+            ));
+        };
+        return Ok((id, tag, false));
+    }
+    let raw_tag = collection.unwrap_or_default();
+    let trimmed = raw_tag.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
+        return Err(guidance_error(
+            "invalid_arguments",
+            "collection must be a nonempty tag string.",
+            json!({"action":"correct_request","fields":["collection"]}),
+        ));
+    }
+    let existing: Option<(i64, String)> = storage(
+        repo.connection
+            .query_row(
+                "SELECT id, tag FROM collections WHERE tag=?1 ORDER BY id LIMIT 1",
+                [trimmed],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional(),
+    )?;
+    if let Some((id, tag)) = existing {
+        return Ok((id, tag, false));
+    }
+    let added = repo.add_query(trimmed)?;
+    Ok((added.record.id, added.record.name, added.created))
+}
+
+pub(super) fn import_local(
+    repo: &mut SqliteCatalog,
+    settings: &Settings,
+    args: ImportLocalArgs,
+) -> Result<ServiceReply, IngestError> {
+    writes(settings)?;
+    provenance(&args.reason, &args.model)?;
+    if args.paths.is_empty() || args.paths.len() > 64 {
+        return Err(guidance_error(
+            "invalid_arguments",
+            "Supply between 1 and 64 local image file paths.",
+            json!({"action":"correct_request","fields":["paths"]}),
+        ));
+    }
+    if args.collection_id.is_some() == args.collection.is_some() {
+        return Err(guidance_error(
+            "invalid_arguments",
+            "Supply exactly one of collection_id or collection.",
+            json!({"action":"correct_request","fields":["collection_id","collection"]}),
+        ));
+    }
+    let rating = args.rating.unwrap_or_else(|| "g".into());
+    if !matches!(rating.as_str(), "g" | "s" | "q" | "e") {
+        return Err(guidance_error(
+            "invalid_arguments",
+            "rating must be one of g, s, q, e.",
+            json!({"action":"correct_request","fields":["rating"]}),
+        ));
+    }
+    let minimum_short_side = args
+        .minimum_short_side
+        .unwrap_or_else(bdm_domain::ingest::default_minimum_short_side);
+    if !bdm_domain::ingest::valid_minimum_short_side(minimum_short_side) {
+        return Err(guidance_error(
+            "invalid_arguments",
+            "minimum_short_side must be between 1 and 16384.",
+            json!({"action":"correct_request","fields":["minimum_short_side"]}),
+        ));
+    }
+    let flatten_transparency = args
+        .flatten_transparency
+        .unwrap_or_else(bdm_domain::ingest::default_flatten_transparency);
+    let artist = args.artist.unwrap_or_default();
+    let character = args.character.unwrap_or_default();
+    let general_tags = args.general_tags.unwrap_or_default();
+    for (field, value) in [
+        ("artist", &artist),
+        ("character", &character),
+        ("general_tags", &general_tags),
+    ] {
+        if value.contains('\0') || value.chars().any(char::is_control) {
+            return Err(guidance_error(
+                "invalid_arguments",
+                "Tags must not contain control characters.",
+                json!({"action":"correct_request","fields":[field]}),
+            ));
+        }
+    }
+    let validated_paths = validate_local_import_paths(&args.paths, &settings.library_root)?;
+    let (collection_id, collection_tag, collection_created) =
+        resolve_target_collection(repo, args.collection_id, args.collection)?;
+
+    let mut items = Vec::with_capacity(validated_paths.len());
+    let mut imported_ids = Vec::new();
+    let mut duplicate_ids = Vec::new();
+    for path in validated_paths {
+        let spec = crate::ingest::LocalImportSpec {
+            path: path.clone(),
+            collection_id,
+            minimum_short_side,
+            flatten_transparency,
+            keep: args.keep,
+            artist: artist.clone(),
+            character: character.clone(),
+            general_tags: general_tags.clone(),
+            rating: rating.clone(),
+        };
+        let outcome = repo.import_local_file(&settings.library_root, &spec)?;
+        if outcome.imported {
+            imported_ids.push(outcome.media.id);
+        } else {
+            duplicate_ids.push(outcome.media.id);
+        }
+        items.push(json!({
+            "path": path,
+            "id": outcome.media.id,
+            "sha256": outcome.media.sha256,
+            "md5": outcome.media.post.md5,
+            "dimensions": outcome.media.dimensions(),
+            "keep": outcome.media.keep,
+            "status": if outcome.imported { "imported" } else { "duplicate_attached" },
+        }));
+    }
+
+    repo.audit(
+        "agent_import_local",
+        &json!({
+            "collection_id": collection_id,
+            "collection": collection_tag,
+            "collection_created": collection_created,
+            "imported_ids": imported_ids,
+            "duplicate_ids": duplicate_ids,
+            "reason": args.reason,
+            "model": args.model,
+        })
+        .to_string(),
+    )?;
+
+    Ok(result(json!({
+        "collection_id": collection_id,
+        "collection": collection_tag,
+        "collection_created": collection_created,
+        "imported_count": imported_ids.len(),
+        "duplicate_count": duplicate_ids.len(),
+        "items": items,
+        "next": {
+            "tool": "bdm_view_image",
+            "hint": "Inspect each imported image with bdm_view_image before cropping, assessing, or annotating."
+        }
     })))
 }
