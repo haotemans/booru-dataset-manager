@@ -10,7 +10,7 @@ on:
         type: string
   push:
     paths:
-      - "tools/danbooru_artist_count/input/画师总表_NAI5.xlsx"
+      - "tools/danbooru_artist_count/input/**"
 
 permissions:
   contents: read
