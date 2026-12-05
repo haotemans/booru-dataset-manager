@@ -36,6 +36,8 @@ fn mcp_lists_complete_typed_payloads_and_keeps_legacy_entry() {
         "bdm_job",
         "bdm_download",
         "bdm_delete_rejected",
+        "bdm_delete_media",
+        "bdm_overwrite_media",
         "bdm_import_local",
         "bdm_work_claim",
         "bdm_work_view",

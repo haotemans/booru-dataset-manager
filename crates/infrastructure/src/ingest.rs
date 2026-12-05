@@ -43,19 +43,13 @@ pub(crate) fn storage<T, E: std::fmt::Debug + 'static>(
     })
 }
 
-pub(crate) fn validate(
+pub(crate) fn decode_static_image(
     bytes: &[u8],
-    post: &SourcePost,
+    expected_format: Option<image::ImageFormat>,
     minimum_short_side: u32,
-) -> Result<image::DynamicImage, IngestError> {
+) -> Result<(image::ImageFormat, image::DynamicImage), IngestError> {
     let format = image::guess_format(bytes).map_err(|_| IngestError::InvalidMedia)?;
-    let expected = match post.file_ext.as_str() {
-        "png" => image::ImageFormat::Png,
-        "jpg" | "jpeg" => image::ImageFormat::Jpeg,
-        "webp" => image::ImageFormat::WebP,
-        _ => return Err(IngestError::InvalidMedia),
-    };
-    if format != expected {
+    if expected_format.is_some_and(|expected| expected != format) {
         return Err(IngestError::InvalidMedia);
     }
     match format {
@@ -73,7 +67,8 @@ pub(crate) fn validate(
                 return Err(IngestError::InvalidMedia);
             }
         }
-        _ => {}
+        image::ImageFormat::Jpeg => {}
+        _ => return Err(IngestError::InvalidMedia),
     }
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
@@ -82,12 +77,28 @@ pub(crate) fn validate(
     limits.max_alloc = Some(256 * 1024 * 1024);
     reader.limits(limits);
     let decoded = reader.decode().map_err(|_| IngestError::InvalidMedia)?;
-    if decoded.width() != post.image_width
-        || decoded.height() != post.image_height
-        || !valid_minimum_short_side(minimum_short_side)
+    if !valid_minimum_short_side(minimum_short_side)
         || decoded.width() < minimum_short_side
         || decoded.height() < minimum_short_side
     {
+        return Err(IngestError::InvalidMedia);
+    }
+    Ok((format, decoded))
+}
+
+pub(crate) fn validate(
+    bytes: &[u8],
+    post: &SourcePost,
+    minimum_short_side: u32,
+) -> Result<image::DynamicImage, IngestError> {
+    let expected = match post.file_ext.as_str() {
+        "png" => image::ImageFormat::Png,
+        "jpg" | "jpeg" => image::ImageFormat::Jpeg,
+        "webp" => image::ImageFormat::WebP,
+        _ => return Err(IngestError::InvalidMedia),
+    };
+    let (_, decoded) = decode_static_image(bytes, Some(expected), minimum_short_side)?;
+    if decoded.width() != post.image_width || decoded.height() != post.image_height {
         return Err(IngestError::InvalidMedia);
     }
     Ok(decoded)
@@ -803,7 +814,7 @@ pub struct LocalImportOutcome {
     pub imported: bool,
 }
 
-fn read_capped_bytes(path: &Path) -> Result<Vec<u8>, IngestError> {
+pub(crate) fn read_capped_bytes(path: &Path) -> Result<Vec<u8>, IngestError> {
     let mut bytes = Vec::new();
     storage(
         BufReader::new(storage(fs::File::open(path))?)

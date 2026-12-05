@@ -1110,6 +1110,7 @@ fn crop_args(m: &bdm_domain::ingest::StoredMedia, apply: bool) -> CropArgs {
         ratio: Some("1:1".into()),
         preview_sha256: None,
         apply,
+        overwrite_original: false,
         reason: "Retain the complete subject with balanced margins".into(),
         model: "unit-test".into(),
         preview: Default::default(),
@@ -2075,4 +2076,259 @@ fn preliminary_score_and_state_roll_back_together_if_review_commit_fails() {
     initial.crop_candidate = true;
     assert!(tools::assess(&mut f.repo, &settings, initial).is_err());
     assert!(f.repo.agent_review_value(m.id).unwrap().is_none());
+}
+
+#[test]
+fn delete_media_deletes_unreviewed_or_leased_guarded_items_and_preserves_survivor() {
+    use image::ImageEncoder;
+    let (mut f, _, m1) = fixture();
+    let decoded = image::load_from_memory(&f.provider.bytes)
+        .unwrap()
+        .to_rgb8();
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new_with_quality(
+        &mut bytes,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::NoFilter,
+    )
+    .write_image(decoded.as_raw(), 800, 800, image::ExtendedColorType::Rgb8)
+    .unwrap();
+    f.provider.bytes = bytes;
+    f.post.id += 1;
+    f.post.file_size = f.provider.bytes.len() as u64;
+    f.post.md5 = format!("{:x}", md5::Md5::digest(&f.provider.bytes));
+    f.repo
+        .import(
+            &f.post,
+            &f.directory.path().join("library"),
+            f.collection,
+            800,
+            &AtomicBool::new(false),
+            &f.provider,
+        )
+        .unwrap();
+    let m2 = f
+        .repo
+        .list_media()
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id != m1.id)
+        .unwrap();
+
+    // Read-only servers cannot delete media.
+    assert!(service(&f, false)
+        .execute(
+            "delete_media",
+            json!({
+                "media_ids": [m2.id],
+                "confirm": true,
+                "reason": "test",
+                "model": "test-model",
+            }),
+        )
+        .is_error);
+
+    let s = service(&f, true);
+    // Requires confirm=true and valid expected_sha256 when provided.
+    assert!(s
+        .execute(
+            "delete_media",
+            json!({
+                "media_ids": [m2.id],
+                "confirm": false,
+                "reason": "user confirmed",
+                "model": "test-model",
+            }),
+        )
+        .is_error);
+    assert!(s
+        .execute(
+            "delete_media",
+            json!({
+                "media_ids": [m2.id],
+                "expected_sha256": ["wrong-hash"],
+                "confirm": true,
+                "reason": "user confirmed",
+                "model": "test-model",
+            }),
+        )
+        .is_error);
+
+    // Direct deletion works without prior agent_reviews rejection and preserves survivor links.
+    let deleted = ok(
+        &s,
+        "delete_media",
+        json!({
+            "media_ids": [m2.id],
+            "expected_sha256": [m2.sha256],
+            "survivor_id": m1.id,
+            "confirm": true,
+            "reason": "user deleted duplicate directly",
+            "model": "test-model",
+        }),
+    );
+    assert_eq!(deleted["deleted_ids"], json!([m2.id]));
+    assert_eq!(deleted["deleted_count"], 1);
+    assert_eq!(deleted["files_deleted"], 1);
+    assert_eq!(deleted["survivor_id"], m1.id);
+    assert!(f.repo.media_by_id(m2.id).unwrap().is_none());
+    assert!(!m2.path.exists());
+    assert!(f.repo.media_by_id(m1.id).unwrap().is_some());
+}
+
+#[test]
+fn overwrite_media_commits_cropped_edit_and_replaces_pixels_from_local_file() {
+    let (mut f, _, m) = fixture();
+    let s = service(&f, true);
+    let viewed = ok(&s, "view", json!({"media_id": m.id}));
+    let initial_sha = viewed["sha256"].as_str().unwrap().to_owned();
+
+    // Crop with overwrite_original=false leaves preserved original on disk.
+    let preview = ok(
+        &s,
+        "crop",
+        json!({
+            "media_id": m.id,
+            "expected_sha256": initial_sha,
+            "bbox_1000_xyxy": [20, 20, 980, 980],
+            "ratio": "1:1",
+            "apply": false,
+            "reason": "Center 1:1 crop",
+            "model": "test-model",
+        }),
+    );
+    let preview_sha = preview["preview_sha256"].as_str().unwrap().to_owned();
+    let applied = ok(
+        &s,
+        "crop",
+        json!({
+            "media_id": m.id,
+            "expected_sha256": initial_sha,
+            "bbox_1000_xyxy": [20, 20, 980, 980],
+            "ratio": "1:1",
+            "preview_sha256": preview_sha,
+            "apply": true,
+            "reason": "Center 1:1 crop",
+            "model": "test-model",
+        }),
+    );
+    let cropped_sha = applied["media"]["sha256"].as_str().unwrap().to_owned();
+    let cropped = f.repo.media_by_id(m.id).unwrap().unwrap();
+    let archive_path = cropped
+        .edit
+        .as_ref()
+        .and_then(|e| e.source_archive.as_ref())
+        .unwrap()
+        .path
+        .clone();
+    assert!(archive_path.is_file());
+
+    // Commit current edit permanently removes the preserved original archive.
+    let committed = ok(
+        &s,
+        "overwrite_media",
+        json!({
+            "media_id": m.id,
+            "expected_sha256": cropped_sha,
+            "commit_current_edit": true,
+            "confirm": true,
+            "reason": "Overwrite original with cropped image",
+            "model": "test-model",
+        }),
+    );
+    assert_eq!(committed["overwritten"], true);
+    assert_eq!(committed["mode"], "commit_current_edit");
+    assert!(!archive_path.exists());
+    let after_commit = f.repo.media_by_id(m.id).unwrap().unwrap();
+    assert!(after_commit
+        .edit
+        .as_ref()
+        .and_then(|e| e.source_archive.as_ref())
+        .is_none());
+
+    // Overwrite from an external local file replaces stored pixels, thumbnail, and dimensions.
+    let replacement_path = f.directory.path().join("replacement.png");
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        960,
+        1280,
+        image::Rgb([200, 100, 50]),
+    ))
+    .save(&replacement_path)
+    .unwrap();
+    let replacement_bytes = fs::read(&replacement_path).unwrap();
+    let expected_new_sha = format!("{:x}", sha2::Sha256::digest(&replacement_bytes));
+
+    assert!(s
+        .execute(
+            "overwrite_media",
+            json!({
+                "media_id": m.id,
+                "expected_sha256": cropped_sha,
+                "source_path": replacement_path,
+                "commit_current_edit": true,
+                "confirm": true,
+                "reason": "Invalid conflicting args",
+                "model": "test-model",
+            }),
+        )
+        .is_error);
+
+    let replaced = ok(
+        &s,
+        "overwrite_media",
+        json!({
+            "media_id": m.id,
+            "expected_sha256": cropped_sha,
+            "source_path": replacement_path,
+            "confirm": true,
+            "reason": "Replace image with externally edited crop",
+            "model": "test-model",
+        }),
+    );
+    assert_eq!(replaced["overwritten"], true);
+    assert_eq!(replaced["mode"], "source_path");
+    assert_eq!(replaced["media"]["dimensions"], json!([960, 1280]));
+    assert_eq!(replaced["media"]["sha256"], expected_new_sha);
+    let final_media = f.repo.media_by_id(m.id).unwrap().unwrap();
+    assert_eq!(final_media.dimensions(), (960, 1280));
+    assert_eq!(fs::read(&final_media.path).unwrap(), replacement_bytes);
+
+    // One-step bdm_crop with overwrite_original=true also leaves no preserved original archive.
+    let v2 = ok(&s, "view", json!({"media_id": m.id}));
+    let sha2 = v2["sha256"].as_str().unwrap().to_owned();
+    let p2 = ok(
+        &s,
+        "crop",
+        json!({
+            "media_id": m.id,
+            "expected_sha256": sha2,
+            "bbox_1000_xyxy": [0, 0, 1000, 1000],
+            "ratio": "3:4",
+            "apply": false,
+            "reason": "Aligned 3:4 crop",
+            "model": "test-model",
+        }),
+    );
+    let p2_sha = p2["preview_sha256"].as_str().unwrap().to_owned();
+    ok(
+        &s,
+        "crop",
+        json!({
+            "media_id": m.id,
+            "expected_sha256": sha2,
+            "bbox_1000_xyxy": [0, 0, 1000, 1000],
+            "ratio": "3:4",
+            "preview_sha256": p2_sha,
+            "apply": true,
+            "overwrite_original": true,
+            "reason": "Aligned 3:4 crop with overwrite",
+            "model": "test-model",
+        }),
+    );
+    let post_crop = f.repo.media_by_id(m.id).unwrap().unwrap();
+    assert!(post_crop
+        .edit
+        .as_ref()
+        .and_then(|e| e.source_archive.as_ref())
+        .is_none());
 }

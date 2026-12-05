@@ -47,6 +47,9 @@ pub struct CropArgs {
     pub preview_sha256: Option<String>,
     #[serde(default)]
     pub apply: bool,
+    /// Permanently discard the preserved uncropped original after applying the crop.
+    #[serde(default)]
+    pub overwrite_original: bool,
     pub reason: String,
     pub model: String,
     /// Display-only crop preview options; saved crops remain native-pixel PNG.
@@ -202,6 +205,46 @@ pub struct DeleteRejectedArgs {
     /// 1..=64 distinct media IDs already queued with decision='reject' in agent_reviews.
     pub media_ids: Vec<i64>,
     /// Must be true to permanently delete the queued files from disk and catalog.
+    pub confirm: bool,
+    pub reason: String,
+    pub model: String,
+}
+
+#[derive(Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteMediaArgs {
+    /// 1..=64 distinct media IDs to permanently delete from disk and catalog.
+    pub media_ids: Vec<i64>,
+    /// Optional per-ID current SHA-256 hashes (same order as media_ids) to guard against stale deletes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<Vec<String>>,
+    /// Optional surviving media ID outside media_ids to inherit collection, source, and text associations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub survivor_id: Option<i64>,
+    /// Must be true to permanently delete files from disk and catalog.
+    pub confirm: bool,
+    pub reason: String,
+    pub model: String,
+}
+
+#[derive(Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OverwriteMediaArgs {
+    pub media_id: i64,
+    pub expected_sha256: String,
+    /// Absolute path to a local .png/.jpg/.jpeg/.webp image outside library_root to replace stored pixels in place (mutually exclusive with commit_current_edit=true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    /// Permanently overwrite and remove any preserved uncropped original with the current edited image (mutually exclusive with source_path).
+    #[serde(default)]
+    pub commit_current_edit: bool,
+    /// Minimum width and height when replacing from source_path (default 1, valid 1..=16384).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_short_side: Option<u32>,
+    /// Composite alpha onto white when replacing with a transparent PNG/WebP (defaults to existing media setting).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flatten_transparency: Option<bool>,
+    /// Must be true to permanently overwrite files on disk and in catalog.
     pub confirm: bool,
     pub reason: String,
     pub model: String,

@@ -2203,4 +2203,237 @@ impl SqliteCatalog {
         }
         Ok(())
     }
+
+    pub fn commit_current_edit_overwrite(&mut self, id: i64) -> Result<StoredMedia, IngestError> {
+        let lock = self.media_lock.clone();
+        let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        let mut media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
+        let directory = media.path.parent().ok_or(IngestError::Storage)?.to_owned();
+        if directory.join(".repair-journal.json").exists() {
+            return Err(IngestError::StorageDetails(
+                "存在未完成的修复日志，请先恢复或重启后再试。".into(),
+            ));
+        }
+        if hash(&media.path)? != media.sha256 {
+            return Err(IngestError::Integrity);
+        }
+        let downloaded = directory.join(format!("downloaded-original.{}", media.post.file_ext));
+        if media.edit.is_none() && !downloaded.is_file() {
+            return Err(IngestError::InvalidMedia);
+        }
+        let image = storage(image::open(&media.path))?;
+        let mut thumb_bytes = std::io::Cursor::new(Vec::new());
+        storage(
+            image
+                .thumbnail(320, 320)
+                .write_to(&mut thumb_bytes, ImageFormat::Png),
+        )?;
+        persist_atomic(&directory, &media.thumbnail, thumb_bytes.get_ref())?;
+        remove_preserved_originals(
+            &directory,
+            &media.path,
+            &media.post.file_ext,
+            media.edit.as_ref(),
+        )?;
+        media.source_sha256 = media.sha256.clone();
+        if let Some(edit) = &mut media.edit {
+            edit.source_archive = None;
+        }
+        let tx = storage(
+            self.connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
+        )?;
+        storage(tx.execute(
+            "UPDATE media SET metadata=?2 WHERE id=?1",
+            params![media.id, storage(serde_json::to_string(&media))?],
+        ))?;
+        storage(tx.execute(
+            "INSERT INTO audit_log(action,metadata) VALUES('media_overwrite',?1)",
+            [format!("media_id={};mode=commit_current_edit", media.id)],
+        ))?;
+        storage(tx.commit())?;
+        Ok(media)
+    }
+
+    pub fn overwrite_media_from_file(
+        &mut self,
+        id: i64,
+        expected_sha256: &str,
+        source_path: &Path,
+        minimum_short_side: u32,
+        flatten_transparency: bool,
+    ) -> Result<StoredMedia, IngestError> {
+        let raw_bytes = crate::ingest::read_capped_bytes(source_path)?;
+        let (format, decoded) =
+            crate::ingest::decode_static_image(&raw_bytes, None, minimum_short_side)?;
+        let file_ext = match format {
+            ImageFormat::Png => "png",
+            ImageFormat::Jpeg => "jpg",
+            ImageFormat::WebP => "webp",
+            _ => return Err(IngestError::InvalidMedia),
+        };
+        let (stored_image, stored_bytes) =
+            if flatten_transparency && crate::ingest::has_transparency(&decoded) {
+                let flattened = crate::ingest::flatten_on_white(&decoded);
+                let mut encoded = std::io::Cursor::new(Vec::new());
+                flattened
+                    .write_to(&mut encoded, format)
+                    .map_err(|_| IngestError::InvalidMedia)?;
+                (flattened, encoded.into_inner())
+            } else {
+                (decoded, raw_bytes)
+            };
+        let new_sha256 = format!("{:x}", Sha256::digest(&stored_bytes));
+        let dimensions = [stored_image.width(), stored_image.height()];
+        let mut thumb_bytes = std::io::Cursor::new(Vec::new());
+        storage(
+            stored_image
+                .thumbnail(384, 384)
+                .write_to(&mut thumb_bytes, ImageFormat::Png),
+        )?;
+
+        let lock = self.media_lock.clone();
+        let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        let mut media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
+        let directory = media.path.parent().ok_or(IngestError::Storage)?.to_owned();
+        if directory.join(".repair-journal.json").exists() {
+            return Err(IngestError::StorageDetails(
+                "存在未完成的修复日志，请先恢复或重启后再试。".into(),
+            ));
+        }
+        if media.sha256 != expected_sha256 || hash(&media.path)? != expected_sha256 {
+            return Err(IngestError::Integrity);
+        }
+        let target_path = directory.join(format!("original.{file_ext}"));
+        persist_atomic(&directory, &target_path, &stored_bytes)?;
+        persist_atomic(&directory, &media.thumbnail, thumb_bytes.get_ref())?;
+        if hash(&target_path)? != new_sha256 {
+            return Err(IngestError::Integrity);
+        }
+        let previous_path = media.path.clone();
+        let previous_archive = media.edit.clone();
+        if previous_path != target_path
+            && previous_path.parent() == Some(directory.as_path())
+            && previous_path.is_file()
+        {
+            storage(fs::remove_file(&previous_path))?;
+        }
+        remove_preserved_originals(
+            &directory,
+            &target_path,
+            &media.post.file_ext,
+            previous_archive.as_ref(),
+        )?;
+        let old_mask = directory.join("inpainting-mask.png");
+        if old_mask.is_file() {
+            storage(fs::remove_file(&old_mask))?;
+        }
+        if file_ext == "png" {
+            staged(
+                &directory.join(".png-output.json"),
+                &storage(serde_json::to_vec(
+                    &serde_json::json!({"media_id":media.id,"path":target_path,"sha256":new_sha256}),
+                ))?,
+            )?;
+        } else {
+            let receipt = directory.join(".png-output.json");
+            if receipt.is_file() {
+                storage(fs::remove_file(&receipt))?;
+            }
+        }
+        media.path = target_path;
+        media.sha256 = new_sha256.clone();
+        media.source_sha256 = new_sha256.clone();
+        media.flatten_transparency = flatten_transparency;
+        media.edit = Some(EditRecord {
+            operation: "overwrite".into(),
+            model: "local-overwrite-v1".into(),
+            source_sha256: new_sha256.clone(),
+            parent_sha256: expected_sha256.to_owned(),
+            output_sha256: new_sha256,
+            mask: PathBuf::new(),
+            regions: Vec::new(),
+            timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            dimensions: Some(dimensions),
+            crop: None,
+            training: None,
+            source_archive: None,
+        });
+        let tx = storage(
+            self.connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
+        )?;
+        storage(tx.execute(
+            "UPDATE media SET metadata=?2 WHERE id=?1",
+            params![media.id, storage(serde_json::to_string(&media))?],
+        ))?;
+        for table in ["visual_features", "visual_buckets", "media_quality"] {
+            storage(tx.execute(
+                &format!("DELETE FROM {table} WHERE media_id=?1"),
+                [media.id],
+            ))?;
+        }
+        storage(tx.execute(
+            "DELETE FROM duplicate_candidates WHERE first_id=?1 OR second_id=?1",
+            [media.id],
+        ))?;
+        storage(tx.execute(
+            "UPDATE analysis_jobs SET state='pending',reason='image overwritten' WHERE media_id=?1",
+            [media.id],
+        ))?;
+        storage(tx.execute(
+            "UPDATE text_artifacts SET state='needs_review' WHERE media_id=?1 AND is_current=1",
+            [media.id],
+        ))?;
+        storage(tx.execute(
+            "INSERT INTO audit_log(action,metadata) VALUES('media_overwrite',?1)",
+            [format!("media_id={};mode=source_file", media.id)],
+        ))?;
+        storage(tx.commit())?;
+        Ok(media)
+    }
+}
+
+fn persist_atomic(directory: &Path, target: &Path, bytes: &[u8]) -> Result<(), IngestError> {
+    if target.parent() != Some(directory) {
+        return Err(IngestError::InvalidMedia);
+    }
+    storage(
+        tempfile::NamedTempFile::new_in(directory).and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.as_file().sync_all()?;
+            file.persist(target).map_err(|e| e.error)?;
+            Ok(())
+        }),
+    )
+}
+
+fn remove_preserved_originals(
+    directory: &Path,
+    keep_path: &Path,
+    post_ext: &str,
+    edit: Option<&EditRecord>,
+) -> Result<(), IngestError> {
+    if let Some(archive) = edit.and_then(|e| e.source_archive.as_ref()) {
+        if archive.path != keep_path
+            && archive.path.parent() == Some(directory)
+            && archive.path.is_file()
+        {
+            storage(fs::remove_file(&archive.path))?;
+        }
+    }
+    let downloaded = directory.join(format!("downloaded-original.{post_ext}"));
+    if downloaded != keep_path && downloaded.is_file() {
+        storage(fs::remove_file(&downloaded))?;
+    }
+    for name in [".edit-parent.json", ".edit-source"] {
+        let path = directory.join(name);
+        if path.is_file() {
+            storage(fs::remove_file(&path))?;
+        }
+    }
+    Ok(())
 }

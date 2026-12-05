@@ -148,6 +148,8 @@ fn operation_tool(operation: &str) -> &'static str {
         | "download_status"
         | "download_control" => "bdm_download",
         "delete_rejected" => "bdm_delete_rejected",
+        "delete_media" => "bdm_delete_media",
+        "overwrite_media" => "bdm_overwrite_media",
         "import_local" => "bdm_import_local",
         _ => "bdm_agent",
     }
@@ -374,7 +376,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Propose a crop AFTER visually inspecting the current image. Choose ratio from policy.crop_ratios and bbox in current-image 0..1000 coordinates, with a composition-specific reason. apply=false returns exact PNG preview and preview_sha256; inspect it before apply=true. Native PNG pixels are retained with 32 alignment, original preserved. Prefer removing a safely removable edge watermark; retain/BBox embedded text or watermarks when removal harms composition."
+        description = "Propose a crop AFTER visually inspecting the current image. Choose ratio from policy.crop_ratios and bbox in current-image 0..1000 coordinates, with a composition-specific reason. apply=false returns exact PNG preview and preview_sha256; inspect it before apply=true. Native PNG pixels are retained with 32 alignment, original preserved by default (pass overwrite_original=true on apply to overwrite and remove the preserved original). Prefer removing a safely removable edge watermark; retain/BBox embedded text or watermarks when removal harms composition."
     )]
     async fn bdm_crop(&self, Parameters(args): Parameters<CropArgs>) -> CallToolResult {
         self.task(!args.apply, move |repo, settings| {
@@ -451,6 +453,32 @@ impl AgentServer {
     ) -> CallToolResult {
         self.task(false, move |repo, settings| {
             tools::delete_rejected(repo, settings, args)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Directly and permanently delete 1..=64 explicit media IDs from disk and catalog without requiring prior agent_reviews reject status (requires confirm=true). Optionally verify expected_sha256 per ID and transfer associations to survivor_id."
+    )]
+    async fn bdm_delete_media(
+        &self,
+        Parameters(args): Parameters<DeleteMediaArgs>,
+    ) -> CallToolResult {
+        self.task(false, move |repo, settings| {
+            tools::delete_media(repo, settings, args)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Overwrite an existing media image in place (requires confirm=true and fresh expected_sha256): either pass source_path to replace stored pixels and thumbnail from a local .png/.jpg/.jpeg/.webp file outside library_root, or pass commit_current_edit=true to permanently overwrite and remove any preserved uncropped original with the current cropped/edited image."
+    )]
+    async fn bdm_overwrite_media(
+        &self,
+        Parameters(args): Parameters<OverwriteMediaArgs>,
+    ) -> CallToolResult {
+        self.task(false, move |repo, settings| {
+            tools::overwrite_media(repo, settings, args)
         })
         .await
     }

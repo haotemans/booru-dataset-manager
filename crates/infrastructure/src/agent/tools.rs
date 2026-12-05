@@ -505,13 +505,18 @@ pub(super) fn crop(
             ));
         }
         let saved = repo.commit_repair(m.id, &preview)?;
+        let saved = if args.overwrite_original {
+            repo.commit_current_edit_overwrite(saved.id)?
+        } else {
+            saved
+        };
         storage(repo.connection.execute(
             "UPDATE text_artifacts SET state='needs_review' WHERE media_id=?1 AND is_current=1",
             [m.id],
         ))?;
         repo.audit(
             "agent_crop",
-            &json!({"id":m.id,"sha256":saved.sha256,"reason":args.reason,"model":args.model})
+            &json!({"id":m.id,"sha256":saved.sha256,"overwrite_original":args.overwrite_original,"reason":args.reason,"model":args.model})
                 .to_string(),
         )?;
         settings
@@ -1220,57 +1225,223 @@ pub(super) fn delete_rejected(
     })))
 }
 
+pub(super) fn delete_media(
+    repo: &mut SqliteCatalog,
+    settings: &Settings,
+    args: DeleteMediaArgs,
+) -> Result<ServiceReply, IngestError> {
+    writes(settings)?;
+    provenance(&args.reason, &args.model)?;
+    if !args.confirm {
+        return Err(guidance_error(
+            "confirmation_required",
+            "confirm=true required to permanently delete media.",
+            json!({"action":"confirm_delete"}),
+        ));
+    }
+    if args.media_ids.is_empty() || args.media_ids.len() > 64 {
+        return Err(guidance_error(
+            "invalid_arguments",
+            "Supply between 1 and 64 media_ids.",
+            json!({"action":"correct_request","fields":["media_ids"]}),
+        ));
+    }
+    if let Some(hashes) = &args.expected_sha256 {
+        if hashes.len() != args.media_ids.len() {
+            return Err(guidance_error(
+                "invalid_arguments",
+                "expected_sha256 length must match media_ids length.",
+                json!({"action":"correct_request","fields":["expected_sha256"]}),
+            ));
+        }
+    }
+    let mut ids = BTreeSet::new();
+    for (index, &id) in args.media_ids.iter().enumerate() {
+        if id <= 0 || !ids.insert(id) {
+            return Err(guidance_error(
+                "invalid_arguments",
+                "media_ids must contain distinct positive integer IDs.",
+                json!({"action":"correct_request","fields":["media_ids"]}),
+            ));
+        }
+        let current = media(repo, settings, id, None)?;
+        let expected = args
+            .expected_sha256
+            .as_ref()
+            .map_or(current.sha256.as_str(), |hashes| hashes[index].as_str());
+        media(repo, settings, id, Some(expected))?;
+    }
+    if let Some(survivor) = args.survivor_id {
+        if survivor <= 0 || ids.contains(&survivor) {
+            return Err(guidance_error(
+                "invalid_arguments",
+                "survivor_id must be a positive media ID outside media_ids.",
+                json!({"action":"correct_request","fields":["survivor_id"]}),
+            ));
+        }
+        media(repo, settings, survivor, None)?;
+    }
+    repo.delete_media(&ids, args.survivor_id, &args.reason)?;
+    let deleted: Vec<i64> = ids.iter().copied().collect();
+    repo.audit(
+        "agent_delete_media",
+        &json!({
+            "media_ids": deleted,
+            "survivor_id": args.survivor_id,
+            "reason": args.reason,
+            "model": args.model,
+        })
+        .to_string(),
+    )?;
+    Ok(result(json!({
+        "deleted_ids": deleted,
+        "deleted_count": deleted.len(),
+        "files_deleted": deleted.len(),
+        "survivor_id": args.survivor_id,
+    })))
+}
+
+pub(super) fn overwrite_media(
+    repo: &mut SqliteCatalog,
+    settings: &Settings,
+    args: OverwriteMediaArgs,
+) -> Result<ServiceReply, IngestError> {
+    writes(settings)?;
+    provenance(&args.reason, &args.model)?;
+    if !args.confirm {
+        return Err(guidance_error(
+            "confirmation_required",
+            "confirm=true required to permanently overwrite media.",
+            json!({"action":"confirm_overwrite"}),
+        ));
+    }
+    if args.source_path.is_some() == args.commit_current_edit {
+        return Err(guidance_error(
+            "invalid_arguments",
+            "Supply either source_path OR commit_current_edit=true, never both or neither.",
+            json!({"action":"correct_request","fields":["source_path","commit_current_edit"]}),
+        ));
+    }
+    let m = media(repo, settings, args.media_id, Some(&args.expected_sha256))?;
+    let (saved, mode) = if let Some(raw) = args.source_path.as_deref() {
+        let source_path =
+            validate_external_image_file(raw, &settings.library_root, "source_path")?;
+        let minimum_short_side = args.minimum_short_side.unwrap_or(1);
+        if !bdm_domain::ingest::valid_minimum_short_side(minimum_short_side) {
+            return Err(guidance_error(
+                "invalid_arguments",
+                "minimum_short_side must be between 1 and 16384.",
+                json!({"action":"correct_request","fields":["minimum_short_side"]}),
+            ));
+        }
+        let flatten = args.flatten_transparency.unwrap_or(m.flatten_transparency);
+        let saved = repo.overwrite_media_from_file(
+            m.id,
+            &args.expected_sha256,
+            &source_path,
+            minimum_short_side,
+            flatten,
+        )?;
+        (saved, "source_path")
+    } else {
+        let downloaded = m
+            .path
+            .parent()
+            .ok_or(IngestError::Storage)?
+            .join(format!("downloaded-original.{}", m.post.file_ext));
+        if m.edit.is_none() && !downloaded.is_file() {
+            return Err(guidance_error(
+                "nothing_to_overwrite",
+                "Image has no edited version or preserved original to commit.",
+                json!({"tool":"bdm_view_image","args":{"media_id":m.id,"original":false}}),
+            ));
+        }
+        let saved = repo.commit_current_edit_overwrite(m.id)?;
+        (saved, "commit_current_edit")
+    };
+    repo.audit(
+        "agent_overwrite_media",
+        &json!({
+            "id": saved.id,
+            "sha256": saved.sha256,
+            "mode": mode,
+            "reason": args.reason,
+            "model": args.model,
+        })
+        .to_string(),
+    )?;
+    Ok(result(json!({
+        "overwritten": true,
+        "mode": mode,
+        "media": info(repo, &saved)?,
+        "next": {
+            "tool": "bdm_view_image",
+            "args": {"media_id": saved.id, "original": false},
+            "hint": "Inspect overwritten image pixels before assessing or annotating."
+        }
+    })))
+}
+
+fn validate_external_image_file(
+    raw: &str,
+    library_root: &Path,
+    field: &str,
+) -> Result<PathBuf, IngestError> {
+    if raw.is_empty() || raw.contains('\0') || raw.chars().any(char::is_control) {
+        return Err(guidance_error(
+            "invalid_arguments",
+            "Image paths must be non-empty valid paths without control characters.",
+            json!({"action":"correct_request","fields":[field]}),
+        ));
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return Err(guidance_error(
+            "invalid_arguments",
+            "Image path must be an absolute path.",
+            json!({"action":"correct_request","fields":[field]}),
+        ));
+    }
+    if !path.is_file() {
+        return Err(guidance_error(
+            "file_not_found",
+            &format!("Local file does not exist or is not a regular file: {raw}"),
+            json!({"action":"correct_request","fields":[field]}),
+        ));
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+        return Err(guidance_error(
+            "unsupported_media_type",
+            &format!(
+                "Unsupported local image extension for {raw}; expected png/jpg/jpeg/webp."
+            ),
+            json!({"action":"correct_request","fields":[field]}),
+        ));
+    }
+    let canonical = storage(fs::canonicalize(path))?;
+    if canonical.starts_with(library_root) {
+        return Err(guidance_error(
+            "invalid_arguments",
+            "Cannot read replacement files from inside the configured library_root.",
+            json!({"action":"correct_request","fields":[field]}),
+        ));
+    }
+    Ok(canonical)
+}
+
 fn validate_local_import_paths(
     paths: &[String],
     library_root: &Path,
 ) -> Result<Vec<PathBuf>, IngestError> {
     let mut validated = Vec::with_capacity(paths.len());
-    let mut seen_paths = std::collections::BTreeSet::new();
+    let mut seen_paths = BTreeSet::new();
     for raw in paths {
-        if raw.is_empty() || raw.contains('\0') || raw.chars().any(char::is_control) {
-            return Err(guidance_error(
-                "invalid_arguments",
-                "paths entries must be non-empty valid paths without control characters.",
-                json!({"action":"correct_request","fields":["paths"]}),
-            ));
-        }
-        let path = Path::new(raw);
-        if !path.is_absolute() {
-            return Err(guidance_error(
-                "invalid_arguments",
-                "Each path in paths must be an absolute path.",
-                json!({"action":"correct_request","fields":["paths"]}),
-            ));
-        }
-        if !path.is_file() {
-            return Err(guidance_error(
-                "file_not_found",
-                &format!("Local file does not exist or is not a regular file: {raw}"),
-                json!({"action":"correct_request","fields":["paths"]}),
-            ));
-        }
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_default();
-        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
-            return Err(guidance_error(
-                "unsupported_media_type",
-                &format!(
-                    "Unsupported local image extension for {raw}; expected png/jpg/jpeg/webp."
-                ),
-                json!({"action":"correct_request","fields":["paths"]}),
-            ));
-        }
-        let canonical = storage(fs::canonicalize(path))?;
-        if canonical.starts_with(library_root) {
-            return Err(guidance_error(
-                "invalid_arguments",
-                "Cannot import files from inside the configured library_root.",
-                json!({"action":"correct_request","fields":["paths"]}),
-            ));
-        }
+        let canonical = validate_external_image_file(raw, library_root, "paths")?;
         if !seen_paths.insert(canonical.clone()) {
             return Err(guidance_error(
                 "invalid_arguments",

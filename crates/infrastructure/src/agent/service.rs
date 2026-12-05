@@ -169,6 +169,7 @@ impl AgentService {
                         "overwrite",
                         "require_final_assessment",
                         "apply",
+                        "overwrite_original",
                     ] {
                         if let Some(props) = schema["properties"].as_object_mut() {
                             props.remove(key);
@@ -233,6 +234,10 @@ impl AgentService {
             "pair" => tools::pair(&mut repo, settings, args!(PairArgs)),
             "delete_rejected" => {
                 tools::delete_rejected(&mut repo, settings, args!(DeleteRejectedArgs))
+            }
+            "delete_media" => tools::delete_media(&mut repo, settings, args!(DeleteMediaArgs)),
+            "overwrite_media" => {
+                tools::overwrite_media(&mut repo, settings, args!(OverwriteMediaArgs))
             }
             "import_local" => tools::import_local(&mut repo, settings, args!(ImportLocalArgs)),
             "work_next" | "work_apply_view" | "work_finish" => {
