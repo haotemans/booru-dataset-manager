@@ -2182,7 +2182,7 @@ fn delete_media_deletes_unreviewed_or_leased_guarded_items_and_preserves_survivo
 
 #[test]
 fn overwrite_media_commits_cropped_edit_and_replaces_pixels_from_local_file() {
-    let (mut f, _, m) = fixture();
+    let (f, _, m) = fixture();
     let s = service(&f, true);
     let viewed = ok(&s, "view", json!({"media_id": m.id}));
     let initial_sha = viewed["sha256"].as_str().unwrap().to_owned();
