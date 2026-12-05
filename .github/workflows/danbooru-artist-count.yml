@@ -10,7 +10,7 @@ on:
         type: string
   push:
     paths:
-      - "tools/danbooru_artist_count/input/画师总表_NAI5(1).xlsx"
+      - "tools/danbooru_artist_count/input/画师总表_NAI5.xlsx"
 
 permissions:
   contents: read
@@ -34,7 +34,7 @@ jobs:
         run: pip install -r tools/danbooru_artist_count/requirements.txt
 
       - name: Validate input workbook
-        run: test -f "tools/danbooru_artist_count/input/画师总表_NAI5(1).xlsx"
+        run: test -f "tools/danbooru_artist_count/input/画师总表_NAI5.xlsx"
 
       - name: Check Danbooru artist counts
         working-directory: tools/danbooru_artist_count
@@ -43,7 +43,7 @@ jobs:
           DANBOORU_API_KEY: ${{ secrets.DANBOORU_API_KEY }}
         run: |
           python check_danbooru.py \
-            --input "input/画师总表_NAI5(1).xlsx" \
+            --input "input/画师总表_NAI5.xlsx" \
             --output "output/画师总表_Danbooru核验.xlsx" \
             --limit "${{ inputs.limit || '0' }}"
 
