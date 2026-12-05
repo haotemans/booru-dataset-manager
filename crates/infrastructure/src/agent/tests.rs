@@ -2116,22 +2116,24 @@ fn delete_media_deletes_unreviewed_or_leased_guarded_items_and_preserves_survivo
         .unwrap();
 
     // Read-only servers cannot delete media.
-    assert!(service(&f, false)
-        .execute(
-            "delete_media",
-            json!({
-                "media_ids": [m2.id],
-                "confirm": true,
-                "reason": "test",
-                "model": "test-model",
-            }),
-        )
-        .is_error);
+    assert!(
+        service(&f, false)
+            .execute(
+                "delete_media",
+                json!({
+                    "media_ids": [m2.id],
+                    "confirm": true,
+                    "reason": "test",
+                    "model": "test-model",
+                }),
+            )
+            .is_error
+    );
 
     let s = service(&f, true);
     // Requires confirm=true and valid expected_sha256 when provided.
-    assert!(s
-        .execute(
+    assert!(
+        s.execute(
             "delete_media",
             json!({
                 "media_ids": [m2.id],
@@ -2140,9 +2142,10 @@ fn delete_media_deletes_unreviewed_or_leased_guarded_items_and_preserves_survivo
                 "model": "test-model",
             }),
         )
-        .is_error);
-    assert!(s
-        .execute(
+        .is_error
+    );
+    assert!(
+        s.execute(
             "delete_media",
             json!({
                 "media_ids": [m2.id],
@@ -2152,7 +2155,8 @@ fn delete_media_deletes_unreviewed_or_leased_guarded_items_and_preserves_survivo
                 "model": "test-model",
             }),
         )
-        .is_error);
+        .is_error
+    );
 
     // Direct deletion works without prior agent_reviews rejection and preserves survivor links.
     let deleted = ok(
@@ -2258,8 +2262,8 @@ fn overwrite_media_commits_cropped_edit_and_replaces_pixels_from_local_file() {
     let replacement_bytes = fs::read(&replacement_path).unwrap();
     let expected_new_sha = format!("{:x}", sha2::Sha256::digest(&replacement_bytes));
 
-    assert!(s
-        .execute(
+    assert!(
+        s.execute(
             "overwrite_media",
             json!({
                 "media_id": m.id,
@@ -2271,7 +2275,8 @@ fn overwrite_media_commits_cropped_edit_and_replaces_pixels_from_local_file() {
                 "model": "test-model",
             }),
         )
-        .is_error);
+        .is_error
+    );
 
     let replaced = ok(
         &s,

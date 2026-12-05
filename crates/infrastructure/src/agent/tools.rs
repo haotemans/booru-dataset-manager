@@ -1324,8 +1324,7 @@ pub(super) fn overwrite_media(
     }
     let m = media(repo, settings, args.media_id, Some(&args.expected_sha256))?;
     let (saved, mode) = if let Some(raw) = args.source_path.as_deref() {
-        let source_path =
-            validate_external_image_file(raw, &settings.library_root, "source_path")?;
+        let source_path = validate_external_image_file(raw, &settings.library_root, "source_path")?;
         let minimum_short_side = args.minimum_short_side.unwrap_or(1);
         if !bdm_domain::ingest::valid_minimum_short_side(minimum_short_side) {
             return Err(guidance_error(
@@ -1417,9 +1416,7 @@ fn validate_external_image_file(
     if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
         return Err(guidance_error(
             "unsupported_media_type",
-            &format!(
-                "Unsupported local image extension for {raw}; expected png/jpg/jpeg/webp."
-            ),
+            &format!("Unsupported local image extension for {raw}; expected png/jpg/jpeg/webp."),
             json!({"action":"correct_request","fields":[field]}),
         ));
     }
