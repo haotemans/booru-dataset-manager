@@ -202,7 +202,11 @@ fn opening_gui_preserves_managed_jobs_downloads_and_work_leases() {
             "interrupted"
         );
         // Recovery must not fence the daemon's already issued work lease.
-        ok(&s, "work_view", leased_input(&item, "after-reopen", json!({})));
+        ok(
+            &s,
+            "work_view",
+            leased_input(&item, "after-reopen", json!({})),
+        );
     }
 }
 
