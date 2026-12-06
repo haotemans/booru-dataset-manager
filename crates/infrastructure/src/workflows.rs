@@ -808,6 +808,14 @@ impl SqliteCatalog {
                 self.connection
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
             )?;
+            let has_agent_work: bool = storage(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='agent_work')",
+                [],
+                |r| r.get(0),
+            ))?;
+            if has_agent_work {
+                storage(tx.execute("DELETE FROM agent_work WHERE media_id=?1", [media.id]))?;
+            }
             storage(tx.execute("DELETE FROM media WHERE id=?1", [media.id]))?;
             storage(tx.execute("DELETE FROM deletion_journal WHERE media_id=?1", [media.id]))?;
             storage(tx.commit())?;

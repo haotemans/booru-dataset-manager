@@ -2178,6 +2178,32 @@ fn delete_media_deletes_unreviewed_or_leased_guarded_items_and_preserves_survivo
     assert!(f.repo.media_by_id(m2.id).unwrap().is_none());
     assert!(!m2.path.exists());
     assert!(f.repo.media_by_id(m1.id).unwrap().is_some());
+
+    // Media referenced by completed agent_work rows can also be deleted without FK failure.
+    let (s_work, item, _) = start_work(&f, m1.id, "annotate");
+    ok(&s_work, "work_view", leased_input(&item, "view", json!({})));
+    ok(
+        &s_work,
+        "work_annotate",
+        leased_input(
+            &item,
+            "save",
+            json!({"caption": "A blue square.", "reason": "Observed", "model": "test"}),
+        ),
+    );
+    let deleted_after_work = ok(
+        &s_work,
+        "delete_media",
+        json!({
+            "media_ids": [m1.id],
+            "expected_sha256": [m1.sha256],
+            "confirm": true,
+            "reason": "delete after completed work",
+            "model": "test-model",
+        }),
+    );
+    assert_eq!(deleted_after_work["deleted_count"], 1);
+    assert!(f.repo.media_by_id(m1.id).unwrap().is_none());
 }
 
 #[test]
