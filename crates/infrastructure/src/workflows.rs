@@ -433,7 +433,9 @@ impl SqliteCatalog {
     ) -> Result<CharacterHierarchyCheck, IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
-        let mut media = self.media_by_id(media_id)?.ok_or(IngestError::InvalidMedia)?;
+        let mut media = self
+            .media_by_id(media_id)?
+            .ok_or(IngestError::InvalidMedia)?;
         let rules = self.tag_rules()?;
         let valid_chars = rules.evaluate_media_characters(&media).raw_characters;
         let normalize_set = |input: BTreeSet<String>| -> Result<BTreeSet<String>, IngestError> {
@@ -496,22 +498,17 @@ impl SqliteCatalog {
             for base in bases {
                 let canonical_base = rules.canonical(&base);
                 let canonical_variant = rules.canonical(&name);
-                if rules
-                    .rejected_characters
-                    .iter()
-                    .any(|(b, v)| rules.canonical(b) == canonical_base && rules.canonical(v) == canonical_variant)
-                    || rules.characters.iter().any(|r| {
-                        rules.canonical(&r.base) == canonical_base
-                            && rules.canonical(&r.variant) == canonical_variant
-                    })
-                {
+                if rules.rejected_characters.iter().any(|(b, v)| {
+                    rules.canonical(b) == canonical_base && rules.canonical(v) == canonical_variant
+                }) || rules.characters.iter().any(|r| {
+                    rules.canonical(&r.base) == canonical_base
+                        && rules.canonical(&r.variant) == canonical_variant
+                }) {
                     continue;
                 }
                 let known_char = rules.categories.get(&base) == Some(&4)
                     || rules.categories.get(&canonical_base) == Some(&4)
-                    || provider
-                        .lookup(&base)?
-                        .is_some_and(|tag| tag.category == 4);
+                    || provider.lookup(&base)?.is_some_and(|tag| tag.category == 4);
                 if !known_char {
                     continue;
                 }

@@ -157,14 +157,16 @@ impl TagRules {
         if self.categories.get(&base) != Some(&4) || self.categories.get(&variant) != Some(&4) {
             return Err("本体和变体须为两个已知 Danbooru 角色 Tag。");
         }
-        self.rejected_characters
-            .retain(|(b, v)| !(self.canonical(b) == base && self.canonical(v) == variant));
+        let aliases = &self.aliases;
+        self.rejected_characters.retain(|(b, v)| {
+            !(canonical_with_aliases(aliases, b) == base
+                && canonical_with_aliases(aliases, v) == variant)
+        });
         let mut candidate = self.clone();
-        let changed = if let Some(relation) = candidate
-            .characters
-            .iter_mut()
-            .find(|r| self.canonical(&r.base) == base && self.canonical(&r.variant) == variant)
-        {
+        let changed = if let Some(relation) = candidate.characters.iter_mut().find(|r| {
+            canonical_with_aliases(aliases, &r.base) == base
+                && canonical_with_aliases(aliases, &r.variant) == variant
+        }) {
             if relation.verified {
                 false
             } else {
@@ -197,8 +199,11 @@ impl TagRules {
             .rejected_characters
             .insert((base.clone(), variant.clone()));
         let before = self.characters.len();
-        self.characters
-            .retain(|r| !(self.canonical(&r.base) == base && self.canonical(&r.variant) == variant));
+        let aliases = &self.aliases;
+        self.characters.retain(|r| {
+            !(canonical_with_aliases(aliases, &r.base) == base
+                && canonical_with_aliases(aliases, &r.variant) == variant)
+        });
         inserted || self.characters.len() != before
     }
 
@@ -224,17 +229,7 @@ impl TagRules {
     }
 
     pub fn canonical(&self, name: &str) -> String {
-        let original = name.to_owned();
-        let mut name = name.to_owned();
-        let mut seen = BTreeSet::new();
-        while let Some(next) = self.aliases.get(&name) {
-            if !seen.insert(name.clone()) {
-                // An ambiguous alias cycle must not invent a canonical identity.
-                return original;
-            }
-            name = next.clone();
-        }
-        name
+        canonical_with_aliases(&self.aliases, name)
     }
 
     fn redundant_character_bases<'a>(
@@ -341,7 +336,8 @@ impl TagRules {
             .collect();
         let minimum_people = minimum_depicted_people(&media.post.tag_string);
         let unpreserved_candidate_count = candidates.difference(&keep).count();
-        let reduced_character_count = raw_character_count.saturating_sub(unpreserved_candidate_count);
+        let reduced_character_count =
+            raw_character_count.saturating_sub(unpreserved_candidate_count);
         let (redundant_bases, ambiguous_bases) = if !remaining_candidates.is_empty()
             && minimum_people >= 2
             && reduced_character_count < minimum_people
@@ -369,6 +365,20 @@ impl TagRules {
             reduced_character_count,
         }
     }
+}
+
+fn canonical_with_aliases(aliases: &BTreeMap<String, String>, name: &str) -> String {
+    let original = name.to_owned();
+    let mut name = name.to_owned();
+    let mut seen = BTreeSet::new();
+    while let Some(next) = aliases.get(&name) {
+        if !seen.insert(name.clone()) {
+            // An ambiguous alias cycle must not invent a canonical identity.
+            return original;
+        }
+        name = next.clone();
+    }
+    name
 }
 
 fn parse_count_bucket(token: &str, singular: &str, plural: &str, multiple: &str) -> Option<usize> {
@@ -1170,10 +1180,9 @@ mod tests {
 
         assert!(rules.propose_character_implication("angelina_(arknights)", "gilberta_(arknights)"));
         assert!(rules.reject_character_relation("angelina_(arknights)", "gilberta_(arknights)"));
-        assert!(!rules.propose_character_implication(
-            "angelina_(arknights)",
-            "gilberta_(arknights)"
-        ));
+        assert!(
+            !rules.propose_character_implication("angelina_(arknights)", "gilberta_(arknights)")
+        );
     }
 
     #[test]

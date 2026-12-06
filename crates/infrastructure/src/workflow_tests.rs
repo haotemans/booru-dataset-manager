@@ -3021,10 +3021,7 @@ fn local_dinov3_scan_preserves_single_signal_and_removes_dual_match() {
 fn incremental_discovery_and_multi_person_override_control_export_and_repair() {
     struct MockImplicationProvider;
     impl bdm_ports::TagProvider for MockImplicationProvider {
-        fn lookup(
-            &self,
-            name: &str,
-        ) -> Result<Option<SourceTag>, bdm_ports::CatalogError> {
+        fn lookup(&self, name: &str) -> Result<Option<SourceTag>, bdm_ports::CatalogError> {
             Ok(Some(SourceTag {
                 provider: bdm_domain::sources::SourceProvider::Danbooru,
                 id: 42,
