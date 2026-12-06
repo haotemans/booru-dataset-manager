@@ -129,6 +129,27 @@ fn durable_work_survives_new_clients_and_replays_once_without_model_or_gui() {
 }
 
 #[test]
+fn catalog_observer_detects_unaudited_commits_and_ignores_rollback() {
+    let (mut f, _, m) = fixture();
+    let path = f.directory.path().join("catalog.sqlite3");
+    let observer = CatalogObserver::open(&path).unwrap();
+    let before = observer.snapshot().unwrap().revision;
+    {
+        let tx = f.repo.connection.transaction().unwrap();
+        tx.execute("UPDATE media SET keep=1 WHERE id=?1", [m.id])
+            .unwrap();
+        tx.rollback().unwrap();
+    }
+    assert_eq!(observer.snapshot().unwrap().revision, before);
+    let audit = snapshot(&path).unwrap().revision;
+    f.repo.set_media_keep(m.id, true).unwrap();
+    assert_eq!(snapshot(&path).unwrap().revision, audit);
+    let changed = observer.snapshot().unwrap().revision;
+    assert_ne!(changed, before);
+    assert_eq!(observer.snapshot().unwrap().revision, changed);
+}
+
+#[test]
 fn opening_gui_preserves_managed_jobs_downloads_and_work_leases() {
     for download_state in ["queued", "running"] {
         let (mut f, _, m) = fixture();

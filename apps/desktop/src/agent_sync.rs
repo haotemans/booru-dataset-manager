@@ -9,6 +9,7 @@ pub(crate) struct AgentSync {
     last_poll: Option<Instant>,
     revision: i64,
     queued: BTreeSet<usize>,
+    observer: Option<(std::path::PathBuf, bdm_infrastructure::agent::CatalogObserver)>,
 }
 
 impl BdmApp {
@@ -17,9 +18,7 @@ impl BdmApp {
             return;
         }
         ctx.request_repaint_after(Duration::from_secs(1));
-        if self.ingest_active()
-            || self.workflow_active()
-            || self.image_editor.active()
+        if self.image_editor.active()
             || self.image_editor.visible
             || self
                 .agent_sync
@@ -32,7 +31,20 @@ impl BdmApp {
         let Some(path) = self.catalog.path.as_deref() else {
             return;
         };
-        let Ok(state) = bdm_infrastructure::agent::snapshot(path) else {
+        if self
+            .agent_sync
+            .observer
+            .as_ref()
+            .is_none_or(|(p, _)| p != path)
+        {
+            let Ok(observer) = bdm_infrastructure::agent::CatalogObserver::open(path) else {
+                return;
+            };
+            self.agent_sync.observer = Some((path.to_owned(), observer));
+            self.agent_sync.revision = -1;
+            self.agent_sync.queued.clear();
+        }
+        let Ok(state) = self.agent_sync.observer.as_ref().unwrap().1.snapshot() else {
             return;
         };
         if state.revision == self.agent_sync.revision {
@@ -177,6 +189,67 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+    #[test]
+    fn native_changes_without_audit_refresh_the_desktop() {
+        let mut f = fixture();
+        let id = f.media.id as usize;
+        let path = f.app.catalog.path.as_deref().unwrap();
+        let before = bdm_infrastructure::agent::snapshot(path).unwrap().revision;
+        f.repo.set_media_keep(f.media.id, true).unwrap();
+        assert_eq!(
+            bdm_infrastructure::agent::snapshot(path).unwrap().revision,
+            before
+        );
+        f.app.agent_sync.last_poll = None;
+        f.app.poll_agent_changes(&f.ctx);
+        assert!(f.app.ingest.stored[&id].keep);
+        assert!(f.app.library.media.iter().find(|m| m.id == id).unwrap().keep);
+    }
+
+    #[test]
+    fn ai_and_native_annotation_changes_are_visible_without_restarting_clients() {
+        use bdm_infrastructure::agent::AgentService;
+        use serde_json::json;
+        let mut f = fixture();
+        let service = AgentService::open(
+            f.app.catalog.path.as_deref().unwrap(),
+            f._directory.path(),
+            &f._directory.path().join("library"),
+            true,
+        )
+        .unwrap();
+        let view = service.execute("view", json!({"media_id":f.media.id}));
+        assert!(!view.is_error, "{}", view.metadata);
+        let saved = service.execute(
+            "annotate",
+            json!({"media_id":f.media.id,"expected_sha256":f.media.sha256,
+                "caption":"A blue rectangle.","reason":"Observed pixels","model":"test"}),
+        );
+        assert!(!saved.is_error, "{}", saved.metadata);
+        f.app.agent_sync.last_poll = None;
+        f.app.poll_agent_changes(&f.ctx);
+        assert!(
+            f.app.workflows.artifacts[&(f.media.id as usize, "caption".into())]
+                .content
+                .contains("A blue rectangle.")
+        );
+        f.repo
+            .write_artifact(
+                &f.media,
+                "caption",
+                "Locally edited description.",
+                "manual",
+                "complete",
+            )
+            .unwrap();
+        let latest = service.execute("view", json!({"media_id":f.media.id}));
+        assert!(!latest.is_error, "{}", latest.metadata);
+        assert!(latest
+            .metadata
+            .to_string()
+            .contains("Locally edited description."));
+    }
+
     #[test]
     fn native_external_crop_refreshes_path_and_failed_texture_without_agent_audit() {
         let mut f = fixture();
