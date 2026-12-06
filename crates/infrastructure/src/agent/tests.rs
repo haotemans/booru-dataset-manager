@@ -129,6 +129,155 @@ fn durable_work_survives_new_clients_and_replays_once_without_model_or_gui() {
 }
 
 #[test]
+fn opening_gui_preserves_managed_jobs_downloads_and_work_leases() {
+    for download_state in ["queued", "running"] {
+        let (mut f, _, m) = fixture();
+        let (s, item, job_id) = start_work(&f, m.id, "annotate");
+        let submitted = ok(
+            &s,
+            "download_submit",
+            json!({"request_id":"managed-download","collection_id":f.collection}),
+        );
+        let download_id = submitted["download_id"].as_i64().unwrap();
+        f.repo
+            .connection
+            .execute(
+                "UPDATE agent_downloads SET state=?2,expires=?3 WHERE id=?1",
+                rusqlite::params![download_id, download_state, jobs::now() + 300],
+            )
+            .unwrap();
+        f.repo
+            .connection
+            .execute(
+                "UPDATE ingest_jobs SET metadata=json_set(metadata,'$.state',?2) WHERE id=?1",
+                rusqlite::params![download_id, download_state],
+            )
+            .unwrap();
+        let legacy_workflow = f.repo.new_workflow("dedup", vec![m.id]).unwrap();
+        let mut legacy_download = f
+            .repo
+            .new_job(
+                f.collection,
+                "artist".into(),
+                f.directory.path().join("library"),
+                800,
+            )
+            .unwrap();
+        legacy_download.state = "running".into();
+        f.repo.save_job(&legacy_download).unwrap();
+
+        let mut reopened =
+            SqliteCatalog::open(&f.directory.path().join("catalog.sqlite3")).unwrap();
+        reopened.recover_imports().unwrap();
+        reopened.recover_workflows().unwrap();
+        assert_eq!(
+            ok(&s, "job_status", json!({"job_id":job_id}))["state"],
+            "running"
+        );
+        let workflows = reopened.list_workflows().unwrap();
+        assert_eq!(
+            workflows.iter().find(|j| j.id == job_id).unwrap().state,
+            "running"
+        );
+        assert_eq!(
+            workflows
+                .iter()
+                .find(|j| j.id == legacy_workflow.id)
+                .unwrap()
+                .state,
+            "interrupted"
+        );
+        assert_eq!(
+            ok(&s, "download_status", json!({"download_id":download_id}))["state"],
+            download_state
+        );
+        assert_eq!(
+            reopened
+                .list_jobs()
+                .unwrap()
+                .iter()
+                .find(|j| j.id == legacy_download.id)
+                .unwrap()
+                .state,
+            "interrupted"
+        );
+        // Recovery must not fence the daemon's already issued work lease.
+        ok(&s, "work_view", leased_input(&item, "after-reopen", json!({})));
+    }
+}
+
+#[test]
+fn media_deletion_cleans_receipts_and_finishes_empty_jobs_even_after_retry() {
+    for completed in [false, true] {
+        let (mut f, _, m) = fixture();
+        let (s, item, job_id) = start_work(&f, m.id, "annotate");
+        ok(&s, "work_view", leased_input(&item, "view", json!({})));
+        let reply = s.execute(
+            "work_annotate",
+            leased_input(
+                &item,
+                "save",
+                json!({"caption":if completed {"A blue square."} else {""},"reason":"Observed","model":"test"}),
+            ),
+        );
+        assert_eq!(reply.is_error, !completed);
+        if !completed {
+            ok(&s, "job_control", json!({"job_id":job_id,"action":"pause"}));
+        }
+        f.repo
+            .connection
+            .execute_batch(
+                "CREATE TRIGGER fail_media_cleanup BEFORE DELETE ON media
+             BEGIN SELECT RAISE(ABORT,'synthetic interrupted cleanup'); END;",
+            )
+            .unwrap();
+        assert!(f
+            .repo
+            .delete_media(&BTreeSet::from([m.id]), None, "test")
+            .is_err());
+        assert!(!m.path.exists());
+        assert!(f.repo.media_by_id(m.id).unwrap().is_some());
+        let receipts: i64 = f
+            .repo
+            .connection
+            .query_row(
+                "SELECT count(*) FROM agent_receipts WHERE work_id=?1",
+                [item["work_id"].as_i64().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            receipts, 1,
+            "failed database cleanup must roll back receipts too"
+        );
+        f.repo
+            .connection
+            .execute_batch("DROP TRIGGER fail_media_cleanup")
+            .unwrap();
+        let mut reopened =
+            SqliteCatalog::open(&f.directory.path().join("catalog.sqlite3")).unwrap();
+        reopened.recover_deletions().unwrap();
+        reopened.recover_deletions().unwrap();
+        assert!(reopened.media_by_id(m.id).unwrap().is_none());
+        for table in ["agent_receipts", "agent_work", "deletion_journal"] {
+            let count: i64 = reopened
+                .connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
+        let expected = if completed { "completed" } else { "cancelled" };
+        assert_eq!(
+            ok(&s, "job_status", json!({"job_id":job_id}))["state"],
+            expected
+        );
+        let job = reopened.list_workflows().unwrap().remove(0);
+        assert_eq!(job.state, expected);
+        assert!(job.dismissed);
+    }
+}
+
+#[test]
 fn artist_attribution_changes_fence_previously_planned_annotations() {
     let (f, _, m) = fixture();
     let (s, item, _) = start_work(&f, m.id, "annotate");

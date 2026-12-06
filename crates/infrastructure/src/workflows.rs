@@ -156,12 +156,14 @@ impl SqliteCatalog {
         storage(tx.commit())
     }
     pub fn recover_workflows(&mut self) -> Result<(), IngestError> {
-        for mut job in self.list_workflows()? {
-            if matches!(job.state.as_str(), "running" | "queued") {
-                job.state = "interrupted".into();
-                self.save_workflow(&job)?;
-            }
-        }
+        // The control plane owns managed jobs and reconciles expired workers.
+        // Opening the GUI must not overwrite a live daemon's state snapshot.
+        storage(self.connection.execute(
+            "UPDATE workflow_jobs SET metadata=json_set(metadata,'$.state','interrupted')
+             WHERE json_extract(metadata,'$.state') IN ('running','queued')
+             AND NOT EXISTS(SELECT 1 FROM agent_jobs WHERE agent_jobs.id=workflow_jobs.id)",
+            [],
+        ))?;
         Ok(())
     }
     pub fn list_artifacts(&self) -> Result<Vec<TextArtifact>, IngestError> {
@@ -679,9 +681,11 @@ impl SqliteCatalog {
         }
         for (id, hash) in [pair.first, pair.second].into_iter().zip(hashes) {
             let current: Option<String> = storage(
-                tx.query_row("SELECT sha256 FROM media WHERE id=?1", [id], |row| {
-                    row.get(0)
-                })
+                tx.query_row(
+                    "SELECT json_extract(metadata,'$.sha256') FROM media WHERE id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
                 .optional(),
             )?;
             if current.as_ref() != Some(hash) {
@@ -814,7 +818,7 @@ impl SqliteCatalog {
                 |r| r.get(0),
             ))?;
             if has_agent_work {
-                storage(tx.execute("DELETE FROM agent_work WHERE media_id=?1", [media.id]))?;
+                crate::agent::jobs::remove_media_work(&tx, media.id)?;
             }
             storage(tx.execute("DELETE FROM media WHERE id=?1", [media.id]))?;
             storage(tx.execute("DELETE FROM deletion_journal WHERE media_id=?1", [media.id]))?;

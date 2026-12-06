@@ -2283,6 +2283,21 @@ fn visual_review_decisions_preserve_survivor_sources_and_reject_stale_pairs() {
             f.repo.resolve_candidate(&pair, &hashes, Some(first.id)),
             Err(IngestError::Integrity)
         );
+        let rejected = f.repo.list_candidates().unwrap().remove(0);
+        assert_eq!(
+            f.repo
+                .restore_candidate(&rejected, &["stale".into(), second.sha256.clone()]),
+            Err(IngestError::Integrity)
+        );
+        assert!(f.repo.candidate_rejected(first.id, second.id).unwrap());
+        f.repo.restore_candidate(&rejected, &hashes).unwrap();
+        assert!(!f.repo.candidate_rejected(first.id, second.id).unwrap());
+        assert_eq!(f.repo.list_candidates().unwrap()[0], pair);
+        assert_eq!(
+            f.repo.restore_candidate(&rejected, &hashes),
+            Err(IngestError::Integrity)
+        );
+        assert!(first.path.is_file() && second.path.is_file());
         // A fresh pending fixture exercises each explicit deletion direction.
         f.repo
             .connection

@@ -473,13 +473,14 @@ impl SqliteCatalog {
                 )?;
             }
         }
-        // A previous process's running job requires an explicit resume action.
-        for mut job in self.list_jobs()? {
-            if matches!(job.state.as_str(), "running" | "queued") {
-                job.state = "interrupted".into();
-                self.save_job(&job)?;
-            }
-        }
+        // Legacy GUI jobs require explicit resume. Managed downloads belong to
+        // the daemon, which checks their worker expiry before changing state.
+        storage(self.connection.execute(
+            "UPDATE ingest_jobs SET metadata=json_set(metadata,'$.state','interrupted')
+             WHERE json_extract(metadata,'$.state') IN ('running','queued')
+             AND NOT EXISTS(SELECT 1 FROM agent_downloads WHERE agent_downloads.id=ingest_jobs.id)",
+            [],
+        ))?;
         Ok(())
     }
 

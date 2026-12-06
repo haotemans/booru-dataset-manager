@@ -390,10 +390,47 @@ fn finish(repo: &mut SqliteCatalog, id: i64) -> Result<(), IngestError> {
         repo.connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
     )?;
-    let (current,total,finished,failed):(String,i64,i64,i64)=storage(tx.query_row("SELECT j.state,count(*),sum(w.stage IN ('completed','review','deferred','failed','recovery_required','cancelled')),sum(w.stage IN ('failed','recovery_required')) FROM agent_jobs j JOIN agent_work w ON w.job_id=j.id WHERE j.id=?1 GROUP BY j.id",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))))?;
+    update_progress(&tx, id)?;
+    storage(tx.commit())
+}
+
+/// Delete owned receipts with the work rows and reconcile both job snapshots
+/// in the same transaction as media deletion. Keep the immutable input plan.
+pub(crate) fn remove_media_work(
+    tx: &rusqlite::Transaction<'_>,
+    media_id: i64,
+) -> Result<(), IngestError> {
+    let jobs: Vec<i64> = {
+        let mut query =
+            storage(tx.prepare("SELECT DISTINCT job_id FROM agent_work WHERE media_id=?1"))?;
+        storage(
+            query
+                .query_map([media_id], |row| row.get(0))
+                .and_then(|rows| rows.collect()),
+        )?
+    };
+    storage(tx.execute(
+        "DELETE FROM agent_receipts WHERE work_id IN (SELECT id FROM agent_work WHERE media_id=?1)",
+        [media_id],
+    ))?;
+    storage(tx.execute("DELETE FROM agent_work WHERE media_id=?1", [media_id]))?;
+    for job in jobs {
+        update_progress(tx, job)?;
+    }
+    Ok(())
+}
+
+fn update_progress(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<(), IngestError> {
+    let (current,total,finished,failed):(String,i64,i64,i64)=storage(tx.query_row("SELECT j.state,count(w.id),coalesce(sum(w.stage IN ('completed','review','deferred','failed','recovery_required','cancelled')),0),coalesce(sum(w.stage IN ('failed','recovery_required')),0) FROM agent_jobs j LEFT JOIN agent_work w ON w.job_id=j.id WHERE j.id=?1 GROUP BY j.id",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))))?;
     let terminal = total == finished;
     let stopped = matches!(current.as_str(), "paused" | "cancelled");
-    let state = if terminal && !stopped {
+    let state = if total == 0 {
+        if matches!(current.as_str(), "completed" | "failed" | "cancelled") {
+            &current
+        } else {
+            "cancelled"
+        }
+    } else if terminal && !stopped {
         if failed > 0 {
             "failed"
         } else {
@@ -415,7 +452,6 @@ fn finish(repo: &mut SqliteCatalog, id: i64) -> Result<(), IngestError> {
         "INSERT INTO audit_log(action,metadata) VALUES('agent_job_event',?1)",
         [json!({"job_id":id,"terminal":terminal}).to_string()],
     ))?;
-    storage(tx.commit())?;
     Ok(())
 }
 
