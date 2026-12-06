@@ -2537,3 +2537,203 @@ fn overwrite_media_commits_cropped_edit_and_replaces_pixels_from_local_file() {
         .and_then(|e| e.source_archive.as_ref())
         .is_none());
 }
+
+#[test]
+fn agent_character_review_blocks_ambiguous_keep_until_overridden_and_supports_decide_workflow() {
+    struct MockProvider;
+    impl bdm_ports::TagProvider for MockProvider {
+        fn lookup(
+            &self,
+            name: &str,
+        ) -> Result<Option<bdm_domain::catalog::SourceTag>, bdm_ports::CatalogError> {
+            Ok(Some(bdm_domain::catalog::SourceTag {
+                provider: bdm_domain::sources::SourceProvider::Danbooru,
+                id: 7,
+                name: name.into(),
+                category: 4,
+                post_count: 10,
+            }))
+        }
+
+        fn character_implications(
+            &self,
+            name: &str,
+        ) -> Result<Vec<String>, bdm_ports::CatalogError> {
+            Ok(if name == "kay_(arknights)" {
+                vec!["ceobe_(arknights)".into()]
+            } else {
+                Vec::new()
+            })
+        }
+    }
+
+    let (mut f, settings, mut m) = fixture();
+    m.post.tag_string = "ceobe_(arknights) kay_(arknights) 2girls".into();
+    m.post.tag_string_character = "ceobe_(arknights) kay_(arknights)".into();
+    m.post.tag_string_general = "2girls".into();
+    f.repo
+        .connection
+        .execute(
+            "UPDATE media SET metadata=?1 WHERE id=?2",
+            rusqlite::params![serde_json::to_string(&m).unwrap(), m.id],
+        )
+        .unwrap();
+    let mut rules = f.repo.tag_rules().unwrap();
+    rules.categories.insert("kay_(arknights)".into(), 4);
+    rules.categories.insert("ceobe_(arknights)".into(), 4);
+    f.repo.save_tag_rules(&rules).unwrap();
+
+    let discovered = payload(
+        &tools::character_relations_discover_with_provider(
+            &mut f.repo,
+            &MockProvider,
+            CharacterRelationsDiscoverArgs {
+                collection: None,
+                collection_id: None,
+                media_ids: Some(vec![m.id]),
+                refresh: false,
+                auto_verify: false,
+            },
+            false,
+        )
+        .unwrap(),
+    );
+    assert_eq!(discovered["discovery"]["pending_total"], 1);
+    assert_eq!(discovered["pending"][0]["base"], "ceobe_(arknights)");
+
+    let s = service(&f, true);
+    let decided = ok(
+        &s,
+        "character_relations_decide",
+        json!({
+            "decisions": [{
+                "base": "ceobe_(arknights)",
+                "variant": "kay_(arknights)",
+                "action": "confirm"
+            }]
+        }),
+    );
+    assert_eq!(decided["verified"].as_array().unwrap().len(), 1);
+    assert_eq!(decided["ambiguous_media"].as_array().unwrap().len(), 1);
+
+    let status = ok(
+        &s,
+        "character_relations_status",
+        json!({"media_ids": [m.id]}),
+    );
+    assert_eq!(
+        status["ambiguous_media"][0]["hierarchy"]["ambiguous_bases"],
+        json!(["ceobe_(arknights)"])
+    );
+
+    let viewed = payload(
+        &tools::view(
+            &mut f.repo,
+            &settings,
+            ViewArgs {
+                media_id: m.id,
+                original: false,
+                bbox_1000_xyxy: None,
+                preview: Default::default(),
+            },
+        )
+        .unwrap(),
+    );
+    assert_eq!(viewed["character_hierarchy"]["needs_review"], true);
+
+    let saved = payload(
+        &tools::annotate(
+            &mut f.repo,
+            &settings,
+            AnnotationArgs {
+                media_id: m.id,
+                expected_sha256: m.sha256.clone(),
+                caption: Some("Two dog-eared girls eating waffles side by side.".into()),
+                tags: Some(vec!["2girls".into()]),
+                text_regions: None,
+                special_elements: None,
+                visual_regions: None,
+                review_reasons: None,
+                require_final_assessment: false,
+                overwrite: true,
+                reason: "Initial visual annotation".into(),
+                model: "unit-test".into(),
+            },
+        )
+        .unwrap(),
+    );
+    assert!(saved["readback"][0]["content"]
+        .as_str()
+        .unwrap()
+        .starts_with("ceobe (arknights), kay (arknights),"));
+    assert_eq!(saved["character_hierarchy"]["needs_review"], true);
+
+    let blocked = tools::assess(
+        &mut f.repo,
+        &settings,
+        AssessArgs {
+            media_id: m.id,
+            expected_sha256: m.sha256.clone(),
+            stage: AssessmentStage::Final,
+            aesthetic: Some(8.0),
+            training_suitability: Some(8.0),
+            composition: Some(8.0),
+            detail: Some(8.0),
+            watermark_present: Some(false),
+            retained_elements: Some(Vec::new()),
+            style: "anime".into(),
+            decision: Decision::Keep,
+            crop_candidate: false,
+            crop_outcome: None,
+            reason: "Attempt approve before resolving ambiguous base".into(),
+            model: "unit-test".into(),
+        },
+    )
+    .unwrap_err();
+    assert!(blocked
+        .to_string()
+        .contains("character_hierarchy_review_required"));
+
+    let resolved = payload(
+        &tools::character_override(
+            &mut f.repo,
+            &settings,
+            CharacterOverrideArgs {
+                media_id: m.id,
+                expected_sha256: m.sha256.clone(),
+                keep_bases: vec!["ceobe_(arknights)".into()],
+                drop_bases: Vec::new(),
+                reason: "Confirmed original Ceobe and Endfield Kay appear separately".into(),
+                model: "unit-test".into(),
+            },
+        )
+        .unwrap(),
+    );
+    assert_eq!(resolved["character_hierarchy"]["needs_review"], false);
+
+    let approved = payload(
+        &tools::assess(
+            &mut f.repo,
+            &settings,
+            AssessArgs {
+                media_id: m.id,
+                expected_sha256: m.sha256.clone(),
+                stage: AssessmentStage::Final,
+                aesthetic: Some(8.0),
+                training_suitability: Some(8.0),
+                composition: Some(8.0),
+                detail: Some(8.0),
+                watermark_present: Some(false),
+                retained_elements: Some(Vec::new()),
+                style: "anime".into(),
+                decision: Decision::Keep,
+                crop_candidate: false,
+                crop_outcome: None,
+                reason: "Approved after resolving dual depiction".into(),
+                model: "unit-test".into(),
+            },
+        )
+        .unwrap(),
+    );
+    assert_eq!(approved["decision"], "keep");
+}

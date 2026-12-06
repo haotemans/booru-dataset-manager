@@ -1103,9 +1103,9 @@ impl BdmApp {
                             }
                         });
                 }
-                if let Some(stored) = self.ingest.stored.get(&id).filter(|_| tab != 2) {
+                if let Some(stored) = self.ingest.stored.get(&id).cloned().filter(|_| tab != 2) {
                     let warnings =
-                        bdm_domain::tags::normalize_media_tags(stored, &self.workflows.rules)
+                        bdm_domain::tags::normalize_media_tags(&stored, &self.workflows.rules)
                             .warnings;
                     if !warnings.is_empty() {
                         ui.separator();
@@ -1122,6 +1122,134 @@ impl BdmApp {
                                 }
                             },
                         );
+                    }
+                    let check = self.workflows.rules.evaluate_media_characters(&stored);
+                    if !check.ambiguous_bases.is_empty()
+                        || !check.preserved_bases.is_empty()
+                        || !check.forced_drop_bases.is_empty()
+                        || !check.redundant_bases.is_empty()
+                    {
+                        ui.separator();
+                        let header = if check.ambiguous_bases.is_empty() {
+                            "角色消重核对".to_owned()
+                        } else {
+                            format!("角色消重核对 · 待确认 {}", check.ambiguous_bases.len())
+                        };
+                        let mut next_override: Option<(
+                            std::collections::BTreeSet<String>,
+                            std::collections::BTreeSet<String>,
+                        )> = None;
+                        egui::CollapsingHeader::new(header)
+                            .default_open(!check.ambiguous_bases.is_empty())
+                            .show(ui, |ui| {
+                                let keep_now = &stored.character_override.keep_bases;
+                                let drop_now = &stored.character_override.drop_bases;
+                                for base in &check.ambiguous_bases {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "疑点：画面至少 {} 人，消重后仅剩 {} 人，暂保留 {base}",
+                                                check.minimum_people,
+                                                check.reduced_character_count
+                                            ))
+                                            .size(12.0)
+                                            .color(AMBER),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui.button(format!("此图同框，保留 {base}")).clicked() {
+                                            let mut k = keep_now.clone();
+                                            let mut d = drop_now.clone();
+                                            d.remove(base);
+                                            k.insert(base.clone());
+                                            next_override = Some((k, d));
+                                        }
+                                        if ui.button(format!("确认仅子角色，删 {base}")).clicked() {
+                                            let mut k = keep_now.clone();
+                                            let mut d = drop_now.clone();
+                                            k.remove(base);
+                                            d.insert(base.clone());
+                                            next_override = Some((k, d));
+                                        }
+                                    });
+                                }
+                                for base in &check.preserved_bases {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("已显式保留母 Tag：{base}"))
+                                                .size(12.0)
+                                                .color(MUTED),
+                                        );
+                                        if ui.button("恢复默认").clicked() {
+                                            let mut k = keep_now.clone();
+                                            k.remove(base);
+                                            next_override = Some((k, drop_now.clone()));
+                                        }
+                                    });
+                                }
+                                for base in &check.redundant_bases {
+                                    ui.horizontal_wrapped(|ui| {
+                                        let forced = check.forced_drop_bases.contains(base);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}：{base}",
+                                                if forced {
+                                                    "已确认删去母 Tag"
+                                                } else {
+                                                    "已自动消重母 Tag"
+                                                }
+                                            ))
+                                            .size(12.0)
+                                            .color(MUTED),
+                                        );
+                                        if forced && ui.button("恢复待确认").clicked() {
+                                            let mut d = drop_now.clone();
+                                            d.remove(base);
+                                            next_override = Some((keep_now.clone(), d));
+                                        }
+                                        if ui.button(format!("此图保留 {base}")).clicked() {
+                                            let mut k = keep_now.clone();
+                                            let mut d = drop_now.clone();
+                                            d.remove(base);
+                                            k.insert(base.clone());
+                                            next_override = Some((k, d));
+                                        }
+                                    });
+                                }
+                            });
+                        if let Some((keep_bases, drop_bases)) = next_override {
+                            let result = self
+                                .catalog
+                                .path
+                                .as_deref()
+                                .ok_or_else(|| "本地数据库未打开。".to_owned())
+                                .and_then(|p| {
+                                    bdm_infrastructure::catalog::SqliteCatalog::open(p)
+                                        .map_err(|e| e.to_string())
+                                })
+                                .and_then(|mut repo| {
+                                    repo.set_media_character_override(
+                                        id as i64,
+                                        keep_bases.clone(),
+                                        drop_bases.clone(),
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                    repo.repair_character_outputs(&[id as i64], true)
+                                        .map_err(|e| e.to_string())?;
+                                    Ok(())
+                                });
+                            match result {
+                                Ok(()) => {
+                                    if let Some(entry) = self.ingest.stored.get_mut(&id) {
+                                        entry.character_override.keep_bases = keep_bases;
+                                        entry.character_override.drop_bases = drop_bases;
+                                    }
+                                    let _ = self.reload_workflow_data();
+                                }
+                                Err(err) => self.form_error = err,
+                            }
+                        }
                     }
                 }
             });
@@ -2175,6 +2303,7 @@ mod tests {
             3,
             bdm_domain::ingest::StoredMedia {
                 artist_scope: Default::default(),
+                character_override: Default::default(),
                 id: 3,
                 post: post.clone(),
                 path: Default::default(),

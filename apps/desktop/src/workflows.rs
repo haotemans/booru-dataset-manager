@@ -1921,14 +1921,14 @@ impl BdmApp {
                     .color(MUTED),
             )
             .on_hover_text(
-                "有效 Danbooru 关系自动处理；多个角色和具体变体仍保留。只有歧义关系需要确认。",
+                "增量查询 Danbooru 来源关系并提交审核；多人图会在疑似同框时自动保留母 Tag 供复核。",
             );
             if ui
                 .add_enabled_ui(editable, |ui| {
                     crate::widgets::tool_button(ui, "refresh", "刷新来源关系", false)
                 })
                 .inner
-                .on_hover_text("从 Danbooru 查询有效关系并自动处理。")
+                .on_hover_text("增量查询未检查过的角色在 Danbooru 的母子关系，并加入待确认列表。")
                 .clicked()
             {
                 if let Err(e) = self.discover_relationships(ui.ctx()) {
@@ -1962,11 +1962,35 @@ impl BdmApp {
             ui.add_space(6.0);
             crate::review_ui::section().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(
-                    egui::RichText::new("待确认角色关系")
-                        .size(12.0)
-                        .color(AMBER),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("待确认角色关系")
+                            .size(12.0)
+                            .color(AMBER),
+                    );
+                    if ui
+                        .add_enabled_ui(editable, |ui| {
+                            crate::widgets::tool_button(ui, "check", "全部确认", false)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        let mut changed = false;
+                        for relation in &pending {
+                            if self
+                                .workflows
+                                .rules
+                                .confirm_character_relation(&relation.base, &relation.variant)
+                                .unwrap_or(false)
+                            {
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            self.save_relationships(ui.ctx());
+                        }
+                    }
+                });
                 egui::ScrollArea::vertical()
                     .id_salt("character-settings-pending-relations")
                     .max_height(100.0)
@@ -2177,50 +2201,22 @@ impl BdmApp {
         for c in &self.library.characters {
             rules.categories.insert(c.tag.clone(), 4);
         }
-        let names: Vec<_> = rules
-            .categories
-            .iter()
-            .filter(|(_, cat)| **cat == 4)
-            .map(|(tag, _)| tag.clone())
-            .collect();
+        repo.save_tag_rules(&rules).map_err(|e| e.to_string())?;
         let (sender, receiver) = mpsc::channel();
         let repaint = ctx.clone();
         let source_mode = self.prefs.download_source;
         std::thread::Builder::new()
             .name("character-relations".into())
             .spawn(move || {
-                use bdm_ports::TagProvider;
                 let result = (|| {
                     let provider = bdm_infrastructure::danbooru::DanbooruProvider::for_source(
                         credentials,
                         source_mode,
                     )
                     .map_err(|e| e.to_string())?;
-                    for name in names {
-                        for base in provider
-                            .character_implications(&name)
-                            .map_err(|e| e.to_string())?
-                        {
-                            if !rules
-                                .rejected_characters
-                                .contains(&(base.clone(), name.clone()))
-                                && provider
-                                    .lookup(&base)
-                                    .map_err(|e| e.to_string())?
-                                    .is_some_and(|tag| tag.category == 4)
-                                && !rules
-                                    .characters
-                                    .iter()
-                                    .any(|r| r.base == base && r.variant == name)
-                            {
-                                rules.categories.insert(base.clone(), 4);
-                                rules.accept_character_implication(&base, &name);
-                            }
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(250));
-                    }
-                    rules.process_discovered_characters();
-                    repo.save_tag_rules(&rules).map_err(|e| e.to_string())?;
+                    repo.discover_character_implications(&provider, None, false, false, true)
+                        .map_err(|e| e.to_string())?;
+                    let rules = repo.tag_rules().map_err(|e| e.to_string())?;
                     for media in repo.list_media().map_err(|e| e.to_string())? {
                         repo.normalize_media(&media).map_err(|e| e.to_string())?;
                     }

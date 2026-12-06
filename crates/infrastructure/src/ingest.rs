@@ -1110,6 +1110,7 @@ impl SqliteCatalog {
             source_sha256,
             collections: self.associations(post, collection, &artist_scope)?,
             artist_scope,
+            character_override: Default::default(),
             keep,
             minimum_short_side,
             flatten_transparency,

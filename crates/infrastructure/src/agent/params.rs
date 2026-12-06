@@ -285,3 +285,68 @@ pub struct ImportLocalArgs {
     pub reason: String,
     pub model: String,
 }
+
+#[derive(Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct CharacterRelationsStatusArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_ids: Option<Vec<i64>>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct CharacterRelationsDiscoverArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_ids: Option<Vec<i64>>,
+    /// Re-check character tags even if already recorded in discovered_characters.
+    #[serde(default)]
+    pub refresh: bool,
+    /// When true, mark non-conflicting Danbooru implications verified immediately;
+    /// false (default) queues newly discovered relations for review.
+    #[serde(default)]
+    pub auto_verify: bool,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CharacterRelationAction {
+    Confirm,
+    Reject,
+}
+
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CharacterRelationDecision {
+    pub base: String,
+    pub variant: String,
+    pub action: CharacterRelationAction,
+}
+
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CharacterRelationsDecideArgs {
+    pub decisions: Vec<CharacterRelationDecision>,
+}
+
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CharacterOverrideArgs {
+    pub media_id: i64,
+    pub expected_sha256: String,
+    /// Base character tags explicitly preserved on this image despite variant rules.
+    #[serde(default)]
+    pub keep_bases: Vec<String>,
+    /// Base character tags explicitly confirmed redundant on this image despite multi-person counts.
+    #[serde(default)]
+    pub drop_bases: Vec<String>,
+    pub reason: String,
+    pub model: String,
+}

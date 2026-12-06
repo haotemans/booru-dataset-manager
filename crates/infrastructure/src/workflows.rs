@@ -1,14 +1,24 @@
 use crate::{catalog::SqliteCatalog, ingest::storage};
 use bdm_domain::{
     dedup::DuplicateCandidate,
-    ingest::StoredMedia,
-    tags::{NormalizedTags, TagRules},
+    ingest::{CharacterHierarchyOverride, StoredMedia},
+    tags::{CharacterHierarchyCheck, NormalizedTags, TagRules},
 };
 use bdm_ports::IngestError;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fs, io::Write, path::Path};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CharacterDiscoveryReport {
+    pub checked: usize,
+    pub skipped_cached: usize,
+    pub proposed: Vec<(String, String)>,
+    pub verified: Vec<(String, String)>,
+    pub pending_total: usize,
+    pub verified_total: usize,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -358,6 +368,7 @@ impl SqliteCatalog {
                 }
             }
             let media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
+            let check = rules.evaluate_media_characters(&media);
             let mut q=storage(self.connection.prepare("SELECT kind,content,state,reviewed,provenance FROM text_artifacts WHERE media_id=?1 AND is_current=1 AND kind IN ('caption','tags') ORDER BY kind"))?;
             let artifacts: Vec<TextArtifact> = storage(
                 q.query_map([id], |r| {
@@ -373,6 +384,7 @@ impl SqliteCatalog {
                 .and_then(|r| r.collect()),
             )?;
             drop(q);
+            let mut media_changed = false;
             for artifact in artifacts {
                 let corrected = if artifact.kind == "caption" {
                     bdm_domain::tags::filter_media_caption(&artifact.content, &media, &rules)
@@ -382,6 +394,7 @@ impl SqliteCatalog {
                 if corrected == artifact.content {
                     continue;
                 }
+                media_changed = true;
                 let sidecar = media.path.with_extension(if artifact.kind == "caption" {
                     "txt"
                 } else {
@@ -401,12 +414,125 @@ impl SqliteCatalog {
                     self.audit("character_prefix_repair",&serde_json::json!({"id":id,"kind":artifact.kind,"previous_sha256":format!("{:x}",Sha256::digest(artifact.content.as_bytes())),"sha256":format!("{:x}",Sha256::digest(corrected.as_bytes())),"preserved_reviewed":artifact.reviewed}).to_string())?;
                     written += 1;
                 }
-                items.push(serde_json::json!({"media_id":id,"kind":artifact.kind,"changed":true,"written":apply&&!protected,"manual_or_missing_sidecar_preserved":protected}));
+                items.push(serde_json::json!({"media_id":id,"kind":artifact.kind,"changed":true,"written":apply&&!protected,"manual_or_missing_sidecar_preserved":protected,"ambiguous_bases":check.ambiguous_bases,"needs_character_review":!check.ambiguous_bases.is_empty()}));
+            }
+            if !media_changed && !check.ambiguous_bases.is_empty() {
+                items.push(serde_json::json!({"media_id":id,"kind":"character_check","changed":false,"written":false,"manual_or_missing_sidecar_preserved":false,"ambiguous_bases":check.ambiguous_bases,"needs_character_review":true}));
             }
         }
         Ok(
             serde_json::json!({"items":items,"files_written":written,"apply":apply,"raw_source_modified":false}),
         )
+    }
+
+    pub fn set_media_character_override(
+        &mut self,
+        media_id: i64,
+        keep_bases: BTreeSet<String>,
+        drop_bases: BTreeSet<String>,
+    ) -> Result<CharacterHierarchyCheck, IngestError> {
+        let lock = self.media_lock.clone();
+        let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        let mut media = self.media_by_id(media_id)?.ok_or(IngestError::InvalidMedia)?;
+        let rules = self.tag_rules()?;
+        let valid_chars = rules.evaluate_media_characters(&media).raw_characters;
+        let normalize_set = |input: BTreeSet<String>| -> Result<BTreeSet<String>, IngestError> {
+            let mut out = BTreeSet::new();
+            for raw in input {
+                let canonical = rules.canonical(raw.trim());
+                if canonical.is_empty() || !valid_chars.contains(&canonical) {
+                    return Err(IngestError::InvalidMedia);
+                }
+                out.insert(canonical);
+            }
+            Ok(out)
+        };
+        let keep_bases = normalize_set(keep_bases)?;
+        let drop_bases = normalize_set(drop_bases)?;
+        if !keep_bases.is_disjoint(&drop_bases) {
+            return Err(IngestError::InvalidMedia);
+        }
+        let next = CharacterHierarchyOverride {
+            keep_bases,
+            drop_bases,
+        };
+        storage(self.connection.execute(
+            "UPDATE media SET metadata=json_set(metadata,'$.character_override',json(?2)) WHERE id=?1",
+            params![media_id, storage(serde_json::to_string(&next))?],
+        ))?;
+        self.audit(
+            "character_override",
+            &serde_json::json!({"media_id": media_id, "character_override": next}).to_string(),
+        )?;
+        media.character_override = next;
+        Ok(rules.evaluate_media_characters(&media))
+    }
+
+    pub fn discover_character_implications(
+        &mut self,
+        provider: &dyn bdm_ports::TagProvider,
+        scope_tags: Option<&BTreeSet<String>>,
+        refresh: bool,
+        auto_verify: bool,
+        throttle: bool,
+    ) -> Result<CharacterDiscoveryReport, IngestError> {
+        let mut rules = self.tag_rules()?;
+        let mut report = CharacterDiscoveryReport::default();
+        let candidates: Vec<String> = rules
+            .categories
+            .iter()
+            .filter(|(name, cat)| {
+                **cat == 4 && scope_tags.is_none_or(|scope| scope.contains(*name))
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in candidates {
+            if !refresh && rules.discovered_characters.contains(&name) {
+                report.skipped_cached += 1;
+                continue;
+            }
+            report.checked += 1;
+            let bases = provider.character_implications(&name)?;
+            for base in bases {
+                let canonical_base = rules.canonical(&base);
+                let canonical_variant = rules.canonical(&name);
+                if rules
+                    .rejected_characters
+                    .iter()
+                    .any(|(b, v)| rules.canonical(b) == canonical_base && rules.canonical(v) == canonical_variant)
+                    || rules.characters.iter().any(|r| {
+                        rules.canonical(&r.base) == canonical_base
+                            && rules.canonical(&r.variant) == canonical_variant
+                    })
+                {
+                    continue;
+                }
+                let known_char = rules.categories.get(&base) == Some(&4)
+                    || rules.categories.get(&canonical_base) == Some(&4)
+                    || provider
+                        .lookup(&base)?
+                        .is_some_and(|tag| tag.category == 4);
+                if !known_char {
+                    continue;
+                }
+                rules.categories.insert(base.clone(), 4);
+                if auto_verify {
+                    if rules.accept_character_implication(&base, &name) {
+                        report.verified.push((base, name.clone()));
+                    }
+                } else if rules.propose_character_implication(&base, &name) {
+                    report.proposed.push((base, name.clone()));
+                }
+            }
+            rules.discovered_characters.insert(name);
+            self.save_tag_rules(&rules)?;
+            if throttle {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+        report.pending_total = rules.characters.iter().filter(|r| !r.verified).count();
+        report.verified_total = rules.characters.iter().filter(|r| r.verified).count();
+        Ok(report)
     }
     pub fn materialize_artifacts(&self) -> Result<(), IngestError> {
         let lock = self.media_lock.clone();

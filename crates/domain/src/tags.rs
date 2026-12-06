@@ -14,6 +14,8 @@ pub struct CharacterRelation {
 }
 
 pub const DANBOORU_CHARACTER_IMPLICATION: &str = "danbooru-active-character-implication-v1";
+pub const DANBOORU_CHARACTER_IMPLICATION_PENDING: &str =
+    "danbooru-active-character-implication-pending-v1";
 const LEGACY_CHARACTER_IMPLICATION: &str =
     "Danbooru active implication; semantic hierarchy awaits confirmation";
 
@@ -21,6 +23,19 @@ impl CharacterRelation {
     pub fn source_verified(&self) -> bool {
         self.verified && self.evidence == DANBOORU_CHARACTER_IMPLICATION
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CharacterHierarchyCheck {
+    pub raw_characters: BTreeSet<String>,
+    pub effective_characters: BTreeSet<String>,
+    pub redundant_bases: BTreeSet<String>,
+    pub ambiguous_bases: BTreeSet<String>,
+    pub preserved_bases: BTreeSet<String>,
+    pub forced_drop_bases: BTreeSet<String>,
+    pub minimum_people: usize,
+    pub raw_character_count: usize,
+    pub reduced_character_count: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -51,6 +66,21 @@ impl TagRules {
     /// Called only with an active, exact-source implication. Character category checks
     /// and graph validation are required; implication does not establish exclusivity.
     pub fn accept_character_implication(&mut self, base: &str, variant: &str) -> bool {
+        self.record_character_implication(base, variant, true)
+    }
+
+    /// Record a newly discovered active-source implication for review without
+    /// silently enabling automatic base-tag suppression before confirmation.
+    pub fn propose_character_implication(&mut self, base: &str, variant: &str) -> bool {
+        self.record_character_implication(base, variant, false)
+    }
+
+    fn record_character_implication(
+        &mut self,
+        base: &str,
+        variant: &str,
+        auto_verify: bool,
+    ) -> bool {
         let base = self.canonical(base);
         let variant = self.canonical(variant);
         if base == variant
@@ -69,8 +99,8 @@ impl TagRules {
             .iter_mut()
             .find(|r| self.canonical(&r.base) == base && self.canonical(&r.variant) == variant)
         {
-            // Preserve manual decisions and manually assigned groups.
-            if relation.verified {
+            // Preserve manual or pending decisions when auto-verifying, and avoid duplicates.
+            if !auto_verify || relation.verified {
                 return false;
             }
             relation.verified = true;
@@ -100,8 +130,76 @@ impl TagRules {
             }
             return false;
         }
-        self.characters = candidate.characters;
+        if auto_verify {
+            self.characters = candidate.characters;
+        } else {
+            self.characters.push(CharacterRelation {
+                base,
+                variant,
+                verified: false,
+                exclusive_group: String::new(),
+                evidence: DANBOORU_CHARACTER_IMPLICATION_PENDING.into(),
+            });
+        }
         true
+    }
+
+    pub fn confirm_character_relation(
+        &mut self,
+        base: &str,
+        variant: &str,
+    ) -> Result<bool, &'static str> {
+        let base = self.canonical(base);
+        let variant = self.canonical(variant);
+        if base == variant || base.is_empty() || variant.is_empty() {
+            return Err("本体和变体必须是不同的角色 Tag。");
+        }
+        if self.categories.get(&base) != Some(&4) || self.categories.get(&variant) != Some(&4) {
+            return Err("本体和变体须为两个已知 Danbooru 角色 Tag。");
+        }
+        self.rejected_characters
+            .retain(|(b, v)| !(self.canonical(b) == base && self.canonical(v) == variant));
+        let mut candidate = self.clone();
+        let changed = if let Some(relation) = candidate
+            .characters
+            .iter_mut()
+            .find(|r| self.canonical(&r.base) == base && self.canonical(&r.variant) == variant)
+        {
+            if relation.verified {
+                false
+            } else {
+                relation.verified = true;
+                relation.evidence = "human-confirmed".into();
+                true
+            }
+        } else {
+            candidate.characters.push(CharacterRelation {
+                base,
+                variant,
+                verified: true,
+                exclusive_group: String::new(),
+                evidence: "human-confirmed".into(),
+            });
+            true
+        };
+        candidate.validate_characters()?;
+        self.characters = candidate.characters;
+        Ok(changed)
+    }
+
+    pub fn reject_character_relation(&mut self, base: &str, variant: &str) -> bool {
+        let base = self.canonical(base);
+        let variant = self.canonical(variant);
+        if base.is_empty() || variant.is_empty() {
+            return false;
+        }
+        let inserted = self
+            .rejected_characters
+            .insert((base.clone(), variant.clone()));
+        let before = self.characters.len();
+        self.characters
+            .retain(|r| !(self.canonical(&r.base) == base && self.canonical(&r.variant) == variant));
+        inserted || self.characters.len() != before
     }
 
     /// Upgrade only the provenance written by the previous source-discovery code.
@@ -192,12 +290,147 @@ impl TagRules {
         }
         Ok(())
     }
+
+    pub fn evaluate_media_characters(
+        &self,
+        media: &crate::ingest::StoredMedia,
+    ) -> CharacterHierarchyCheck {
+        let mut raw_characters = BTreeSet::new();
+        for token in media.post.tag_string_character.split_whitespace() {
+            let canonical = self.canonical(token);
+            if !canonical.is_empty() {
+                raw_characters.insert(canonical);
+            }
+        }
+        for token in media.post.tag_string.split_whitespace() {
+            let canonical = self.canonical(token);
+            if self.categories.get(&canonical) == Some(&4) {
+                raw_characters.insert(canonical);
+            }
+        }
+        let raw_character_count = raw_characters.len();
+        let candidates = if self.validate_characters().is_ok() {
+            self.redundant_character_bases(raw_characters.iter().map(String::as_str))
+        } else {
+            BTreeSet::new()
+        };
+        let keep: BTreeSet<_> = media
+            .character_override
+            .keep_bases
+            .iter()
+            .map(|t| self.canonical(t))
+            .filter(|t| raw_characters.contains(t))
+            .collect();
+        let drop_set: BTreeSet<_> = media
+            .character_override
+            .drop_bases
+            .iter()
+            .map(|t| self.canonical(t))
+            .filter(|t| raw_characters.contains(t) && !keep.contains(t))
+            .collect();
+        let preserved_bases: BTreeSet<_> = candidates.intersection(&keep).cloned().collect();
+        let forced_drop_bases: BTreeSet<_> = candidates
+            .difference(&keep)
+            .filter(|t| drop_set.contains(*t))
+            .cloned()
+            .collect();
+        let remaining_candidates: BTreeSet<_> = candidates
+            .difference(&keep)
+            .filter(|t| !drop_set.contains(*t))
+            .cloned()
+            .collect();
+        let minimum_people = minimum_depicted_people(&media.post.tag_string);
+        let unpreserved_candidate_count = candidates.difference(&keep).count();
+        let reduced_character_count = raw_character_count.saturating_sub(unpreserved_candidate_count);
+        let (redundant_bases, ambiguous_bases) = if !remaining_candidates.is_empty()
+            && minimum_people >= 2
+            && reduced_character_count < minimum_people
+        {
+            (forced_drop_bases.clone(), remaining_candidates)
+        } else {
+            (
+                candidates.difference(&keep).cloned().collect(),
+                BTreeSet::new(),
+            )
+        };
+        let effective_characters: BTreeSet<_> = raw_characters
+            .difference(&redundant_bases)
+            .cloned()
+            .collect();
+        CharacterHierarchyCheck {
+            raw_characters,
+            effective_characters,
+            redundant_bases,
+            ambiguous_bases,
+            preserved_bases,
+            forced_drop_bases,
+            minimum_people,
+            raw_character_count,
+            reduced_character_count,
+        }
+    }
+}
+
+fn parse_count_bucket(token: &str, singular: &str, plural: &str, multiple: &str) -> Option<usize> {
+    if token == singular {
+        Some(1)
+    } else if token == multiple {
+        Some(2)
+    } else {
+        token
+            .strip_suffix(plural)
+            .and_then(|n| n.trim_end_matches('+').parse::<usize>().ok())
+            .filter(|&n| n >= 2)
+    }
+}
+
+pub fn minimum_depicted_people(raw_tags: &str) -> usize {
+    let mut girls = 0usize;
+    let mut boys = 0usize;
+    let mut others = 0usize;
+    let mut saw_solo = false;
+    let tokens: Vec<String> = if raw_tags.contains(',') {
+        raw_tags
+            .split(',')
+            .map(|t| {
+                t.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join("_")
+                    .to_lowercase()
+            })
+            .collect()
+    } else {
+        raw_tags
+            .split_whitespace()
+            .map(|t| t.trim().to_lowercase())
+            .collect()
+    };
+    for token in tokens {
+        if token == "solo" {
+            saw_solo = true;
+        }
+        if let Some(n) = parse_count_bucket(&token, "1girl", "girls", "multiple_girls") {
+            girls = girls.max(n);
+        }
+        if let Some(n) = parse_count_bucket(&token, "1boy", "boys", "multiple_boys") {
+            boys = boys.max(n);
+        }
+        if let Some(n) = parse_count_bucket(&token, "1other", "others", "multiple_others") {
+            others = others.max(n);
+        }
+    }
+    let total = girls + boys + others;
+    if total == 0 && saw_solo {
+        1
+    } else {
+        total
+    }
 }
 
 /// Apply confirmed character hierarchy to a view or export without rewriting its
 /// source artifact. A base survives whenever its specific variant is absent.
 pub fn filter_character_tags(content: &str, comma_separated: bool, rules: &TagRules) -> String {
-    filter_identity_tags(content, comma_separated, rules, "", None)
+    filter_identity_tags(content, comma_separated, rules, "", None, None)
 }
 
 fn filter_identity_tags(
@@ -206,6 +439,7 @@ fn filter_identity_tags(
     rules: &TagRules,
     artists: &str,
     allowed: Option<&BTreeSet<String>>,
+    allowed_redundant: Option<&BTreeSet<String>>,
 ) -> String {
     let source_artists: BTreeSet<_> = artists
         .split_whitespace()
@@ -224,7 +458,10 @@ fn filter_identity_tags(
         rules.canonical(&tag.trim_start_matches('@').replace(' ', "_"))
     };
     let names: Vec<_> = tags.iter().map(|tag| name(tag)).collect();
-    let redundant = rules.redundant_character_bases(names.iter().map(String::as_str));
+    let mut redundant = rules.redundant_character_bases(names.iter().map(String::as_str));
+    if let Some(allowed_bases) = allowed_redundant {
+        redundant.retain(|tag| allowed_bases.contains(tag));
+    }
     let retained: Vec<_> = tags
         .iter()
         .zip(&names)
@@ -261,7 +498,7 @@ pub fn filter_caption_characters(
     characters: &str,
     rules: &TagRules,
 ) -> String {
-    filter_caption_identities(content, artists, characters, rules, None)
+    filter_caption_identities(content, artists, characters, rules, None, None)
 }
 
 fn filter_caption_identities(
@@ -270,6 +507,7 @@ fn filter_caption_identities(
     characters: &str,
     rules: &TagRules,
     allowed: Option<&BTreeSet<String>>,
+    allowed_redundant: Option<&BTreeSet<String>>,
 ) -> String {
     let mut artists: BTreeSet<_> = artists
         .split_whitespace()
@@ -323,8 +561,11 @@ fn filter_caption_identities(
             break;
         }
     }
-    let redundant =
+    let mut redundant =
         rules.redundant_character_bases(prefix.iter().filter(|r| r.3).map(|r| r.2.as_str()));
+    if let Some(allowed_bases) = allowed_redundant {
+        redundant.retain(|tag| allowed_bases.contains(tag));
+    }
     let removed: Vec<_> = prefix
         .iter()
         .filter(|r| (r.3 && redundant.contains(&r.2)) || r.4)
@@ -370,12 +611,14 @@ pub fn filter_media_tags(
     media: &crate::ingest::StoredMedia,
     rules: &TagRules,
 ) -> String {
+    let check = rules.evaluate_media_characters(media);
     filter_identity_tags(
         content,
         comma_separated,
         rules,
         &media.post.tag_string_artist,
         allowed_artists(media, rules).as_ref(),
+        Some(&check.redundant_bases),
     )
 }
 
@@ -384,12 +627,14 @@ pub fn filter_media_caption(
     media: &crate::ingest::StoredMedia,
     rules: &TagRules,
 ) -> String {
+    let check = rules.evaluate_media_characters(media);
     filter_caption_identities(
         content,
         &media.post.tag_string_artist,
         &media.post.tag_string_character,
         rules,
         allowed_artists(media, rules).as_ref(),
+        Some(&check.redundant_bases),
     )
 }
 
@@ -397,32 +642,51 @@ pub fn normalize_media_tags(
     media: &crate::ingest::StoredMedia,
     rules: &TagRules,
 ) -> NormalizedTags {
-    let Some(allowed) = allowed_artists(media, rules) else {
-        return normalize(
+    let check = rules.evaluate_media_characters(media);
+    let mut normalized = match allowed_artists(media, rules) {
+        None => normalize_with_redundant(
             &media.post.tag_string,
             &media.post.tag_string_artist,
             &media.post.tag_string_character,
             rules,
-        );
+            Some(&check.redundant_bases),
+        ),
+        Some(allowed) => {
+            let raw = filter_identity_tags(
+                &media.post.tag_string,
+                false,
+                rules,
+                &media.post.tag_string_artist,
+                Some(&allowed),
+                Some(&check.redundant_bases),
+            );
+            let raw = format!(
+                "{} {}",
+                raw,
+                allowed.iter().cloned().collect::<Vec<_>>().join(" ")
+            );
+            normalize_with_redundant(
+                &raw,
+                &allowed.iter().cloned().collect::<Vec<_>>().join(" "),
+                &media.post.tag_string_character,
+                rules,
+                Some(&check.redundant_bases),
+            )
+        }
     };
-    let raw = filter_identity_tags(
-        &media.post.tag_string,
-        false,
-        rules,
-        &media.post.tag_string_artist,
-        Some(&allowed),
-    );
-    let raw = format!(
-        "{} {}",
-        raw,
-        allowed.iter().cloned().collect::<Vec<_>>().join(" ")
-    );
-    normalize(
-        &raw,
-        &allowed.iter().cloned().collect::<Vec<_>>().join(" "),
-        &media.post.tag_string_character,
-        rules,
-    )
+    if !check.ambiguous_bases.is_empty() {
+        let kept = check
+            .ambiguous_bases
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        normalized.warnings.push(format!(
+            "检测到多人标签（至少 {} 人）但消重后仅剩 {} 个角色，已保留母角色 [{}] 供复核是否同框。",
+            check.minimum_people, check.reduced_character_count, kept
+        ));
+    }
+    normalized
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -436,6 +700,16 @@ pub struct NormalizedTags {
 }
 
 pub fn normalize(raw: &str, artists: &str, characters: &str, rules: &TagRules) -> NormalizedTags {
+    normalize_with_redundant(raw, artists, characters, rules, None)
+}
+
+fn normalize_with_redundant(
+    raw: &str,
+    artists: &str,
+    characters: &str,
+    rules: &TagRules,
+    allowed_redundant: Option<&BTreeSet<String>>,
+) -> NormalizedTags {
     let canonical = |name: &str| rules.canonical(name);
     let artist_names: BTreeSet<_> = artists.split_whitespace().map(canonical).collect();
     let character_names: BTreeSet<_> = characters.split_whitespace().map(canonical).collect();
@@ -449,7 +723,10 @@ pub fn normalize(raw: &str, artists: &str, characters: &str, rules: &TagRules) -
     tags.retain(|tag| seen.insert(tag.clone()));
     let mut result = NormalizedTags::default();
     if rules.validate_characters().is_ok() {
-        let redundant = rules.redundant_character_bases(tags.iter().map(String::as_str));
+        let mut redundant = rules.redundant_character_bases(tags.iter().map(String::as_str));
+        if let Some(allowed) = allowed_redundant {
+            redundant.retain(|tag| allowed.contains(tag));
+        }
         tags.retain(|tag| !redundant.contains(tag));
     } else {
         result
@@ -860,6 +1137,202 @@ mod tests {
         assert_eq!(
             normalize("a b", "", "a b", &rules).characters,
             vec!["a", "b"]
+        );
+    }
+
+    #[test]
+    fn propose_confirm_and_reject_character_relations_follow_review_gate() {
+        let mut rules = TagRules::default();
+        rules.categories.extend([
+            ("ceobe_(arknights)".into(), 4),
+            ("kay_(arknights)".into(), 4),
+            ("angelina_(arknights)".into(), 4),
+            ("gilberta_(arknights)".into(), 4),
+        ]);
+        assert!(rules.propose_character_implication("ceobe_(arknights)", "kay_(arknights)"));
+        assert!(!rules.propose_character_implication("ceobe_(arknights)", "kay_(arknights)"));
+        assert_eq!(rules.process_discovered_characters(), 0);
+        assert!(!rules.characters[0].verified);
+        assert_eq!(
+            rules.characters[0].evidence,
+            DANBOORU_CHARACTER_IMPLICATION_PENDING
+        );
+
+        assert_eq!(
+            rules.confirm_character_relation("ceobe_(arknights)", "kay_(arknights)"),
+            Ok(true)
+        );
+        assert!(rules.characters[0].verified);
+        assert_eq!(
+            rules.confirm_character_relation("ceobe_(arknights)", "kay_(arknights)"),
+            Ok(false)
+        );
+
+        assert!(rules.propose_character_implication("angelina_(arknights)", "gilberta_(arknights)"));
+        assert!(rules.reject_character_relation("angelina_(arknights)", "gilberta_(arknights)"));
+        assert!(!rules.propose_character_implication(
+            "angelina_(arknights)",
+            "gilberta_(arknights)"
+        ));
+    }
+
+    #[test]
+    fn multi_person_guard_preserves_ambiguous_base_until_overridden() {
+        use crate::ingest::{SourcePost, StoredMedia};
+        use crate::sources::SourceProvider;
+
+        let mut rules = TagRules::default();
+        for tag in [
+            "ceobe_(arknights)",
+            "kay_(arknights)",
+            "angelina_(arknights)",
+            "gilberta_(arknights)",
+            "surtr_(arknights)",
+            "laevatain_(arknights)",
+        ] {
+            rules.categories.insert(tag.into(), 4);
+        }
+        rules.categories.extend([
+            ("1girl".into(), 0),
+            ("2girls".into(), 0),
+            ("3girls".into(), 0),
+            ("solo".into(), 0),
+        ]);
+        assert_eq!(
+            rules.confirm_character_relation("ceobe_(arknights)", "kay_(arknights)"),
+            Ok(true)
+        );
+        assert_eq!(
+            rules.confirm_character_relation("angelina_(arknights)", "gilberta_(arknights)"),
+            Ok(true)
+        );
+        assert_eq!(
+            rules.confirm_character_relation("surtr_(arknights)", "laevatain_(arknights)"),
+            Ok(true)
+        );
+
+        let make_media = |general: &str, chars: &str| StoredMedia {
+            id: 1,
+            post: SourcePost {
+                provider: SourceProvider::Danbooru,
+                id: 1,
+                md5: "abc".into(),
+                file_url: None,
+                file_ext: "png".into(),
+                file_size: 1,
+                image_width: 800,
+                image_height: 800,
+                tag_string: format!("{chars} {general}"),
+                tag_string_artist: String::new(),
+                tag_string_character: chars.into(),
+                tag_string_general: general.into(),
+                tag_string_copyright: String::new(),
+                tag_string_meta: String::new(),
+                rating: "g".into(),
+                is_deleted: false,
+            },
+            path: Default::default(),
+            thumbnail: Default::default(),
+            sha256: "sha".into(),
+            source_sha256: "src".into(),
+            collections: Default::default(),
+            artist_scope: Default::default(),
+            character_override: Default::default(),
+            keep: true,
+            minimum_short_side: 800,
+            flatten_transparency: true,
+            edit: None,
+        };
+
+        // 1girl + variant drops redundant base automatically.
+        let solo_kay = make_media("1girl solo", "ceobe_(arknights) kay_(arknights)");
+        let solo_check = rules.evaluate_media_characters(&solo_kay);
+        assert!(solo_check.ambiguous_bases.is_empty());
+        assert_eq!(
+            solo_check.redundant_bases,
+            BTreeSet::from(["ceobe_(arknights)".into()])
+        );
+        assert_eq!(
+            normalize_media_tags(&solo_kay, &rules).characters,
+            vec!["kay_(arknights)"]
+        );
+        assert_eq!(
+            filter_media_caption(
+                "ceobe (arknights), kay (arknights), A smiling dog girl.",
+                &solo_kay,
+                &rules
+            ),
+            "kay (arknights), A smiling dog girl."
+        );
+
+        // 3girls with 3 distinct surviving variants drops all 3 bases safely.
+        let trio = make_media(
+            "3girls",
+            "angelina_(arknights) ceobe_(arknights) gilberta_(arknights) kay_(arknights) laevatain_(arknights) surtr_(arknights)",
+        );
+        let trio_check = rules.evaluate_media_characters(&trio);
+        assert!(trio_check.ambiguous_bases.is_empty());
+        assert_eq!(
+            normalize_media_tags(&trio, &rules).characters,
+            vec![
+                "gilberta_(arknights)",
+                "kay_(arknights)",
+                "laevatain_(arknights)"
+            ]
+        );
+
+        // 2girls with only [ceobe, kay] is ambiguous (2 people > 1 surviving): preserves base.
+        let mut duo_ceobe_kay = make_media("2girls", "ceobe_(arknights) kay_(arknights)");
+        let duo_check = rules.evaluate_media_characters(&duo_ceobe_kay);
+        assert_eq!(
+            duo_check.ambiguous_bases,
+            BTreeSet::from(["ceobe_(arknights)".into()])
+        );
+        assert!(duo_check.redundant_bases.is_empty());
+        let duo_norm = normalize_media_tags(&duo_ceobe_kay, &rules);
+        assert_eq!(
+            duo_norm.characters,
+            vec!["ceobe_(arknights)", "kay_(arknights)"]
+        );
+        assert!(!duo_norm.warnings.is_empty());
+        assert_eq!(
+            filter_media_caption(
+                "ceobe (arknights), kay (arknights), Two girls eating waffles.",
+                &duo_ceobe_kay,
+                &rules
+            ),
+            "ceobe (arknights), kay (arknights), Two girls eating waffles."
+        );
+
+        // Explicit keep_bases resolves ambiguity while preserving ceobe.
+        duo_ceobe_kay
+            .character_override
+            .keep_bases
+            .insert("ceobe_(arknights)".into());
+        let kept_norm = normalize_media_tags(&duo_ceobe_kay, &rules);
+        assert_eq!(
+            kept_norm.characters,
+            vec!["ceobe_(arknights)", "kay_(arknights)"]
+        );
+        assert!(kept_norm.warnings.is_empty());
+
+        // Explicit drop_bases resolves ambiguity and strips ceobe.
+        duo_ceobe_kay.character_override.keep_bases.clear();
+        duo_ceobe_kay
+            .character_override
+            .drop_bases
+            .insert("ceobe_(arknights)".into());
+        let dropped_norm = normalize_media_tags(&duo_ceobe_kay, &rules);
+        assert_eq!(dropped_norm.characters, vec!["kay_(arknights)"]);
+        assert!(dropped_norm.warnings.is_empty());
+        assert_eq!(
+            filter_media_tags(
+                "ceobe (arknights), kay (arknights), 2girls",
+                true,
+                &duo_ceobe_kay,
+                &rules
+            ),
+            "kay (arknights), 2girls"
         );
     }
 }
