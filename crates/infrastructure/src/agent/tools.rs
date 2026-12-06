@@ -2,7 +2,7 @@ use super::service::ServiceReply;
 use super::{params::*, state, Settings};
 use crate::{ai, catalog::SqliteCatalog, editing, ingest::storage};
 use bdm_domain::{editing::CropRect, ingest::StoredMedia};
-use bdm_ports::{CollectionRepository, IngestError};
+use bdm_ports::{CollectionRepository, IngestError, SourceCredentialStore};
 use image::GenericImageView;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
