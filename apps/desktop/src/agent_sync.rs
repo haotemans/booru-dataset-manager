@@ -9,7 +9,10 @@ pub(crate) struct AgentSync {
     last_poll: Option<Instant>,
     revision: i64,
     queued: BTreeSet<usize>,
-    observer: Option<(std::path::PathBuf, bdm_infrastructure::agent::CatalogObserver)>,
+    observer: Option<(
+        std::path::PathBuf,
+        bdm_infrastructure::agent::CatalogObserver,
+    )>,
 }
 
 impl BdmApp {
@@ -203,7 +206,15 @@ mod tests {
         f.app.agent_sync.last_poll = None;
         f.app.poll_agent_changes(&f.ctx);
         assert!(f.app.ingest.stored[&id].keep);
-        assert!(f.app.library.media.iter().find(|m| m.id == id).unwrap().keep);
+        assert!(
+            f.app
+                .library
+                .media
+                .iter()
+                .find(|m| m.id == id)
+                .unwrap()
+                .keep
+        );
     }
 
     #[test]
