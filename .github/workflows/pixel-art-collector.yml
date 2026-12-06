@@ -14,10 +14,6 @@ on:
       - tests/test_pixel_art_collect.py
       - .github/workflows/pixel-art-collector.yml
   workflow_dispatch:
-  # Up to 24 scheduled batches/day. Each batch can accept up to 500/50.
-  # These are capacity ceilings, not a guarantee of eligible source material.
-  schedule:
-    - cron: "17 * * * *"
 
 concurrency:
   group: pixel-art-collector
