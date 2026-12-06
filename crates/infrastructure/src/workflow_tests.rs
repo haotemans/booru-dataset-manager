@@ -3016,3 +3016,158 @@ fn local_dinov3_scan_preserves_single_signal_and_removes_dual_match() {
     assert_eq!(f.repo.list_media().unwrap().len(), 1);
     assert_eq!(job.state, "completed");
 }
+
+#[test]
+fn incremental_discovery_and_multi_person_override_control_export_and_repair() {
+    struct MockImplicationProvider;
+    impl bdm_ports::TagProvider for MockImplicationProvider {
+        fn lookup(&self, name: &str) -> Result<Option<SourceTag>, bdm_ports::CatalogError> {
+            Ok(Some(SourceTag {
+                provider: bdm_domain::sources::SourceProvider::Danbooru,
+                id: 42,
+                name: name.into(),
+                category: 4,
+                post_count: 100,
+            }))
+        }
+
+        fn character_implications(
+            &self,
+            name: &str,
+        ) -> Result<Vec<String>, bdm_ports::CatalogError> {
+            Ok(if name == "kay_(arknights)" {
+                vec!["ceobe_(arknights)".into()]
+            } else {
+                Vec::new()
+            })
+        }
+    }
+
+    let mut f = fixture();
+    let cancel = AtomicBool::new(false);
+    f.post.tag_string = "ceobe_(arknights) kay_(arknights) 2girls".into();
+    f.post.tag_string_character = "ceobe_(arknights) kay_(arknights)".into();
+    f.post.tag_string_general = "2girls".into();
+    f.repo
+        .import(
+            &f.post,
+            &f.directory.path().join("library"),
+            f.collection,
+            800,
+            &cancel,
+            &f.provider,
+        )
+        .unwrap();
+    let media = f.repo.list_media().unwrap().remove(0);
+    f.repo.set_media_keep(media.id, true).unwrap();
+
+    let scope = BTreeSet::from(["kay_(arknights)".into()]);
+    let first = f
+        .repo
+        .discover_character_implications(
+            &MockImplicationProvider,
+            Some(&scope),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(first.checked, 1);
+    assert_eq!(
+        first.proposed,
+        vec![("ceobe_(arknights)".into(), "kay_(arknights)".into())]
+    );
+    assert_eq!(first.pending_total, 1);
+
+    let second = f
+        .repo
+        .discover_character_implications(
+            &MockImplicationProvider,
+            Some(&scope),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(second.checked, 0);
+    assert_eq!(second.skipped_cached, 1);
+
+    let mut rules = f.repo.tag_rules().unwrap();
+    assert_eq!(
+        rules.confirm_character_relation("ceobe_(arknights)", "kay_(arknights)"),
+        Ok(true)
+    );
+    f.repo.save_tag_rules(&rules).unwrap();
+
+    f.repo
+        .write_artifact(
+            &media,
+            "caption",
+            "ceobe (arknights), kay (arknights), Two girls eating waffles.",
+            "ai:test",
+            "complete",
+        )
+        .unwrap();
+    let preview = f.repo.repair_character_outputs(&[media.id], true).unwrap();
+    assert_eq!(preview["files_written"], 0);
+    assert_eq!(preview["items"][0]["needs_character_review"], true);
+
+    let check = f
+        .repo
+        .set_media_character_override(
+            media.id,
+            BTreeSet::from(["ceobe_(arknights)".into()]),
+            BTreeSet::new(),
+        )
+        .unwrap();
+    assert!(check.ambiguous_bases.is_empty());
+    assert_eq!(
+        check.preserved_bases,
+        BTreeSet::from(["ceobe_(arknights)".into()])
+    );
+
+    let mut job = f.repo.new_workflow("export", vec![media.id]).unwrap();
+    job.mode = "caption".into();
+    let dest_keep = f.directory.path().join("export-keep");
+    crate::export::run(&mut f.repo, &mut job, &dest_keep, &cancel, |_| {}).unwrap();
+    let exported_keep = std::fs::read_to_string(
+        dest_keep
+            .join(format!("media_{}", media.id))
+            .join(format!("media_{}.txt", media.id)),
+    )
+    .unwrap();
+    assert_eq!(
+        exported_keep,
+        "ceobe (arknights), kay (arknights), Two girls eating waffles."
+    );
+
+    f.repo
+        .set_media_character_override(
+            media.id,
+            BTreeSet::new(),
+            BTreeSet::from(["ceobe_(arknights)".into()]),
+        )
+        .unwrap();
+    let applied = f.repo.repair_character_outputs(&[media.id], true).unwrap();
+    assert_eq!(applied["files_written"], 2);
+    assert_eq!(
+        f.repo
+            .list_artifacts()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.media_id == media.id && a.kind == "caption")
+            .unwrap()
+            .content,
+        "kay (arknights), Two girls eating waffles."
+    );
+    assert_eq!(
+        f.repo
+            .list_artifacts()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.media_id == media.id && a.kind == "tags")
+            .unwrap()
+            .content,
+        "kay_(arknights), 2girls"
+    );
+}

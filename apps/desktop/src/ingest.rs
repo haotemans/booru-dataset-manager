@@ -37,6 +37,7 @@ mod tests {
             1,
             StoredMedia {
                 artist_scope: Default::default(),
+                character_override: Default::default(),
                 id: 1,
                 path: path.clone(),
                 thumbnail,

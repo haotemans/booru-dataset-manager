@@ -2,7 +2,7 @@ use super::service::ServiceReply;
 use super::{params::*, state, Settings};
 use crate::{ai, catalog::SqliteCatalog, editing, ingest::storage};
 use bdm_domain::{editing::CropRect, ingest::StoredMedia};
-use bdm_ports::{CollectionRepository, IngestError};
+use bdm_ports::{CollectionRepository, IngestError, SourceCredentialStore};
 use image::GenericImageView;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -248,18 +248,34 @@ fn baseline_visual_tags(
 fn tag_reduction_is_large(baseline: usize, removed: usize) -> bool {
     removed >= 5 && removed * 100 >= baseline * 30
 }
+fn character_hierarchy_json(check: &bdm_domain::tags::CharacterHierarchyCheck) -> Value {
+    json!({
+        "raw_characters": check.raw_characters,
+        "effective_characters": check.effective_characters,
+        "redundant_bases": check.redundant_bases,
+        "ambiguous_bases": check.ambiguous_bases,
+        "preserved_bases": check.preserved_bases,
+        "forced_drop_bases": check.forced_drop_bases,
+        "minimum_people": check.minimum_people,
+        "raw_character_count": check.raw_character_count,
+        "reduced_character_count": check.reduced_character_count,
+        "needs_review": !check.ambiguous_bases.is_empty(),
+    })
+}
+
 fn info(repo: &SqliteCatalog, m: &StoredMedia) -> Result<Value, IngestError> {
     let rules = repo.tag_rules()?;
     let artists = bdm_domain::tags::normalize_media_tags(m, &rules)
         .artists
         .join(" ");
+    let char_check = rules.evaluate_media_characters(m);
     let artifacts=artifacts(repo,m.id)?.into_iter().map(|a|{
         let content=a.content.chars().take(1200).collect::<String>();
         json!({"kind":a.kind,"state":a.state,"reviewed":a.reviewed,"content":content,"content_truncated":content.len()<a.content.len(),"generated":a.is_generated_output()})
     }).collect::<Vec<_>>();
     let edit=m.edit.as_ref().map(|e|json!({"operation":e.operation,"crop":e.crop,"training":e.training,"dimensions":e.dimensions,"verified_original":e.source_archive.as_ref().is_some_and(|a|a.downloaded_original)}));
     Ok(
-        json!({"id":m.id,"sha256":m.sha256,"dimensions":m.dimensions(),"original_dimensions":[m.post.image_width,m.post.image_height],"keep":m.keep,"artists":artists,"characters":m.post.tag_string_character,"general_tags":m.post.tag_string_general.chars().take(1000).collect::<String>(),"current_edit":edit,"text":artifacts,"agent_review":review_summary(repo,m)?}),
+        json!({"id":m.id,"sha256":m.sha256,"dimensions":m.dimensions(),"original_dimensions":[m.post.image_width,m.post.image_height],"keep":m.keep,"artists":artists,"characters":m.post.tag_string_character,"character_hierarchy":character_hierarchy_json(&char_check),"general_tags":m.post.tag_string_general.chars().take(1000).collect::<String>(),"current_edit":edit,"text":artifacts,"agent_review":review_summary(repo,m)?}),
     )
 }
 fn review_summary(repo: &SqliteCatalog, m: &StoredMedia) -> Result<Value, IngestError> {
@@ -902,6 +918,7 @@ pub(super) fn annotate(
     } else {
         "saved"
     };
+    let char_check = rules.evaluate_media_characters(&m);
     let next = if !verified {
         json!({"action":"stop_and_report","hint":"Saved file differs from database. Do not repeat model calls."})
     } else if !details.review_reasons.is_empty() {
@@ -909,6 +926,9 @@ pub(super) fn annotate(
     } else if !rejected.is_empty() {
         json!({"tool":"bdm_save_annotation","args":{"media_id":m.id,"expected_sha256":m.sha256},
             "hint":"Correct rejected tags only if needed; omit saved caption. Unknown terms may stay in prose. Accepted tags are already saved: overwrite only with authorization. Do not retry unchanged terms."})
+    } else if !char_check.ambiguous_bases.is_empty() {
+        json!({"operation":"character_override","media_id":m.id,"expected_sha256":m.sha256,"ambiguous_bases":char_check.ambiguous_bases,
+            "hint":"Multi-person count tags conflict with automatic character base-tag reduction; inspect whether base and variant depict separate individuals and resolve via character_override."})
     } else {
         json!({"action":"continue_requested_workflow","hint":"Check readback semantics, then assess/annotate the next inspected image as requested. No extra list/view call is needed just to confirm this save."})
     };
@@ -916,6 +936,7 @@ pub(super) fn annotate(
         "annotation_details":if details_saved {Some(&details)}else{None}}).to_string())?;
     let mut response = json!({"media_id":m.id,"expected_sha256":m.sha256,"status":status,"saved":saved,"preserved":preserved,
         "accepted_tags":accepted,"rejected_tags":rejected,"tag_rejections":rejection_details,"tag_changes":tag_changes,"readback":readback,
+        "character_hierarchy":character_hierarchy_json(&char_check),
         "verification":{"sidecars_match":verified,"semantic_approval":false},
         "annotation_details":{"status":if details_saved {"saved"} else {"preserved"},"image_sha256":details.image_sha256,"text_region_count":details.text_regions.len(),"visual_region_count":details.visual_regions.len(),"special_elements":details.special_elements,"review_reasons":details.review_reasons},"next":next});
     if !rejected.is_empty() {
@@ -1011,6 +1032,25 @@ pub(super) fn assess(
             "Resolve manual-review concerns before automatic crop assessment or approval.",
             json!({"action":"leave_for_human_review","hint":"Resolve the recorded concern before explicitly clearing review_reasons and approving."}),
         ));
+    }
+    if !preliminary && matches!(args.decision, Decision::Keep) {
+        let rules = tag_rules(repo, &m)?;
+        let char_check = rules.evaluate_media_characters(&m);
+        if !char_check.ambiguous_bases.is_empty() {
+            return Err(guidance_error(
+                "character_hierarchy_review_required",
+                "Multi-person count tags conflict with automatic character base-tag reduction; resolve keep_bases or drop_bases before approving KEEP.",
+                json!({
+                    "operation": "character_override",
+                    "media_id": m.id,
+                    "expected_sha256": m.sha256,
+                    "ambiguous_bases": char_check.ambiguous_bases,
+                    "minimum_people": char_check.minimum_people,
+                    "reduced_character_count": char_check.reduced_character_count,
+                    "hint": "Inspect whether base and variant depict distinct individuals (keep_bases) or only the variant is named (drop_bases)."
+                }),
+            ));
+        }
     }
     let decision = match (preliminary, args.decision) {
         (true, _) => "defer",
@@ -1623,6 +1663,349 @@ pub(super) fn import_local(
         "next": {
             "tool": "bdm_view_image",
             "hint": "Inspect each imported image with bdm_view_image before cropping, assessing, or annotating."
+        }
+    })))
+}
+
+fn resolve_scoped_media(
+    repo: &SqliteCatalog,
+    collection: Option<&str>,
+    collection_id: Option<i64>,
+    media_ids: Option<&[i64]>,
+) -> Result<(Vec<StoredMedia>, bool), IngestError> {
+    let selectors = usize::from(collection.is_some())
+        + usize::from(collection_id.is_some())
+        + usize::from(media_ids.is_some());
+    if selectors > 1 {
+        return Err(guidance_error(
+            "invalid_arguments",
+            "Supply at most one of collection, collection_id, or media_ids.",
+            json!({"action":"correct_request","fields":["collection","collection_id","media_ids"]}),
+        ));
+    }
+    if let Some(ids) = media_ids {
+        if ids.is_empty() || ids.len() > 256 {
+            return Err(guidance_error(
+                "invalid_arguments",
+                "media_ids must contain 1..=256 IDs.",
+                json!({"action":"correct_request","fields":["media_ids"]}),
+            ));
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let m = repo.media_by_id(id)?.ok_or_else(|| {
+                guidance_error(
+                    "media_not_found",
+                    "No image with this media_id.",
+                    json!({"tool":"bdm_list_media"}),
+                )
+            })?;
+            out.push(m);
+        }
+        return Ok((out, true));
+    }
+    let cid = if let Some(id) = collection_id {
+        let exists: bool = storage(repo.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM collections WHERE id=?1)",
+            [id],
+            |r| r.get(0),
+        ))?;
+        if !exists {
+            return Err(guidance_error(
+                "collection_not_found",
+                "No collection found with this collection_id.",
+                json!({"tool":"bdm_collections"}),
+            ));
+        }
+        Some(id)
+    } else if let Some(tag) = collection {
+        let trimmed = tag.trim();
+        let found: Option<i64> = storage(
+            repo.connection
+                .query_row(
+                    "SELECT id FROM collections WHERE tag=?1 ORDER BY id LIMIT 1",
+                    [trimmed],
+                    |r| r.get(0),
+                )
+                .optional(),
+        )?;
+        let Some(id) = found else {
+            return Err(guidance_error(
+                "collection_not_found",
+                "No collection found with this tag.",
+                json!({"tool":"bdm_collections"}),
+            ));
+        };
+        Some(id)
+    } else {
+        None
+    };
+    if let Some(cid) = cid {
+        let mut q = storage(
+            repo.connection
+                .prepare("SELECT DISTINCT media_id FROM collection_media WHERE collection_id=?1 ORDER BY media_id"),
+        )?;
+        let ids: Vec<i64> = storage(
+            q.query_map([cid], |r| r.get(0))
+                .and_then(|rows| rows.collect()),
+        )?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(m) = repo.media_by_id(id)? {
+                out.push(m);
+            }
+        }
+        Ok((out, true))
+    } else {
+        Ok((repo.list_media()?, false))
+    }
+}
+
+fn relations_summary(
+    rules: &bdm_domain::tags::TagRules,
+    media: &[StoredMedia],
+    scoped: bool,
+) -> Value {
+    let verified: Vec<_> = rules
+        .characters
+        .iter()
+        .filter(|r| r.verified)
+        .map(|r| json!({"base": r.base, "variant": r.variant, "evidence": r.evidence}))
+        .collect();
+    let pending: Vec<_> = rules
+        .characters
+        .iter()
+        .filter(|r| !r.verified)
+        .map(|r| json!({"base": r.base, "variant": r.variant, "evidence": r.evidence}))
+        .collect();
+    let rejected: Vec<_> = rules
+        .rejected_characters
+        .iter()
+        .map(|(base, variant)| json!({"base": base, "variant": variant}))
+        .collect();
+    let mut scope_chars = BTreeSet::new();
+    if scoped {
+        for m in media {
+            scope_chars.extend(rules.evaluate_media_characters(m).raw_characters);
+        }
+    } else {
+        for (tag, cat) in &rules.categories {
+            if *cat == 4 {
+                scope_chars.insert(tag.clone());
+            }
+        }
+    }
+    let unchecked_characters: Vec<_> = scope_chars
+        .iter()
+        .filter(|c| !rules.discovered_characters.contains(*c))
+        .cloned()
+        .collect();
+    let mut ambiguous_media = Vec::new();
+    let mut overridden_media = Vec::new();
+    for m in media {
+        let check = rules.evaluate_media_characters(m);
+        if !check.ambiguous_bases.is_empty() {
+            ambiguous_media.push(json!({
+                "media_id": m.id,
+                "sha256": m.sha256,
+                "keep": m.keep,
+                "hierarchy": character_hierarchy_json(&check),
+                "character_override": m.character_override,
+            }));
+        } else if !m.character_override.is_empty() {
+            overridden_media.push(json!({
+                "media_id": m.id,
+                "sha256": m.sha256,
+                "character_override": m.character_override,
+                "hierarchy": character_hierarchy_json(&check),
+            }));
+        }
+    }
+    json!({
+        "verified": verified,
+        "pending": pending,
+        "rejected": rejected,
+        "unchecked_character_count": unchecked_characters.len(),
+        "unchecked_characters": if unchecked_characters.len() <= 64 { json!(unchecked_characters) } else { Value::Null },
+        "ambiguous_media": ambiguous_media,
+        "overridden_media": overridden_media,
+    })
+}
+
+pub(super) fn character_relations_status(
+    repo: &SqliteCatalog,
+    _settings: &Settings,
+    args: CharacterRelationsStatusArgs,
+) -> Result<ServiceReply, IngestError> {
+    let rules = repo.tag_rules()?;
+    let (media, scoped) = resolve_scoped_media(
+        repo,
+        args.collection.as_deref(),
+        args.collection_id,
+        args.media_ids.as_deref(),
+    )?;
+    Ok(result(relations_summary(&rules, &media, scoped)))
+}
+
+pub(super) fn character_relations_discover(
+    repo: &mut SqliteCatalog,
+    settings: &Settings,
+    args: CharacterRelationsDiscoverArgs,
+) -> Result<ServiceReply, IngestError> {
+    writes(settings)?;
+    let (dan, _) = super::downloads::credentials(&settings.project_root);
+    let credentials = dan
+        .load()
+        .map_err(|_| bdm_ports::CatalogError::Credentials)?;
+    let provider = crate::danbooru::DanbooruProvider::for_source(
+        credentials,
+        bdm_domain::sources::DownloadSource::Automatic,
+    )?;
+    character_relations_discover_with_provider(repo, &provider, args, true)
+}
+
+pub(super) fn character_relations_discover_with_provider(
+    repo: &mut SqliteCatalog,
+    provider: &dyn bdm_ports::TagProvider,
+    args: CharacterRelationsDiscoverArgs,
+    throttle: bool,
+) -> Result<ServiceReply, IngestError> {
+    let (media, scoped) = resolve_scoped_media(
+        repo,
+        args.collection.as_deref(),
+        args.collection_id,
+        args.media_ids.as_deref(),
+    )?;
+    let scope_tags = if scoped {
+        let mut set = BTreeSet::new();
+        for m in &media {
+            for tag in m.post.tag_string_character.split_whitespace() {
+                set.insert(tag.to_owned());
+            }
+        }
+        Some(set)
+    } else {
+        None
+    };
+    let report = repo.discover_character_implications(
+        provider,
+        scope_tags.as_ref(),
+        args.refresh,
+        args.auto_verify,
+        throttle,
+    )?;
+    let rules = repo.tag_rules()?;
+    repo.audit(
+        "character_relations_discover",
+        &storage(serde_json::to_string(&report))?,
+    )?;
+    let mut body = relations_summary(&rules, &media, scoped);
+    body["discovery"] = storage(serde_json::to_value(&report))?;
+    if report.pending_total > 0 {
+        body["next"] = json!({
+            "operation": "character_relations_decide",
+            "hint": "Review pending base -> variant relations and confirm or reject them."
+        });
+    }
+    Ok(result(body))
+}
+
+pub(super) fn character_relations_decide(
+    repo: &mut SqliteCatalog,
+    settings: &Settings,
+    args: CharacterRelationsDecideArgs,
+) -> Result<ServiceReply, IngestError> {
+    writes(settings)?;
+    if args.decisions.is_empty() || args.decisions.len() > 64 {
+        return Err(guidance_error(
+            "invalid_arguments",
+            "Supply 1..=64 character relation decisions.",
+            json!({"action":"correct_request","fields":["decisions"]}),
+        ));
+    }
+    let mut rules = repo.tag_rules()?;
+    let mut applied = Vec::new();
+    for decision in &args.decisions {
+        match decision.action {
+            CharacterRelationAction::Confirm => {
+                let changed = rules
+                    .confirm_character_relation(&decision.base, &decision.variant)
+                    .map_err(|msg| {
+                        guidance_error(
+                            "invalid_character_relation",
+                            msg,
+                            json!({"base":decision.base,"variant":decision.variant}),
+                        )
+                    })?;
+                applied.push(json!({"base":decision.base,"variant":decision.variant,"action":"confirm","changed":changed}));
+            }
+            CharacterRelationAction::Reject => {
+                let changed = rules.reject_character_relation(&decision.base, &decision.variant);
+                applied.push(json!({"base":decision.base,"variant":decision.variant,"action":"reject","changed":changed}));
+            }
+        }
+    }
+    repo.save_tag_rules(&rules)?;
+    let all_media = repo.list_media()?;
+    for m in &all_media {
+        repo.normalize_media(m)?;
+    }
+    repo.audit(
+        "character_relations_decide",
+        &json!({"decisions": applied}).to_string(),
+    )?;
+    let mut body = relations_summary(&rules, &all_media, false);
+    body["applied"] = json!(applied);
+    body["next"] = json!({
+        "operation": "character_repair",
+        "hint": "Run character_repair on target media IDs (apply=false first) to preview/update saved caption/tags outputs while respecting multi-person safeguards."
+    });
+    Ok(result(body))
+}
+
+pub(super) fn character_override(
+    repo: &mut SqliteCatalog,
+    settings: &Settings,
+    args: CharacterOverrideArgs,
+) -> Result<ServiceReply, IngestError> {
+    writes(settings)?;
+    provenance(&args.reason, &args.model)?;
+    let m = media(repo, settings, args.media_id, Some(&args.expected_sha256))?;
+    seen(settings, &m.sha256)?;
+    let keep_bases: BTreeSet<String> = args.keep_bases.into_iter().collect();
+    let drop_bases: BTreeSet<String> = args.drop_bases.into_iter().collect();
+    let check = repo
+        .set_media_character_override(m.id, keep_bases.clone(), drop_bases.clone())
+        .map_err(|err| match err {
+            IngestError::InvalidMedia => guidance_error(
+                "invalid_character_override",
+                "keep_bases and drop_bases must be disjoint character tags present on this image.",
+                json!({"action":"correct_request","fields":["keep_bases","drop_bases"]}),
+            ),
+            other => other,
+        })?;
+    repo.audit(
+        "agent_character_override",
+        &json!({
+            "media_id": m.id,
+            "sha256": m.sha256,
+            "keep_bases": keep_bases,
+            "drop_bases": drop_bases,
+            "reason": args.reason,
+            "model": args.model,
+        })
+        .to_string(),
+    )?;
+    let updated = repo.media_by_id(m.id)?.ok_or(IngestError::Storage)?;
+    Ok(result(json!({
+        "media_id": m.id,
+        "expected_sha256": m.sha256,
+        "character_override": updated.character_override,
+        "character_hierarchy": character_hierarchy_json(&check),
+        "next": if !check.ambiguous_bases.is_empty() {
+            json!({"operation":"character_override","media_id":m.id,"ambiguous_bases":check.ambiguous_bases,"hint":"Remaining ambiguous base character tags still require keep_bases or drop_bases."})
+        } else {
+            json!({"operation":"character_repair","media_id":m.id,"hint":"Run character_repair if saved caption/tags outputs need updating."})
         }
     })))
 }

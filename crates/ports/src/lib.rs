@@ -170,6 +170,9 @@ pub enum CatalogError {
 
 pub trait TagProvider {
     fn lookup(&self, name: &str) -> Result<Option<bdm_domain::catalog::SourceTag>, CatalogError>;
+    fn character_implications(&self, _name: &str) -> Result<Vec<String>, CatalogError> {
+        Ok(Vec::new())
+    }
 }
 
 pub trait TagCategoryProvider: Send + Sync {

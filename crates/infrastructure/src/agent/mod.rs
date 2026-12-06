@@ -295,6 +295,10 @@ impl AgentServer {
             args.operation.as_str(),
             "describe"
                 | "character_repair"
+                | "character_relations_status"
+                | "character_relations_discover"
+                | "character_relations_decide"
+                | "character_override"
                 | "doctor"
                 | "download_submit"
                 | "download_query_submit"

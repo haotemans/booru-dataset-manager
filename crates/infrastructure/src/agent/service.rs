@@ -140,6 +140,7 @@ impl AgentService {
                 "collections"
                     | "list"
                     | "view"
+                    | "character_relations_status"
                     | "bucket_plan"
                     | "doctor"
                     | "status"
@@ -240,6 +241,24 @@ impl AgentService {
                 tools::overwrite_media(&mut repo, settings, args!(OverwriteMediaArgs))
             }
             "import_local" => tools::import_local(&mut repo, settings, args!(ImportLocalArgs)),
+            "character_relations_status" => tools::character_relations_status(
+                &repo,
+                settings,
+                args!(CharacterRelationsStatusArgs),
+            ),
+            "character_relations_discover" => tools::character_relations_discover(
+                &mut repo,
+                settings,
+                args!(CharacterRelationsDiscoverArgs),
+            ),
+            "character_relations_decide" => tools::character_relations_decide(
+                &mut repo,
+                settings,
+                args!(CharacterRelationsDecideArgs),
+            ),
+            "character_override" => {
+                tools::character_override(&mut repo, settings, args!(CharacterOverrideArgs))
+            }
             "work_next" | "work_apply_view" | "work_finish" => {
                 super::composite::dispatch(self, &mut repo, operation, input)
             }

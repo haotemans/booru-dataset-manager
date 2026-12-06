@@ -76,6 +76,25 @@ impl SourcePost {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CharacterHierarchyOverride {
+    /// Base character tags explicitly kept on this image even when a verified
+    /// variant is also present (e.g. base + variant depicted separately).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub keep_bases: BTreeSet<String>,
+    /// Base character tags explicitly confirmed redundant on this image even when
+    /// multi-person count tags are present.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub drop_bases: BTreeSet<String>,
+}
+
+impl CharacterHierarchyOverride {
+    pub fn is_empty(&self) -> bool {
+        self.keep_bases.is_empty() && self.drop_bases.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StoredMedia {
     pub id: i64,
@@ -91,6 +110,8 @@ pub struct StoredMedia {
     /// for character/query imports. Raw source artist metadata is never replaced.
     #[serde(default)]
     pub artist_scope: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "CharacterHierarchyOverride::is_empty")]
+    pub character_override: CharacterHierarchyOverride,
     pub keep: bool,
     #[serde(default = "default_minimum_short_side")]
     pub minimum_short_side: u32,
