@@ -494,8 +494,7 @@ fn filter_identity_tags(
                     || tag.starts_with("artist:")
                     || source_artists.contains(&artist_name)
                     || rules.categories.get(&artist_name) == Some(&1);
-                let known_non_character =
-                    matches!(rules.categories.get(name), Some(0 | 1 | 3 | 5));
+                let known_non_character = matches!(rules.categories.get(name), Some(0 | 1 | 3 | 5));
                 (!name.is_empty() && !is_artist && !known_non_character).then(|| name.clone())
             })
             .collect();
