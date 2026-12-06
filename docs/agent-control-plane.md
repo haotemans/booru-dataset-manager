@@ -114,6 +114,21 @@ Empty region arrays assert an actual inspection found no such elements; do not f
 
 Full curation routes preliminary crop candidates through a preview before a final decision. Applying a crop clears the full-image inspection receipt; the new saved PNG must be viewed again before final assessment. Final KEEP is required before full-curation annotation. Rejection enters the existing human deletion queue and never directly deletes image files.
 
+## Desktop and Agent synchronization
+
+Point the desktop and BDM MCP/CLI at the same catalog and library. The desktop
+keeps a read-only SQLite observer and checks committed changes about once per
+second, including native edits without audit events. Reads and rolled-back
+transactions do not generate refreshes. Downloads and workflows no longer block
+these polls. While an image editor is open, refresh waits until it closes to
+preserve unsaved input; pending committed changes are then loaded automatically.
+
+Every Agent operation opens a fresh catalog connection, so its next view/list
+reads native changes without restarting MCP. Image-hash, annotation-revision and
+lease checks continue to reject stale writes. This synchronization applies to
+one shared local catalog; separate catalogs on other machines still require the
+explicit ModelScope transfer/catalog synchronization operations.
+
 ## Lease, failure and recovery rules
 
 - Default lease TTL is 600 seconds, configurable 30–1800 on claim. `work_heartbeat` renews it; `work_release` releases it. Expiration, pause and cancel fence old tokens/generations. Standalone mutation tools cannot bypass an active work lease.

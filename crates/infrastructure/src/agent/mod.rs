@@ -9,7 +9,7 @@ pub mod service;
 mod state;
 mod tools;
 pub use service::{AgentService, ServiceReply};
-pub use state::{snapshot, AgentSnapshot};
+pub use state::{snapshot, AgentSnapshot, CatalogObserver};
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
