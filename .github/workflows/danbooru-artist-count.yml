@@ -4,9 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       limit:
-        description: "Test first N artists; use 0 for all"
+        description: "Check up to N workbook rows starting at start_row; 0 for all remaining"
         required: true
         default: "0"
+        type: string
+      start_row:
+        description: "Excel row number to start from (header is row 1)"
+        required: true
+        default: "2"
         type: string
   push:
     paths:
@@ -33,21 +38,30 @@ jobs:
       - name: Install dependencies
         run: pip install -r tools/danbooru_artist_count/requirements.txt
 
+      - name: Test static post counting offline
+        working-directory: tools/danbooru_artist_count
+        run: python -m unittest -v test_check_danbooru
+
       - name: Validate input workbook
         run: test -f "tools/danbooru_artist_count/input/画师总表_NAI5.xlsx"
 
       - name: Check Danbooru artist counts
         working-directory: tools/danbooru_artist_count
         env:
+          SCAN_LIMIT: ${{ inputs.limit || '0' }}
+          SCAN_START_ROW: ${{ inputs.start_row || '2' }}
+          DANBOORU_USER_ID: ${{ vars.DANBOORU_USER_ID }}
           DANBOORU_LOGIN: ${{ secrets.DANBOORU_LOGIN }}
           DANBOORU_API_KEY: ${{ secrets.DANBOORU_API_KEY }}
         run: |
           python check_danbooru.py \
             --input "input/画师总表_NAI5.xlsx" \
             --output "output/画师总表_Danbooru核验.xlsx" \
-            --limit "${{ inputs.limit || '0' }}"
+            --start-row "$SCAN_START_ROW" \
+            --limit "$SCAN_LIMIT"
 
-      - name: Upload results
+      - name: Upload results or partial results
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: danbooru-artist-count-results
