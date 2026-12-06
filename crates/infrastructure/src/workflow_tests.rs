@@ -3149,7 +3149,7 @@ fn incremental_discovery_and_multi_person_override_control_export_and_repair() {
         )
         .unwrap();
     let applied = f.repo.repair_character_outputs(&[media.id], true).unwrap();
-    assert_eq!(applied["files_written"], 1);
+    assert_eq!(applied["files_written"], 2);
     assert_eq!(
         f.repo
             .list_artifacts()
@@ -3159,5 +3159,15 @@ fn incremental_discovery_and_multi_person_override_control_export_and_repair() {
             .unwrap()
             .content,
         "kay (arknights), Two girls eating waffles."
+    );
+    assert_eq!(
+        f.repo
+            .list_artifacts()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.media_id == media.id && a.kind == "tags")
+            .unwrap()
+            .content,
+        "kay_(arknights), 2girls"
     );
 }

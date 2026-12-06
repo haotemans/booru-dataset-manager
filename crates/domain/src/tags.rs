@@ -303,21 +303,32 @@ impl TagRules {
                 raw_characters.insert(canonical);
             }
         }
+        self.resolve_redundant_for_chars(
+            &raw_characters,
+            minimum_depicted_people(&media.post.tag_string),
+            &media.character_override,
+        )
+    }
+
+    fn resolve_redundant_for_chars(
+        &self,
+        raw_characters: &BTreeSet<String>,
+        minimum_people: usize,
+        override_cfg: &crate::ingest::CharacterHierarchyOverride,
+    ) -> CharacterHierarchyCheck {
         let raw_character_count = raw_characters.len();
         let candidates = if self.validate_characters().is_ok() {
             self.redundant_character_bases(raw_characters.iter().map(String::as_str))
         } else {
             BTreeSet::new()
         };
-        let keep: BTreeSet<_> = media
-            .character_override
+        let keep: BTreeSet<_> = override_cfg
             .keep_bases
             .iter()
             .map(|t| self.canonical(t))
             .filter(|t| raw_characters.contains(t))
             .collect();
-        let drop_set: BTreeSet<_> = media
-            .character_override
+        let drop_set: BTreeSet<_> = override_cfg
             .drop_bases
             .iter()
             .map(|t| self.canonical(t))
@@ -334,7 +345,6 @@ impl TagRules {
             .filter(|t| !drop_set.contains(*t))
             .cloned()
             .collect();
-        let minimum_people = minimum_depicted_people(&media.post.tag_string);
         let unpreserved_candidate_count = candidates.difference(&keep).count();
         let reduced_character_count =
             raw_character_count.saturating_sub(unpreserved_candidate_count);
@@ -354,7 +364,7 @@ impl TagRules {
             .cloned()
             .collect();
         CharacterHierarchyCheck {
-            raw_characters,
+            raw_characters: raw_characters.clone(),
             effective_characters,
             redundant_bases,
             ambiguous_bases,
@@ -449,7 +459,7 @@ fn filter_identity_tags(
     rules: &TagRules,
     artists: &str,
     allowed: Option<&BTreeSet<String>>,
-    allowed_redundant: Option<&BTreeSet<String>>,
+    media_guard: Option<(usize, &crate::ingest::CharacterHierarchyOverride)>,
 ) -> String {
     let source_artists: BTreeSet<_> = artists
         .split_whitespace()
@@ -468,10 +478,34 @@ fn filter_identity_tags(
         rules.canonical(&tag.trim_start_matches('@').replace(' ', "_"))
     };
     let names: Vec<_> = tags.iter().map(|tag| name(tag)).collect();
-    let mut redundant = rules.redundant_character_bases(names.iter().map(String::as_str));
-    if let Some(allowed_bases) = allowed_redundant {
-        redundant.retain(|tag| allowed_bases.contains(tag));
-    }
+    let redundant = if let Some((min_people, override_cfg)) = media_guard {
+        let present_chars: BTreeSet<String> = tags
+            .iter()
+            .zip(&names)
+            .filter_map(|(tag, name)| {
+                let artist_name = tag
+                    .strip_prefix("@artist ")
+                    .or_else(|| tag.strip_prefix("artist:"))
+                    .unwrap_or(tag)
+                    .trim_start_matches('@')
+                    .replace(' ', "_");
+                let artist_name = rules.canonical(&artist_name);
+                let is_artist = tag.starts_with('@')
+                    || tag.starts_with("artist:")
+                    || source_artists.contains(&artist_name)
+                    || rules.categories.get(&artist_name) == Some(&1);
+                let known_non_character =
+                    matches!(rules.categories.get(name), Some(0 | 1 | 3 | 5));
+                (!name.is_empty() && !is_artist && !known_non_character).then(|| name.clone())
+            })
+            .collect();
+        let eff_min = min_people.max(minimum_depicted_people(content));
+        rules
+            .resolve_redundant_for_chars(&present_chars, eff_min, override_cfg)
+            .redundant_bases
+    } else {
+        rules.redundant_character_bases(names.iter().map(String::as_str))
+    };
     let retained: Vec<_> = tags
         .iter()
         .zip(&names)
@@ -517,7 +551,7 @@ fn filter_caption_identities(
     characters: &str,
     rules: &TagRules,
     allowed: Option<&BTreeSet<String>>,
-    allowed_redundant: Option<&BTreeSet<String>>,
+    media_guard: Option<(usize, &crate::ingest::CharacterHierarchyOverride)>,
 ) -> String {
     let mut artists: BTreeSet<_> = artists
         .split_whitespace()
@@ -571,11 +605,15 @@ fn filter_caption_identities(
             break;
         }
     }
-    let mut redundant =
-        rules.redundant_character_bases(prefix.iter().filter(|r| r.3).map(|r| r.2.as_str()));
-    if let Some(allowed_bases) = allowed_redundant {
-        redundant.retain(|tag| allowed_bases.contains(tag));
-    }
+    let redundant = if let Some((min_people, override_cfg)) = media_guard {
+        let present_chars: BTreeSet<String> =
+            prefix.iter().filter(|r| r.3).map(|r| r.2.clone()).collect();
+        rules
+            .resolve_redundant_for_chars(&present_chars, min_people, override_cfg)
+            .redundant_bases
+    } else {
+        rules.redundant_character_bases(prefix.iter().filter(|r| r.3).map(|r| r.2.as_str()))
+    };
     let removed: Vec<_> = prefix
         .iter()
         .filter(|r| (r.3 && redundant.contains(&r.2)) || r.4)
@@ -621,14 +659,16 @@ pub fn filter_media_tags(
     media: &crate::ingest::StoredMedia,
     rules: &TagRules,
 ) -> String {
-    let check = rules.evaluate_media_characters(media);
     filter_identity_tags(
         content,
         comma_separated,
         rules,
         &media.post.tag_string_artist,
         allowed_artists(media, rules).as_ref(),
-        Some(&check.redundant_bases),
+        Some((
+            minimum_depicted_people(&media.post.tag_string),
+            &media.character_override,
+        )),
     )
 }
 
@@ -637,14 +677,16 @@ pub fn filter_media_caption(
     media: &crate::ingest::StoredMedia,
     rules: &TagRules,
 ) -> String {
-    let check = rules.evaluate_media_characters(media);
     filter_caption_identities(
         content,
         &media.post.tag_string_artist,
         &media.post.tag_string_character,
         rules,
         allowed_artists(media, rules).as_ref(),
-        Some(&check.redundant_bases),
+        Some((
+            minimum_depicted_people(&media.post.tag_string),
+            &media.character_override,
+        )),
     )
 }
 
@@ -653,6 +695,10 @@ pub fn normalize_media_tags(
     rules: &TagRules,
 ) -> NormalizedTags {
     let check = rules.evaluate_media_characters(media);
+    let guard = Some((
+        minimum_depicted_people(&media.post.tag_string),
+        &media.character_override,
+    ));
     let mut normalized = match allowed_artists(media, rules) {
         None => normalize_with_redundant(
             &media.post.tag_string,
@@ -668,7 +714,7 @@ pub fn normalize_media_tags(
                 rules,
                 &media.post.tag_string_artist,
                 Some(&allowed),
-                Some(&check.redundant_bases),
+                guard,
             );
             let raw = format!(
                 "{} {}",
