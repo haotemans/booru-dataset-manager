@@ -1,1 +1,2 @@
-Trigger Danbooru artist count workflow. Input workbook: 画师总表_NAI5.xlsx
+Trigger corrected static-image count run on 2026-12-06.
+Input workbook: 画师总表_NAI5.xlsx
