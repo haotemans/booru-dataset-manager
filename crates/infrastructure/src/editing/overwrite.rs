@@ -46,7 +46,10 @@ impl SqliteCatalog {
     }
 
     pub(crate) fn recover_overwrites_on_open(&self, read_only: bool) -> Result<(), CatalogError> {
-        if !self.pending_overwrites().map_err(|_| CatalogError::Storage)? {
+        if !self
+            .pending_overwrites()
+            .map_err(|_| CatalogError::Storage)?
+        {
             return Ok(());
         }
         if read_only {
@@ -82,13 +85,12 @@ impl SqliteCatalog {
     }
 
     fn finish_overwrite(&self, id: i64) -> Result<(), IngestError> {
-        let (json, image, thumbnail): (String, Option<Vec<u8>>, Vec<u8>) = storage(
-            self.connection.query_row(
+        let (json, image, thumbnail): (String, Option<Vec<u8>>, Vec<u8>) =
+            storage(self.connection.query_row(
                 "SELECT previous,image,thumbnail FROM overwrite_journal WHERE media_id=?1",
                 [id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            ),
-        )?;
+            ))?;
         let previous: StoredMedia = storage(serde_json::from_str(&json))?;
         let media = self.media_by_id(id)?.ok_or(IngestError::Integrity)?;
         let directory = media.path.parent().ok_or(IngestError::Storage)?;
@@ -135,10 +137,10 @@ impl SqliteCatalog {
             &previous.post.file_ext,
             previous.edit.as_ref(),
         )?;
-        storage(self.connection.execute(
-            "DELETE FROM overwrite_journal WHERE media_id=?1",
-            [id],
-        ))?;
+        storage(
+            self.connection
+                .execute("DELETE FROM overwrite_journal WHERE media_id=?1", [id]),
+        )?;
         Ok(())
     }
 }
