@@ -14,7 +14,7 @@ from typing import Any, Literal
 from mcp.server.fastmcp import FastMCP
 
 from modelscope_backup import (
-    BackupError, DATABASE, DEFAULT_CONFIG, ModelScope, backup_roots, configured_dataset,
+    BackupError, DATABASE, DEFAULT_CONFIG, ModelScope, PublicationUnconfirmed, backup_roots, configured_dataset,
     configured_site, receive_latest, restore, save_settings, windows_token, write_backup,
 )
 from modelscope_catalog import run_request
@@ -94,6 +94,8 @@ def server(config, source, roots, destination, receive_to, shared_workspace, pro
                             'destination': str(directory), 'catalog': str(directory / DATABASE),
                             'library_root': str(directory / 'library'), 'project_root': str(project)}
             return {'status': 'verified', 'dataset_id': dataset, 'visibility': 'private'}
+        except PublicationUnconfirmed as error:
+            return {'status': 'publication_unconfirmed', 'backup_id': error.backup_id, 'error': str(error)}
         except BackupError as error:
             return {'error': str(error)}
         except Exception as error:

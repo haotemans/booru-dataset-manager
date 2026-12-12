@@ -9,12 +9,15 @@ use std::{
 pub enum Transfer {
     Upload { data: PathBuf, library: PathBuf },
     Receive { directory: PathBuf },
+    CheckPublication { backup_id: String },
 }
 
 #[derive(serde::Deserialize)]
 pub struct TransferResult {
     pub backup_id: String,
     pub destination: Option<PathBuf>,
+    pub status: Option<String>,
+    pub latest_id: Option<String>,
 }
 
 pub fn transfer(
@@ -34,8 +37,17 @@ pub fn transfer(
         Transfer::Receive { directory } => {
             command.arg("receive").arg(directory);
         }
+        Transfer::CheckPublication { backup_id } => {
+            command.arg("backup-status").arg(backup_id);
+        }
     }
     let output = command.output().map_err(start_error)?;
+    if !output.status.success()
+        && let Ok(result) = serde_json::from_slice::<TransferResult>(&output.stdout)
+        && result.status.as_deref() == Some("publication_unconfirmed")
+    {
+        return Ok(result);
+    }
     read_response(output)
 }
 

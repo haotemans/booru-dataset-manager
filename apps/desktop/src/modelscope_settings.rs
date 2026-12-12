@@ -28,6 +28,7 @@ pub struct ModelScopeSettings {
     error: Option<String>,
     status: Option<String>,
     pending: Option<Receiver<Result<TransferResult, String>>>,
+    unconfirmed_backup: Option<String>,
 }
 
 impl ModelScopeSettings {
@@ -108,6 +109,8 @@ impl ModelScopeSettings {
         modelscope::save_config(root, &config).map_err(|e| e.to_string())?;
         if target_changed {
             self.shared.close();
+            self.unconfirmed_backup = None;
+            self.status = None;
         }
         self.dataset.clone_from(&config.dataset_id);
         self.saved_dataset = config.dataset_id;
@@ -148,6 +151,7 @@ impl ModelScopeSettings {
         let message = match transfer {
             Transfer::Upload { .. } => "正在上传并校验本机图库…",
             Transfer::Receive { .. } => "正在下载并校验最新图库…",
+            Transfer::CheckPublication { .. } => "正在查询魔搭备份状态…",
         };
         let (sender, receiver) = mpsc::channel();
         let site = self.saved_site;
@@ -195,6 +199,33 @@ impl BdmApp {
         settings.status = None;
         match result {
             Ok(result) => {
+                if result.status.as_deref() == Some("publication_unconfirmed") {
+                    settings.status = Some(format!(
+                        "备份 {} 的发布状态待确认。请重连后先复核，不要重复上传。",
+                        result.backup_id
+                    ));
+                    settings.unconfirmed_backup = Some(result.backup_id);
+                    return;
+                }
+                if result.status.as_deref() == Some("not_latest") {
+                    settings.unconfirmed_backup = None;
+                    settings.status = Some(match result.latest_id {
+                        Some(latest) => format!(
+                            "备份 {} 不是当前最新版本；远端最新为 {latest}。",
+                            result.backup_id
+                        ),
+                        None => format!(
+                            "远端没有最新版本指针；备份 {} 仍不能确认为已发布。",
+                            result.backup_id
+                        ),
+                    });
+                    return;
+                }
+                if result.status.as_deref() == Some("verified") {
+                    settings.unconfirmed_backup = None;
+                    settings.status = Some(format!("已确认最新备份及清单：{}", result.backup_id));
+                    return;
+                }
                 if let Some(directory) = result.destination {
                     if directory == paths::data_directory() {
                         settings.status = Some(format!("当前已打开接收版本 {}", result.backup_id));
@@ -375,7 +406,10 @@ impl BdmApp {
             ui.label(RichText::new("保存完整图库快照，供之后下载恢复。").small());
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(can_run && idle, egui::Button::new("上传整库备份"))
+                    .add_enabled(
+                        can_run && idle && settings.unconfirmed_backup.is_none(),
+                        egui::Button::new("上传整库备份"),
+                    )
                     .on_disabled_hover_text("请先保存配置，或等当前图库任务结束。")
                     .clicked()
                 {
@@ -404,6 +438,17 @@ impl BdmApp {
                     }
                 }
             });
+            if let Some(backup_id) = settings.unconfirmed_backup.clone() {
+                ui.label(format!("发布状态待确认：{backup_id}"));
+                if ui
+                    .add_enabled(can_run && idle, egui::Button::new("复核发布状态"))
+                    .clicked()
+                    && let Err(error) =
+                        settings.start(ui.ctx(), Transfer::CheckPublication { backup_id })
+                {
+                    settings.error = Some(error);
+                }
+            }
             if settings.confirming_upload {
                 ui.separator();
                 ui.label(RichText::new("确认上传整库备份").strong());

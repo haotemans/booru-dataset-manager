@@ -26,6 +26,8 @@ Open **系统设置 → 魔搭仓库** in BDM on both computers. Expand **连接
 1. On A, pause background catalog jobs and finish pending edits. Open **备份与同步**, click **上传整库备份**, review the dataset and backup scope, then click **确认上传**. Wait for verification to finish; this is not a ModelScope moderation result. Leave the catalog idle during upload.
 2. On B, open **备份与同步** and click **下载备份并打开**. After verification, BDM saves and closes the current window, then starts in the received catalog. Each backup ID gets its own data folder under `dist/modelscope-received`. A repeated download of the same version opens the existing local copy. Use **返回本机图库** on the same backup page to switch back.
 
+If the last connection drops, BDM may show **发布状态待确认** with a backup ID. Reconnect and click **复核发布状态** before uploading again. Rechecking only reads the current pointer and verifies the matching manifest; it does not publish, resend, or roll back anything. After reopening BDM, use `python scripts/modelscope_backup.py backup-status <backup-id>` with the original dataset and site. “Not latest” identifies the current state, not whether the version was ever latest.
+
 The desktop uses the existing `scripts/modelscope_backup.py` command. Use the bundled Python runtime, the configured ModelScope MCP Python environment in `target/modelscope-mcp/venv`, or install the dependencies below into a Python interpreter available on `PATH`. `BDM_MODELSCOPE_PYTHON` can select a specific interpreter.
 
 ## Manual command-line backup
@@ -61,6 +63,6 @@ Normal originals are the only persistent local image copies. Do not build a comp
 
 Each version has an immutable manifest and SHA-256 checksums. Incremental uploads skip unchanged verified objects, but every successful version has a complete latest-state manifest and consistent DB snapshot. Update LATEST.json only after all required objects verify. Local deletions are excluded from the next manifest; historical remote objects may remain and are not auto-deleted.
 
-State flow: CREATED → SNAPSHOTTING → PLANNING → UPLOADING → VERIFYING → COMPLETED. Failure/cancel preserves prior latest pointer. Restore into a temporary destination, restore DB and only manifest-referenced media, verify hashes/sizes/SQLite integrity/relations/text, report missing/corrupt objects, switch only after full validation, and preserve rollback data.
+State flow: CREATED → SNAPSHOTTING → PLANNING → UPLOADING → VERIFYING → COMPLETED. Failure or cancellation before publishing preserves the prior latest pointer. If the final write or its readback is interrupted, publication can be unconfirmed; recheck instead of assuming the pointer did not change. Restore into a temporary destination, restore DB and only manifest-referenced media, verify hashes/sizes/SQLite integrity/relations/text, report missing/corrupt objects, switch only after full validation, and preserve rollback data.
 
 Remote layout: backups/<backup_id>/backup.json, database/app.sqlite3, images/, checksums.sha256, plus root LATEST.json. Before claiming support, test private-repo permissions, size limits, streaming/chunk/resume, commit semantics, remote readback/hash, quotas/rate limits, retries/timeouts and history behavior against the actual platform.
