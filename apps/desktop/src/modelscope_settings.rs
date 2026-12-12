@@ -21,6 +21,7 @@ pub struct ModelScopeSettings {
     token: String,
     saved_dataset: String,
     token_saved: bool,
+    confirming_upload: bool,
     error: Option<String>,
     status: Option<String>,
     pending: Option<Receiver<Result<TransferResult, String>>>,
@@ -158,7 +159,7 @@ impl BdmApp {
                     }
                 } else {
                     settings.status =
-                        Some(format!("上传校验完成，B 机可下载版本 {}", result.backup_id));
+                        Some(format!("备份已上传并校验，版本 {}", result.backup_id));
                 }
             }
             Err(error) => settings.error = Some(error),
@@ -173,12 +174,17 @@ impl BdmApp {
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             setting_header(ui, "lock", "魔搭备份");
+            ui.label("将图库长期备份到魔搭私有数据集，供之后下载恢复。");
             ui.add_space(8.0);
             let settings = &mut self.modelscope;
             let enabled = available && settings.pending.is_none() && !settings.shared.busy();
+            if !enabled || !idle {
+                settings.confirming_upload = false;
+            }
+            let fields_enabled = enabled && !settings.confirming_upload;
             let field_width = ui.available_width().min(360.0);
             ui.label("魔搭站点");
-            ui.add_enabled_ui(enabled, |ui| {
+            ui.add_enabled_ui(fields_enabled, |ui| {
                 egui::ComboBox::from_id_salt("modelscope-site")
                     .selected_text(settings.site.endpoint())
                     .show_ui(ui, |ui| {
@@ -196,7 +202,7 @@ impl BdmApp {
             });
             ui.label("私有数据集 ID");
             ui.add_enabled(
-                enabled,
+                fields_enabled,
                 egui::TextEdit::singleline(&mut settings.dataset)
                     .hint_text("用户名/数据集名")
                     .desired_width(field_width),
@@ -205,7 +211,7 @@ impl BdmApp {
             let has_token =
                 settings.token_saved && settings.dataset.trim() == settings.saved_dataset;
             ui.add_enabled(
-                enabled,
+                fields_enabled,
                 egui::TextEdit::singleline(&mut settings.token)
                     .password(true)
                     .hint_text(if has_token {
@@ -217,7 +223,7 @@ impl BdmApp {
             );
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(enabled, egui::Button::new("保存魔搭设置"))
+                    .add_enabled(fields_enabled, egui::Button::new("保存魔搭设置"))
                     .clicked()
                 {
                     match settings.save(&paths::project_root()) {
@@ -226,7 +232,7 @@ impl BdmApp {
                     }
                 }
                 if ui
-                    .add_enabled(enabled && has_token, egui::Button::new("移除令牌"))
+                    .add_enabled(fields_enabled && has_token, egui::Button::new("移除令牌"))
                     .clicked()
                 {
                     match settings.clear_token() {
@@ -238,7 +244,7 @@ impl BdmApp {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled_ui(enabled && idle, |ui| {
+                    .add_enabled_ui(fields_enabled && idle, |ui| {
                         crate::widgets::tool_button(ui, "refresh", "同步图库进度", true)
                     })
                     .inner
@@ -262,7 +268,7 @@ impl BdmApp {
                 }
                 if ui
                     .add_enabled(
-                        enabled,
+                        fields_enabled,
                         egui::Button::new(if settings.shared.visible() {
                             "收起共享图库"
                         } else {
@@ -282,20 +288,7 @@ impl BdmApp {
                     }
                 }
                 if ui
-                    .add_enabled(enabled && idle, egui::Button::new("A 机：上传本机图库"))
-                    .on_disabled_hover_text("等当前图库任务结束后再上传。")
-                    .clicked()
-                {
-                    let transfer = Transfer::Upload {
-                        data: paths::data_directory(),
-                        library: PathBuf::from(&self.prefs.root),
-                    };
-                    if let Err(error) = settings.start(ui.ctx(), transfer) {
-                        settings.error = Some(error);
-                    }
-                }
-                if ui
-                    .add_enabled(enabled && idle, egui::Button::new("B 机：下载并打开"))
+                    .add_enabled(fields_enabled && idle, egui::Button::new("B 机：下载并打开"))
                     .clicked()
                 {
                     let transfer = Transfer::Receive {
@@ -307,7 +300,7 @@ impl BdmApp {
                 }
                 if paths::viewing_received_catalog()
                     && ui
-                        .add_enabled(enabled && idle, egui::Button::new("返回本机图库"))
+                        .add_enabled(fields_enabled && idle, egui::Button::new("返回本机图库"))
                         .clicked()
                 {
                     match paths::request_catalog_restart(None) {
@@ -316,6 +309,44 @@ impl BdmApp {
                     }
                 }
             });
+            ui.separator();
+            ui.label(RichText::new("上传整库备份").strong());
+            ui.label("包含图库数据库、关联图片和标注，不受当前筛选或选中项影响。");
+            ui.label("图片须符合魔搭的审核要求。上传校验不代表平台审核通过。");
+            if settings.confirming_upload {
+                ui.label(format!(
+                    "目标：{} / {}",
+                    settings.site.endpoint(),
+                    settings.dataset.trim()
+                ));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("确认上传整库备份").clicked() {
+                        settings.confirming_upload = false;
+                        let transfer = Transfer::Upload {
+                            data: paths::data_directory(),
+                            library: PathBuf::from(&self.prefs.root),
+                        };
+                        if let Err(error) = settings.start(ui.ctx(), transfer) {
+                            settings.error = Some(error);
+                        }
+                    }
+                    if ui.button("取消").clicked() {
+                        settings.confirming_upload = false;
+                    }
+                });
+            } else if ui
+                .add_enabled(enabled && idle, egui::Button::new("查看上传范围与目标"))
+                .on_disabled_hover_text("等当前图库任务结束后再上传。")
+                .clicked()
+            {
+                match ModelScopeConfig::new(&settings.dataset) {
+                    Ok(_) => {
+                        settings.error = None;
+                        settings.confirming_upload = true;
+                    }
+                    Err(error) => settings.error = Some(error),
+                }
+            }
             if let Some(status) = settings.shared.sync_status() {
                 ui.horizontal_wrapped(|ui| {
                     if settings.shared.busy() {
