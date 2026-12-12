@@ -42,11 +42,13 @@ pub fn transfer(
         }
     }
     let output = command.output().map_err(start_error)?;
-    if !output.status.success()
-        && let Ok(result) = serde_json::from_slice::<TransferResult>(&output.stdout)
-        && result.status.as_deref() == Some("publication_unconfirmed")
-    {
-        return Ok(result);
+    if !output.status.success() {
+        let unconfirmed = serde_json::from_slice::<TransferResult>(&output.stdout)
+            .ok()
+            .filter(|result| result.status.as_deref() == Some("publication_unconfirmed"));
+        if let Some(result) = unconfirmed {
+            return Ok(result);
+        }
     }
     read_response(output)
 }

@@ -443,10 +443,10 @@ impl BdmApp {
                 if ui
                     .add_enabled(can_run && idle, egui::Button::new("复核发布状态"))
                     .clicked()
-                    && let Err(error) =
-                        settings.start(ui.ctx(), Transfer::CheckPublication { backup_id })
                 {
-                    settings.error = Some(error);
+                    settings.error = settings
+                        .start(ui.ctx(), Transfer::CheckPublication { backup_id })
+                        .err();
                 }
             }
             if settings.confirming_upload {
