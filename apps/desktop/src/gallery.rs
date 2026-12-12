@@ -2,6 +2,15 @@ use crate::{app::BdmApp, model::*, theme::*, widgets::*};
 use eframe::egui::{self, vec2, RichText, Sense, Stroke};
 use std::collections::BTreeSet;
 
+fn collection_search_key(value: &str) -> String {
+    value
+        .split(|ch: char| ch == '_' || ch.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 impl BdmApp {
     pub fn scope_media(&self) -> Vec<&Media> {
         if let Some(id) = self.context {
@@ -44,16 +53,13 @@ impl BdmApp {
             });
         });
         ui.add_space(12.0);
+        let query = collection_search_key(&self.query);
         let collections: Vec<_> = self
             .library
             .collections(self.prefs.page)
             .iter()
             .rev()
-            .filter(|c| {
-                c.tag
-                    .to_lowercase()
-                    .contains(&self.query.trim().to_lowercase())
-            })
+            .filter(|c| query.is_empty() || collection_search_key(&c.tag).contains(&query))
             .cloned()
             .collect();
         let total = collections.len();
@@ -724,6 +730,24 @@ impl BdmApp {
 mod tests {
     use super::*;
     use crate::app::Dialog;
+
+    #[test]
+    fn collection_search_accepts_display_names_and_raw_tags() {
+        for (tag, visible) in [
+            ("sample_artist_a", "sample artist a"),
+            ("sample_character_a", "sample character a"),
+            ("示例_ABC", "示例 abc"),
+        ] {
+            let key = collection_search_key(tag);
+            assert_eq!(key, collection_search_key(visible));
+            assert_eq!(key, collection_search_key(&visible.to_uppercase()));
+        }
+        assert_eq!(collection_search_key("  sample__artist  "), "sample artist");
+        assert_eq!(
+            collection_search_key("blue_archive character"),
+            "blue archive character"
+        );
+    }
 
     #[test]
     fn collection_cards_use_body_text_for_names_and_counts() {
