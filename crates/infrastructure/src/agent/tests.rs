@@ -2115,6 +2115,23 @@ fn delete_media_deletes_unreviewed_or_leased_guarded_items_and_preserves_survivo
         .find(|m| m.id != m1.id)
         .unwrap();
 
+    // A conflict on the last member must leave the entire batch untouched.
+    let stale = service(&f, true).execute(
+        "delete_media",
+        json!({
+            "media_ids": [m1.id, m2.id],
+            "expected_sha256": [m1.sha256, "stale"],
+            "confirm": true,
+            "reason": "batch conflict",
+            "model": "test-model",
+        }),
+    );
+    assert!(stale.is_error);
+    for item in [&m1, &m2] {
+        assert!(item.path.is_file());
+        assert!(f.repo.media_by_id(item.id).unwrap().is_some());
+    }
+
     // Read-only servers cannot delete media.
     assert!(
         service(&f, false)
@@ -2213,6 +2230,9 @@ fn overwrite_media_commits_cropped_edit_and_replaces_pixels_from_local_file() {
     let viewed = ok(&s, "view", json!({"media_id": m.id}));
     let initial_sha = viewed["sha256"].as_str().unwrap().to_owned();
 
+    let mut other = SqliteCatalog::open(&f.directory.path().join("catalog.sqlite3")).unwrap();
+    let before = other.media_by_id(m.id).unwrap().unwrap();
+
     // Crop with overwrite_original=false leaves preserved original on disk.
     let preview = ok(
         &s,
@@ -2252,6 +2272,15 @@ fn overwrite_media_commits_cropped_edit_and_replaces_pixels_from_local_file() {
         .path
         .clone();
     assert!(archive_path.is_file());
+
+    // The other connection still holds the pre-crop version.
+    assert!(matches!(
+        other.commit_current_edit_overwrite(m.id, &before.sha256),
+        Err(IngestError::Integrity)
+    ));
+    assert!(archive_path.is_file());
+    let after = other.media_by_id(m.id).unwrap().unwrap();
+    assert_eq!(after.sha256, cropped_sha);
 
     // Commit current edit permanently removes the preserved original archive.
     let committed = ok(

@@ -2204,7 +2204,11 @@ impl SqliteCatalog {
         Ok(())
     }
 
-    pub fn commit_current_edit_overwrite(&mut self, id: i64) -> Result<StoredMedia, IngestError> {
+    pub fn commit_current_edit_overwrite(
+        &mut self,
+        id: i64,
+        expected_sha256: &str,
+    ) -> Result<StoredMedia, IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
         let mut media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
@@ -2214,7 +2218,7 @@ impl SqliteCatalog {
                 "存在未完成的修复日志，请先恢复或重启后再试。".into(),
             ));
         }
-        if hash(&media.path)? != media.sha256 {
+        if media.sha256 != expected_sha256 || hash(&media.path)? != expected_sha256 {
             return Err(IngestError::Integrity);
         }
         let downloaded = directory.join(format!("downloaded-original.{}", media.post.file_ext));
