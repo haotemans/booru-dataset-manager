@@ -315,39 +315,56 @@ impl BdmApp {
             for item in items.iter().filter(|item| item.review()) {
                 *reasons.entry(reason_key(item)).or_insert(0usize) += 1;
             }
-            if let Some(reason) = board.reason.as_deref() {
-                if !reasons.contains_key(reason) {
-                    board.reason = None;
-                    board.page = 0;
-                }
+            let selected_reason = board.reason.as_deref();
+            if selected_reason.is_some_and(|key| !reasons.contains_key(key)) {
+                board.reason = None;
+                board.page = 0;
             }
-            ui.horizontal_wrapped(|ui|{
-                for (i,title) in ["全部图片","正在处理","待复核","已完成"].iter().enumerate(){
-                    let text=format!("{title}  {}",counts[i]);
-                    if ui.selectable_value(&mut board.filter,i,text).changed(){
-                        board.page=0;
-                        board.reason=None;
+            ui.horizontal_wrapped(|ui| {
+                for (i, title) in ["全部图片", "正在处理", "待复核", "已完成"]
+                    .iter()
+                    .enumerate()
+                {
+                    let text = format!("{title}  {}", counts[i]);
+                    if ui.selectable_value(&mut board.filter, i, text).changed() {
+                        board.page = 0;
+                        board.reason = None;
                     }
                 }
-                let n=board.reason.as_deref().and_then(|key|reasons.get(key)).copied().unwrap_or(counts[board.filter]);
-                let pages=n.div_ceil(12).max(1);
-                board.page=board.page.min(pages-1);
-                if pages>1{
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                        if icon_button(ui,"forward","下一页",false).clicked(){board.page=(board.page+1).min(pages-1);}
-                        ui.weak(format!("{} / {pages}",board.page+1));
-                        if icon_button(ui,"back","上一页",false).clicked(){board.page=board.page.saturating_sub(1);}
+                let n = board
+                    .reason
+                    .as_deref()
+                    .and_then(|key| reasons.get(key))
+                    .copied()
+                    .unwrap_or(counts[board.filter]);
+                let pages = n.div_ceil(12).max(1);
+                board.page = board.page.min(pages - 1);
+                if pages > 1 {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button(ui, "forward", "下一页", false).clicked() {
+                            board.page = (board.page + 1).min(pages - 1);
+                        }
+                        ui.weak(format!("{} / {pages}", board.page + 1));
+                        if icon_button(ui, "back", "上一页", false).clicked() {
+                            board.page = board.page.saturating_sub(1);
+                        }
                     });
                 }
             });
             if board.filter == 2 && !reasons.is_empty() {
                 ui.horizontal_wrapped(|ui| {
-                    if ui.selectable_value(&mut board.reason, None, "所有原因").changed() {
+                    if ui
+                        .selectable_value(&mut board.reason, None, "所有原因")
+                        .changed()
+                    {
                         board.page = 0;
                     }
                     for (key, count) in &reasons {
                         let title = format!("{}  {count}", label(key));
-                        if ui.selectable_value(&mut board.reason, Some(key.to_string()), title).changed() {
+                        if ui
+                            .selectable_value(&mut board.reason, Some(key.to_string()), title)
+                            .changed()
+                        {
                             board.page = 0;
                         }
                     }
@@ -356,7 +373,12 @@ impl BdmApp {
             let mut rows: Vec<_> = items
                 .iter()
                 .filter(|item| matches_filter(item, board.filter))
-                .filter(|item| board.reason.as_deref().is_none_or(|key| reason_key(item) == key))
+                .filter(|item| {
+                    board
+                        .reason
+                        .as_deref()
+                        .is_none_or(|key| reason_key(item) == key)
+                })
                 .collect();
             rows.sort_by_key(|i| (!i.active, !i.review()));
             ui.add_space(10.0);
@@ -420,13 +442,20 @@ impl BdmApp {
                             if can_open && response.clicked() {
                                 open = Some(item.id);
                             }
-                            ui.horizontal_wrapped(|ui|{
-                                badge(ui,label(reason_key(item)),color);
-                                ui.weak(format!("#{}",item.id));
-                                if let Some(score)=item.score {
-                                    ui.label(RichText::new(format!("{score:.1}")).font(medium(14.0)).color(INK)).on_hover_text("美学评分 / 10");
+                            ui.horizontal_wrapped(|ui| {
+                                badge(ui, label(reason_key(item)), color);
+                                ui.weak(format!("#{}", item.id));
+                                if let Some(score) = item.score {
+                                    ui.label(
+                                        RichText::new(format!("{score:.1}"))
+                                            .font(medium(14.0))
+                                            .color(INK),
+                                    )
+                                    .on_hover_text("美学评分 / 10");
                                 }
-                                if item.cached {ui.weak("缓存");}
+                                if item.cached {
+                                    ui.weak("缓存");
+                                }
                             });
                         });
                     }
@@ -534,6 +563,18 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| app.board_page(ui));
         });
         assert!(!output.shapes.is_empty());
+        let board = app.board.as_mut().unwrap();
+        board.filter = 2;
+        board.reason = Some("held".into());
+        board.page = 3;
+        board.data.items[1].changed = true;
+        assert_eq!(reason_key(&board.data.items[1]), "changed");
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.board_page(ui));
+        });
+        let board = app.board.as_ref().unwrap();
+        assert!(board.reason.is_none());
+        assert_eq!(board.page, 0);
         app.navigate(Page::Artist);
         assert!(app.board.is_none());
     }
