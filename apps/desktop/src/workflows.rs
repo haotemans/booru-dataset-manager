@@ -1996,8 +1996,7 @@ impl BdmApp {
             crate::review_ui::section().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-                    egui::RichText::new(format!("待确认角色关系 · {}", pending.len()))
-                        .color(AMBER),
+                    egui::RichText::new(format!("待确认角色关系 · {}", pending.len())).color(AMBER),
                 );
                 egui::ScrollArea::vertical()
                     .id_salt("character-pending-relations")
@@ -2081,10 +2080,7 @@ impl BdmApp {
             ui.add_space(6.0);
             crate::review_ui::section().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(
-                    egui::RichText::new("待确认角色关系")
-                        .color(AMBER),
-                );
+                ui.label(egui::RichText::new("待确认角色关系").color(AMBER));
                 egui::ScrollArea::vertical()
                     .id_salt("character-settings-pending-relations")
                     .max_height(100.0)
@@ -2106,10 +2102,7 @@ impl BdmApp {
             .cloned()
             .collect();
         if relations.is_empty() {
-            ui.label(
-                egui::RichText::new("暂无已生效关系。")
-                    .color(MUTED),
-            );
+            ui.label(egui::RichText::new("暂无已生效关系。").color(MUTED));
         } else {
             egui::ScrollArea::vertical()
                 .id_salt("character-settings-confirmed-relations")
@@ -2168,9 +2161,10 @@ impl BdmApp {
         };
         ui.horizontal_wrapped(|ui| {
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new(format!("{} → {}", relation.base, relation.variant)),
-                )
+                egui::Label::new(egui::RichText::new(format!(
+                    "{} → {}",
+                    relation.base, relation.variant
+                )))
                 .wrap(),
             );
             ui.label(

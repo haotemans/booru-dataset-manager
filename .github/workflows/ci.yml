@@ -31,13 +31,12 @@ jobs:
           test -s "$RUNNER_TEMP/collections/capture.complete"
           test -s "$RUNNER_TEMP/collections/artists.png"
           test -s "$RUNNER_TEMP/collections/characters.png"
+          cp "$RUNNER_TEMP/collections/"*.png "$RUNNER_TEMP/board/"
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Linux'
         with:
           name: agent-board-screenshots
-          path: |
-            ${{ runner.temp }}/board/*.png
-            ${{ runner.temp }}/collections/*.png
+          path: ${{ runner.temp }}/board/*.png
           if-no-files-found: error
   check-modelscope:
     runs-on: ubuntu-latest
