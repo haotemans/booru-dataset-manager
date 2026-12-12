@@ -117,13 +117,14 @@ impl AgentService {
         )
     }
     pub fn execute(&self, operation: &str, input: Value) -> ServiceReply {
-        let mut reply = match self.try_execute(operation, input.clone()) {
+        let work_id = input.get("work_id").and_then(Value::as_i64);
+        let mut reply = match self.try_execute(operation, input) {
             Ok(r) => r,
             Err(e) => {
                 let mut reply = tools::error_result(e);
                 if operation.starts_with("work_") {
                     reply.metadata["next"]["operation"] = json!(operation);
-                    reply.metadata["next"]["work_id"] = input["work_id"].clone();
+                    reply.metadata["next"]["work_id"] = json!(work_id);
                 }
                 reply
             }
@@ -134,7 +135,7 @@ impl AgentService {
         reply
     }
     fn try_execute(&self, operation: &str, input: Value) -> Result<ServiceReply, IngestError> {
-        macro_rules! args {($t:ty)=>{serde_json::from_value::<$t>(input.clone()).map_err(|e|IngestError::StorageDetails(json!({"code":"invalid_arguments","message":e.to_string(),"next":{"action":"check_schema"}}).to_string()))?};}
+        macro_rules! args {($t:ty)=>{serde_json::from_value::<$t>(input).map_err(|e|IngestError::StorageDetails(json!({"code":"invalid_arguments","message":e.to_string(),"next":{"action":"check_schema"}}).to_string()))?};}
         let read_only = (operation == "character_repair" && input["apply"] != true)
             || matches!(
                 operation,

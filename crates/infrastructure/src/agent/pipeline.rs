@@ -79,30 +79,47 @@ pub(super) fn aesthetic(
     .batch(service, repo, args.media_ids)
 }
 
-fn status(repo: &SqliteCatalog, id: i64, after: i64) -> Result<Value, IngestError> {
+fn status(repo: &SqliteCatalog, id: i64, after: Option<i64>) -> Result<Value, IngestError> {
     let mut value=storage(repo.connection.query_row("SELECT p.stage,a.state,p.uploads,p.job_id,p.error,i.collection_id FROM agent_pipelines p JOIN agent_downloads a ON a.id=p.download_id JOIN ingest_jobs i ON i.id=a.id WHERE p.download_id=?1",[id],|r|Ok(json!({"download_id":id,"stage":r.get::<_,String>(0)?,"download_state":r.get::<_,String>(1)?,"uploads":r.get::<_,i64>(2)?,"job_id":r.get::<_,Option<i64>>(3)?,"error":r.get::<_,Option<String>>(4)?,"collection_id":r.get::<_,i64>(5)?}))).optional())?.ok_or_else(||fail("Unknown pipeline download_id"))?;
     let (total,checked,passed):(i64,i64,i64)=storage(repo.connection.query_row("SELECT count(*),count(result),count(*) FILTER(WHERE json_extract(result,'$.pass')=1) FROM agent_pipeline_items WHERE run=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))))?;
     value["counts"] = json!({"imported":total,"checked":checked,"passed":passed});
-    let mut q=storage(repo.connection.prepare("SELECT result FROM agent_pipeline_items WHERE run=?1 AND media>?2 AND result IS NOT NULL ORDER BY media LIMIT 25"))?;
-    let raw: Vec<String> = storage(
-        q.query_map(params![id, after], |r| r.get(0))
-            .and_then(|rows| rows.collect()),
-    )?;
-    let items: Vec<Value> = raw
-        .iter()
-        .take(24)
-        .map(|s| serde_json::from_str(s))
-        .collect::<Result<_, _>>()
-        .map_err(|_| IngestError::Storage)?;
-    if raw.len() > 24 {
-        value["next_after_id"] = items[23]["media_id"].clone();
+    if let Some(after) = after {
+        let mut q=storage(repo.connection.prepare("SELECT result FROM agent_pipeline_items WHERE run=?1 AND media>?2 AND result IS NOT NULL ORDER BY media LIMIT 25"))?;
+        let raw: Vec<String> = storage(
+            q.query_map(params![id, after], |r| r.get(0))
+                .and_then(|rows| rows.collect()),
+        )?;
+        let items: Vec<Value> = raw
+            .iter()
+            .take(24)
+            .map(|s| serde_json::from_str(s))
+            .collect::<Result<_, _>>()
+            .map_err(|_| IngestError::Storage)?;
+        if raw.len() > 24 {
+            value["next_after_id"] = items[23]["media_id"].clone();
+        }
+        value["items"] = json!(items);
     }
-    value["items"] = json!(items);
     if let Some(job) = value["job_id"].as_i64() {
-        let state = jobs::status(repo, job)?;
-        value["job_state"] = state["state"].clone();
-        value["work_counts"] = state["counts"].clone();
-        if state["state"] == "running" {
+        let state: String = storage(repo.connection.query_row(
+            "SELECT state FROM agent_jobs WHERE id=?1",
+            [job],
+            |r| r.get(0),
+        ))?;
+        let mut q = storage(repo.connection.prepare(
+            "SELECT stage,count(*) FROM agent_work WHERE job_id=?1 GROUP BY stage",
+        ))?;
+        let counts: serde_json::Map<String, Value> = storage(
+            q.query_map([job], |r| {
+                Ok((r.get::<_, String>(0)?, json!(r.get::<_, i64>(1)?)))
+            })
+            .and_then(|rows| rows.collect()),
+        )?;
+        value["job_state"] = json!(state);
+        value["work_counts"] = Value::Object(counts);
+        if state == "running" && value["work_counts"]["local"].is_number() {
+            value["next"] = json!({"operation":"pipeline","action":"advance","download_id":id});
+        } else if state == "running" {
             value["next"] =
                 json!({"operation":"work_next","job_id":job,"required":["owner","request_id"]});
         }
@@ -124,11 +141,7 @@ pub(super) fn dispatch(
         after_id,
     } = args
     {
-        return Ok(ServiceReply::success(status(
-            repo,
-            download_id,
-            after_id.unwrap_or(0),
-        )?));
+        return Ok(ServiceReply::success(status(repo, download_id, after_id)?));
     }
     if !service.settings.writes {
         return Err(fail("Writable service required"));
@@ -167,7 +180,7 @@ pub(super) fn dispatch(
             download_id
         }
         Pipeline::Advance { download_id } => {
-            let state = status(repo, download_id, 0)?;
+            let state = status(repo, download_id, None)?;
             if let Some(job) = state["job_id"].as_i64() {
                 for _ in 0..64 {
                     if jobs::tick_for(service, repo, job)?["processed"] == 0 {
@@ -184,7 +197,7 @@ pub(super) fn dispatch(
         }
         Pipeline::Status { .. } => unreachable!(),
     };
-    Ok(ServiceReply::success(status(repo, id, 0)?))
+    Ok(ServiceReply::success(status(repo, id, None)?))
 }
 
 pub(super) fn pending(
@@ -365,6 +378,49 @@ mod tests {
     use crate::agent::tests::{fixture, ok, service};
 
     #[test]
+    fn cache_only_rechecks_threshold_and_never_reuses_changed_pixels() {
+        let (f, _, mut m) = fixture();
+        let s = service(&f, true);
+        let (w, h) = m.dimensions();
+        let save = |m: &mut bdm_domain::ingest::StoredMedia, level: u8| {
+            image::RgbImage::from_fn(w, h, |x, _| {
+                image::Rgb([if x < w / 2 { 0 } else { level }; 3])
+            })
+            .save(&m.path)
+            .unwrap();
+            m.sha256 = crate::editing::hash(&m.path).unwrap();
+            f.repo
+                .connection
+                .execute(
+                    "UPDATE media SET metadata=?1 WHERE id=?2",
+                    params![serde_json::to_string(m).unwrap(), m.id],
+                )
+                .unwrap();
+        };
+        save(&mut m, 200);
+        f.repo.connection.execute(
+            "INSERT INTO agent_screen_cache VALUES(?1,?2)",
+            params![
+                format!("gemini-decision-1:illustration-v1:{}", m.sha256),
+                json!({"score":8.0,"passes_probability":0.9,"exclusions":[0,0,0,0,0,0,0,0]}).to_string()
+            ],
+        ).unwrap();
+        let check = |id: i64, minimum: i64| {
+            ok(
+                &s,
+                "aesthetic_scan",
+                json!({"media_ids":[id],"illustration_minimum":minimum}),
+            )
+        };
+        assert_eq!(check(m.id, 8)["passed_ids"], json!([m.id]));
+        let held = check(m.id, 9);
+        assert_eq!(held["items"][0]["cached"], true);
+        assert_eq!(held["passed_ids"], json!([]));
+        save(&mut m, 180);
+        assert_eq!(check(m.id, 7)["items"][0]["reason"], "not_scored");
+    }
+
+    #[test]
     fn local_scans_are_bounded_and_do_not_touch_files() {
         let (f, _, m) = fixture();
         let s = service(&f, true);
@@ -440,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn imported_image_is_screened_before_claim_and_cache_is_reused() {
+    fn imported_image_is_screened_before_claim() {
         let (f, _, m) = fixture();
         let s = service(&f, true);
         let first = ok(
@@ -470,7 +526,13 @@ mod tests {
         let first = ok(&s, "pipeline", action.clone());
         assert_eq!(first["counts"]["imported"], 1);
         assert_eq!(first["stage"], "screen");
-        let result = ok(&s, "pipeline", action);
+        let summary = ok(&s, "pipeline", action);
+        assert!(summary.get("items").is_none());
+        let result = ok(
+            &s,
+            "pipeline",
+            json!({"action":"status","download_id":id,"after_id":0}),
+        );
         assert_eq!(result["counts"]["checked"], 1);
         assert_eq!(result["uploads"], 0);
         assert_eq!(result["items"][0]["media_id"], m.id);

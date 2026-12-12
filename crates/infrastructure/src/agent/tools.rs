@@ -266,9 +266,17 @@ fn review_summary(repo: &SqliteCatalog, m: &StoredMedia) -> Result<Value, Ingest
     Ok(repo.agent_review_value(m.id)?.map(|r|json!({"decision":r["decision"],"current":r["image_sha256"]==m.sha256,"stage":r["report"]["stage"],"crop_candidate":r["report"]["crop_candidate"],"requires_final_assessment":r["report"]["stage"]=="preliminary","aesthetic":r["report"]["aesthetic"],"training_suitability":r["report"]["training_suitability"],"reason":r["report"]["reason"].as_str().unwrap_or("").chars().take(160).collect::<String>()})).unwrap_or(Value::Null))
 }
 fn page(mut rows: Vec<Value>, field: &str) -> ServiceReply {
-    while rows.len() > 1 && serde_json::to_vec(&rows).is_ok_and(|b| b.len() > 7800) {
-        rows.pop();
+    // Serialize each row once, counting the array brackets and commas.
+    let mut bytes = 2;
+    let mut count = rows.len();
+    for (i, row) in rows.iter().enumerate() {
+        bytes += usize::from(i > 0) + row.to_string().len();
+        if i > 0 && bytes > 7800 {
+            count = i;
+            break;
+        }
     }
+    rows.truncate(count);
     let next = rows.last().and_then(|r| r["id"].as_i64());
     let action = if field == "collections" {
         json!({"tool":"bdm_list_media","hint":"Use the selected collection tag; no need to list collections again."})

@@ -6,7 +6,20 @@
 - 对刚下载的批次说“开工”“继续干活”，复用对应下载或处理任务，先查状态，不重复提交。仅说“下载 X”且没有后续处理意图时只下载。用户指定的阈值、范围、禁裁剪等优先。只有目标缺失或存在多个无法区分的批次时，才问一句目标 tag。
 - 默认处理本次新增到目标收藏的图片，保留原图和既有标注。默认不删除、不覆盖、不独立调用付费接口、不导出。用户明确要求处理整个收藏或导出时才扩展。已授权流程连续运行，逐图检查，无需逐图确认。
 
-## 下载与锁定范围
+## 首选流水线
+
+读一次 bdm_policy。具备 pipeline 能力且用户要求默认联合处理时，用 bdm_pipeline 直接传参。换成实际查询与新请求号。
+
+```json
+{"action":"submit","query":"blue_archive","request_id":"example-001"}
+```
+
+- 默认使用自动来源、短边 800、八项偏好和美学线 7。只有明确获准向 Google 发送原图并有数量预算，才同时传 allow_google_upload=true 与 max_uploads。普通“开干”使用本地检查和 Agent 视觉判断。
+- 保存 download_id。同一提交重试用原参数和原请求号。守护进程运行时按需用 action=status 查看，不忙轮询。无守护进程时用 action=advance 和 download_id 分段推进。检查 download_state，暂停、下载失败时用原 bdm_download 下载控制。准备阶段 failed 时先排查原因，再用 action=retry。empty 时汇报拦截原因并结束。不要重复下载、遍历收藏、手动再扫、再建任务。
+- stage=curate 后沿用 job_id。work_counts.local 未清空且无守护进程时继续 advance。已有 triage 工作可直接 bdm_work_next。若 illustration_filter.screened_score 有值，沿用该分数，检查实际画面和排除项，不再调用 Google。按 [插画筛选](illustration-screening.md) 的首次判断规则处理，随后沿用裁剪、合并标注与核对流程。按 job_status 统计完成项，不能把预检 passed 当成已标注。
+- 任一步中断先按已知 ID 查状态，不能因超时改走旧路径。只下载、非默认类别或服务端缺少 pipeline 能力时才用下面的手动路径。
+
+## 手动下载与锁定范围
 
 1. 读取一次 `bdm_policy`。确认可写及支持下载查询、持久任务和插画预设。用 `bdm_collections` 找完整匹配的 query 收藏，按 next_after_id 翻页。已有收藏先用 `bdm_list_media` 按准确的 collection 标签分页记录原 ID 集合和 SHA。新收藏的基线为空。不要把同名画师或角色收藏当成目标。
 2. 用 `bdm_download` 提交。将下例的 query 和 request_id 换成实际查询与本次唯一请求号。指定来源或短边时采用用户值。

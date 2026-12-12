@@ -1,6 +1,6 @@
 # Headless CLI and durable Agent work (v3)
 
-The CLI `bdm.exe`, desktop MCP adapter and desktop task controls use the same local operations and persisted jobs. Vision/reasoning stays with the external Agent. The daemon never calls a hosted annotation model. Existing desktop download and export use cases are reused.
+The CLI `bdm.exe`, desktop MCP adapter and desktop task controls use the same local operations and persisted jobs. Vision/reasoning stays with the external Agent. Hosted annotation remains client-owned. The daemon can send images for Gemini screening only in explicitly authorized, budgeted pipelines. Existing desktop download and export use cases are reused.
 
 This implementation uses SQLite transactions plus a catalog-specific OS daemon lock as its local control plane. It does **not** implement the RFC's named-pipe/UDS RPC transport, distributed workers or a general resource scheduler. The old standalone MCP tools remain compatible.
 
@@ -166,3 +166,19 @@ Explicit local `TagRules.excluded_artists` corrections suppress known incorrect 
 Artist/character identities remain local. Confirmed base→variant relations apply to caption prefixes, optimized tags, copy/display, new writes and new exports; verified ancestor chains also work when an intermediate tag is absent. A base by itself and unrelated characters are retained. Relationships are never inferred from similar spelling or co-occurrence alone.
 
 `character_repair` accepts explicit `media_ids` (1–64) and defaults to `apply:false` preview. With `apply:true` and `--allow-writes`, it repairs current caption/tag outputs under existing verified rules, preserves description-body bytes and reviewed/state/provenance flags, and records an audit event. It does not add character relationships, invoke a model, edit images or raw source data, or overwrite sidecars that differ from their recorded content. Active work leases block repair. Existing exported TXT preservation remains unchanged.
+
+## Tag pipeline and compact batch scans
+
+Use these typed MCP tools with direct arguments. The service operations are `pipeline`, `quality_scan` and `aesthetic_scan`. Discover them in policy.capabilities. Existing work leases and crop proof requirements still apply.
+
+| Tool | Example | Scope |
+| --- | --- | --- |
+| bdm_pipeline | `{"action":"submit","query":"blue_archive","request_id":"batch-001"}` | Download a tag once. Repeating an identical request returns the original download ID. |
+| bdm_pipeline | `{"action":"status","download_id":42}` | Counts only. Include after_id=0 for 24 screening rows, then use next_after_id. |
+| bdm_pipeline | `{"action":"advance","download_id":42}` | Without a daemon, advance only this download or its curation preflight. Long download and dedup steps may outlast an MCP client timeout. Check status before retrying. |
+| bdm_quality_scan | `{"media_ids":[7,9]}` | 1–64 local images, integrity, existing duplicate and rejection flags, short side, contrast and exact exclusion tags. No DINO run here. |
+| bdm_aesthetic_scan | `{"media_ids":[7,9],"illustration_minimum":7}` | 1–20 images, local gates then cached results. Set allow_google_upload=true only for approved images. |
+
+Pipeline preparation selects new imported records bound to the download, provider, post and collection, up to 10000. It excludes earlier collection members and linked duplicates. For multiple imports it runs non-deleting agent-dedup over the new batch. Missing model or incomplete scans block preparation. Only passing IDs enter a protected curate job. The default score threshold is 7, default short side 800. No automatic crop, annotation overwrite, deletion or export. Job completion can include deferred results.
+
+By default the Agent screens actual pixels during triage. Only to authorize paid Google screening of eligible originals, supply both allow_google_upload=true and max_uploads (1–10000) on pipeline submission. The executing process needs GEMINI_API_KEY. The budget reserves attempts before transmission and includes failed attempts. Over-budget cache misses are held. Cached decisions use the image SHA and model/rubric revision, independent of the score threshold. The desktop session cache remains separate. Use action=retry only after resolving a preparation failure. Download control and job control remain separate. Check the supplied screened_score on work_next, inspect pixels, and submit normal screening/assessment fields. Do not charge for the same score twice.

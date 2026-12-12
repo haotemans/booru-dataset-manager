@@ -298,7 +298,7 @@ pub enum JobRequest {
     Status(JobStatusArgs),
     #[serde(rename = "job_control")]
     Control(JobControlArgs),
-    /// Executes local preflight only. Hosted inference remains client-owned.
+    /// Advance queued work, including explicitly authorized pipeline screening.
     #[serde(rename = "jobs_tick")]
     Tick(EmptyArgs),
 }
@@ -437,6 +437,7 @@ pub enum Pipeline {
     },
     Status {
         download_id: i64,
+        /// Omit for counts only. Set 0 for the first page of 24 results.
         after_id: Option<i64>,
     },
     Advance {
