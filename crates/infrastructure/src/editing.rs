@@ -22,6 +22,7 @@ use std::{
 const WORKER: &str = include_str!("../../../scripts/inpainting_worker.py");
 mod blend;
 mod mask;
+mod overwrite;
 mod worker;
 
 pub fn model_directory(root: &Path) -> PathBuf {
@@ -1607,6 +1608,7 @@ impl SqliteCatalog {
         )?;
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        self.recover_overwrites_locked()?;
         let current = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
         if current.sha256 != media.sha256
             || current.edit != media.edit
@@ -1719,6 +1721,7 @@ impl SqliteCatalog {
     ) -> Result<StoredMedia, IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        self.recover_overwrites_locked()?;
         if cancel.load(Ordering::Relaxed) {
             return Err(IngestError::StorageDetails("任务已取消。".into()));
         }
@@ -2023,6 +2026,7 @@ impl SqliteCatalog {
     fn restore_edit(&mut self, id: i64, original: bool) -> Result<StoredMedia, IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        self.recover_overwrites_locked()?;
         let mut media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
         let edit = media.edit.clone().ok_or(IngestError::InvalidMedia)?;
         let directory = media.path.parent().ok_or(IngestError::Storage)?.to_owned();
@@ -2178,6 +2182,7 @@ impl SqliteCatalog {
     pub fn recover_repairs(&mut self) -> Result<(), IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        self.recover_overwrites_locked()?;
         let mut query = storage(self.connection.prepare("SELECT metadata FROM media"))?;
         let rows: Vec<String> =
             storage(query.query_map([], |r| r.get(0)).and_then(|r| r.collect()))?;
@@ -2211,6 +2216,7 @@ impl SqliteCatalog {
     ) -> Result<StoredMedia, IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        self.recover_overwrites_locked()?;
         let mut media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
         let directory = media.path.parent().ok_or(IngestError::Storage)?.to_owned();
         if directory.join(".repair-journal.json").exists() {
@@ -2232,13 +2238,7 @@ impl SqliteCatalog {
                 .thumbnail(320, 320)
                 .write_to(&mut thumb_bytes, ImageFormat::Png),
         )?;
-        persist_atomic(&directory, &media.thumbnail, thumb_bytes.get_ref())?;
-        remove_preserved_originals(
-            &directory,
-            &media.path,
-            &media.post.file_ext,
-            media.edit.as_ref(),
-        )?;
+        let previous = media.clone();
         media.source_sha256 = media.sha256.clone();
         if let Some(edit) = &mut media.edit {
             edit.source_archive = None;
@@ -2255,7 +2255,9 @@ impl SqliteCatalog {
             "INSERT INTO audit_log(action,metadata) VALUES('media_overwrite',?1)",
             [format!("media_id={};mode=commit_current_edit", media.id)],
         ))?;
+        overwrite::enqueue(&tx, &previous, None, thumb_bytes.get_ref())?;
         storage(tx.commit())?;
+        self.finish_committed_overwrite(id)?;
         Ok(media)
     }
 
@@ -2298,6 +2300,7 @@ impl SqliteCatalog {
 
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        self.recover_overwrites_locked()?;
         let mut media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
         let directory = media.path.parent().ok_or(IngestError::Storage)?.to_owned();
         if directory.join(".repair-journal.json").exists() {
@@ -2309,42 +2312,7 @@ impl SqliteCatalog {
             return Err(IngestError::Integrity);
         }
         let target_path = directory.join(format!("original.{file_ext}"));
-        persist_atomic(&directory, &target_path, &stored_bytes)?;
-        persist_atomic(&directory, &media.thumbnail, thumb_bytes.get_ref())?;
-        if hash(&target_path)? != new_sha256 {
-            return Err(IngestError::Integrity);
-        }
-        let previous_path = media.path.clone();
-        let previous_archive = media.edit.clone();
-        if previous_path != target_path
-            && previous_path.parent() == Some(directory.as_path())
-            && previous_path.is_file()
-        {
-            storage(fs::remove_file(&previous_path))?;
-        }
-        remove_preserved_originals(
-            &directory,
-            &target_path,
-            &media.post.file_ext,
-            previous_archive.as_ref(),
-        )?;
-        let old_mask = directory.join("inpainting-mask.png");
-        if old_mask.is_file() {
-            storage(fs::remove_file(&old_mask))?;
-        }
-        if file_ext == "png" {
-            staged(
-                &directory.join(".png-output.json"),
-                &storage(serde_json::to_vec(
-                    &serde_json::json!({"media_id":media.id,"path":target_path,"sha256":new_sha256}),
-                ))?,
-            )?;
-        } else {
-            let receipt = directory.join(".png-output.json");
-            if receipt.is_file() {
-                storage(fs::remove_file(&receipt))?;
-            }
-        }
+        let previous = media.clone();
         media.path = target_path;
         media.sha256 = new_sha256.clone();
         media.source_sha256 = new_sha256.clone();
@@ -2396,7 +2364,9 @@ impl SqliteCatalog {
             "INSERT INTO audit_log(action,metadata) VALUES('media_overwrite',?1)",
             [format!("media_id={};mode=source_file", media.id)],
         ))?;
+        overwrite::enqueue(&tx, &previous, Some(&stored_bytes), thumb_bytes.get_ref())?;
         storage(tx.commit())?;
+        self.finish_committed_overwrite(id)?;
         Ok(media)
     }
 }

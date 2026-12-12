@@ -711,6 +711,7 @@ impl SqliteCatalog {
         survivor: Option<i64>,
         reason: &str,
     ) -> Result<(), IngestError> {
+        self.recover_overwrites_locked()?;
         let all = ids
             .iter()
             .map(|id| self.media_by_id(*id)?.ok_or(IngestError::Storage))

@@ -46,10 +46,12 @@ impl SqliteCatalog {
                 .pragma_update(None, "query_only", true)
                 .map_err(|_| CatalogError::Storage)?;
         }
-        Ok(Self {
+        let catalog = Self {
             connection,
             media_lock: crate::coordination::media_lock(path),
-        })
+        };
+        catalog.recover_overwrites_on_open(read_only)?;
+        Ok(catalog)
     }
     pub fn open(path: &Path) -> Result<Self, CatalogError> {
         if let Some(parent) = path
@@ -72,6 +74,7 @@ impl SqliteCatalog {
         }
         let mut catalog = Self::initialize(connection)?;
         catalog.media_lock = crate::coordination::media_lock(path);
+        catalog.recover_overwrites_on_open(false)?;
         Ok(catalog)
     }
 
