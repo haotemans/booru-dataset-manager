@@ -13,7 +13,7 @@ import zlib
 
 sys.path.insert(0, os.environ.get("BDM_TEST_SCRIPTS") or str(Path(__file__).resolve().parents[1] / "scripts"))
 from modelscope_backup import BackupError, DATABASE, file_info
-from portable_batch import MANIFEST, export_batch, import_batch, repository_backup, repository_import
+from portable_batch import MANIFEST, export_batch, import_batch, imported_paths, repository_backup, repository_import
 
 
 class FakeRepository:
@@ -148,6 +148,14 @@ class PortableBatchTests(unittest.TestCase):
             import_batch(self.bundle, received)
         self.assertEqual(list(received.iterdir()), [received / "leave-alone"])
 
+    def test_extra_roots_use_a_collision_free_folder_under_library(self):
+        names = ["catalog.sqlite3", "library/BDM-TRANSFERRED-ROOTS/current.png",
+                 "library-1/entry/original.png", "library-2/entry/original.png"]
+        result = imported_paths(names)
+        self.assertEqual(result[names[1]], names[1])
+        self.assertEqual(result[names[2]], "library/bdm-transferred-roots-1/library-1/entry/original.png")
+        self.assertEqual(result[names[3]], "library/bdm-transferred-roots-1/library-2/entry/original.png")
+
     def test_in_flight_work_is_not_copied(self):
         with closing(sqlite3.connect(self.catalog)) as db, db:
             db.execute("UPDATE agent_work SET busy=1 WHERE id=22")
@@ -200,6 +208,19 @@ class RealCatalogTests(unittest.TestCase):
             })["items"]
             ids = [item["id"] for item in assets]
             self.assertEqual(len(ids), 2)
+            # Move the second image and its associated files to an extra root.
+            # The receiving Agent will still be opened with only received/library.
+            extra = root / "extra"
+            extra.mkdir()
+            with closing(sqlite3.connect(source / DATABASE)) as db, db:
+                raw = db.execute("SELECT metadata FROM media WHERE id=?", (ids[1],)).fetchone()[0]
+                item = json.loads(raw)
+                image_dir = Path(item["path"]).parent
+                new_dir = extra / image_dir.name
+                for key in ("path", "thumbnail"):
+                    item[key] = str(new_dir / Path(item[key]).relative_to(image_dir))
+                shutil.move(str(image_dir), new_dir)
+                db.execute("UPDATE media SET metadata=? WHERE id=?", (json.dumps(item), ids[1]))
             job = self.cli(source, "job_submit", {
                 "media_ids": ids, "mode": "curate", "request_id": "portable-ci-batch",
             })["job_id"]
@@ -207,9 +228,12 @@ class RealCatalogTests(unittest.TestCase):
                 db.execute("UPDATE agent_work SET stage='completed' WHERE media_id=?", (ids[0],))
                 db.execute("UPDATE agent_work SET stage='annotation' WHERE media_id=?", (ids[1],))
                 work_id = db.execute("SELECT id FROM agent_work WHERE media_id=?", (ids[1],)).fetchone()[0]
-            export_batch(source, job, bundle)
+            manifest = export_batch(source, job, bundle, [extra])
+            self.assertTrue(any(name.startswith("library-1/") for name in manifest["files"]))
             shutil.rmtree(source)
+            shutil.rmtree(extra)
             import_batch(bundle / MANIFEST, received)
+            self.assertFalse((received / "library-1").exists())
             self.assertEqual(self.cli(received, "job_status", {"job_id": job})["state"], "paused")
             self.cli(received, "job_control", {"job_id": job, "action": "resume"})
             item = self.cli(received, "work_claim", {"job_id": job, "owner": "target-agent"})["items"][0]

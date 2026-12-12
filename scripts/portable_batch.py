@@ -240,12 +240,29 @@ def export_batch(data, job_id, destination, libraries=()):
     return manifest
 
 
-def checked_payload(bundle, stage, entries):
+def imported_paths(entries):
+    # Keep v1 bundle keys intact, but use one on-disk root in the received copy.
+    used = {name.split("/")[1].casefold() for name in entries if name.startswith("library/")}
+    base = "bdm-transferred-roots"
+    folder = base
+    suffix = 0
+    while folder.casefold() in used:
+        suffix += 1
+        folder = f"{base}-{suffix}"
+    mapped = {}
+    for name in entries:
+        prefix, sep, rest = name.partition("/")
+        mapped[name] = (f"library/{folder}/{prefix}/{rest}"
+                        if sep and prefix.startswith("library-") else name)
+    return mapped
+
+
+def checked_payload(bundle, stage, entries, mapped=None):
     for name, info in entries.items():
         source = bundle / name
         if not source.is_file() or source.resolve() != source:
             raise BackupError("The batch has a missing file or unsafe link.")
-        target = stage / name
+        target = stage / (mapped[name] if mapped is not None else name)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
         if file_info(target) != info:
@@ -283,7 +300,8 @@ def import_batch(bundle, destination):
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".bdm-batch-", dir=destination.parent) as tmp:
         stage = Path(tmp)
-        checked_payload(bundle, stage, entries)
+        mapped = imported_paths(entries)
+        checked_payload(bundle, stage, entries, mapped)
         (stage / "library").mkdir(exist_ok=True)
         with closing(connect(stage / DATABASE)) as db:
             schema = catalog_version(db)
@@ -308,7 +326,7 @@ def import_batch(bundle, destination):
                         if info is None or rel == DATABASE or (expected and expected != info["sha256"]):
                             raise BackupError("The catalog references an unverified file.")
                         if obj is not None:
-                            absolute = str(destination.joinpath(*rel.split("/")))
+                            absolute = str(destination.joinpath(*mapped[rel].split("/")))
                             obj[key] = windows_extended_path(absolute) if os.name == "nt" else absolute
                     db.execute("UPDATE media SET metadata=? WHERE id=?", (json.dumps(item, ensure_ascii=False), media_id))
                 catalog_version(db)
