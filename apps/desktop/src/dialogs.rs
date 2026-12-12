@@ -730,13 +730,13 @@ impl BdmApp {
             }
             if kind == "优化" {
                 self.action_mode = 2;
-                section(ui, "V4 单次推理双输出", "");
+                section(ui, "V4 联合标注与美学评分", "");
                 ui.add_space(6.0);
                 icon_label(
                     ui,
                     "spark",
-                    "自然语言 + Danbooru 标签 + 文字 BBox",
-                    "每张图片只调用一次多模态模型，同步产出单行英文描述与无下划线 Danbooru 视觉标签（涵盖人物、动作、服饰、场景、构图、光影、画风、细节及文字框），画师与角色名在本地强保护拼接。",
+                    "自然语言 + Danbooru 标签 + 文字 BBox + 美学评分",
+                    "每张图片只调用一次多模态模型，同步产出单行英文描述与无下划线 Danbooru 视觉标签（涵盖人物、动作、服饰、场景、构图、光影、画风、细节及文字框），画师与角色名在本地强保护拼接。美学评分共用本次上传，会增加输出 Token 用量。",
                 );
                 ui.add_space(10.0);
                 ui.checkbox(

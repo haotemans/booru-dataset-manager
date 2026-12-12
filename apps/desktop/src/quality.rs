@@ -1,5 +1,5 @@
 use crate::{app::BdmApp, theme::*, widgets::*};
-use bdm_infrastructure::{catalog::SqliteCatalog, editing::hash};
+use bdm_infrastructure::{ai::AestheticReview, catalog::SqliteCatalog, editing::hash};
 use eframe::egui::{self, vec2, RichText, Sense};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -49,11 +49,35 @@ struct Row {
     texts: [bool; 2],
     duplicate: bool,
     pixels: Pixels,
+    aesthetics: Option<AestheticReview>,
     tags: BTreeSet<String>,
     characters: BTreeSet<String>,
 }
 
+fn rating_matches(score: Option<f64>, filter: usize, minimum: f64) -> bool {
+    match filter {
+        1 => score.is_some_and(|s| s >= minimum),
+        2 => score.is_none(),
+        _ => true,
+    }
+}
+
+fn rating_order(a: Option<f64>, b: Option<f64>, descending: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (Some(x), Some(y)) if descending => y.total_cmp(&x),
+        (Some(x), Some(y)) => x.total_cmp(&y),
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        _ => Ordering::Equal,
+    }
+}
+
 impl Row {
+    fn rating(&self) -> Option<f64> {
+        self.aesthetics.as_ref().map(|a| a.rating.aesthetic_score)
+    }
+
     fn assess(&self, mode: usize, minimum: u32, deleting: bool) -> (u32, Vec<&'static str>) {
         let mut reasons = Vec::new();
         let mut score = 100;
@@ -133,6 +157,7 @@ fn scan(
 ) -> Result<Report, String> {
     let repo = SqliteCatalog::connect_existing(path, true).map_err(|e| e.to_string())?;
     let rules = repo.tag_rules().map_err(|e| e.to_string())?;
+    let mut details = repo.list_annotation_details().map_err(|e| e.to_string())?;
     let texts = repo.list_artifacts().map_err(|e| e.to_string())?;
     let mut available = BTreeMap::new();
     for t in texts {
@@ -167,13 +192,19 @@ fn scan(
             !filtered.trim().is_empty()
         });
         let names = |s: &str| s.split_whitespace().map(str::to_lowercase).collect();
+        let pixels = inspect(&m.path, &m.sha256, m.dimensions());
+        let aesthetics = details.remove(&m.id)
+            .filter(|d| matches!(pixels, Pixels::Good | Pixels::Flat) && d.image_sha256.as_ref() == Some(&m.sha256))
+            .and_then(|d| d.aesthetics)
+            .filter(|a| a.rating.valid());
         rows.push(Row {
             id,
             size: m.dimensions(),
             keep: m.keep,
             texts,
             duplicate: duplicates.contains(&m.id),
-            pixels: inspect(&m.path, &m.sha256, m.dimensions()),
+            pixels,
+            aesthetics,
             tags: names(&m.post.tag_string),
             characters: names(&m.post.tag_string_character),
         });
@@ -222,6 +253,9 @@ pub(crate) struct Center {
     mode: usize,
     minimum: u32,
     filter: usize,
+    rating_filter: usize,
+    rating_min: f64,
+    rating_sort: usize,
     page: usize,
     term: Option<(bool, String)>,
     query: String,
@@ -252,6 +286,7 @@ impl Center {
                     texts: [m.caption, m.optimized],
                     duplicate: false,
                     pixels: Pixels::Good,
+                    aesthetics: None,
                     tags: m.tags.iter().cloned().collect(),
                     characters: app
                         .library
@@ -490,6 +525,26 @@ impl BdmApp {
                     }
                 }
             });
+            let rated = items.iter().filter(|(r, _, _)| r.rating().is_some()).count();
+            hint(ui, "美学分来自 V4 联合标注。不同模型的尺度可能不同，评分不影响准备度。编辑后请重新检查。");
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("美学 · {rated}/{total} 已评分"));
+                for (i, label) in ["全部评分状态", "已评分", "未评分"].iter().enumerate() {
+                    if ui.selectable_value(&mut center.rating_filter, i, *label).changed() {
+                        center.page = 0;
+                    }
+                }
+                if center.rating_filter == 1 && ui.add(egui::Slider::new(&mut center.rating_min, 0.0..=10.0).step_by(0.1).text("最低美学分")).changed() {
+                    center.page = 0;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for (i, label) in ["准备度从低到高", "美学从高到低", "美学从低到高"].iter().enumerate() {
+                    if ui.selectable_value(&mut center.rating_sort, i, *label).changed() {
+                        center.page = 0;
+                    }
+                }
+            });
             items.retain(|(row, score, _)| {
                 let state = match center.filter {
                     1 => *score == 100,
@@ -498,6 +553,7 @@ impl BdmApp {
                     _ => true,
                 };
                 state
+                    && rating_matches(row.rating(), center.rating_filter, center.rating_min)
                     && center.term.as_ref().is_none_or(|(character, name)| {
                         if *character {
                             row.characters.contains(name)
@@ -506,10 +562,13 @@ impl BdmApp {
                         }
                     })
             });
+            if center.rating_sort != 0 {
+                items.sort_by(|a,b| rating_order(a.0.rating(), b.0.rating(), center.rating_sort == 1));
+            }
             let pages = items.len().div_ceil(16).max(1);
             center.page = center.page.min(pages - 1);
             ui.horizontal(|ui| {
-                ui.label(format!("{} 张 · 低分优先", items.len()));
+                ui.label(format!("{} 张", items.len()));
                 if icon_button(ui, "back", "上一页", false).clicked() {
                     center.page = center.page.saturating_sub(1);
                 }
@@ -542,13 +601,31 @@ impl BdmApp {
                     }
                     ui.label(format!("{} × {}", row.size.0, row.size.1));
                     let color = if *score == 100 { ACCENT } else { AMBER };
-                    badge(ui, &format!("{score} 分"), color);
+                    badge(ui, &format!("准备度 {score}"), color);
+                    if let Some(score) = row.rating() {
+                        badge(ui, &format!("美学 {score:.1}/10"), ACCENT);
+                    } else {
+                        ui.label("未评分");
+                    }
                     if reasons.is_empty() {
                         ui.colored_label(ACCENT, "检查通过");
                     } else {
                         ui.label(reasons.join(" · "));
                     }
                 });
+                if let Some(review) = &row.aesthetics {
+                    let r = &review.rating;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("构图 {:.1} · 细节 {:.1} · 完成度 {:.1}", r.composition_score, r.detail_score, r.completion_score));
+                        for (flag, label) in [(r.is_sketch, "草稿"), (r.is_comic, "漫画"), (r.watermark, "水印")] {
+                            if flag {
+                                badge(ui, label, AMBER);
+                            }
+                        }
+                        ui.weak(&review.model);
+                        ui.label(&r.reason);
+                    });
+                }
             }
         }
         self.quality = Some(center);
@@ -560,6 +637,19 @@ mod tests {
     use super::*;
     use crate::model::{Page, Preferences};
 
+    #[test]
+    fn unrated_is_distinct_from_zero_and_always_sorts_last() {
+        assert!(rating_matches(None, 2, 0.0));
+        assert!(!rating_matches(None, 1, 0.0));
+        assert!(rating_matches(Some(0.0), 1, 0.0));
+        assert!(!rating_matches(Some(7.9), 1, 8.0));
+        let mut scores = [None, Some(0.0), Some(8.0)];
+        scores.sort_by(|a, b| rating_order(*a, *b, true));
+        assert_eq!(scores, [Some(8.0), Some(0.0), None]);
+        scores.sort_by(|a, b| rating_order(*a, *b, false));
+        assert_eq!(scores, [Some(0.0), Some(8.0), None]);
+    }
+
     fn sample() -> Row {
         Row {
             id: 7,
@@ -568,6 +658,7 @@ mod tests {
             texts: [false, true],
             duplicate: false,
             pixels: Pixels::Good,
+            aesthetics: None,
             tags: BTreeSet::from(["sky".into()]),
             characters: BTreeSet::from(["alice".into(), "bob".into()]),
         }

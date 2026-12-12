@@ -1313,7 +1313,7 @@ impl BdmApp {
             match scope.mode.as_str() {
                 "tags" => "优化标签",
                 "caption" => "优化自然语言",
-                _ => "V4 联合视觉标注（自然语言 + 优化标签 + 文字 BBox）",
+                _ => "V4 联合视觉标注（自然语言 + 优化标签 + 文字 BBox + 美学评分）",
             }
         ));
         if !scope.user_hint.is_empty() {

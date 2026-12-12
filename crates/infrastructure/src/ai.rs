@@ -20,7 +20,7 @@ mod protocol;
 mod results;
 #[cfg(test)]
 mod tests;
-pub use protocol::{AnnotationDetails, TextRegion, VisualRegion};
+pub use protocol::{AestheticRating, AestheticReview, AnnotationDetails, TextRegion, VisualRegion};
 use protocol::{BatchResponse, ItemResult};
 
 /// Approval belongs to one explicit dispatch scope and is never saved as a profile preference.
@@ -773,11 +773,16 @@ pub fn run(
                         } else {
                             &profile.settings.caption_system_prompt
                         };
+                        let cache_mode = if mode == "joint" {
+                            "joint-aesthetics-v1"
+                        } else {
+                            mode.as_str()
+                        };
                         let signature = format!(
                             "{:x}",
                             Sha256::digest(
                                 serde_json::to_vec(&json!({
-                                    "mode":mode,
+                                    "mode":cache_mode,
                                     "media_sha256":media.sha256,
                                     "prior":prior,
                                     "user_hint":user_hint,
@@ -797,7 +802,10 @@ pub fn run(
                         signatures.insert(*id, signature.clone());
                         if profile.settings.use_cache && user_hint.is_empty() {
                             let hit = results::cached(repo, media, &mode, &signature)?;
-                            if let Some(output) = hit {
+                            if let Some(output) = hit.filter(|output| {
+                                mode != "joint"
+                                    || output.details.as_ref().and_then(|d| d.aesthetics.as_ref()).is_some_and(|a| a.rating.valid())
+                            }) {
                                 let source = provenance(&signature);
                                 guard.commit(repo, job, media, output, &source)?;
                                 continue;
@@ -1132,7 +1140,11 @@ pub fn run(
                                 );
                                 let details = AnnotationDetails {
                                     schema_version: "2.0".into(),
-                                    text_regions: joint.text_regions.clone(),
+                                    aesthetics: joint.aesthetics.clone().map(|rating| AestheticReview {
+                            model: profile.model.clone(),
+                            rating,
+                        }),
+                        text_regions: joint.text_regions.clone(),
                                     special_elements: joint.special_elements.clone(),
                                     user_hint: (!user_hint.is_empty()).then(|| user_hint.clone()),
                                     image_sha256: Some(media.sha256.clone()),

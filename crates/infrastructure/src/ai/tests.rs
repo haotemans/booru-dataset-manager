@@ -879,7 +879,8 @@ fn v4_joint_inference_produces_both_caption_and_space_tags_with_bbox_in_one_call
                             "kind": "dialog",
                             "legibility": "readable"
                         }],
-                        "special_elements": ["x_ray"]
+                        "special_elements": ["x_ray"],
+                        "aesthetic_score":8.6,"composition_score":9,"detail_score":8.5,"completion_score":9.2,"is_sketch":false,"is_comic":false,"watermark":true,"reason":"主体突出，右下角有水印"
                     }]
                 }).to_string()
             }
@@ -938,6 +939,11 @@ fn v4_joint_inference_produces_both_caption_and_space_tags_with_bbox_in_one_call
     );
     let details = f.repo.list_annotation_details().unwrap();
     let media_details = &details[&media.id];
+    let review = media_details.aesthetics.as_ref().unwrap();
+    assert_eq!(review.model, profile.model);
+    assert_eq!(review.rating.aesthetic_score, 8.6);
+    assert!(review.rating.watermark);
+    assert!(requests[0]["messages"][0]["content"].as_str().unwrap().contains("aesthetic_score"));
     assert_eq!(media_details.schema_version, "2.0");
     assert_eq!(media_details.text_regions.len(), 1);
     assert_eq!(media_details.text_regions[0].text, "Hello");
