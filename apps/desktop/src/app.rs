@@ -468,6 +468,11 @@ impl BdmApp {
         let Some(dir) = self.capture_dir.clone() else {
             return;
         };
+        let collections = std::env::args().any(|arg| arg == "--capture-collections");
+        if collections && self.capture_step == 0 && self.capture_frames == 0 {
+            self.library = crate::model::Library::demo();
+            self.navigate(Page::Artist);
+        }
         let board = std::env::args().any(|arg| arg == "--capture-agent-board");
         if board && self.capture_step == 0 && self.capture_frames == 0 {
             self.library = crate::model::Library::demo();
@@ -611,7 +616,7 @@ impl BdmApp {
             }
         }
         if self.capture_step
-            >= if board || download_queries {
+            >= if collections || board || download_queries {
                 2
             } else if task_status || source_settings || training_crop {
                 1
@@ -700,7 +705,9 @@ impl BdmApp {
                     image::save_buffer(
                         dir.join(format!(
                             "{}.png",
-                            if board {
+                            if collections {
+                                ["artists", "characters"][self.capture_step]
+                            } else if board {
                                 if self.capture_step == 0 {
                                     "agent-board"
                                 } else {
@@ -743,6 +750,12 @@ impl BdmApp {
                 self.capture_step += 1;
                 self.capture_frames = 0;
                 self.capture_waiting = false;
+                if collections {
+                    if self.capture_step == 1 {
+                        self.navigate(Page::Character);
+                    }
+                    continue;
+                }
                 if board {
                     self.capture_review_filter();
                     continue;

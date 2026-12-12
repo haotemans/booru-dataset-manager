@@ -1997,7 +1997,6 @@ impl BdmApp {
                 ui.set_width(ui.available_width());
                 ui.label(
                     egui::RichText::new(format!("待确认角色关系 · {}", pending.len()))
-                        .size(12.0)
                         .color(AMBER),
                 );
                 egui::ScrollArea::vertical()
@@ -2038,7 +2037,6 @@ impl BdmApp {
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 egui::RichText::new(format!("已生效 {confirmed} · 待确认 {}", pending.len()))
-                    .size(12.0)
                     .color(MUTED),
             )
             .on_hover_text(
@@ -2075,7 +2073,7 @@ impl BdmApp {
                 self.process_discovered_relationships(ui.ctx());
             }
             if let Some(summary) = &self.workflows.relationship_summary {
-                ui.label(egui::RichText::new("处理状态").size(12.0).color(MUTED))
+                ui.label(egui::RichText::new("处理状态").color(MUTED))
                     .on_hover_text(summary);
             }
         });
@@ -2085,7 +2083,6 @@ impl BdmApp {
                 ui.set_width(ui.available_width());
                 ui.label(
                     egui::RichText::new("待确认角色关系")
-                        .size(12.0)
                         .color(AMBER),
                 );
                 egui::ScrollArea::vertical()
@@ -2099,7 +2096,7 @@ impl BdmApp {
             });
         }
         ui.add_space(10.0);
-        ui.label(egui::RichText::new("已生效关系").font(medium(13.0)));
+        ui.label("已生效关系");
         let relations: Vec<_> = self
             .workflows
             .rules
@@ -2111,7 +2108,6 @@ impl BdmApp {
         if relations.is_empty() {
             ui.label(
                 egui::RichText::new("暂无已生效关系。")
-                    .size(12.0)
                     .color(MUTED),
             );
         } else {
@@ -2127,7 +2123,6 @@ impl BdmApp {
         ui.add_space(6.0);
         ui.label(
             egui::RichText::new("拒绝关系后，刷新也不会自动恢复；重新手动添加可恢复。")
-                .size(12.0)
                 .color(MUTED),
         );
         ui.horizontal_wrapped(|ui| {
@@ -2174,8 +2169,7 @@ impl BdmApp {
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(format!("{} → {}", relation.base, relation.variant))
-                        .size(12.0),
+                    egui::RichText::new(format!("{} → {}", relation.base, relation.variant)),
                 )
                 .wrap(),
             );
@@ -2187,7 +2181,6 @@ impl BdmApp {
                 } else {
                     "待确认"
                 })
-                .size(12.0)
                 .color(MUTED),
             )
             .on_hover_text(&relation.evidence);
