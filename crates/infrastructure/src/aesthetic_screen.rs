@@ -10,7 +10,7 @@ const ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/decisio
 const MAX_IMAGE: u64 = 12 * 1024 * 1024;
 pub const MODEL: &str = "gemini-decision-1";
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Decision {
     pub score: f64,
     pub passes_probability: f64,

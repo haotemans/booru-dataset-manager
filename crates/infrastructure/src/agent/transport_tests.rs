@@ -33,6 +33,9 @@ fn mcp_lists_complete_typed_payloads_and_keeps_legacy_entry() {
     let tools = serde_json::to_value(server.tool_router.list_all()).unwrap();
     for name in [
         "bdm_agent",
+        "bdm_pipeline",
+        "bdm_quality_scan",
+        "bdm_aesthetic_scan",
         "bdm_job",
         "bdm_download",
         "bdm_delete_rejected",

@@ -399,7 +399,58 @@ pub struct WorkLeaseArgs {
     pub generation: i64,
 }
 
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QualityScan {
+    /// 1..64 distinct current media IDs. Local only.
+    pub media_ids: Vec<i64>,
+    pub minimum_short_side: Option<u32>,
+}
+
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AestheticScan {
+    /// 1..20 IDs. Runs local checks first. No upload unless explicitly authorized.
+    pub media_ids: Vec<i64>,
+    pub minimum_short_side: Option<u32>,
+    pub illustration_minimum: Option<f64>,
+    #[serde(default)]
+    pub allow_google_upload: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(extend("type" = "object"))]
+pub enum Pipeline {
+    Submit {
+        request_id: String,
+        query: String,
+        #[serde(default)]
+        source: DownloadMode,
+        minimum_short_side: Option<u32>,
+        illustration_minimum: Option<f64>,
+        /// Explicit permission to send passing originals to Google. Defaults to local + Agent.
+        #[serde(default)]
+        allow_google_upload: bool,
+        /// Hard per-pipeline request budget. Required with upload permission.
+        max_uploads: Option<u32>,
+    },
+    Status {
+        download_id: i64,
+        after_id: Option<i64>,
+    },
+    Advance {
+        download_id: i64,
+    },
+    Retry {
+        download_id: i64,
+    },
+}
+
 pub const SCHEMA_OPERATIONS: &[&str] = &[
+    "pipeline",
+    "quality_scan",
+    "aesthetic_scan",
     "policy",
     "doctor",
     "status",
@@ -452,6 +503,9 @@ pub fn operation_schema(operation: &str) -> Option<serde_json::Value> {
     match operation {
         "policy" | "status" | "jobs_tick" => schema!(EmptyArgs),
         "doctor" => schema!(DoctorArgs),
+        "quality_scan" => schema!(QualityScan),
+        "aesthetic_scan" => schema!(AestheticScan),
+        "pipeline" => schema!(Pipeline),
         "collections" | "list" => schema!(ListArgs),
         "view" => schema!(ViewArgs),
         "crop" => schema!(CropArgs),

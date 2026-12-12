@@ -51,7 +51,7 @@ fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, IngestError> {
         .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
         .ok_or_else(|| error("invalid_arguments", key))
 }
-fn digest(v: &Value) -> String {
+pub(super) fn digest(v: &Value) -> String {
     format!("{:x}", Sha256::digest(v.to_string().as_bytes()))
 }
 pub(crate) fn annotation_revision(
@@ -91,7 +91,7 @@ pub(crate) fn annotation_revision(
     }
     Ok(digest(&revision))
 }
-fn output_complete(
+pub(super) fn output_complete(
     repo: &SqliteCatalog,
     m: &bdm_domain::ingest::StoredMedia,
     kind: &str,
@@ -756,7 +756,12 @@ fn work(
         let full = !args.original && args.bbox_1000_xyxy.is_none();
         let mut result = tools::view(repo, &settings, args)?;
         if stage == "triage" && plan["illustration_minimum"].is_number() {
+            let score: Option<f64> = storage(repo.connection.query_row(
+                "SELECT json_extract(i.result,'$.score') FROM agent_pipeline_items i JOIN agent_pipelines p ON p.download_id=i.run WHERE p.job_id=?1 AND i.media=?2 AND i.sha=?3",
+                params![job_id,media_id,sha], |r| r.get(0),
+            ).optional())?.flatten();
             result.metadata["illustration_filter"] = json!({
+                "screened_score":score,
                 "minimum": plan["illustration_minimum"],
                 "exclusions": RULES.iter().map(|(key, _, description)| (key.to_string(), json!(description))).collect::<serde_json::Map<String,Value>>(),
                 "instructions": "Before crop or annotation inspect the image. Submit screening=pass, uncertain or an exclusion key, plus aesthetic (0..10). For excluded, uncertain or low scores use work_assess with decision=defer, no crop or annotation. Human animal ears, school themes, lettering and removable edge marks alone are allowed."
@@ -1113,6 +1118,10 @@ fn work(
 }
 
 pub fn tick(service: &AgentService, repo: &mut SqliteCatalog) -> Result<Value, IngestError> {
+    tick_for(service, repo, 0)
+}
+
+pub(super) fn tick_for(service: &AgentService, repo: &mut SqliteCatalog, target: i64) -> Result<Value, IngestError> {
     let tx = storage(
         repo.connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
@@ -1124,11 +1133,17 @@ pub fn tick(service: &AgentService, repo: &mut SqliteCatalog) -> Result<Value, I
     let expired: Vec<i64> = storage(q.query_map([now()], |r| r.get(0)).and_then(|r| r.collect()))?;
     drop(q);
     storage(tx.execute("UPDATE agent_work SET stage='recovery_required',lease=NULL,owner=NULL,busy=0,last_error='Interrupted worker; inspect artifacts before resubmitting' WHERE busy=1 AND expires<?1",[now()]))?;
-    let row:Option<(i64,i64,i64,String,String)>=storage(tx.query_row("SELECT w.id,w.job_id,w.media_id,j.options,w.sha FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id WHERE w.stage='local' AND j.state='running' ORDER BY w.id LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional())?;
+    let row:Option<(i64,i64,i64,String,String)>=storage(tx.query_row("SELECT w.id,w.job_id,w.media_id,j.options,w.sha FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id WHERE w.stage='local' AND j.state='running' AND (?1=0 OR w.job_id=?1) ORDER BY w.id LIMIT 1",[target],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional())?;
     let Some((id, job, media, raw, expected)) = row else {
         storage(tx.commit())?;
         for job in expired {
             finish(repo, job)?;
+        }
+        if target != 0 {
+            return Ok(json!({"processed":0}));
+        }
+        if let Some(progress) = super::pipeline::pending(service, repo)? {
+            return Ok(progress);
         }
         return super::downloads::tick(service, repo);
     };

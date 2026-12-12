@@ -85,6 +85,7 @@ impl AgentService {
         if writes {
             repo.connection.execute_batch(super::jobs::SCHEMA)?;
             repo.connection.execute_batch(super::downloads::SCHEMA)?;
+            repo.connection.execute_batch(super::pipeline::SCHEMA)?;
             repo.connection.execute_batch("CREATE INDEX IF NOT EXISTS collection_tag_page ON collections(tag,id); CREATE INDEX IF NOT EXISTS media_collections_page ON collection_media(media_id,collection_id);")?;
         }
         Ok(Self {
@@ -107,9 +108,9 @@ impl AgentService {
     pub fn policy(&self) -> ServiceReply {
         ServiceReply::success(
             json!({"protocol":"bdm-agent-v3","instructions":POLICY,"writes_enabled":self.settings.writes,
-        "capabilities":["rich_text_regions","visual_regions","review_reasons","dataset_jsonl","crop_first_assessment","bucket_planning","jobs","work_leases","sql_paging","preset_crop_proposal","retained_element_boxes","tag_coverage_guard","typed_work_tools","display_preview_cache","compound_work","idempotent_claims"],
+        "capabilities":["pipeline","quality_scan","aesthetic_scan","rich_text_regions","visual_regions","review_reasons","dataset_jsonl","crop_first_assessment","bucket_planning","jobs","work_leases","sql_paging","preset_crop_proposal","retained_element_boxes","tag_coverage_guard","typed_work_tools","display_preview_cache","compound_work","idempotent_claims"],
         "compound_tools":{"next":"bdm_work_next","apply_view":"bdm_work_apply_view","finish":"bdm_work_finish","inspection":"Inspect actual returned pixels before subsequent decisions; no crop-preview bypass","write_semantics":"Ordered recoverable phases, not atomic rollback; read assessment/annotation results independently"},
-        "typed_tools":{"jobs":"bdm_job","downloads":"bdm_download","claim":"bdm_work_claim","view":"bdm_work_view","preview":"bdm_work_preview","apply":"bdm_work_apply","assess":"bdm_work_assess","annotate":"bdm_work_annotate","lease":"bdm_work_control","legacy":"bdm_agent"},
+        "typed_tools":{"pipeline":"bdm_pipeline","quality_scan":"bdm_quality_scan","aesthetic_scan":"bdm_aesthetic_scan","jobs":"bdm_job","downloads":"bdm_download","claim":"bdm_work_claim","view":"bdm_work_view","preview":"bdm_work_preview","apply":"bdm_work_apply","assess":"bdm_work_assess","annotate":"bdm_work_annotate","lease":"bdm_work_control","legacy":"bdm_agent"},
         "display_preview":{"new_work_tools_default":"1024-edge JPEG quality 90","legacy_default":"1024-edge PNG","max_edge_range":[256,2048],"memory_cache_max_bytes":33554432,"memory_cache_max_entries":32,"native_training_pixels_unchanged":true,"repeat_full_view":"Send known_preview_token only if this client retains the inspected preview; first view of a lease and changed current SHA always return pixels"},
         "crop_ratios":bdm_domain::training::RATIOS.iter().map(|r|r.0).collect::<Vec<_>>(),
         "image_retention":{"original":1,"current":1,"thumbnail":1},"next":{"action":"resolve_scope_then_submit_or_inspect"}}),
@@ -137,7 +138,8 @@ impl AgentService {
         let read_only = (operation == "character_repair" && input["apply"] != true)
             || matches!(
                 operation,
-                "collections"
+                "quality_scan"
+                    | "collections"
                     | "list"
                     | "view"
                     | "bucket_plan"
@@ -153,6 +155,9 @@ impl AgentService {
         let mut repo = self.connection(read_only)?;
         let settings = &self.settings;
         match operation {
+            "pipeline" => super::pipeline::dispatch(self, &mut repo, args!(super::control_params::Pipeline)),
+            "quality_scan" => super::pipeline::quality(self, &repo, args!(super::control_params::QualityScan)),
+            "aesthetic_scan" => super::pipeline::aesthetic(self, &repo, args!(super::control_params::AestheticScan)),
             "describe" => {
                 let name = input["operation"].as_str().unwrap_or("");
                 let mut schema=match name.trim_start_matches("work_") {
