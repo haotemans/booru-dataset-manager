@@ -940,10 +940,18 @@ fn v4_joint_inference_produces_both_caption_and_space_tags_with_bbox_in_one_call
     let details = f.repo.list_annotation_details().unwrap();
     let media_details = &details[&media.id];
     let review = media_details.aesthetics.as_ref().unwrap();
+    let (_, signature) = caption.provenance.split_once(":cache=").unwrap();
+    let cached = results::cached(&f.repo, &media, "joint", signature)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cached.details.as_ref(), Some(media_details));
     assert_eq!(review.model, profile.model);
     assert_eq!(review.rating.aesthetic_score, 8.6);
     assert!(review.rating.watermark);
-    assert!(requests[0]["messages"][0]["content"].as_str().unwrap().contains("aesthetic_score"));
+    assert!(requests[0]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("aesthetic_score"));
     assert_eq!(media_details.schema_version, "2.0");
     assert_eq!(media_details.text_regions.len(), 1);
     assert_eq!(media_details.text_regions[0].text, "Hello");

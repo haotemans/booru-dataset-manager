@@ -621,12 +621,16 @@ mod rating_tests {
         let schema = result_schema("joint", 1);
         let item = &schema["properties"]["items"]["items"];
         assert_eq!(item["properties"]["aesthetic_score"]["maximum"], 10);
-        assert!(!result_schema("caption", 1).to_string().contains("aesthetic_score"));
+        assert!(!result_schema("caption", 1)
+            .to_string()
+            .contains("aesthetic_score"));
         let mut row = json!({"id":1,"caption":"sky","optimized_tags":["sky"]});
         let read = |v: &Value| parse_joint_row(v).unwrap().1.aesthetics;
         assert!(read(&row).is_none());
         let fields = json!({"aesthetic_score":8.6,"composition_score":9,"detail_score":8.5,"completion_score":9.2,"is_sketch":false,"is_comic":false,"watermark":true,"reason":"主体突出，右下角有水印"});
-        row.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        row.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
         row["aesthetic_score"] = json!(0);
         row["detail_score"] = json!(10);
         assert_eq!(read(&row).unwrap().aesthetic_score, 0.0);

@@ -193,8 +193,12 @@ fn scan(
         });
         let names = |s: &str| s.split_whitespace().map(str::to_lowercase).collect();
         let pixels = inspect(&m.path, &m.sha256, m.dimensions());
-        let aesthetics = details.remove(&m.id)
-            .filter(|d| matches!(pixels, Pixels::Good | Pixels::Flat) && d.image_sha256.as_ref() == Some(&m.sha256))
+        let aesthetics = details
+            .remove(&m.id)
+            .filter(|d| {
+                matches!(pixels, Pixels::Good | Pixels::Flat)
+                    && d.image_sha256.as_ref() == Some(&m.sha256)
+            })
             .and_then(|d| d.aesthetics)
             .filter(|a| a.rating.valid());
         rows.push(Row {
@@ -525,22 +529,43 @@ impl BdmApp {
                     }
                 }
             });
-            let rated = items.iter().filter(|(r, _, _)| r.rating().is_some()).count();
+            let rated = items
+                .iter()
+                .filter(|(r, _, _)| r.rating().is_some())
+                .count();
             hint(ui, "美学分来自 V4 联合标注。不同模型的尺度可能不同，评分不影响准备度。编辑后请重新检查。");
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("美学 · {rated}/{total} 已评分"));
-                for (i, label) in ["全部评分状态", "已评分", "未评分"].iter().enumerate() {
-                    if ui.selectable_value(&mut center.rating_filter, i, *label).changed() {
+                for (i, label) in ["全部评分状态", "已评分", "未评分"].iter().enumerate()
+                {
+                    if ui
+                        .selectable_value(&mut center.rating_filter, i, *label)
+                        .changed()
+                    {
                         center.page = 0;
                     }
                 }
-                if center.rating_filter == 1 && ui.add(egui::Slider::new(&mut center.rating_min, 0.0..=10.0).step_by(0.1).text("最低美学分")).changed() {
+                if center.rating_filter == 1
+                    && ui
+                        .add(
+                            egui::Slider::new(&mut center.rating_min, 0.0..=10.0)
+                                .step_by(0.1)
+                                .text("最低美学分"),
+                        )
+                        .changed()
+                {
                     center.page = 0;
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                for (i, label) in ["准备度从低到高", "美学从高到低", "美学从低到高"].iter().enumerate() {
-                    if ui.selectable_value(&mut center.rating_sort, i, *label).changed() {
+                for (i, label) in ["准备度从低到高", "美学从高到低", "美学从低到高"]
+                    .iter()
+                    .enumerate()
+                {
+                    if ui
+                        .selectable_value(&mut center.rating_sort, i, *label)
+                        .changed()
+                    {
                         center.page = 0;
                     }
                 }
@@ -563,7 +588,9 @@ impl BdmApp {
                     })
             });
             if center.rating_sort != 0 {
-                items.sort_by(|a,b| rating_order(a.0.rating(), b.0.rating(), center.rating_sort == 1));
+                items.sort_by(|a, b| {
+                    rating_order(a.0.rating(), b.0.rating(), center.rating_sort == 1)
+                });
             }
             let pages = items.len().div_ceil(16).max(1);
             center.page = center.page.min(pages - 1);
@@ -616,8 +643,15 @@ impl BdmApp {
                 if let Some(review) = &row.aesthetics {
                     let r = &review.rating;
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(format!("构图 {:.1} · 细节 {:.1} · 完成度 {:.1}", r.composition_score, r.detail_score, r.completion_score));
-                        for (flag, label) in [(r.is_sketch, "草稿"), (r.is_comic, "漫画"), (r.watermark, "水印")] {
+                        ui.label(format!(
+                            "构图 {:.1} · 细节 {:.1} · 完成度 {:.1}",
+                            r.composition_score, r.detail_score, r.completion_score
+                        ));
+                        for (flag, label) in [
+                            (r.is_sketch, "草稿"),
+                            (r.is_comic, "漫画"),
+                            (r.watermark, "水印"),
+                        ] {
                             if flag {
                                 badge(ui, label, AMBER);
                             }

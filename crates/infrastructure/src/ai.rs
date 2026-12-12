@@ -804,7 +804,11 @@ pub fn run(
                             let hit = results::cached(repo, media, &mode, &signature)?;
                             if let Some(output) = hit.filter(|output| {
                                 mode != "joint"
-                                    || output.details.as_ref().and_then(|d| d.aesthetics.as_ref()).is_some_and(|a| a.rating.valid())
+                                    || output
+                                        .details
+                                        .as_ref()
+                                        .and_then(|d| d.aesthetics.as_ref())
+                                        .is_some_and(|a| a.rating.valid())
                             }) {
                                 let source = provenance(&signature);
                                 guard.commit(repo, job, media, output, &source)?;
@@ -1140,11 +1144,13 @@ pub fn run(
                                 );
                                 let details = AnnotationDetails {
                                     schema_version: "2.0".into(),
-                                    aesthetics: joint.aesthetics.clone().map(|rating| AestheticReview {
-                            model: profile.model.clone(),
-                            rating,
-                        }),
-                        text_regions: joint.text_regions.clone(),
+                                    aesthetics: joint.aesthetics.clone().map(|rating| {
+                                        AestheticReview {
+                                            model: profile.model.clone(),
+                                            rating,
+                                        }
+                                    }),
+                                    text_regions: joint.text_regions.clone(),
                                     special_elements: joint.special_elements.clone(),
                                     user_hint: (!user_hint.is_empty()).then(|| user_hint.clone()),
                                     image_sha256: Some(media.sha256.clone()),
