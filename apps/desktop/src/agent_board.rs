@@ -562,7 +562,10 @@ mod tests {
                 egui::Shape::Text(t) if t.galley.text() == sample => Some(t),
                 _ => None,
             });
-            let job = &text.unwrap_or_else(|| panic!("missing {sample}")).galley.job;
+            let job = &text
+                .unwrap_or_else(|| panic!("missing {sample}"))
+                .galley
+                .job;
             for section in &job.sections {
                 assert_eq!(section.format.font_id, body, "{sample}");
             }
