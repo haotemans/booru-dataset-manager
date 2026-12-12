@@ -20,6 +20,20 @@ jobs:
       - run: cargo test --workspace --locked --no-fail-fast
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo build --locked -p bdm-desktop -p bdm-agent
+      - name: Smoke-test BDM handoff with one General Safebooru image
+        if: runner.os == 'Linux' && github.event.pull_request.number == 29
+        run: |
+          scratch="$(mktemp -d)"
+          trap 'rm -rf "$scratch"' EXIT
+          rc=0
+          fixture="$(python3 scripts/ci_safebooru_fixture.py "$scratch")" || rc=$?
+          if [ "$rc" -eq 77 ]; then
+            echo 'Safebooru live fixture unavailable; not counted as a live smoke pass.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          test "$rc" -eq 0
+          BDM_SAFEBOORU_TEST_IMAGE="$fixture" cargo test --locked -p bdm-infrastructure safebooru_linux_curation_handoff -- --ignored --nocapture
+          echo 'Safebooru Linux smoke passed (local import, human → Agent, no model or backup calls).' >> "$GITHUB_STEP_SUMMARY"
       - name: Capture native workbench and collection pages
         if: runner.os == 'Linux'
         run: |

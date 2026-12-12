@@ -346,6 +346,7 @@ impl BdmApp {
                 selected: Some(28),
                 items,
                 daemon: true,
+                human_turn: false,
             },
             ..Default::default()
         });

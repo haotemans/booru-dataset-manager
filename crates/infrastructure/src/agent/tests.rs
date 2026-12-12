@@ -149,7 +149,27 @@ fn artist_attribution_changes_fence_previously_planned_annotations() {
 #[test]
 fn human_and_agent_handoff_continues_same_job_without_repeating_assessment() {
     let (f, _, m) = fixture();
-    let (s, old, job) = start_work(&f, m.id, "curate");
+    check_handoff(&f, m.id);
+}
+
+#[test]
+#[ignore = "requires one explicitly staged General Safebooru test image"]
+fn safebooru_linux_curation_handoff() {
+    let path = std::env::var("BDM_SAFEBOORU_TEST_IMAGE").expect("staged test image");
+    let (f, _, _) = fixture();
+    let s = service(&f, true);
+    let imported = ok(
+        &s,
+        "import_local",
+        json!({"paths":[path],"collection_id":f.collection,"reason":"Isolated Linux handoff smoke","model":"test","minimum_short_side":800}),
+    );
+    let id = imported["items"][0]["id"].as_i64().expect("test image imported");
+    check_handoff(&f, id);
+    println!("Safebooru smoke: local import, human review, Agent continuation and caption readback passed");
+}
+
+fn check_handoff(f: &crate::workflow_tests::Fixture, media_id: i64) {
+    let (s, old, job) = start_work(f, media_id, "curate");
     ok(
         &s,
         "job_control",
@@ -212,7 +232,7 @@ fn human_and_agent_handoff_continues_same_job_without_repeating_assessment() {
             leased_input(
                 &next,
                 "agent-caption",
-                json!({"caption":"A blue square with flat color.","reason":"Observed image","model":"test"})
+                json!({"caption":"A picture imported for a local curation workflow test.","reason":"Synthetic annotation to verify the save path","model":"test"})
             )
         )["next_stage"],
         "completed"
