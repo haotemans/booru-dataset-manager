@@ -17,6 +17,7 @@ mod model;
 mod modelscope_settings;
 mod pages;
 mod paths;
+mod quality;
 mod redownload;
 mod review;
 mod review_ui;

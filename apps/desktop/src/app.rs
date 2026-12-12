@@ -19,6 +19,7 @@ pub struct BdmApp {
     pub library: Library,
     pub demo: bool,
     pub gallery: bool,
+    pub(crate) quality: Option<crate::quality::Center>,
     pub context: Option<usize>,
     pub query: String,
     pub selected: BTreeSet<usize>,
@@ -120,6 +121,7 @@ impl BdmApp {
             },
             demo,
             gallery: false,
+            quality: None,
             context: None,
             query: String::new(),
             selected: BTreeSet::new(),
@@ -180,6 +182,7 @@ impl BdmApp {
         if matches!(self.dialog, Some(Dialog::Add)) {
             self.dialog = None;
         }
+        self.quality = None;
         self.prefs.page = page;
         self.gallery = false;
         self.context = None;
@@ -319,9 +322,13 @@ impl BdmApp {
             .frame(egui::Frame::none().fill(BG).inner_margin(page_margin))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
-                    .id_salt(("page", self.prefs.page as u8, self.gallery))
+                    .id_salt(("page", self.prefs.page as u8, self.gallery, self.quality.is_some()))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        if self.quality.is_some() {
+                            self.quality_page(ui);
+                            return;
+                        }
                         ui.horizontal(|ui| {
                             ui.heading(if self.gallery {
                                 "图片"
@@ -370,6 +377,12 @@ impl BdmApp {
                                                 self.begin_add_collection();
                                             }
                                             self.form_error.clear();
+                                        }
+                                    }
+                                    if self.gallery || self.prefs.page == Page::Dashboard {
+                                        let button = tool_button(ui, "check", "质量中心", false);
+                                        if button.clicked() {
+                                            self.open_quality(ctx);
                                         }
                                     }
                                 },
