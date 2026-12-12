@@ -135,7 +135,10 @@ fn status(repo: &SqliteCatalog, id: i64, after: Option<i64>) -> Result<Value, In
         }
     } else if value["stage"] == "failed" {
         value["next"] = json!({"operation":"pipeline","action":"retry","download_id":id});
-    } else if matches!(value["download_state"].as_str(), Some("paused" | "failed" | "deferred")) {
+    } else if matches!(
+        value["download_state"].as_str(),
+        Some("paused" | "failed" | "deferred")
+    ) {
         value["next"] = json!({"operation":"download_control","download_id":id,"action":if value["download_state"]=="paused" {"resume"} else {"retry"}});
     } else if value["stage"] != "empty" {
         value["next"] = json!({"operation":"pipeline","action":"advance","download_id":id,"hint":"Use status if a daemon is active; check download_control for paused or failed transfers."});
@@ -191,7 +194,10 @@ pub(super) fn dispatch(
             let tx = storage(repo.connection.transaction())?;
             let changed = storage(tx.execute("UPDATE agent_pipelines SET stage=resume_stage,error=NULL WHERE download_id=?1 AND stage='failed'",[download_id]))?;
             if changed == 1 {
-                storage(tx.execute("DELETE FROM agent_upload_intent WHERE run=?1", [download_id]))?;
+                storage(tx.execute(
+                    "DELETE FROM agent_upload_intent WHERE run=?1",
+                    [download_id],
+                ))?;
             }
             storage(tx.commit())?;
             download_id
@@ -503,7 +509,8 @@ mod tests {
         .unwrap();
         assert!(scan.check(&s, &f.repo, m.id, None).is_err());
         assert!(scan.client.is_none());
-        db.execute("DELETE FROM agent_upload_intent WHERE run=?1", [id]).unwrap();
+        db.execute("DELETE FROM agent_upload_intent WHERE run=?1", [id])
+            .unwrap();
         let blocked = scan.check(&s, &f.repo, m.id, None).unwrap();
         assert_eq!(blocked["reason"], "upload_limit");
         assert!(scan.client.is_none());

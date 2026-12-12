@@ -22,6 +22,15 @@
 - 需要裁剪：`bdm_work_next → 看图 → bdm_work_assess(crop_candidate=true) → bdm_work_preview → 看预览 → bdm_work_apply_view → 看返回的新当前图 → bdm_work_finish`。不能跳过预览或裁后检查。
 - 预览破坏构图就不应用，最终判断用 `crop_outcome="not_improved"`，只在确实看过该预览后提交。已应用裁剪则用 `crop_outcome="applied"`，并按新图生成标注。
 
+### 连续处理
+
+服务声明 `finish_next` 且还要继续同一批时，第一次用 `bdm_work_next`。终审调用 `bdm_work_finish` 时在 payload 内加 `next_owner`，值沿用当前 owner。不要在外层传它。只做单张、准备停止或不再需要下一张时省略。
+
+1. 先核对当前图的 assessment_saved、annotation_attempted、next_stage 和保存回执。失败或部分成功先修正本图。
+2. `next_item_status=ready` 时返回的图像属于下一张。检查实际像素，用 `next_item.work` 原样替换上一张的租约与 SHA，按 `next_item.illustration_filter` 和下一阶段继续。不要再次领取，也不要把新图当成上一张的回读。
+3. `empty` 时查任务状态区分完成、暂停、预检未结束和其他客户端占用。后续重新领取用新 request_id。若为 `error`，前图保存结果仍有效，查 next_item 中的失败原因和租约再恢复。响应丢失时用原始参数完整重试，不能改 next_owner 或换请求号重写前图。
+4. 预筛未通过仍用 work_assess，裁剪必须查看预览和保存后的新图。仅当收到有效下一张时省去一次 work_next。
+
 `bdm_work_next` 每次最多领取一张，携带 owner、job_id 和唯一 request_id；相同 ID 重试领取同一个租约，不多领一张。无工作返回空结果；预检就绪后要新请求 ID，不能轮询同一个空回执。租约过期／释放后旧请求不会自动重新领取，应看任务状态。返回的 `work` 是后续写操作所需的 work_id、lease_token、generation、expected_sha256；请求 ID 和 payload 由当前步骤另填。原始领取快照在 `claim.items`。
 
 `bdm_work_apply_view.payload={crop,preview?}`：crop 原样回传已检查方案的 ratio、bbox、preview_sha256、reason、model；返回 `work.expected_sha256` 是保存后新图的哈希。如果 `applied=true` 但返回错误，先检查 apply_result 和任务状态，恢复看图；不能当成未裁剪再裁一次。两种合并看图操作始终返回像素，不使用已知 token 省掉图片。

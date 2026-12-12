@@ -141,7 +141,7 @@ impl Scan {
                 }
                 storage(tx.execute(
                     "INSERT INTO agent_upload_intent VALUES(?1,?2,?3)",
-                    params![run,id,m.sha256],
+                    params![run, id, m.sha256],
                 ))?;
                 storage(tx.commit())?;
             }
@@ -149,9 +149,12 @@ impl Scan {
                 Ok(d) => d,
                 Err(ScreenError::Local(reason)) => {
                     if let Some(run) = self.pipeline {
-                        storage(repo.connection.execute("DELETE FROM agent_upload_intent WHERE run=?1", [run]))?;
+                        storage(
+                            repo.connection
+                                .execute("DELETE FROM agent_upload_intent WHERE run=?1", [run]),
+                        )?;
                     }
-                    return Ok(json!({"media_id":id,"reason":reason}))
+                    return Ok(json!({"media_id":id,"reason":reason}));
                 }
                 Err(ScreenError::Service(reason)) => return Err(fail(reason)),
             };
@@ -164,7 +167,7 @@ impl Scan {
         if let Some(run) = self.pipeline {
             storage(repo.connection.execute(
                 "DELETE FROM agent_upload_intent WHERE run=?1 AND media=?2 AND sha=?3",
-                params![run,id,m.sha256],
+                params![run, id, m.sha256],
             ))?;
         }
         let hold = decision.hold(self.minimum, ALL);

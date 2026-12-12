@@ -593,10 +593,8 @@ fn claim(repo: &mut SqliteCatalog, input: &Value) -> Result<ServiceReply, Ingest
     let sql = format!("SELECT w.id FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id WHERE j.state='running' AND w.stage IN ('triage','crop','final','annotation') AND w.lease IS NULL AND {scope} AND NOT EXISTS(SELECT 1 FROM agent_work active WHERE active.media_id=w.media_id AND active.lease IS NOT NULL) ORDER BY w.id LIMIT ?2");
     let mut q = storage(tx.prepare(&sql))?;
     let ids: Vec<i64> = storage(
-        q.query_map(params![job, limit], |r| {
-            r.get(0)
-        })
-        .and_then(|r| r.collect()),
+        q.query_map(params![job, limit], |r| r.get(0))
+            .and_then(|r| r.collect()),
     )?;
     drop(q);
     let mut items = Vec::new();

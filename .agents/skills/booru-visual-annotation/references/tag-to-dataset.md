@@ -15,8 +15,8 @@
 ```
 
 - 默认使用自动来源、短边 800、八项偏好和美学线 7。只有明确获准向 Google 发送原图并有数量预算，才同时传 allow_google_upload=true 与 max_uploads。普通“开干”使用本地检查和 Agent 视觉判断。
-- 保存 download_id。同一提交重试用原参数和原请求号。守护进程运行时按需用 action=status 查看，不忙轮询。无守护进程时用 action=advance 和 download_id 分段推进。检查 download_state，暂停、下载失败时用原 bdm_download 下载控制。准备阶段 failed 时先排查原因，再用 action=retry。empty 时汇报拦截原因并结束。不要重复下载、遍历收藏、手动再扫、再建任务。
-- stage=curate 后沿用 job_id。work_counts.local 未清空且无守护进程时继续 advance。已有 triage 工作可直接 bdm_work_next。若 illustration_filter.screened_score 有值，沿用该分数，检查实际画面和排除项，不再调用 Google。按 [插画筛选](illustration-screening.md) 的首次判断规则处理，随后沿用裁剪、合并标注与核对流程。按 job_status 统计完成项，不能把预检 passed 当成已标注。
+- 保存 download_id。同一提交重试用原参数和原请求号。守护进程运行时按需用 action=status 查看，不忙轮询。无守护进程时用 action=advance 和 download_id 分段推进。检查 download_state，暂停、下载失败时用原 bdm_download 下载控制。准备阶段 failed 时先排查原因。若 unconfirmed_upload 有值，先核实可能已计费的请求，在确认允许再次尝试后才用 action=retry。重试不会恢复已预留的预算。empty 时汇报拦截原因并结束。不要重复下载、遍历收藏、手动再扫、再建任务。
+- stage=curate 后沿用 job_id。work_counts.local 未清空且无守护进程时继续 advance。已有 triage 工作可直接 bdm_work_next。若 illustration_filter.screened_score 有值，沿用该分数，检查实际画面和排除项，不再调用 Google。有 `finish_next` 能力时按 [连续处理](durable-work.md) 在终审时带 next_owner，直接检查返回的下一张。按 [插画筛选](illustration-screening.md) 的首次判断规则处理，随后沿用裁剪、合并标注与核对流程。按 job_status 统计完成项，不能把预检 passed 当成已标注。
 - 任一步中断先按已知 ID 查状态，不能因超时改走旧路径。只下载、非默认类别或服务端缺少 pipeline 能力时才用下面的手动路径。
 
 ## 手动下载与锁定范围

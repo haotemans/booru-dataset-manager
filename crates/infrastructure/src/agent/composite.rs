@@ -373,7 +373,10 @@ mod tests {
         assert!(result.image.is_some(), "{}", result.metadata);
         assert_eq!(result.metadata["next_item_status"], "ready");
         let work = &result.metadata["next_item"]["work"];
-        assert_eq!(result.metadata["next_item"]["claim"]["items"][0]["media_id"], second);
+        assert_eq!(
+            result.metadata["next_item"]["claim"]["items"][0]["media_id"],
+            second
+        );
         let replay = s.execute("work_finish", input.clone());
         assert_eq!(replay.metadata["next_item"]["work"], *work);
         assert!(replay.image.is_some());
