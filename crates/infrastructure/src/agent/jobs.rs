@@ -53,7 +53,7 @@ fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, IngestError> {
 fn digest(v: &Value) -> String {
     format!("{:x}", Sha256::digest(v.to_string().as_bytes()))
 }
-pub(super) fn annotation_revision(
+pub(crate) fn annotation_revision(
     repo: &SqliteCatalog,
     m: &bdm_domain::ingest::StoredMedia,
 ) -> Result<String, IngestError> {

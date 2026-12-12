@@ -17,6 +17,7 @@ use std::{
 pub(crate) mod identity;
 mod images;
 mod protocol;
+mod results;
 #[cfg(test)]
 mod tests;
 pub use protocol::{AnnotationDetails, TextRegion, VisualRegion};
@@ -642,23 +643,34 @@ pub fn run(
         .collect::<BTreeMap<_, _>>();
     let mut rules = repo.tag_rules()?;
     let rules_digest = format!("{:x}", Sha256::digest(storage(serde_json::to_vec(&rules))?));
-    let artifacts = repo.list_artifacts()?;
+    let schema = if mode == "joint" {
+        "bdm-v4-joint-v1"
+    } else {
+        "bdm-text-v1"
+    };
+    let prefix = format!("{}:{}:job-{}:{schema}", profile.id, profile.model, job.id);
+    let provenance = |signature: &str| format!("{prefix}:cache={signature}");
+    let mut guard = results::Guard::default();
     if mode == "joint" {
-        let prefix = format!("{}:{}:job-{}:", profile.id, profile.model, job.id);
-        let tags_done: BTreeSet<_> = artifacts
-            .iter()
-            .filter(|a| a.kind == "tags" && a.provenance.starts_with(&prefix))
-            .map(|a| a.media_id)
-            .collect();
-        let captions_done: BTreeSet<_> = artifacts
-            .iter()
-            .filter(|a| a.kind == "caption" && a.provenance.starts_with(&prefix))
-            .map(|a| a.media_id)
-            .collect();
-        for id in tags_done.intersection(&captions_done) {
-            job.accepted.insert(*id);
+        results::initialize(repo)?;
+        for &id in &job.ids {
+            let done = match all.get(&id) {
+                Some(media) => results::completed(repo, media, &prefix)?,
+                None => false,
+            };
+            if done {
+                job.accepted.insert(id);
+                continue;
+            }
+            if job.accepted.remove(&id) {
+                guard.block(id);
+                if !job.deferred.contains(&id) {
+                    job.deferred.push(id);
+                }
+            }
         }
     } else {
+        let artifacts = repo.list_artifacts()?;
         for artifact in artifacts.iter().filter(|a| {
             a.kind == mode
                 && a.provenance.starts_with(&format!(
@@ -733,6 +745,9 @@ pub fn run(
                 let mut images = Vec::new();
                 for id in &work {
                     if let Some(media) = all.get(id) {
+                        if !guard.prepare(repo, job, media)? {
+                            continue;
+                        }
                         let normalized = bdm_domain::tags::normalize_media_tags(media, &rules);
                         // Artist and character names are excluded; unknown/special terms remain local.
                         let paired_txt = if send_images {
@@ -781,72 +796,11 @@ pub fn run(
                         );
                         signatures.insert(*id, signature.clone());
                         if profile.settings.use_cache && user_hint.is_empty() {
-                            let marker = format!(":cache={signature}");
-                            if mode == "joint" {
-                                let caption_hit: Option<String> = storage(
-                                    repo.connection
-                                        .query_row(
-                                            "SELECT content FROM text_artifacts
-                                     WHERE media_id=?1 AND kind='caption' AND provenance LIKE ?2
-                                     ORDER BY id DESC LIMIT 1",
-                                            params![id, format!("%{marker}")],
-                                            |row| row.get(0),
-                                        )
-                                        .optional(),
-                                )?;
-                                let tags_hit: Option<String> = storage(
-                                    repo.connection
-                                        .query_row(
-                                            "SELECT content FROM text_artifacts
-                                     WHERE media_id=?1 AND kind='tags' AND provenance LIKE ?2
-                                     ORDER BY id DESC LIMIT 1",
-                                            params![id, format!("%{marker}")],
-                                            |row| row.get(0),
-                                        )
-                                        .optional(),
-                                )?;
-                                if let (Some(caption_content), Some(tags_content)) =
-                                    (caption_hit, tags_hit)
-                                {
-                                    let prov = format!(
-                                        "{}:{}:job-{}:bdm-v4-joint-v1:cache={signature}",
-                                        profile.id, profile.model, job.id
-                                    );
-                                    repo.write_ai_artifact(
-                                        media,
-                                        "caption",
-                                        &caption_content,
-                                        &prov,
-                                    )?;
-                                    repo.write_ai_artifact(media, "tags", &tags_content, &prov)?;
-                                    job.accepted.insert(*id);
-                                    continue;
-                                }
-                            } else {
-                                let hit: Option<String> = storage(
-                                    repo.connection
-                                        .query_row(
-                                            "SELECT content FROM text_artifacts
-                                     WHERE media_id=?1 AND kind=?2 AND provenance LIKE ?3
-                                     ORDER BY id DESC LIMIT 1",
-                                            params![id, mode, format!("%{marker}")],
-                                            |row| row.get(0),
-                                        )
-                                        .optional(),
-                                )?;
-                                if let Some(content) = hit {
-                                    repo.write_ai_artifact(
-                                        media,
-                                        &mode,
-                                        &content,
-                                        &format!(
-                                            "{}:{}:job-{}:bdm-text-v1:cache={signature}",
-                                            profile.id, profile.model, job.id
-                                        ),
-                                    )?;
-                                    job.accepted.insert(*id);
-                                    continue;
-                                }
+                            let hit = results::cached(repo, media, &mode, &signature)?;
+                            if let Some(output) = hit {
+                                let source = provenance(&signature);
+                                guard.commit(repo, job, media, output, &source)?;
+                                continue;
                             }
                         }
                         if send_images {
@@ -895,6 +849,7 @@ pub fn run(
                 job.state = "paused".into();
                 break 'dispatch;
             }
+            repo.save_workflow(job)?;
             // Network requests never touch the database. A wave can contain up to
             // configured concurrency independent JSON batches, each <= 8 images.
             // Results are reconciled by media ID on the main workflow thread.
@@ -1123,6 +1078,10 @@ pub fn run(
                         let Some(normalized) = constraints.get(&id) else {
                             continue;
                         };
+                        let Some(signature) = signatures.get(&id) else {
+                            continue;
+                        };
+                        let provenance = provenance(signature);
                         match row {
                             ItemResult::Joint(joint) => {
                                 if category_lookup_failed {
@@ -1171,39 +1130,21 @@ pub fn run(
                                     &profile.artist_tag_format,
                                     &profile.character_tag_format,
                                 );
-                                let provenance = format!(
-                                    "{}:{}:job-{}:bdm-v4-joint-v1:cache={}",
-                                    profile.id,
-                                    profile.model,
-                                    job.id,
-                                    signatures.get(&id).map(String::as_str).unwrap_or("")
-                                );
-                                repo.write_ai_artifact(
-                                    media,
-                                    "caption",
-                                    &formatted_caption,
-                                    &provenance,
-                                )?;
-                                repo.write_ai_artifact(
-                                    media,
-                                    "tags",
-                                    &formatted_tags,
-                                    &provenance,
-                                )?;
-                                repo.save_annotation_details(
-                                    id,
-                                    &AnnotationDetails {
-                                        schema_version: "2.0".into(),
-                                        text_regions: joint.text_regions.clone(),
-                                        special_elements: joint.special_elements.clone(),
-                                        user_hint: (!user_hint.is_empty())
-                                            .then(|| user_hint.clone()),
-                                        image_sha256: Some(media.sha256.clone()),
-                                        ..Default::default()
-                                    },
-                                )?;
-                                job.accepted.insert(id);
-                                job.analysis_errors.remove(&id);
+                                let details = AnnotationDetails {
+                                    schema_version: "2.0".into(),
+                                    text_regions: joint.text_regions.clone(),
+                                    special_elements: joint.special_elements.clone(),
+                                    user_hint: (!user_hint.is_empty())
+                                        .then(|| user_hint.clone()),
+                                    image_sha256: Some(media.sha256.clone()),
+                                    ..Default::default()
+                                };
+                                let output = results::Output {
+                                    caption: Some(formatted_caption),
+                                    tags: Some(formatted_tags),
+                                    details: Some(details),
+                                };
+                                guard.commit(repo, job, media, output, &provenance)?;
                             }
                             ItemResult::Tags(tags) => {
                                 if category_lookup_failed {
@@ -1229,20 +1170,8 @@ pub fn run(
                                     &profile.artist_tag_format,
                                     &profile.character_tag_format,
                                 );
-                                repo.write_ai_artifact(
-                                    media,
-                                    &mode,
-                                    &text,
-                                    &format!(
-                                        "{}:{}:job-{}:bdm-text-v1:cache={}",
-                                        profile.id,
-                                        profile.model,
-                                        job.id,
-                                        signatures.get(&id).map(String::as_str).unwrap_or("")
-                                    ),
-                                )?;
-                                job.accepted.insert(id);
-                                job.analysis_errors.remove(&id);
+                                let output = results::Output::single(&mode, text);
+                                guard.commit(repo, job, media, output, &provenance)?;
                             }
                             ItemResult::Caption(caption) => {
                                 if caption.is_empty()
@@ -1267,20 +1196,8 @@ pub fn run(
                                     &profile.artist_tag_format,
                                     &profile.character_tag_format,
                                 );
-                                repo.write_ai_artifact(
-                                    media,
-                                    &mode,
-                                    &text,
-                                    &format!(
-                                        "{}:{}:job-{}:bdm-text-v1:cache={}",
-                                        profile.id,
-                                        profile.model,
-                                        job.id,
-                                        signatures.get(&id).map(String::as_str).unwrap_or("")
-                                    ),
-                                )?;
-                                job.accepted.insert(id);
-                                job.analysis_errors.remove(&id);
+                                let output = results::Output::single(&mode, text);
+                                guard.commit(repo, job, media, output, &provenance)?;
                             }
                         }
                     }
@@ -1288,7 +1205,7 @@ pub fn run(
                 let failed: Vec<_> = work
                     .iter()
                     .copied()
-                    .filter(|id| !job.accepted.contains(id))
+                    .filter(|id| !job.accepted.contains(id) && !guard.blocked(id))
                     .collect();
                 if !failed.is_empty() {
                     let message = match &response {
@@ -1366,6 +1283,7 @@ pub fn run(
         }
     }
     job.recovery = Vec::new();
+    guard.finish(job);
     if job.state == "completed" {
         job.error = None;
     } else if !job.deferred.is_empty() && job.error.is_none() {

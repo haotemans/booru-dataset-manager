@@ -35,6 +35,8 @@ pub struct WorkflowJob {
     pub analysis_attempts: std::collections::BTreeMap<i64, u32>,
     pub analysis_errors: std::collections::BTreeMap<i64, Vec<String>>,
     pub analysis_scope: BTreeSet<i64>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub ai_inputs: std::collections::BTreeMap<i64, String>,
     pub review_similarity: Option<f32>,
     pub dedup_removed: usize,
     pub dedup_stats_recorded: bool,
@@ -303,6 +305,30 @@ impl SqliteCatalog {
         if reviewed == Some(true) && !replace_reviewed {
             return Ok(());
         }
+        let (temporary, target) = Self::stage_text(
+            &tx,
+            media,
+            kind,
+            content,
+            provenance,
+            state,
+            preserved_reviewed.unwrap_or(false),
+        )?;
+        storage(tx.commit())?;
+        // Database content is authoritative; startup materializes interrupted sidecar writes.
+        storage(temporary.persist(&target))?;
+        Ok(())
+    }
+
+    pub(crate) fn stage_text(
+        tx: &rusqlite::Transaction<'_>,
+        media: &StoredMedia,
+        kind: &str,
+        content: &str,
+        provenance: &str,
+        state: &str,
+        reviewed: bool,
+    ) -> Result<(tempfile::NamedTempFile, std::path::PathBuf), IngestError> {
         let target = media
             .path
             .with_extension(if kind == "tags" { "tags.txt" } else { "txt" });
@@ -315,12 +341,10 @@ impl SqliteCatalog {
             "UPDATE text_artifacts SET is_current=0 WHERE media_id=?1 AND kind=?2 AND is_current=1",
             params![media.id, kind],
         ))?;
-        storage(tx.execute("INSERT INTO text_artifacts(media_id,kind,content,sha256,provenance,state,reviewed) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![media.id,kind,content,format!("{:x}",Sha256::digest(content.as_bytes())),provenance,state,preserved_reviewed.unwrap_or(false)]))?;
-        storage(tx.commit())?;
-        // Database content is authoritative; startup materializes interrupted sidecar writes.
-        storage(temporary.persist(&target))?;
-        Ok(())
+        storage(tx.execute("INSERT INTO text_artifacts(media_id,kind,content,sha256,provenance,state,reviewed) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![media.id,kind,content,format!("{:x}",Sha256::digest(content.as_bytes())),provenance,state,reviewed]))?;
+        Ok((temporary, target))
     }
+
     /// Deterministic prefix repair under existing verified rules. Never infer a
     /// relationship, rewrite raw source data, or overwrite an externally edited TXT.
     pub fn repair_character_outputs(
