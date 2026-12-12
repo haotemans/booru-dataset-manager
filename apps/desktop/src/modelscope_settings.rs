@@ -158,8 +158,7 @@ impl BdmApp {
                         }
                     }
                 } else {
-                    settings.status =
-                        Some(format!("备份已上传并校验，版本 {}", result.backup_id));
+                    settings.status = Some(format!("备份已上传并校验，版本 {}", result.backup_id));
                 }
             }
             Err(error) => settings.error = Some(error),
@@ -288,7 +287,10 @@ impl BdmApp {
                     }
                 }
                 if ui
-                    .add_enabled(fields_enabled && idle, egui::Button::new("B 机：下载并打开"))
+                    .add_enabled(
+                        fields_enabled && idle,
+                        egui::Button::new("B 机：下载并打开"),
+                    )
                     .clicked()
                 {
                     let transfer = Transfer::Receive {
