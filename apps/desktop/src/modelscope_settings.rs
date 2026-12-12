@@ -76,6 +76,13 @@ impl ModelScopeSettings {
         Ok(())
     }
 
+    pub fn capture_upload(&mut self, confirming: bool) {
+        self.dataset = "demo/bdm-private-backups".into();
+        self.saved_dataset.clone_from(&self.dataset);
+        self.token_saved = true;
+        self.confirming_upload = confirming;
+    }
+
     fn clear_token(&mut self) -> Result<(), String> {
         NativeCredentialStore::modelscope(&self.saved_dataset)
             .clear()
@@ -166,7 +173,8 @@ impl BdmApp {
     }
 
     pub fn modelscope_settings_card(&mut self, ui: &mut egui::Ui) {
-        let available = !self.demo && !self.is_capture();
+        let capture = self.is_capture();
+        let available = !self.demo && !capture;
         let idle = self.catalog_transfer_idle();
         let mut saved = false;
         let mut cleared = false;
@@ -177,7 +185,7 @@ impl BdmApp {
             ui.add_space(8.0);
             let settings = &mut self.modelscope;
             let enabled = available && settings.pending.is_none() && !settings.shared.busy();
-            if !enabled || !idle {
+            if !capture && (!enabled || !idle) {
                 settings.confirming_upload = false;
             }
             let fields_enabled = enabled && !settings.confirming_upload;
@@ -322,7 +330,10 @@ impl BdmApp {
                     settings.dataset.trim()
                 ));
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("确认上传整库备份").clicked() {
+                    if ui
+                        .add_enabled(enabled && idle, egui::Button::new("确认上传整库备份"))
+                        .clicked()
+                    {
                         settings.confirming_upload = false;
                         let transfer = Transfer::Upload {
                             data: paths::data_directory(),
@@ -346,7 +357,7 @@ impl BdmApp {
                         settings.error = None;
                         settings.confirming_upload = true;
                     }
-                    Err(error) => settings.error = Some(error),
+                    Err(error) => settings.error = Some(error.to_string()),
                 }
             }
             if let Some(status) = settings.shared.sync_status() {

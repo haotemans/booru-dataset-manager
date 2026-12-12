@@ -506,6 +506,11 @@ impl BdmApp {
         if source_settings && self.capture_step == 0 && self.capture_frames == 0 {
             self.navigate(Page::Settings);
         }
+        let modelscope_upload = std::env::args().any(|arg| arg == "--capture-modelscope-upload");
+        if modelscope_upload && self.capture_step == 0 && self.capture_frames == 0 {
+            self.navigate(Page::Settings);
+            self.modelscope.capture_upload(false);
+        }
         let download_queries = std::env::args().any(|arg| arg == "--capture-download-queries");
         if download_queries && self.capture_step == 0 && self.capture_frames == 0 {
             self.library = crate::model::Library::demo();
@@ -616,7 +621,7 @@ impl BdmApp {
             }
         }
         if self.capture_step
-            >= if collections || board || download_queries {
+            >= if collections || board || download_queries || modelscope_upload {
                 2
             } else if task_status || source_settings || training_crop {
                 1
@@ -715,6 +720,12 @@ impl BdmApp {
                                 }
                             } else if training_crop {
                                 "training-crop"
+                            } else if modelscope_upload {
+                                if self.capture_step == 0 {
+                                    "modelscope-upload"
+                                } else {
+                                    "modelscope-upload-confirm"
+                                }
                             } else if source_settings {
                                 "source-settings"
                             } else if download_queries {
@@ -758,6 +769,12 @@ impl BdmApp {
                 }
                 if board {
                     self.capture_review_filter();
+                    continue;
+                }
+                if modelscope_upload {
+                    if self.capture_step == 1 {
+                        self.modelscope.capture_upload(true);
+                    }
                     continue;
                 }
                 if download_queries {
