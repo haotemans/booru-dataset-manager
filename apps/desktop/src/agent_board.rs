@@ -3,6 +3,7 @@ use bdm_infrastructure::{
     agent::{
         jobs,
         monitor::{self, Batch, Item, Snapshot},
+        AgentService,
     },
     catalog::SqliteCatalog,
 };
@@ -24,6 +25,158 @@ pub(crate) struct Board {
     filter: usize,
     reason: Option<String>,
     page: usize,
+    manual: Option<ManualReview>,
+    manual_status: Option<String>,
+}
+
+struct ManualReview {
+    job_id: i64,
+    service: AgentService,
+    lease: serde_json::Value,
+    image: egui::TextureHandle,
+    score: String,
+    minimum: Option<f64>,
+    google_score: Option<f64>,
+    style: String,
+    verified: bool,
+}
+
+impl Drop for ManualReview {
+    fn drop(&mut self) {
+        let _ = self.service.execute("work_release", self.lease.clone());
+    }
+}
+
+fn reply_error(reply: &bdm_infrastructure::agent::ServiceReply) -> String {
+    reply.metadata["message"]
+        .as_str()
+        .or_else(|| reply.metadata["error"].as_str())
+        .unwrap_or("未能提交，请刷新当前任务。")
+        .to_owned()
+}
+
+fn open_manual(app: &BdmApp, ctx: &egui::Context, job_id: i64) -> Result<ManualReview, String> {
+    let path = app.catalog.path.as_deref().ok_or("未打开图库")?;
+    let service = AgentService::open(
+        path,
+        &crate::paths::project_root(),
+        &PathBuf::from(&app.prefs.root),
+        true,
+    )
+    .map_err(|error| error.to_string())?;
+    let claimed = service.claim_human(job_id);
+    if claimed.is_error {
+        return Err(reply_error(&claimed));
+    }
+    let lease = claimed.metadata["items"]
+        .get(0)
+        .cloned()
+        .ok_or("没有可领取的初审或裁后复查；可以交回 Agent 继续裁剪或标注。")?;
+    let prepared = (|| {
+        let view = service.execute("work_view", lease.clone());
+        if view.is_error {
+            return Err(reply_error(&view));
+        }
+        let bytes = view.image.ok_or("无法读取待确认图像")?;
+        let image = image::load_from_memory_with_format(&bytes.bytes, image::ImageFormat::Png)
+            .map_err(|_| "无法解码待确认图像")?
+            .to_rgba8();
+        let color = egui::ColorImage::from_rgba_unmultiplied(
+            [image.width() as usize, image.height() as usize],
+            image.as_raw(),
+        );
+        Ok::<_, String>((
+            ctx.load_texture("BDM 人工初审", color, egui::TextureOptions::LINEAR),
+            view.metadata["illustration_filter"]["minimum"].as_f64(),
+            view.metadata["illustration_filter"]["screened_score"].as_f64(),
+        ))
+    })();
+    let (image, minimum, google_score) = match prepared {
+        Ok(data) => data,
+        Err(error) => {
+            let _ = service.execute("work_release", lease);
+            return Err(error);
+        }
+    };
+    Ok(ManualReview {
+        job_id,
+        service,
+        lease,
+        image,
+        score: String::new(),
+        minimum,
+        google_score,
+        style: String::new(),
+        verified: false,
+    })
+}
+
+impl ManualReview {
+    fn submit(&self) -> Result<(), String> {
+        let aesthetic = if self.minimum.is_some() {
+            let value = self
+                .score
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|score| (self.minimum.unwrap_or(0.0)..=10.0).contains(score))
+                .ok_or("请填写达到本批阈值的人工美学分；未达到时不要通过。")?;
+            Some(value)
+        } else {
+            None
+        };
+        let mut input = self.lease.clone();
+        input["request_id"] = serde_json::json!(format!(
+            "desktop-handoff-{}-{}",
+            input["work_id"], input["generation"]
+        ));
+        input["payload"] = serde_json::json!({
+            "decision":"keep","reason":"用户确认当前画面无需再裁剪且无需要标框的字样或装饰",
+            "model":"human","style":self.style.trim(),"aesthetic":aesthetic,"retained_elements":[]
+        });
+        if aesthetic.is_some() {
+            input["payload"]["screening"] = serde_json::json!("pass");
+        }
+        if self.lease["stage"] == "final" {
+            input["payload"]["crop_outcome"] = serde_json::json!("applied");
+        }
+        let reply = self.service.execute("work_assess", input);
+        if reply.is_error || reply.metadata["next_stage"] != "annotation" {
+            return Err(reply_error(&reply));
+        }
+        Ok(())
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
+        let stage = if self.lease["stage"] == "final" {
+            "裁后复查"
+        } else {
+            "初审"
+        };
+        ui.label(format!("我在{stage} · 图 #{}", self.lease["media_id"]));
+        let size = self.image.size_vec2();
+        let scale = (ui.available_width() / size.x).min(420.0 / size.y).min(1.0);
+        ui.image((self.image.id(), size * scale));
+        if let Some(score) = self.google_score {
+            ui.label(format!("Google 预筛参考：{score:.1} / 10"));
+        }
+        if let Some(minimum) = self.minimum {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.score)
+                    .hint_text(format!("人工美学分（至少 {minimum:.1}）")),
+            );
+        }
+        ui.add(egui::TextEdit::singleline(&mut self.style).hint_text("画面风格（可选）"));
+        ui.checkbox(&mut self.verified, "符合本批要求，无需裁剪，也没有要标框的元素");
+        ui.horizontal(|ui| {
+            (
+                ui.add_enabled(self.verified, egui::Button::new("保存审核 · 转入待标注"))
+                    .clicked(),
+                ui.button("归还，不保存").clicked(),
+            )
+        })
+        .inner
+    }
 }
 
 fn label(stage: &str) -> &str {
@@ -236,7 +389,39 @@ impl BdmApp {
         }
         ui.add_space(6.0);
         let mut action = None;
+        let mut manual_open = None;
         let mut selection = board.pinned;
+        if let Some(status) = &board.manual_status {
+            ui.colored_label(ACCENT, status);
+        }
+        if let Some(manual) = &mut board.manual {
+            let selected_job = board
+                .data
+                .batches
+                .iter()
+                .find(|batch| Some(batch.key) == board.data.selected)
+                .and_then(|batch| batch.job);
+            if selected_job != Some(manual.job_id) || !board.data.human_turn {
+                board.manual = None;
+            } else {
+                let (save, release) = manual.ui(ui);
+                if save {
+                    match manual.submit() {
+                        Ok(()) => {
+                            board.manual_status =
+                                Some("人工审核已保存；交给 Agent 后从标注继续。".into());
+                            board.control_error = None;
+                            board.manual = None;
+                            refresh = true;
+                        }
+                        Err(error) => board.control_error = Some(error),
+                    }
+                } else if release {
+                    board.manual = None;
+                    refresh = true;
+                }
+            }
+        }
         if let Some(batch) = board
             .data
             .batches
@@ -264,6 +449,24 @@ impl BdmApp {
                     if ui.button("复制接手指令").on_hover_text("粘贴给 Agent，接着当前进度处理").clicked(){
                         let scope=if batch.key>0{format!("download_id={}",batch.key)}else{format!("job_id={}",-batch.key)};
                         ui.ctx().copy_text(format!("接手 BDM {scope}，先查状态，沿用原任务和预算继续。不要重复下载或重试未确认的付费请求，遇到暂停或待复核项先告诉我。"));
+                    }
+                    if live && board.error.is_none() && batch.phase == "curate" && batch.state == "running" {
+                        if let Some(job) = batch.job {
+                            if board.data.human_turn {
+                                ui.colored_label(ACCENT, "当前：我");
+                                if ui.button("交给 Agent").clicked() {
+                                    action = Some((Some(job), batch.key, "handoff_agent"));
+                                }
+                                if ui.add_enabled(board.manual.is_none(), egui::Button::new("领取下一张待审")).clicked() {
+                                    manual_open = Some(job);
+                                }
+                            } else {
+                                ui.colored_label(MUTED, "当前：Agent");
+                                if ui.button("我来继续").clicked() {
+                                    action = Some((Some(job), batch.key, "handoff_human"));
+                                }
+                            }
+                        }
                     }
                     let control=match (batch.phase.as_str(),batch.state.as_str()){
                         ("curate"|"download","running"|"queued")=>Some(("pause","暂停")),
@@ -485,6 +688,16 @@ impl BdmApp {
                 }
             });
         }
+        if let Some(job) = manual_open {
+            match open_manual(self, ui.ctx(), job) {
+                Ok(manual) => {
+                    board.manual = Some(manual);
+                    board.manual_status = None;
+                    board.control_error = None;
+                }
+                Err(error) => board.control_error = Some(error),
+            }
+        }
         if let Some((job, id, verb)) = action {
             let result = (|| {
                 let path = self.catalog.path.as_deref().ok_or("未打开图库")?;
@@ -495,9 +708,20 @@ impl BdmApp {
                 } else {
                     jobs::control_download(&mut repo, id, verb)
                 }
-                .map_err(|_| "操作失败，请刷新并检查任务状态")?;
+                .map_err(|_| {
+                    if verb.starts_with("handoff_") {
+                        "暂不能交接。请等当前写入完成后刷新重试。"
+                    } else {
+                        "操作失败，请刷新并检查任务状态"
+                    }
+                })?;
                 Ok::<_, &str>(())
             })();
+            if result.is_ok() && verb.starts_with("handoff_") {
+                board.manual = None;
+                board.manual_status = None;
+                board.data.human_turn = verb == "handoff_human";
+            }
             board.control_error = result.err().map(String::from);
             refresh = true;
         }

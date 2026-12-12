@@ -192,3 +192,10 @@ When policy advertises `finish_next`, a client continuing the same job can put `
 - `error` preserves the earlier save. Inspect next_item for lease or view errors. The composite never persists pixels in the write receipt.
 
 A screening tick handles up to 64 local decisions or cache hits, yielding after a network attempt. Pipeline status includes held and remaining counts, max_uploads, uploads_remaining and unconfirmed_upload. Before a Google call the service records an intent and reserves the attempt together. A matching cached result resolves an interruption. If the result is unknown, inspect billing before explicitly retrying the failed stage. Retry acknowledges the outstanding intent and does not replenish the budget. Standalone scans are separate from pipeline budgets.
+
+
+## Desktop / Agent curation handoff
+
+A running curation job has one active turn: `agent` by default or `human`. The workbench controls “我来继续” and “交给 Agent” use the same job state as `bdm_job` with `operation: job_control` and `action: handoff_human` / `handoff_agent`. Use a handoff only when the user authorizes that transfer. In-flight writes block a transfer; a completed transfer invalidates old idle leases and previews but keeps the same batch, image revisions, saved work, and upload budget. `job_status.handoff` identifies the current turn. An Agent must not claim or create a duplicate job while the human has the turn.
+
+The first desktop slice can claim and actually view initial or post-crop review images, then explicitly approve unchanged pixels for annotation when no further crop or retained-element boxes are needed. The same assessment validator applies (including the configured illustration threshold). Returning the task to the Agent resumes from annotation, with a fresh inspection on the new lease, not a second initial review. Desktop crop/annotation controls outside this handoff screen do not yet count as queue steps. Upgrade desktop and MCP together before testing on one catalog.

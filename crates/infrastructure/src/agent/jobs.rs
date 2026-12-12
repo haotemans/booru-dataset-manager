@@ -29,6 +29,7 @@ CREATE INDEX IF NOT EXISTS agent_busy_deadline ON agent_work(expires) WHERE busy
 CREATE INDEX IF NOT EXISTS agent_work_ready ON agent_work(job_id,stage,id);
 CREATE TABLE IF NOT EXISTS agent_receipts(work_id INTEGER NOT NULL,request_id TEXT NOT NULL,fingerprint TEXT NOT NULL,response TEXT,state TEXT NOT NULL,lease_proof TEXT NOT NULL,PRIMARY KEY(work_id,request_id));
 CREATE TABLE IF NOT EXISTS agent_claims(request_id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,response TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS agent_handoffs(job_id INTEGER PRIMARY KEY REFERENCES agent_jobs(id), human INTEGER NOT NULL CHECK(human IN (0,1)));
 CREATE TABLE IF NOT EXISTS agent_daemon(id INTEGER PRIMARY KEY CHECK(id=1),pid INTEGER,heartbeat INTEGER NOT NULL DEFAULT 0,stop INTEGER NOT NULL DEFAULT 0);
 ";
 pub(super) fn now() -> i64 {
@@ -398,7 +399,7 @@ fn status_page(
         None
     };
     Ok(
-        json!({"job_id":id,"state":state,"plan":plan,"counts":counts,"items":items,"next_after_id":next}),
+        json!({"job_id":id,"state":state,"handoff":if human_turn(&repo.connection,id)? {"human"} else {"agent"},"plan":plan,"counts":counts,"items":items,"next_after_id":next}),
     )
 }
 fn finish(repo: &mut SqliteCatalog, id: i64) -> Result<(), IngestError> {
@@ -433,6 +434,22 @@ fn finish(repo: &mut SqliteCatalog, id: i64) -> Result<(), IngestError> {
     ))?;
     storage(tx.commit())?;
     Ok(())
+}
+
+pub(super) fn human_turn(repo: &rusqlite::Connection, job: i64) -> Result<bool, IngestError> {
+    let exists: bool = storage(repo.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_handoffs')",
+        [],
+        |row| row.get(0),
+    ))?;
+    if !exists {
+        return Ok(false);
+    }
+    storage(repo.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_handoffs WHERE job_id=?1 AND human=1)",
+        [job],
+        |row| row.get(0),
+    ))
 }
 
 pub fn control_id(repo: &mut SqliteCatalog, action: &str, id: i64) -> Result<Value, IngestError> {
@@ -476,6 +493,54 @@ pub fn control(
         ));
     }
     match action {
+        "handoff_human" | "handoff_agent" => {
+            if current != "running" {
+                return Err(error(
+                    "invalid_transition",
+                    "Only an active curation job can be handed off",
+                ));
+            }
+            let mode: String = storage(tx.query_row(
+                "SELECT json_extract(options,'$.mode') FROM agent_jobs WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            ))?;
+            if mode != "curate" {
+                return Err(error(
+                    "wrong_mode",
+                    "Handoff currently supports curation jobs only",
+                ));
+            }
+            storage(tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS agent_handoffs(job_id INTEGER PRIMARY KEY REFERENCES agent_jobs(id), human INTEGER NOT NULL CHECK(human IN (0,1)))",
+            ))?;
+            let human = action == "handoff_human";
+            if human_turn(&tx, id)? != human {
+                let busy: bool = storage(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agent_work WHERE job_id=?1 AND busy=1)",
+                    [id],
+                    |row| row.get(0),
+                ))?;
+                if busy {
+                    return Err(error(
+                        "busy",
+                        "Wait for the current write before handing off",
+                    ));
+                }
+                storage(tx.execute(
+                    "UPDATE agent_work SET lease=NULL,owner=NULL,expires=0,generation=generation+1,viewed=NULL,preview=NULL WHERE job_id=?1 AND lease IS NOT NULL",
+                    [id],
+                ))?;
+                storage(tx.execute(
+                    "INSERT INTO agent_handoffs(job_id,human) VALUES(?1,?2) ON CONFLICT(job_id) DO UPDATE SET human=excluded.human",
+                    params![id, human],
+                ))?;
+                storage(tx.execute(
+                    "INSERT INTO audit_log(action,metadata) VALUES('agent_job_handoff',?1)",
+                    [json!({"job_id":id,"handoff":if human {"human"} else {"agent"}}).to_string()],
+                ))?;
+            }
+        }
         "pause" | "cancel" => {
             storage(tx.execute(
                 "UPDATE agent_jobs SET state=?2 WHERE id=?1",
@@ -545,6 +610,14 @@ pub fn control(
 }
 
 fn claim(repo: &mut SqliteCatalog, input: &Value) -> Result<ServiceReply, IngestError> {
+    claim_for(repo, input, false)
+}
+
+pub(super) fn claim_for(
+    repo: &mut SqliteCatalog,
+    input: &Value,
+    human: bool,
+) -> Result<ServiceReply, IngestError> {
     let owner = text(input, "owner")?;
     let limit = input["limit"].as_u64().unwrap_or(4).clamp(1, 16);
     let ttl = input["ttl_seconds"].as_i64().unwrap_or(600).clamp(30, 1800);
@@ -590,10 +663,15 @@ fn claim(repo: &mut SqliteCatalog, input: &Value) -> Result<ServiceReply, Ingest
     storage(tx.execute("UPDATE agent_work SET lease=NULL,owner=NULL,viewed=NULL,preview=NULL WHERE lease IS NOT NULL AND busy=0 AND expires<?1",[at]))?;
     let job = input["job_id"].as_i64().unwrap_or(0);
     let scope = if job == 0 { "?1=0" } else { "w.job_id=?1" };
-    let sql = format!("SELECT w.id FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id WHERE j.state='running' AND w.stage IN ('triage','crop','final','annotation') AND w.lease IS NULL AND {scope} AND NOT EXISTS(SELECT 1 FROM agent_work active WHERE active.media_id=w.media_id AND active.lease IS NOT NULL) ORDER BY w.id LIMIT ?2");
+    let stage = if human {
+        "w.stage IN ('triage','final')"
+    } else {
+        "w.stage IN ('triage','crop','final','annotation')"
+    };
+    let sql = format!("SELECT w.id FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id WHERE j.state='running' AND {stage} AND w.lease IS NULL AND {scope} AND coalesce((SELECT human FROM agent_handoffs WHERE job_id=w.job_id),0)=?3 AND NOT EXISTS(SELECT 1 FROM agent_work active WHERE active.media_id=w.media_id AND active.lease IS NOT NULL) ORDER BY w.id LIMIT ?2");
     let mut q = storage(tx.prepare(&sql))?;
     let ids: Vec<i64> = storage(
-        q.query_map(params![job, limit], |r| r.get(0))
+        q.query_map(params![job, limit, human], |r| r.get(0))
             .and_then(|r| r.collect()),
     )?;
     drop(q);
@@ -1037,7 +1115,7 @@ fn work(
                 .media_by_id(media_id)?
                 .ok_or(IngestError::InvalidMedia)?;
             let revision = annotation_revision(repo, &current)?;
-            let summary = json!({"stage":next,"status":reply.metadata["status"],"screening_reason":reply.metadata["screening_reason"],"aesthetic":reply.metadata["aesthetic"],"saved":reply.metadata["saved"],"preserved":reply.metadata["preserved"],"warning":reply.metadata["warning"],"bucket_plan":reply.metadata["bucket_plan"],"sha256":new_sha});
+            let summary = json!({"stage":next,"status":reply.metadata["status"],"handoff_actor":if human_turn(&repo.connection,job_id)? {"human"} else {"agent"},"screening_reason":reply.metadata["screening_reason"],"aesthetic":reply.metadata["aesthetic"],"saved":reply.metadata["saved"],"preserved":reply.metadata["preserved"],"warning":reply.metadata["warning"],"bucket_plan":reply.metadata["bucket_plan"],"sha256":new_sha});
             let tx = storage(
                 repo.connection
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),

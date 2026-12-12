@@ -11,6 +11,7 @@ pub struct Snapshot {
     pub selected: Option<i64>,
     pub items: Vec<Item>,
     pub daemon: bool,
+    pub human_turn: bool,
 }
 
 #[derive(Default)]
@@ -156,11 +157,17 @@ pub fn read(path: &Path, selected: Option<i64>) -> Result<Snapshot, IngestError>
         })
         .and_then(|rows| rows.collect()),
     )?;
+    let human_turn = if let Some(job) = b.job {
+        jobs::human_turn(&tx, job)?
+    } else {
+        false
+    };
     Ok(Snapshot {
         batches,
         selected: Some(key),
         items,
         daemon,
+        human_turn,
     })
 }
 
