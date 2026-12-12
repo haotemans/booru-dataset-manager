@@ -21,14 +21,19 @@ impl BdmApp {
     }
 
     pub fn open_media(&mut self, id: usize) {
-        crate::diagnostics::event(format!("review_open media={id}"));
-        self.form_error.clear();
-        self.media_review.reset_canvas();
-        self.review_order = if self.gallery {
+        let order = if self.gallery {
             self.filtered_media().iter().map(|m| m.id).collect()
         } else {
             self.library.media.iter().rev().map(|m| m.id).collect()
         };
+        self.open_review_order(id, order);
+    }
+
+    pub(crate) fn open_review_order(&mut self, id: usize, order: Vec<usize>) {
+        crate::diagnostics::event(format!("review_open media={id}"));
+        self.form_error.clear();
+        self.media_review.reset_canvas();
+        self.review_order = order;
         if self.review_order.contains(&id) {
             self.dialog = Some(Dialog::Media(id));
         }

@@ -353,12 +353,12 @@ impl BdmApp {
                 ui.add_space(10.0);
             }
             if let Some(id) = open {
-                self.open_media(id);
-                self.review_order = rows
+                let order = rows
                     .iter()
                     .filter(|i| !i.active && !i.changed && (i.review() || i.stage == "completed"))
                     .map(|i| i.id)
                     .collect();
+                self.open_review_order(id, order);
             }
         } else {
             panel().show(ui, |ui| {

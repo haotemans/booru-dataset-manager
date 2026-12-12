@@ -168,6 +168,7 @@ pub fn read(path: &Path, selected: Option<i64>) -> Result<Snapshot, IngestError>
 mod tests {
     use super::*;
     use crate::agent::tests::{fixture, ok, service};
+    use serde_json::json;
 
     #[test]
     fn desktop_monitor_tracks_scoped_work_without_claiming_or_changing_it() {
