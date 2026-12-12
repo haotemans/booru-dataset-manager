@@ -150,8 +150,15 @@ fn artist_attribution_changes_fence_previously_planned_annotations() {
 fn human_and_agent_handoff_continues_same_job_without_repeating_assessment() {
     let (f, _, m) = fixture();
     let (s, old, job) = start_work(&f, m.id, "curate");
-    ok(&s, "job_control", json!({"job_id":job,"action":"handoff_human"}));
-    assert_eq!(ok(&s, "job_status", json!({"job_id":job}))["handoff"], "human");
+    ok(
+        &s,
+        "job_control",
+        json!({"job_id":job,"action":"handoff_human"}),
+    );
+    assert_eq!(
+        ok(&s, "job_status", json!({"job_id":job}))["handoff"],
+        "human"
+    );
     assert_eq!(
         s.execute("work_view", leased_input(&old, "stale-agent", json!({})))
             .metadata["code"],
@@ -167,22 +174,37 @@ fn human_and_agent_handoff_continues_same_job_without_repeating_assessment() {
     assert_eq!(item["work_id"], old["work_id"]);
     let report = json!({"decision":"keep","reason":"Human inspected this image","model":"human","style":"illustration","retained_elements":[]});
     assert_eq!(
-        s.execute("work_assess", leased_input(&item, "not-viewed", report.clone()))
-            .metadata["code"],
+        s.execute(
+            "work_assess",
+            leased_input(&item, "not-viewed", report.clone())
+        )
+        .metadata["code"],
         "inspection_required"
     );
-    ok(&s, "work_view", leased_input(&item, "human-view", json!({})));
+    ok(
+        &s,
+        "work_view",
+        leased_input(&item, "human-view", json!({})),
+    );
     assert_eq!(
         ok(&s, "work_assess", leased_input(&item, "human-keep", report))["next_stage"],
         "annotation"
     );
-    ok(&s, "job_control", json!({"job_id":job,"action":"handoff_agent"}));
+    ok(
+        &s,
+        "job_control",
+        json!({"job_id":job,"action":"handoff_agent"}),
+    );
     assert_eq!(s.claim_human(job).metadata["items"], json!([]));
     let next = ok(&s, "work_claim", json!({"job_id":job,"owner":"agent"}))["items"][0].clone();
     assert_eq!(next["stage"], "annotation");
     assert_eq!(next["work_id"], old["work_id"]);
     assert_eq!(next["expected_sha256"], old["expected_sha256"]);
-    ok(&s, "work_view", leased_input(&next, "agent-view", json!({})));
+    ok(
+        &s,
+        "work_view",
+        leased_input(&next, "agent-view", json!({})),
+    );
     assert_eq!(
         ok(
             &s,

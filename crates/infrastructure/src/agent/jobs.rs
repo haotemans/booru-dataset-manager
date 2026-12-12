@@ -535,10 +535,15 @@ pub fn control(
                     "INSERT INTO agent_handoffs(job_id,human) VALUES(?1,?2) ON CONFLICT(job_id) DO UPDATE SET human=excluded.human",
                     params![id, human],
                 ))?;
-                storage(tx.execute(
-                    "INSERT INTO audit_log(action,metadata) VALUES('agent_job_handoff',?1)",
-                    [json!({"job_id":id,"handoff":if human {"human"} else {"agent"}}).to_string()],
-                ))?;
+                storage(
+                    tx.execute(
+                        "INSERT INTO audit_log(action,metadata) VALUES('agent_job_handoff',?1)",
+                        [
+                            json!({"job_id":id,"handoff":if human {"human"} else {"agent"}})
+                                .to_string(),
+                        ],
+                    ),
+                )?;
             }
         }
         "pause" | "cancel" => {

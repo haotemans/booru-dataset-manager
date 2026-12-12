@@ -167,7 +167,10 @@ impl ManualReview {
             );
         }
         ui.add(egui::TextEdit::singleline(&mut self.style).hint_text("画面风格（可选）"));
-        ui.checkbox(&mut self.verified, "符合本批要求，无需裁剪，也没有要标框的元素");
+        ui.checkbox(
+            &mut self.verified,
+            "符合本批要求，无需裁剪，也没有要标框的元素",
+        );
         ui.horizontal(|ui| {
             (
                 ui.add_enabled(self.verified, egui::Button::new("保存审核 · 转入待标注"))
