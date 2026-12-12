@@ -1134,8 +1134,7 @@ pub fn run(
                                     schema_version: "2.0".into(),
                                     text_regions: joint.text_regions.clone(),
                                     special_elements: joint.special_elements.clone(),
-                                    user_hint: (!user_hint.is_empty())
-                                        .then(|| user_hint.clone()),
+                                    user_hint: (!user_hint.is_empty()).then(|| user_hint.clone()),
                                     image_sha256: Some(media.sha256.clone()),
                                     ..Default::default()
                                 };
@@ -1262,6 +1261,11 @@ pub fn run(
                     } else {
                         ids.len()
                     };
+                }
+                for id in work.iter().filter(|id| guard.blocked(id)) {
+                    if !job.deferred.contains(id) {
+                        job.deferred.push(*id);
+                    }
                 }
                 job.deferred.retain(|id| !job.accepted.contains(id));
                 job.recovery = pending.clone();

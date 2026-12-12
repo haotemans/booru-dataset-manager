@@ -205,13 +205,7 @@ impl Guard {
                 bdm_domain::tags::filter_media_tags(&value, true, &current, &rules)
             };
             let file = SqliteCatalog::stage_text(
-                &tx,
-                &current,
-                kind,
-                &text,
-                provenance,
-                "complete",
-                false,
+                &tx, &current, kind, &text, provenance, "complete", false,
             )?;
             staged.push(file);
             versions.push(tx.last_insert_rowid());
