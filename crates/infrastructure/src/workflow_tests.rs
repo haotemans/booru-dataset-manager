@@ -1063,6 +1063,17 @@ fn network_download_overlaps_dual_signal_dedup_and_preserves_source_reuse() {
                 ],
             )
             .unwrap();
+        f.repo
+            .connection
+            .execute(
+                "INSERT INTO visual_buckets VALUES(?1,?2,?3)",
+                rusqlite::params![
+                    media.id,
+                    crate::visual::VERSION,
+                    format!("sha256:{}", media.sha256)
+                ],
+            )
+            .unwrap();
     }
     let mut third = second.clone();
     third.id = 98;
