@@ -294,7 +294,13 @@ impl BdmApp {
             .show(ctx, |ui| {
                 ui.add_space(6.0);
                 for page in Page::ALL.into_iter().take(5) {
-                    if nav_button(ui, page.icon(), page.title(), self.board.is_none() && self.prefs.page == page).clicked()
+                    if nav_button(
+                        ui,
+                        page.icon(),
+                        page.title(),
+                        self.board.is_none() && self.prefs.page == page,
+                    )
+                    .clicked()
                     {
                         self.navigate(page);
                     }
@@ -306,8 +312,13 @@ impl BdmApp {
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.add_space(6.0);
                     for page in Page::ALL.into_iter().skip(5).rev() {
-                        if nav_button(ui, page.icon(), page.title(), self.board.is_none() && self.prefs.page == page)
-                            .clicked()
+                        if nav_button(
+                            ui,
+                            page.icon(),
+                            page.title(),
+                            self.board.is_none() && self.prefs.page == page,
+                        )
+                        .clicked()
                         {
                             self.navigate(page);
                         }
@@ -399,7 +410,10 @@ impl BdmApp {
                                         }
                                     }
                                     if self.gallery || self.prefs.page == Page::Dashboard {
-                                        if !self.gallery && tool_button(ui, "spark", "Agent 工作台", false).clicked() {
+                                        if !self.gallery
+                                            && tool_button(ui, "spark", "Agent 工作台", false)
+                                                .clicked()
+                                        {
                                             self.open_board();
                                         }
                                         let button = tool_button(ui, "check", "质量中心", false);
