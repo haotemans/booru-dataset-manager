@@ -839,6 +839,19 @@ impl BdmApp {
                     .clicked()
                 {
                     let ids = self.action_ids();
+                    if !self.action_screened.is_empty()
+                        && ids.iter().any(|&id| {
+                            let id = id as usize;
+                            self.pending_deletion.contains(&id)
+                                || self.action_screened.get(&id).is_none_or(|(path, sha)| {
+                                    !bdm_infrastructure::editing::hash(path)
+                                        .is_ok_and(|current| current == *sha)
+                                })
+                        })
+                    {
+                        self.workflows.error = Some("图片已变化，请返回质量中心重新筛选。".into());
+                        return false;
+                    }
                     let operation = if kind == "去重" {
                         "dedup"
                     } else if kind == "导出" {

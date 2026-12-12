@@ -47,6 +47,7 @@ pub struct BdmApp {
     pub action_mode: usize,
     pub action_selected: bool,
     pub action_snapshot: Vec<usize>,
+    pub(crate) action_screened: std::collections::BTreeMap<usize, (std::path::PathBuf, String)>,
     pub root_draft: String,
     pub model_draft: String,
     pub minimum_short_side_draft: u32,
@@ -153,6 +154,7 @@ impl BdmApp {
             action_mode: 0,
             action_selected: false,
             action_snapshot: Vec::new(),
+            action_screened: Default::default(),
             root_draft,
             model_draft,
             minimum_short_side_draft,
@@ -235,6 +237,7 @@ impl BdmApp {
     }
 
     pub fn open_action(&mut self, kind: &str) {
+        self.action_screened.clear();
         self.action_mode = if kind == "优化" { 2 } else { 0 };
         self.action_selected = false;
         self.workflows.optimize_hint.clear();

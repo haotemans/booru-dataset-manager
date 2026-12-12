@@ -1,10 +1,19 @@
 use crate::{app::BdmApp, theme::*, widgets::*};
-use bdm_infrastructure::{ai::AestheticReview, catalog::SqliteCatalog, editing::hash};
+use bdm_infrastructure::{
+    aesthetic_screen::{Client, Decision, ScreenError},
+    ai::AestheticReview,
+    catalog::SqliteCatalog,
+    editing::hash,
+};
 use eframe::egui::{self, vec2, RichText, Sense};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
-    sync::mpsc::{self, Receiver, TryRecvError},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+        Arc,
+    },
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,6 +58,7 @@ struct Row {
     texts: [bool; 2],
     duplicate: bool,
     pixels: Pixels,
+    source: Option<(PathBuf, String)>,
     aesthetics: Option<AestheticReview>,
     tags: BTreeSet<String>,
     characters: BTreeSet<String>,
@@ -74,6 +84,24 @@ fn rating_order(a: Option<f64>, b: Option<f64>, descending: bool) -> std::cmp::O
 }
 
 impl Row {
+    fn technical_pass(&self, minimum: u32, deleting: bool) -> bool {
+        !deleting
+            && self.pixels == Pixels::Good
+            && !self.duplicate
+            && self.size.0.min(self.size.1) >= minimum
+    }
+
+    fn screened_pass(
+        &self,
+        minimum_side: u32,
+        deleting: bool,
+        decision: Option<Decision>,
+        minimum_aesthetic: f64,
+    ) -> bool {
+        self.technical_pass(minimum_side, deleting)
+            && decision.is_some_and(|value| value.passes(minimum_aesthetic))
+    }
+
     fn rating(&self) -> Option<f64> {
         self.aesthetics.as_ref().map(|a| a.rating.aesthetic_score)
     }
@@ -208,6 +236,7 @@ fn scan(
             texts,
             duplicate: duplicates.contains(&m.id),
             pixels,
+            source: Some((m.path.clone(), m.sha256.clone())),
             aesthetics,
             tags: names(&m.post.tag_string),
             characters: names(&m.post.tag_string_character),
@@ -246,9 +275,122 @@ impl Scores {
     }
 }
 
+const DECISION_BATCH: usize = 20;
+
+enum DecisionUpdate {
+    Item(usize, Result<Decision, &'static str>),
+    Done(Option<&'static str>),
+}
+
+struct DecisionJob {
+    receiver: Receiver<DecisionUpdate>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for DecisionJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+struct Screening {
+    minimum: f64,
+    results: BTreeMap<usize, Result<Decision, &'static str>>,
+    job: Option<DecisionJob>,
+    error: Option<&'static str>,
+    approved_upload: bool,
+}
+
+impl Default for Screening {
+    fn default() -> Self {
+        Self {
+            minimum: 7.0,
+            results: BTreeMap::new(),
+            job: None,
+            error: None,
+            approved_upload: false,
+        }
+    }
+}
+
+impl Screening {
+    fn decision(&self, id: usize) -> Option<Decision> {
+        self.results
+            .get(&id)
+            .and_then(|result| result.as_ref().ok())
+            .copied()
+    }
+
+    fn start(&mut self, ctx: &egui::Context, candidates: Vec<(usize, PathBuf, String)>) {
+        self.approved_upload = false;
+        self.error = None;
+        let Some(key) = std::env::var("GEMINI_API_KEY")
+            .ok()
+            .filter(|key| !key.trim().is_empty())
+        else {
+            self.error = Some("请先在本机设置 GEMINI_API_KEY，再重启 BDM。");
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (tx, receiver) = mpsc::channel();
+        let repaint = ctx.clone();
+        let worker = std::thread::Builder::new()
+            .name("aesthetic-screen".into())
+            .spawn(move || {
+                let result = Client::new(key).and_then(|client| {
+                    for (id, path, sha) in candidates {
+                        if worker_cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let result = match client.screen(&path, &sha) {
+                            Ok(value) => Ok(value),
+                            Err(ScreenError::Local(error)) => Err(error),
+                            Err(ScreenError::Service(error)) => return Err(error),
+                        };
+                        if tx.send(DecisionUpdate::Item(id, result)).is_err() {
+                            break;
+                        }
+                        repaint.request_repaint();
+                    }
+                    Ok(())
+                });
+                let _ = tx.send(DecisionUpdate::Done(result.err()));
+                repaint.request_repaint();
+            });
+        if worker.is_ok() {
+            self.job = Some(DecisionJob { receiver, cancel });
+        } else {
+            self.error = Some("无法启动美学分析任务");
+        }
+    }
+
+    fn poll(&mut self) {
+        let Some(job) = &self.job else { return };
+        loop {
+            match job.receiver.try_recv() {
+                Ok(DecisionUpdate::Item(id, value)) => {
+                    self.results.insert(id, value);
+                }
+                Ok(DecisionUpdate::Done(error)) => {
+                    self.error = error;
+                    break;
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    self.error = Some("美学分析已中断");
+                    break;
+                }
+            }
+        }
+        self.job = None;
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Center {
     scores: Scores,
+    screening: Screening,
     report: Option<Report>,
     pending: Option<Receiver<Update>>,
     error: Option<String>,
@@ -290,6 +432,7 @@ impl Center {
                     texts: [m.caption, m.optimized],
                     duplicate: false,
                     pixels: Pixels::Good,
+                    source: None,
                     aesthetics: None,
                     tags: m.tags.iter().cloned().collect(),
                     characters: app
@@ -400,6 +543,7 @@ impl BdmApp {
             return;
         };
         center.poll();
+        center.screening.poll();
         let mut exit = false;
         let mut refresh = false;
         ui.horizontal(|ui| {
@@ -529,6 +673,59 @@ impl BdmApp {
                     }
                 }
             });
+            let screening = &mut center.screening;
+            egui::CollapsingHeader::new("先筛图：本地质量 → Gemini 美学")
+                .default_open(true)
+                .show(ui, |ui| {
+                    hint(ui, "只发送本地质量通过的图片；不要求先有标注。评分未过、未评或异常的图片不进入下方流程，也不会删除。");
+                    ui.add(
+                        egui::Slider::new(&mut screening.minimum, 0.0..=10.0)
+                            .step_by(0.1)
+                            .text("美学通过线"),
+                    );
+                    let candidates: Vec<_> = report
+                        .rows
+                        .iter()
+                        .filter(|row| {
+                            row.technical_pass(
+                                center.minimum,
+                                self.pending_deletion.contains(&row.id),
+                            )
+                                && !screening.results.get(&row.id).is_some_and(Result::is_ok)
+                        })
+                        .filter_map(|row| {
+                            row.source
+                                .as_ref()
+                                .map(|(path, sha)| (row.id, path.clone(), sha.clone()))
+                        })
+                        .take(DECISION_BATCH)
+                        .collect();
+                    if let Some(job) = &screening.job {
+                        if ui.button("停止后续请求").clicked() {
+                            job.cancel.store(true, Ordering::Relaxed);
+                        }
+                    } else if !demo && !candidates.is_empty() {
+                        ui.checkbox(
+                            &mut screening.approved_upload,
+                            format!(
+                                "同意把本批 {} 张原图发给 Google（可能产生 API 费用）",
+                                candidates.len()
+                            ),
+                        );
+                        if ui
+                            .add_enabled(
+                                screening.approved_upload,
+                                egui::Button::new("开始美学筛选"),
+                            )
+                            .clicked()
+                        {
+                            screening.start(ui.ctx(), candidates);
+                        }
+                    }
+                    if let Some(error) = screening.error {
+                        ui.colored_label(DANGER, error);
+                    }
+                });
             let rated = items
                 .iter()
                 .filter(|(r, _, _)| r.rating().is_some())
@@ -603,17 +800,55 @@ impl BdmApp {
                 if icon_button(ui, "forward", "下一页", false).clicked() {
                     center.page = (center.page + 1).min(pages - 1);
                 }
-                let ids: Vec<_> = items
-                    .iter()
-                    .filter(|(_, score, _)| *score == 100)
-                    .map(|(row, _, _)| row.id)
-                    .collect();
-                if !demo && !ids.is_empty() && !self.workflow_active() && !self.ingest_active() {
-                    let label = format!("导出当前达标图 · {}", ids.len());
-                    if tool_button(ui, "download", &label, false).clicked() {
-                        self.open_action("导出");
-                        self.action_mode = center.mode;
-                        self.action_snapshot = ids;
+                if !demo
+                    && screening.job.is_none()
+                    && !self.workflow_active()
+                    && !self.ingest_active()
+                {
+                    let passes = |row: &Row| {
+                        row.screened_pass(
+                            center.minimum,
+                            self.pending_deletion.contains(&row.id),
+                            screening.decision(row.id),
+                            screening.minimum,
+                        )
+                    };
+                    let passed: Vec<_> = items.iter().filter(|(row, _, _)| passes(row)).collect();
+                    let ready = passed
+                        .iter()
+                        .filter(|(_, score, _)| *score == 100)
+                        .count();
+                    let action = if !passed.is_empty()
+                        && ui
+                            .button(format!("标注质量和美学均通过的图 · {}", passed.len()))
+                            .clicked()
+                    {
+                        Some("优化")
+                    } else if ready > 0
+                        && ui
+                            .button(format!("导出质量和美学均通过的图 · {ready}"))
+                            .clicked()
+                    {
+                        Some("导出")
+                    } else {
+                        None
+                    };
+                    if let Some(kind) = action {
+                        let snapshot: BTreeMap<_, _> = passed
+                            .into_iter()
+                            .filter(|(_, score, _)| kind != "导出" || *score == 100)
+                            .filter_map(|(row, _, _)| {
+                                row.source.clone().map(|source| (row.id, source))
+                            })
+                            .collect();
+                        if !snapshot.is_empty() {
+                            self.open_action(kind);
+                            if kind == "导出" {
+                                self.action_mode = center.mode;
+                            }
+                            self.action_snapshot = snapshot.keys().copied().collect();
+                            self.action_screened = snapshot;
+                        }
                     }
                 }
             });
@@ -629,8 +864,33 @@ impl BdmApp {
                     ui.label(format!("{} × {}", row.size.0, row.size.1));
                     let color = if *score == 100 { ACCENT } else { AMBER };
                     badge(ui, &format!("准备度 {score}"), color);
+                    match screening.results.get(&row.id) {
+                        Some(Ok(result)) => {
+                            let passes = row.screened_pass(
+                                center.minimum,
+                                self.pending_deletion.contains(&row.id),
+                                Some(*result),
+                                screening.minimum,
+                            );
+                            badge(
+                                ui,
+                                &format!(
+                                    "Gemini {:.1}/10 · {}",
+                                    result.score,
+                                    if passes { "通过" } else { "不放行" }
+                                ),
+                                if passes { ACCENT } else { AMBER },
+                            );
+                        }
+                        Some(Err(message)) => {
+                            ui.colored_label(AMBER, *message);
+                        }
+                        None => {
+                            ui.weak("Gemini 未评");
+                        }
+                    }
                     if let Some(score) = row.rating() {
-                        badge(ui, &format!("美学 {score:.1}/10"), ACCENT);
+                        badge(ui, &format!("联合标注 {score:.1}/10"), ACCENT);
                     } else {
                         ui.label("未评分");
                     }
@@ -692,10 +952,37 @@ mod tests {
             texts: [false, true],
             duplicate: false,
             pixels: Pixels::Good,
+            source: None,
             aesthetics: None,
             tags: BTreeSet::from(["sky".into()]),
             characters: BTreeSet::from(["alice".into(), "bob".into()]),
         }
+    }
+
+    #[test]
+    fn screen_runs_before_text_and_requires_a_current_passing_decision() {
+        let mut row = sample();
+        row.texts = [false, false];
+        row.keep = false;
+        let passed = Decision {
+            score: 8.0,
+            passes_probability: 0.9,
+        };
+        let unsure = Decision {
+            score: 8.0,
+            passes_probability: 0.6,
+        };
+        assert!(row.technical_pass(768, false));
+        assert!(row.screened_pass(768, false, Some(passed), 7.0));
+        assert!(!row.screened_pass(768, false, None, 7.0));
+        assert!(!row.screened_pass(768, false, Some(unsure), 7.0));
+        assert!(!row.screened_pass(768, false, Some(passed), 9.0));
+        assert!(!row.screened_pass(768, true, Some(passed), 7.0));
+        row.duplicate = true;
+        assert!(!row.screened_pass(768, false, Some(passed), 7.0));
+        row.duplicate = false;
+        row.pixels = Pixels::Changed;
+        assert!(!row.screened_pass(768, false, Some(passed), 7.0));
     }
 
     #[test]
