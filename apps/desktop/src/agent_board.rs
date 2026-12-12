@@ -85,7 +85,7 @@ fn matches_filter(item: &Item, filter: usize) -> bool {
 fn panel() -> egui::Frame {
     egui::Frame::none()
         .fill(PANEL)
-        .stroke(egui::Stroke::new(1.0, LINE))
+        .stroke(egui::Stroke::new(1.0_f32, LINE))
         .rounding(12.0)
         .inner_margin(16.0)
 }
@@ -311,7 +311,7 @@ impl BdmApp {
                             .rounding(10.0)
                             .fill(if item.active { SOFT } else { PANEL })
                             .stroke(egui::Stroke::new(
-                                1.0,
+                                1.0_f32,
                                 if item.active { ACCENT } else { LINE },
                             ));
                         frame.show(col, |ui| {
