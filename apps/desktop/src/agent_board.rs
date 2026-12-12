@@ -382,8 +382,7 @@ impl BdmApp {
             close = icon_button(ui, "back", "返回", false).clicked();
             ui.heading("Agent 工作台");
             if board.data.daemon {
-                ui.colored_label(ACCENT, "●")
-                    .on_hover_text("守护进程在线");
+                ui.colored_label(ACCENT, "●").on_hover_text("守护进程在线");
             } else if live {
                 ui.colored_label(MUTED, "○")
                     .on_hover_text("未检测到守护进程");
@@ -534,9 +533,7 @@ impl BdmApp {
                 board.page = 0;
             }
             ui.horizontal_wrapped(|ui| {
-                for (i, title) in ["全部", "处理中", "待复核", "完成"]
-                    .iter()
-                    .enumerate()
+                for (i, title) in ["全部", "处理中", "待复核", "完成"].iter().enumerate()
                 {
                     let text = format!("{title}  {}", counts[i]);
                     if ui.selectable_value(&mut board.filter, i, text).changed() {
@@ -550,12 +547,22 @@ impl BdmApp {
                         .width(96.0)
                         .selected_text(selected)
                         .show_ui(ui, |ui| {
-                            if ui.selectable_value(&mut board.reason, None, "所有原因").changed() {
+                            if ui
+                                .selectable_value(&mut board.reason, None, "所有原因")
+                                .changed()
+                            {
                                 board.page = 0;
                             }
                             for (key, count) in &reasons {
                                 let title = format!("{} {count}", label(key));
-                                if ui.selectable_value(&mut board.reason, Some(key.to_string()), title).changed() {
+                                if ui
+                                    .selectable_value(
+                                        &mut board.reason,
+                                        Some(key.to_string()),
+                                        title,
+                                    )
+                                    .changed()
+                                {
                                     board.page = 0;
                                 }
                             }
@@ -659,7 +666,8 @@ impl BdmApp {
                             }
                             response.on_hover_text(detail.as_str());
                             ui.horizontal(|ui| {
-                                ui.colored_label(color, status).on_hover_text(detail.as_str());
+                                ui.colored_label(color, status)
+                                    .on_hover_text(detail.as_str());
                                 if let Some(score) = item.score {
                                     ui.colored_label(INK, format!("{score:.1}"))
                                         .on_hover_text("美学评分 / 10");
