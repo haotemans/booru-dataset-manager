@@ -23,28 +23,30 @@ def get(url, limit):
 
 def main(directory):
     try:
-        params = urlencode({"tags": "landscape rating:g", "limit": 16})
-        rows = json.loads(get("https://safebooru.donmai.us/posts.json?" + params, 1024 * 1024))
-        if not isinstance(rows, list):
-            raise ValueError("unexpected listing response")
-        for post in rows:
-            url = urlsplit(post.get("file_url") or "")
-            ext = post.get("file_ext")
-            if (post.get("rating") != "g" or post.get("is_deleted")
-                    or ext not in {"jpg", "png"} or url.scheme != "https"
-                    or url.netloc != "cdn.donmai.us"
-                    or min(post["image_width"], post["image_height"]) < 800
-                    or not 0 < post["file_size"] <= 6 * 1024 * 1024):
-                continue
-            data = get(url.geturl(), 6 * 1024 * 1024)
-            if not data.startswith(b"\x89PNG\r\n\x1a\n" if ext == "png" else b"\xff\xd8"):
-                raise ValueError("unexpected image format")
-            path = directory / ("fixture." + ext)
-            path.write_bytes(data)
-            print(f"Staged one General Safebooru image, post {int(post['id'])}.", file=sys.stderr)
-            print(path)
-            return 0
-        raise ValueError("no eligible General static image")
+        post_id = 7405457
+        params = urlencode({"page": "dapi", "s": "post", "q": "index",
+                            "json": 1, "id": post_id, "limit": 1})
+        response = json.loads(get("https://safebooru.org/index.php?" + params, 1024 * 1024))
+        rows = response.get("post") if isinstance(response, dict) else response
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            raise ValueError("expected one fixed test post")
+        post = rows[0]
+        url = urlsplit(post.get("file_url") or "")
+        if (int(post["id"]) != post_id or post.get("rating") != "general"
+                or min(int(post["width"]), int(post["height"])) < 800
+                or url.scheme != "https" or url.username or url.password or url.port
+                or not url.hostname
+                or not (url.hostname == "safebooru.org" or url.hostname.endswith(".safebooru.org"))
+                or not url.path.lower().endswith((".jpg", ".jpeg"))):
+            raise ValueError("fixed test post no longer matches the General JPEG fixture")
+        data = get(url.geturl(), 6 * 1024 * 1024)
+        if not data.startswith(b"\xff\xd8"):
+            raise ValueError("unexpected image format")
+        path = directory / "fixture.jpg"
+        path.write_bytes(data)
+        print(f"Staged one General safebooru.org image, post {post_id}.", file=sys.stderr)
+        print(path)
+        return 0
     except (URLError, OSError, ValueError, TypeError, KeyError) as error:
         status = getattr(error, "code", None)
         info = f"HTTP {status}" if status else type(error).__name__
