@@ -4,7 +4,7 @@ use crate::{
 use bdm_config::{ModelScopeConfig, ModelScopeSite};
 use bdm_infrastructure::{
     credentials::NativeCredentialStore,
-    modelscope::{self, Transfer, TransferResult},
+    modelscope::{self, BatchTransfer, BatchTransferResult, Transfer, TransferResult},
 };
 use bdm_ports::{SourceCredentialStore, SourceCredentials};
 use eframe::egui::{self, RichText};
@@ -24,6 +24,99 @@ pub struct ModelScopeSettings {
     error: Option<String>,
     status: Option<String>,
     pending: Option<Receiver<Result<TransferResult, String>>>,
+    batch: BatchSettings,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum BatchMode {
+    #[default]
+    Export,
+    Import,
+    RepoBackup,
+    RepoImport,
+}
+
+#[derive(Default)]
+struct BatchSettings {
+    mode: BatchMode,
+    job: String,
+    source: String,
+    destination: String,
+    pending: Option<Receiver<Result<BatchTransferResult, String>>>,
+    status: Option<String>,
+    error: Option<String>,
+    received: Option<PathBuf>,
+    batch_id: Option<String>,
+}
+
+impl BatchSettings {
+    fn request(&self, library: &Path) -> Result<BatchTransfer, String> {
+        fn absolute(text: &str) -> Result<PathBuf, String> {
+            let path = PathBuf::from(text.trim());
+            if !path.is_absolute() {
+                return Err("请填写完整路径。".into());
+            }
+            Ok(path)
+        }
+        match self.mode {
+            BatchMode::Export => {
+                let job = self
+                    .job
+                    .trim()
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|id| *id > 0)
+                    .ok_or("请输入 Agent 工作台的任务 ID。")?;
+                Ok(BatchTransfer::Export {
+                    data: paths::data_directory(),
+                    library: library.to_path_buf(),
+                    job,
+                    destination: absolute(&self.destination)?,
+                })
+            }
+            BatchMode::Import => Ok(BatchTransfer::Import {
+                bundle: absolute(&self.source)?,
+                destination: absolute(&self.destination)?,
+            }),
+            BatchMode::RepoBackup => Ok(BatchTransfer::RepoBackup {
+                bundle: absolute(&self.source)?,
+            }),
+            BatchMode::RepoImport => {
+                let selection = self.source.trim();
+                if selection.is_empty() {
+                    return Err("请输入备份 ID 或 batch.json 的完整路径。".into());
+                }
+                Ok(BatchTransfer::RepoImport {
+                    selection: selection.into(),
+                    destination: absolute(&self.destination)?,
+                })
+            }
+        }
+    }
+
+    fn start(
+        &mut self,
+        ctx: &egui::Context,
+        site: ModelScopeSite,
+        transfer: BatchTransfer,
+    ) -> Result<(), String> {
+        let root = paths::project_root();
+        let (sender, receiver) = mpsc::channel();
+        let repaint = ctx.clone();
+        std::thread::Builder::new()
+            .name("bdm-batch-transfer".into())
+            .spawn(move || {
+                let _ = sender.send(modelscope::transfer_batch(&root, site, transfer));
+                repaint.request_repaint();
+            })
+            .map_err(|_| "无法启动批次迁移。".to_owned())?;
+        self.status = Some("正在校验批次…".into());
+        self.error = None;
+        self.received = None;
+        self.batch_id = None;
+        self.pending = Some(receiver);
+        Ok(())
+    }
 }
 
 impl ModelScopeSettings {
@@ -127,6 +220,31 @@ impl BdmApp {
         }
         let idle = self.catalog_transfer_idle();
         let settings = &mut self.modelscope;
+        if let Some(receiver) = &settings.batch.pending {
+            if ctx.input(|input| input.viewport().close_requested()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            let result = match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => Some(Err("批次迁移中断。".into())),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                let batch = &mut settings.batch;
+                batch.pending = None;
+                batch.status = None;
+                match result {
+                    Ok(result) => {
+                        if matches!(batch.mode, BatchMode::Import | BatchMode::RepoImport) {
+                            batch.received = result.destination;
+                        }
+                        batch.batch_id = Some(result.batch_id);
+                        batch.status = Some("批次已校验。".into());
+                    }
+                    Err(error) => batch.error = Some(error),
+                }
+            }
+        }
         let Some(receiver) = &settings.pending else {
             return;
         };
@@ -175,7 +293,10 @@ impl BdmApp {
             setting_header(ui, "lock", "魔搭备份");
             ui.add_space(8.0);
             let settings = &mut self.modelscope;
-            let enabled = available && settings.pending.is_none() && !settings.shared.busy();
+            let enabled = available
+                && settings.pending.is_none()
+                && settings.batch.pending.is_none()
+                && !settings.shared.busy();
             let field_width = ui.available_width().min(360.0);
             ui.label("魔搭站点");
             ui.add_enabled_ui(enabled, |ui| {
@@ -313,6 +434,96 @@ impl BdmApp {
                     match paths::request_catalog_restart(None) {
                         Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
                         Err(error) => settings.error = Some(error.into()),
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            let batch_site = settings.site;
+            ui.collapsing("批次迁移", |ui| {
+                let batch = &mut settings.batch;
+                ui.add_enabled_ui(enabled && idle, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (mode, text) in [
+                            (BatchMode::Export, "导出"),
+                            (BatchMode::Import, "从 JSON／目录导入"),
+                            (BatchMode::RepoBackup, "仓库备份"),
+                            (BatchMode::RepoImport, "从仓库恢复"),
+                        ] {
+                            if ui.selectable_value(&mut batch.mode, mode, text).changed() {
+                                batch.status = None;
+                                batch.error = None;
+                            }
+                        }
+                    });
+                    if batch.mode == BatchMode::Export {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut batch.job)
+                                .hint_text("Agent 任务 ID")
+                                .desired_width(field_width),
+                        );
+                    } else {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut batch.source)
+                                .hint_text(if batch.mode == BatchMode::RepoImport {
+                                    "备份 ID 或 batch.json 完整路径"
+                                } else {
+                                    "batch.json 或批次目录的完整路径"
+                                })
+                                .desired_width(field_width),
+                        );
+                    }
+                    if batch.mode != BatchMode::RepoBackup {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut batch.destination)
+                                .hint_text("目标新目录的完整路径")
+                                .desired_width(field_width),
+                        );
+                    }
+                    let remote = matches!(batch.mode, BatchMode::RepoBackup | BatchMode::RepoImport);
+                    let action = match batch.mode {
+                        BatchMode::Export => "导出批次",
+                        BatchMode::Import => "校验并导入",
+                        BatchMode::RepoBackup => "上传到已保存的私有仓库",
+                        BatchMode::RepoImport => "从已保存的仓库导入",
+                    };
+                    if ui
+                        .add_enabled(!remote || has_token, egui::Button::new(action))
+                        .on_disabled_hover_text("先保存魔搭数据集和令牌。")
+                        .clicked()
+                    {
+                        if let Err(error) = batch
+                            .request(Path::new(&self.prefs.root))
+                            .and_then(|transfer| batch.start(ui.ctx(), batch_site, transfer))
+                        {
+                            batch.error = Some(error);
+                        }
+                    }
+                });
+                if let Some(status) = &batch.status {
+                    ui.horizontal_wrapped(|ui| {
+                        if batch.pending.is_some() {
+                            ui.spinner();
+                        }
+                        ui.label(status);
+                        if let Some(id) = &batch.batch_id {
+                            if ui.button("复制批次 ID").clicked() {
+                                ui.ctx().copy_text(id.clone());
+                            }
+                        }
+                    });
+                }
+                if let Some(error) = &batch.error {
+                    ui.colored_label(crate::theme::DANGER, error);
+                }
+                if let Some(directory) = &batch.received {
+                    if ui
+                        .add_enabled(enabled && idle, egui::Button::new("打开恢复的批次"))
+                        .clicked()
+                    {
+                        match paths::request_catalog_restart(Some(directory.clone())) {
+                            Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                            Err(error) => batch.error = Some(error.into()),
+                        }
                     }
                 }
             });

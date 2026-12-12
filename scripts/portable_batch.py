@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from datetime import datetime, timezone
 import json
 import os
@@ -15,7 +15,8 @@ from uuid import uuid4
 
 from modelscope_backup import (
     BACKUP_ID, DATABASE, VERSION, BackupError, ModelScope, backup_roots, catalog_version,
-    file_info, object_key, valid_dataset, validated_entries, windows_extended_path,
+    configured_dataset, configured_site, file_info, object_key, valid_dataset, validated_entries,
+    windows_extended_path, windows_token,
     windows_path_spelling,
 )
 
@@ -376,6 +377,8 @@ def repository_import(remote, batch_id, destination, manifest_path=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--json", action="store_true")
     commands = parser.add_subparsers(dest="command", required=True)
     export = commands.add_parser("export")
     export.add_argument("--data", type=Path, required=True)
@@ -392,7 +395,7 @@ def main():
     pull.add_argument("--manifest", type=Path)
     pull.add_argument("--destination", type=Path, required=True)
     for repository in (push, pull):
-        repository.add_argument("--dataset", required=True)
+        repository.add_argument("--dataset")
         repository.add_argument("--revision", default="master")
         repository.add_argument("--site", choices=("modelscope.cn", "modelscope.ai"))
     args = parser.parse_args()
@@ -402,19 +405,30 @@ def main():
         elif args.command == "import":
             result = import_batch(args.bundle, args.destination)
         else:
+            dataset = args.dataset or (configured_dataset(args.config) if args.config else None)
             token = os.getenv("MODELSCOPE_TOKEN", "").strip()
-            if not valid_dataset(args.dataset) or not token:
-                raise BackupError("Provide a private ModelScope dataset and set MODELSCOPE_TOKEN locally.")
-            remote = ModelScope(args.dataset, args.revision, token, site=args.site)
-            result = (repository_backup(args.bundle, remote) if args.command == "repo-backup"
-                      else repository_import(remote, args.id, args.destination, args.manifest))
+            if not dataset or not valid_dataset(dataset):
+                raise BackupError("请先保存私有魔搭数据集。")
+            if not token and args.config and os.name == "nt":
+                token = windows_token(dataset)
+            if not token:
+                raise BackupError("请先保存魔搭令牌，或在本地设置 MODELSCOPE_TOKEN。")
+            site = args.site or (configured_site(args.config) if args.config else None)
+            with redirect_stdout(sys.stderr):
+                remote = ModelScope(dataset, args.revision, token, site=site)
+                result = (repository_backup(args.bundle, remote) if args.command == "repo-backup"
+                          else repository_import(remote, args.id, args.destination, args.manifest))
         report = {"batch_id": result["id"], "job_id": result["job_id"], "state": result["state"]}
         if hasattr(args, "destination"):
             report["destination"] = str(args.destination.absolute())
         print(json.dumps(report, ensure_ascii=False))
     except Exception as exc:
         # SDK errors may include signed URLs; do not print remote exception text.
-        print(f"BDM batch: {str(exc) if isinstance(exc, BackupError) else type(exc).__name__}", file=sys.stderr)
+        message = str(exc) if isinstance(exc, BackupError) else f"批次操作失败（{type(exc).__name__}）。"
+        if args.json:
+            print(json.dumps({"error": message}, ensure_ascii=False))
+        else:
+            print(f"BDM batch: {message}", file=sys.stderr)
         return 1
     return 0
 
