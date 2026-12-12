@@ -176,7 +176,11 @@ assessment_args!(AssessArgs {
     #[serde(default)]
     pub stage: AssessmentStage,
 });
-assessment_args!(AssessmentPayload {});
+assessment_args!(AssessmentPayload {
+    /// Illustration triage only. Report pass, uncertain or the exclusion key from work_view.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screening: Option<String>,
+});
 
 #[derive(Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]

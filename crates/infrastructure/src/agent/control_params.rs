@@ -47,6 +47,10 @@ pub type WorkApplyViewArgs = WorkWriteArgs<ApplyViewPayload>;
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FinishPayload {
+    /// Optional owner for one same-job claim and preview after a terminal save.
+    /// Omit when stopping. Retries reuse the original claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_owner: Option<String>,
     /// Final judgement only: crop_candidate must be false. Preview/apply any
     /// needed crop and view the saved current image before this call.
     pub assessment: AssessmentPayload,
@@ -220,6 +224,9 @@ macro_rules! job_plan_args {
         #[serde(deny_unknown_fields)]
         pub struct $name {
             pub mode: JobMode,
+            /// Curate only. Enable the illustration preset and require this aesthetic minimum (0..10).
+            #[serde(skip_serializing_if="Option::is_none")]
+            pub illustration_minimum: Option<f64>,
             /// Supply 1..10000 distinct IDs OR an exact collection tag, never both.
             #[serde(skip_serializing_if="Option::is_none")]
             pub media_ids: Option<Vec<i64>>,
@@ -295,7 +302,7 @@ pub enum JobRequest {
     Status(JobStatusArgs),
     #[serde(rename = "job_control")]
     Control(JobControlArgs),
-    /// Executes local preflight only. Hosted inference remains client-owned.
+    /// Advance queued work, including explicitly authorized pipeline screening.
     #[serde(rename = "jobs_tick")]
     Tick(EmptyArgs),
 }
@@ -396,7 +403,59 @@ pub struct WorkLeaseArgs {
     pub generation: i64,
 }
 
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QualityScan {
+    /// 1..64 distinct current media IDs. Local only.
+    pub media_ids: Vec<i64>,
+    pub minimum_short_side: Option<u32>,
+}
+
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AestheticScan {
+    /// 1..20 IDs. Runs local checks first. No upload unless explicitly authorized.
+    pub media_ids: Vec<i64>,
+    pub minimum_short_side: Option<u32>,
+    pub illustration_minimum: Option<f64>,
+    #[serde(default)]
+    pub allow_google_upload: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(extend("type" = "object"))]
+pub enum Pipeline {
+    Submit {
+        request_id: String,
+        query: String,
+        #[serde(default)]
+        source: DownloadMode,
+        minimum_short_side: Option<u32>,
+        illustration_minimum: Option<f64>,
+        /// Explicit permission to send passing originals to Google. Defaults to local + Agent.
+        #[serde(default)]
+        allow_google_upload: bool,
+        /// Hard per-pipeline request budget. Required with upload permission.
+        max_uploads: Option<u32>,
+    },
+    Status {
+        download_id: i64,
+        /// Omit for counts only. Set 0 for the first page of 24 results.
+        after_id: Option<i64>,
+    },
+    Advance {
+        download_id: i64,
+    },
+    Retry {
+        download_id: i64,
+    },
+}
+
 pub const SCHEMA_OPERATIONS: &[&str] = &[
+    "pipeline",
+    "quality_scan",
+    "aesthetic_scan",
     "policy",
     "doctor",
     "status",
@@ -449,6 +508,9 @@ pub fn operation_schema(operation: &str) -> Option<serde_json::Value> {
     match operation {
         "policy" | "status" | "jobs_tick" => schema!(EmptyArgs),
         "doctor" => schema!(DoctorArgs),
+        "quality_scan" => schema!(QualityScan),
+        "aesthetic_scan" => schema!(AestheticScan),
+        "pipeline" => schema!(Pipeline),
         "collections" | "list" => schema!(ListArgs),
         "view" => schema!(ViewArgs),
         "crop" => schema!(CropArgs),

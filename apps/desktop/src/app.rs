@@ -19,6 +19,8 @@ pub struct BdmApp {
     pub library: Library,
     pub demo: bool,
     pub gallery: bool,
+    pub(crate) board: Option<crate::agent_board::Board>,
+    pub(crate) quality: Option<crate::quality::Center>,
     pub context: Option<usize>,
     pub query: String,
     pub selected: BTreeSet<usize>,
@@ -46,6 +48,7 @@ pub struct BdmApp {
     pub action_mode: usize,
     pub action_selected: bool,
     pub action_snapshot: Vec<usize>,
+    pub(crate) action_screened: std::collections::BTreeMap<usize, (std::path::PathBuf, String)>,
     pub root_draft: String,
     pub model_draft: String,
     pub minimum_short_side_draft: u32,
@@ -120,6 +123,8 @@ impl BdmApp {
             },
             demo,
             gallery: false,
+            board: None,
+            quality: None,
             context: None,
             query: String::new(),
             selected: BTreeSet::new(),
@@ -151,6 +156,7 @@ impl BdmApp {
             action_mode: 0,
             action_selected: false,
             action_snapshot: Vec::new(),
+            action_screened: Default::default(),
             root_draft,
             model_draft,
             minimum_short_side_draft,
@@ -180,6 +186,8 @@ impl BdmApp {
         if matches!(self.dialog, Some(Dialog::Add)) {
             self.dialog = None;
         }
+        self.board = None;
+        self.quality = None;
         self.prefs.page = page;
         self.gallery = false;
         self.context = None;
@@ -232,6 +240,7 @@ impl BdmApp {
     }
 
     pub fn open_action(&mut self, kind: &str) {
+        self.action_screened.clear();
         self.action_mode = if kind == "优化" { 2 } else { 0 };
         self.action_selected = false;
         self.workflows.optimize_hint.clear();
@@ -285,17 +294,31 @@ impl BdmApp {
             .show(ctx, |ui| {
                 ui.add_space(6.0);
                 for page in Page::ALL.into_iter().take(5) {
-                    if nav_button(ui, page.icon(), page.title(), self.prefs.page == page).clicked()
+                    if nav_button(
+                        ui,
+                        page.icon(),
+                        page.title(),
+                        self.board.is_none() && self.prefs.page == page,
+                    )
+                    .clicked()
                     {
                         self.navigate(page);
                     }
                     ui.add_space(4.0);
                 }
+                if nav_button(ui, "spark", "Agent 工作台", self.board.is_some()).clicked() {
+                    self.open_board();
+                }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.add_space(6.0);
                     for page in Page::ALL.into_iter().skip(5).rev() {
-                        if nav_button(ui, page.icon(), page.title(), self.prefs.page == page)
-                            .clicked()
+                        if nav_button(
+                            ui,
+                            page.icon(),
+                            page.title(),
+                            self.board.is_none() && self.prefs.page == page,
+                        )
+                        .clicked()
                         {
                             self.navigate(page);
                         }
@@ -319,9 +342,23 @@ impl BdmApp {
             .frame(egui::Frame::none().fill(BG).inner_margin(page_margin))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
-                    .id_salt(("page", self.prefs.page as u8, self.gallery))
+                    .id_salt((
+                        "page",
+                        self.prefs.page as u8,
+                        self.gallery,
+                        self.board.is_some(),
+                        self.quality.is_some(),
+                    ))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        if self.board.is_some() {
+                            self.board_page(ui);
+                            return;
+                        }
+                        if self.quality.is_some() {
+                            self.quality_page(ui);
+                            return;
+                        }
                         ui.horizontal(|ui| {
                             ui.heading(if self.gallery {
                                 "图片"
@@ -372,6 +409,18 @@ impl BdmApp {
                                             self.form_error.clear();
                                         }
                                     }
+                                    if self.gallery || self.prefs.page == Page::Dashboard {
+                                        if !self.gallery
+                                            && tool_button(ui, "spark", "Agent 工作台", false)
+                                                .clicked()
+                                        {
+                                            self.open_board();
+                                        }
+                                        let button = tool_button(ui, "check", "质量中心", false);
+                                        if button.clicked() {
+                                            self.open_quality(ctx);
+                                        }
+                                    }
                                 },
                             );
                         });
@@ -419,6 +468,16 @@ impl BdmApp {
         let Some(dir) = self.capture_dir.clone() else {
             return;
         };
+        let collections = std::env::args().any(|arg| arg == "--capture-collections");
+        if collections && self.capture_step == 0 && self.capture_frames == 0 {
+            self.library = crate::model::Library::demo();
+            self.navigate(Page::Artist);
+        }
+        let board = std::env::args().any(|arg| arg == "--capture-agent-board");
+        if board && self.capture_step == 0 && self.capture_frames == 0 {
+            self.library = crate::model::Library::demo();
+            self.capture_board();
+        }
         let task_status = std::env::args().any(|arg| arg == "--capture-task-status");
         let training_idle = std::env::args().any(|arg| arg == "--capture-training-idle");
         let training_crop =
@@ -557,7 +616,7 @@ impl BdmApp {
             }
         }
         if self.capture_step
-            >= if download_queries {
+            >= if collections || board || download_queries {
                 2
             } else if task_status || source_settings || training_crop {
                 1
@@ -646,7 +705,15 @@ impl BdmApp {
                     image::save_buffer(
                         dir.join(format!(
                             "{}.png",
-                            if training_crop {
+                            if collections {
+                                ["artists", "characters"][self.capture_step]
+                            } else if board {
+                                if self.capture_step == 0 {
+                                    "agent-board"
+                                } else {
+                                    "agent-review"
+                                }
+                            } else if training_crop {
                                 "training-crop"
                             } else if source_settings {
                                 "source-settings"
@@ -683,6 +750,16 @@ impl BdmApp {
                 self.capture_step += 1;
                 self.capture_frames = 0;
                 self.capture_waiting = false;
+                if collections {
+                    if self.capture_step == 1 {
+                        self.navigate(Page::Character);
+                    }
+                    continue;
+                }
+                if board {
+                    self.capture_review_filter();
+                    continue;
+                }
                 if download_queries {
                     if self.capture_step == 1 {
                         self.begin_add_collection();

@@ -1,10 +1,11 @@
 //! Durable local control plane. SQLite transactions fence Agent leases; the
-//! daemon runs deterministic stages, never a hosted model or an external Agent.
+//! daemon prepares work. Google screening is opt-in and budgeted per pipeline.
 use super::{
     params::*,
     service::{AgentService, ServiceReply},
     tools, Settings,
 };
+use crate::aesthetic_screen::preferences::{local_reason, tag_hits, ALL, RULES};
 use crate::{catalog::SqliteCatalog, ingest::storage, workflows::WorkflowJob};
 use bdm_ports::IngestError;
 use rusqlite::{params, OptionalExtension};
@@ -21,6 +22,10 @@ pub(crate) const SCHEMA:&str="
 CREATE TABLE IF NOT EXISTS agent_jobs(id INTEGER PRIMARY KEY REFERENCES workflow_jobs(id),request_id TEXT UNIQUE NOT NULL,fingerprint TEXT NOT NULL,plan TEXT NOT NULL,options TEXT NOT NULL,state TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS agent_work(id INTEGER PRIMARY KEY,job_id INTEGER NOT NULL REFERENCES agent_jobs(id),media_id INTEGER NOT NULL REFERENCES media(id),sha TEXT NOT NULL,revision TEXT NOT NULL,stage TEXT NOT NULL,lease TEXT,owner TEXT,expires INTEGER NOT NULL DEFAULT 0,generation INTEGER NOT NULL DEFAULT 0,busy INTEGER NOT NULL DEFAULT 0,viewed TEXT,preview TEXT,last_error TEXT,result TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS agent_work_live_media ON agent_work(media_id) WHERE lease IS NOT NULL;
+CREATE INDEX IF NOT EXISTS agent_claimable ON agent_work(job_id,id) WHERE lease IS NULL AND stage IN ('triage','crop','final','annotation');
+CREATE INDEX IF NOT EXISTS agent_expiry ON agent_work(expires) WHERE lease IS NOT NULL;
+CREATE INDEX IF NOT EXISTS agent_recovery ON agent_work(job_id) WHERE stage='recovery_required';
+CREATE INDEX IF NOT EXISTS agent_busy_deadline ON agent_work(expires) WHERE busy=1;
 CREATE INDEX IF NOT EXISTS agent_work_ready ON agent_work(job_id,stage,id);
 CREATE TABLE IF NOT EXISTS agent_receipts(work_id INTEGER NOT NULL,request_id TEXT NOT NULL,fingerprint TEXT NOT NULL,response TEXT,state TEXT NOT NULL,lease_proof TEXT NOT NULL,PRIMARY KEY(work_id,request_id));
 CREATE TABLE IF NOT EXISTS agent_claims(request_id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,response TEXT NOT NULL);
@@ -50,10 +55,10 @@ fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, IngestError> {
         .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
         .ok_or_else(|| error("invalid_arguments", key))
 }
-fn digest(v: &Value) -> String {
+pub(super) fn digest(v: &Value) -> String {
     format!("{:x}", Sha256::digest(v.to_string().as_bytes()))
 }
-pub(super) fn annotation_revision(
+pub(crate) fn annotation_revision(
     repo: &SqliteCatalog,
     m: &bdm_domain::ingest::StoredMedia,
 ) -> Result<String, IngestError> {
@@ -90,7 +95,7 @@ pub(super) fn annotation_revision(
     }
     Ok(digest(&revision))
 }
-fn output_complete(
+pub(super) fn output_complete(
     repo: &SqliteCatalog,
     m: &bdm_domain::ingest::StoredMedia,
     kind: &str,
@@ -156,6 +161,7 @@ pub fn plan(repo: &SqliteCatalog, input: &Value) -> Result<Value, IngestError> {
         o.keys().any(|key| {
             ![
                 "mode",
+                "illustration_minimum",
                 "media_ids",
                 "collection",
                 "outputs",
@@ -178,6 +184,14 @@ pub fn plan(repo: &SqliteCatalog, input: &Value) -> Result<Value, IngestError> {
     let mode = input["mode"].as_str().unwrap_or("curate");
     if !matches!(mode, "curate" | "annotate" | "bucket" | "export") {
         return Err(error("unsupported_mode","Modes: curate, annotate, bucket, export. Download uses the existing ingestion command."));
+    }
+    if let Some(minimum) = input.get("illustration_minimum") {
+        if mode != "curate" || !minimum.as_f64().is_some_and(|v| (0.0..=10.0).contains(&v)) {
+            return Err(error(
+                "invalid_arguments",
+                "illustration_minimum requires curate and a number in 0..10",
+            ));
+        }
     }
     let mut ids: BTreeSet<i64> = input["media_ids"]
         .as_array()
@@ -235,9 +249,11 @@ pub fn plan(repo: &SqliteCatalog, input: &Value) -> Result<Value, IngestError> {
             "export_layout: flat or multi-resolution",
         ));
     }
-    Ok(
-        json!({"mode":mode,"items":items,"outputs":outputs,"overwrite":input["overwrite"].as_bool().unwrap_or(false),"destination":input["destination"],"text_kind":input["text_kind"],"export_layout":layout,"scope_count":ids.len(),"effects":if mode=="bucket"{"read_geometry_only"}else if mode=="export"{"managed_export"}else{"selected_annotations_and_review; crop only after explicit Agent preview/apply"}}),
-    )
+    let mut result = json!({"mode":mode,"items":items,"outputs":outputs,"overwrite":input["overwrite"].as_bool().unwrap_or(false),"destination":input["destination"],"text_kind":input["text_kind"],"export_layout":layout,"scope_count":ids.len(),"effects":if mode=="bucket"{"read_geometry_only"}else if mode=="export"{"managed_export"}else{"selected_annotations_and_review; crop only after explicit Agent preview/apply"}});
+    if let Some(minimum) = input.get("illustration_minimum") {
+        result["illustration_minimum"] = minimum.clone();
+    }
+    Ok(result)
 }
 
 fn submit(repo: &mut SqliteCatalog, input: Value) -> Result<ServiceReply, IngestError> {
@@ -571,13 +587,14 @@ fn claim(repo: &mut SqliteCatalog, input: &Value) -> Result<ServiceReply, Ingest
         }
     }
     storage(tx.execute("UPDATE agent_work SET stage='recovery_required',lease=NULL,owner=NULL,busy=0,last_error='Ambiguous interrupted write: inspect current artifacts before retry' WHERE busy=1 AND expires<?1",[at]))?;
-    storage(tx.execute("UPDATE agent_work SET lease=NULL,owner=NULL,viewed=NULL,preview=NULL WHERE busy=0 AND expires<?1",[at]))?;
-    let mut q=storage(tx.prepare("SELECT w.id FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id WHERE j.state='running' AND w.stage IN ('triage','crop','final','annotation') AND w.lease IS NULL AND (?1=0 OR w.job_id=?1) AND NOT EXISTS(SELECT 1 FROM agent_work active WHERE active.media_id=w.media_id AND active.lease IS NOT NULL) ORDER BY w.id LIMIT ?2"))?;
+    storage(tx.execute("UPDATE agent_work SET lease=NULL,owner=NULL,viewed=NULL,preview=NULL WHERE lease IS NOT NULL AND busy=0 AND expires<?1",[at]))?;
+    let job = input["job_id"].as_i64().unwrap_or(0);
+    let scope = if job == 0 { "?1=0" } else { "w.job_id=?1" };
+    let sql = format!("SELECT w.id FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id WHERE j.state='running' AND w.stage IN ('triage','crop','final','annotation') AND w.lease IS NULL AND {scope} AND NOT EXISTS(SELECT 1 FROM agent_work active WHERE active.media_id=w.media_id AND active.lease IS NOT NULL) ORDER BY w.id LIMIT ?2");
+    let mut q = storage(tx.prepare(&sql))?;
     let ids: Vec<i64> = storage(
-        q.query_map(params![input["job_id"].as_i64().unwrap_or(0), limit], |r| {
-            r.get(0)
-        })
-        .and_then(|r| r.collect()),
+        q.query_map(params![job, limit], |r| r.get(0))
+            .and_then(|r| r.collect()),
     )?;
     drop(q);
     let mut items = Vec::new();
@@ -743,6 +760,18 @@ fn work(
         })?;
         let full = !args.original && args.bbox_1000_xyxy.is_none();
         let mut result = tools::view(repo, &settings, args)?;
+        if stage == "triage" && plan["illustration_minimum"].is_number() {
+            let score: Option<f64> = storage(repo.connection.query_row(
+                "SELECT json_extract(i.result,'$.score') FROM agent_pipeline_items i JOIN agent_pipelines p ON p.download_id=i.run WHERE p.job_id=?1 AND i.media=?2 AND i.sha=?3",
+                params![job_id,media_id,sha], |r| r.get(0),
+            ).optional())?.flatten();
+            result.metadata["illustration_filter"] = json!({
+                "screened_score":score,
+                "minimum": plan["illustration_minimum"],
+                "exclusions": RULES.iter().map(|(key, _, description)| (key.to_string(), json!(description))).collect::<serde_json::Map<String,Value>>(),
+                "instructions": "Before crop or annotation inspect the image. Submit screening=pass, uncertain or an exclusion key, plus aesthetic (0..10). For excluded, uncertain or low scores use work_assess with decision=defer, no crop or annotation. Human animal ears, school themes, lettering and removable edge marks alone are allowed."
+            });
+        }
         if full {
             let changed=storage(repo.connection.execute("UPDATE agent_work SET viewed=?5,expires=?6 WHERE id=?1 AND lease=?2 AND generation=?3 AND expires>?4 AND EXISTS(SELECT 1 FROM agent_jobs WHERE id=job_id AND state='running')",params![id,token,generation,now(),sha,now()+600]))?;
             if changed != 1 {
@@ -866,8 +895,42 @@ fn work(
             Ok((result, "final".into(), updated.sha256))
         }
         "assess" => {
+            let screening = payload.as_object_mut().unwrap().remove("screening");
             let mut args: AssessArgs = serde_json::from_value(payload)
                 .map_err(|e| error("invalid_arguments", &e.to_string()))?;
+            if let Some(minimum) = plan["illustration_minimum"]
+                .as_f64()
+                .filter(|_| stage == "triage")
+            {
+                let verdict = screening
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .unwrap_or("uncertain");
+                let reason = match verdict {
+                    "pass" => match args.aesthetic {
+                        Some(score) if (minimum..=10.0).contains(&score) => None,
+                        Some(score) if (0.0..minimum).contains(&score) => Some("美学分不足"),
+                        _ => Some("评分待复核"),
+                    },
+                    other => Some(
+                        RULES
+                            .iter()
+                            .find(|r| r.0 == other)
+                            .map_or("内容待复核", |r| r.1),
+                    ),
+                };
+                if let Some(reason) = reason {
+                    let reply = ServiceReply::success(
+                        json!({"decision":"defer","screening_reason":reason,"aesthetic":args.aesthetic,"files_deleted":0}),
+                    );
+                    return Ok((reply, "deferred".into(), sha.clone()));
+                }
+            } else if screening.is_some() && !plan["illustration_minimum"].is_number() {
+                return Err(error(
+                    "invalid_arguments",
+                    "screening requires illustration_minimum",
+                ));
+            }
             args.stage = if stage == "triage" && args.crop_candidate {
                 AssessmentStage::Preliminary
             } else {
@@ -974,7 +1037,7 @@ fn work(
                 .media_by_id(media_id)?
                 .ok_or(IngestError::InvalidMedia)?;
             let revision = annotation_revision(repo, &current)?;
-            let summary = json!({"stage":next,"status":reply.metadata["status"],"saved":reply.metadata["saved"],"preserved":reply.metadata["preserved"],"warning":reply.metadata["warning"],"bucket_plan":reply.metadata["bucket_plan"],"sha256":new_sha});
+            let summary = json!({"stage":next,"status":reply.metadata["status"],"screening_reason":reply.metadata["screening_reason"],"aesthetic":reply.metadata["aesthetic"],"saved":reply.metadata["saved"],"preserved":reply.metadata["preserved"],"warning":reply.metadata["warning"],"bucket_plan":reply.metadata["bucket_plan"],"sha256":new_sha});
             let tx = storage(
                 repo.connection
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
@@ -1060,6 +1123,14 @@ fn work(
 }
 
 pub fn tick(service: &AgentService, repo: &mut SqliteCatalog) -> Result<Value, IngestError> {
+    tick_for(service, repo, 0)
+}
+
+pub(super) fn tick_for(
+    service: &AgentService,
+    repo: &mut SqliteCatalog,
+    target: i64,
+) -> Result<Value, IngestError> {
     let tx = storage(
         repo.connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
@@ -1071,11 +1142,17 @@ pub fn tick(service: &AgentService, repo: &mut SqliteCatalog) -> Result<Value, I
     let expired: Vec<i64> = storage(q.query_map([now()], |r| r.get(0)).and_then(|r| r.collect()))?;
     drop(q);
     storage(tx.execute("UPDATE agent_work SET stage='recovery_required',lease=NULL,owner=NULL,busy=0,last_error='Interrupted worker; inspect artifacts before resubmitting' WHERE busy=1 AND expires<?1",[now()]))?;
-    let row:Option<(i64,i64,i64,String,String)>=storage(tx.query_row("SELECT w.id,w.job_id,w.media_id,j.options,w.sha FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id WHERE w.stage='local' AND j.state='running' ORDER BY w.id LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional())?;
+    let row:Option<(i64,i64,i64,String,String)>=storage(tx.query_row("SELECT w.id,w.job_id,w.media_id,j.options,w.sha FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id WHERE w.stage='local' AND j.state='running' AND (?1=0 OR w.job_id=?1) ORDER BY w.id LIMIT 1",[target],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional())?;
     let Some((id, job, media, raw, expected)) = row else {
         storage(tx.commit())?;
         for job in expired {
             finish(repo, job)?;
+        }
+        if target != 0 {
+            return Ok(json!({"processed":0}));
+        }
+        if let Some(progress) = super::pipeline::pending(service, repo)? {
+            return Ok(progress);
         }
         return super::downloads::tick(service, repo);
     };
@@ -1168,6 +1245,27 @@ pub fn tick(service: &AgentService, repo: &mut SqliteCatalog) -> Result<Value, I
                     "revision_conflict",
                     "Snapshot changed before preflight",
                 ));
+            }
+            if plan["illustration_minimum"].is_number() {
+                let duplicate: bool = storage(repo.connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM duplicate_candidates WHERE (first_id=?1 OR second_id=?1) AND json_extract(metadata,'$.state')='pending')",
+                    [media], |row| row.get(0),
+                ))?;
+                let reason = if duplicate {
+                    Some("待确认重复")
+                } else {
+                    local_reason(tag_hits(&m.post.tag_string), ALL)
+                };
+                if let Some(reason) = reason {
+                    storage(repo.connection.execute(
+                        "UPDATE agent_work SET result=?2 WHERE id=?1",
+                        params![
+                            id,
+                            json!({"screening_reason":reason,"source":"local"}).to_string()
+                        ],
+                    ))?;
+                    return Ok("deferred".into());
+                }
             }
             if plan["mode"] == "annotate" && plan["overwrite"] != true {
                 let mut complete = true;

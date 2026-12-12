@@ -295,12 +295,42 @@ impl Drop for Worker {
     }
 }
 
+// Kept in the same transaction as the feature and removed by existing edit invalidation.
+// This key never participates in similarity searches.
+fn binding(sha: &str) -> String {
+    format!("sha256:{sha}")
+}
+
+fn bound(repo: &SqliteCatalog, id: i64, sha: &str) -> Result<bool, IngestError> {
+    storage(repo.connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM visual_buckets
+         WHERE media_id=?1 AND version=?2 AND bucket=?3)",
+        params![id, VERSION, binding(sha)],
+        |row| row.get(0),
+    ))
+}
+
+fn matches_disk(media: &bdm_domain::ingest::StoredMedia) -> bool {
+    crate::editing::hash(&media.path).is_ok_and(|sha| sha == media.sha256)
+}
+
 pub fn run(
     repo: &mut SqliteCatalog,
     job: &mut WorkflowJob,
     root: &Path,
     cancel: &AtomicBool,
+    report: impl FnMut(&WorkflowJob),
+) -> Result<(), IngestError> {
+    run_with_phash(repo, job, root, cancel, report, phash)
+}
+
+fn run_with_phash(
+    repo: &mut SqliteCatalog,
+    job: &mut WorkflowJob,
+    root: &Path,
+    cancel: &AtomicBool,
     mut report: impl FnMut(&WorkflowJob),
+    mut compute: impl FnMut(&Path) -> Result<u64, IngestError>,
 ) -> Result<(), IngestError> {
     let scope: BTreeSet<_> = if job.analysis_scope.is_empty() {
         job.ids.iter().copied().collect()
@@ -325,7 +355,7 @@ pub fn run(
                 job.cursor += 1;
                 continue;
             };
-            let hash = match phash(&media.path) {
+            let hash = match compute(&media.path) {
                 Ok(hash) => hash,
                 Err(error) => {
                     *job.analysis_attempts.entry(id).or_default() += 1;
@@ -340,30 +370,42 @@ pub fn run(
                     if !job.deferred.contains(&id) {
                         job.deferred.push(id);
                     }
-                    storage(repo.connection.execute(
-                        "UPDATE analysis_jobs SET state='failed',reason=?2 WHERE media_id=?1",
-                        params![id, error.to_string()],
-                    ))?;
+                    {
+                        let lock = repo.media_lock.clone();
+                        let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+                        let current = repo.media_by_id(id)?;
+                        if current.is_some_and(|m| m.sha256 == media.sha256) {
+                            let sql = "UPDATE analysis_jobs SET state='failed',reason=?2
+                                       WHERE media_id=?1";
+                            storage(repo.connection.execute(sql, params![id, error.to_string()]))?;
+                        }
+                    }
                     job.cursor += 1;
                     repo.save_workflow(job)?;
                     report(job);
                     continue;
                 }
             };
-            let existing: Option<String> = storage(
+            let cached: (Option<String>, bool) = storage(
                 repo.connection
                     .query_row(
-                        "SELECT embedding FROM visual_features WHERE media_id=?1 AND version=?2",
-                        params![id, VERSION],
-                        |r| r.get(0),
+                        "SELECT embedding, EXISTS(SELECT 1 FROM visual_buckets
+                         WHERE media_id=?1 AND version=?2 AND bucket=?3)
+                         FROM visual_features WHERE media_id=?1 AND version=?2",
+                        params![id, VERSION, binding(&media.sha256)],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional(),
             )?
-            .flatten();
+            .unwrap_or_default();
+            let (existing, mut verified) = cached;
             let mut vector = existing
                 .map(|json| storage(serde_json::from_str::<Vec<f32>>(&json)))
                 .transpose()?;
             vector = vector.filter(|v| valid_vector(v));
+            if model_present && !verified {
+                vector = None;
+            }
             while vector.is_none()
                 && model_present
                 && *job.analysis_attempts.get(&id).unwrap_or(&0) < 3
@@ -384,7 +426,10 @@ pub fn run(
                         .infer(id, &media.path, cancel)
                 })();
                 match inferred {
-                    Ok(values) => vector = Some(values),
+                    Ok(values) => {
+                        vector = Some(values);
+                        verified = true;
+                    }
                     Err(IngestError::Cancelled) => {
                         job.state = "paused".into();
                         break;
@@ -413,26 +458,24 @@ pub fn run(
                 job.deferred.push(id);
             }
             incomplete |= vector.is_none();
-            // Agent analysis may run concurrently with cropping. Hold the OS
-            // media lock only after inference, and refuse a stale feature write.
-            // Legacy GUI runs already hold their own mutation lock.
+            // Inference stays outside the cross-process lock. From this point through
+            // candidate selection and deletion no cooperating editor can change either image.
             let lock = repo.media_lock.clone();
-            let _commit_guard = if job.kind == "agent-dedup" {
-                Some(lock.lock().map_err(|_| IngestError::Storage)?)
-            } else {
-                None
-            };
-            if job.kind == "agent-dedup"
-                && (repo
-                    .media_by_id(id)?
-                    .is_none_or(|current| current.sha256 != media.sha256)
-                    || crate::editing::hash(&media.path)? != media.sha256)
-            {
+            let guard = lock.lock().map_err(|_| IngestError::Storage)?;
+            repo.recover_overwrites_locked()?;
+            if repo.media_by_id(id)?.is_none_or(|current| {
+                current.sha256 != media.sha256
+                    || current.path != media.path
+                    || !matches_disk(&current)
+            }) {
+                drop(guard);
                 job.analysis_errors
                     .entry(id)
                     .or_default()
                     .push("Image changed during inference; features were not saved".into());
-                job.deferred.push(id);
+                if !job.deferred.contains(&id) {
+                    job.deferred.push(id);
+                }
                 job.cursor += 1;
                 repo.save_workflow(job)?;
                 report(job);
@@ -465,6 +508,9 @@ pub fn run(
                     let mut insert = storage(
                         tx.prepare_cached("INSERT OR IGNORE INTO visual_buckets VALUES(?1,?2,?3)"),
                     )?;
+                    if verified && vector.is_some() {
+                        storage(insert.execute(params![id, VERSION, binding(&media.sha256)]))?;
+                    }
                     for key in &keys {
                         storage(insert.execute(params![id, VERSION, key]))?;
                     }
@@ -516,6 +562,21 @@ pub fn run(
                 }
                 if pair.dual_confirmed() && job.kind != "agent-dedup" {
                     if let (Some(a), Some(b)) = (repo.media_by_id(id)?, repo.media_by_id(other)?) {
+                        if a.sha256 != media.sha256 || !matches_disk(&a) || !matches_disk(&b) {
+                            job.analysis_errors
+                                .entry(id)
+                                .or_default()
+                                .push(format!("Pair {id}/{other} changed; deletion skipped"));
+                            if !job.deferred.contains(&id) {
+                                job.deferred.push(id);
+                            }
+                            continue;
+                        }
+                        if !verified || !bound(repo, other, &b.sha256)? {
+                            repo.save_candidate(&pair)?;
+                            job.dedup_review_pairs.insert((pair.first, pair.second));
+                            continue;
+                        }
                         let quality = |m: &bdm_domain::ingest::StoredMedia| -> Result<SurvivorQuality,IngestError> {
                             let values:Option<(Option<f64>,Option<bool>)>=storage(repo.connection.query_row("SELECT aesthetic,watermark_free FROM media_quality WHERE media_id=?1",[m.id],|r|Ok((r.get(0)?,r.get(1)?))).optional())?;
                             let (aesthetic,watermark_free)=values.unwrap_or_default();
@@ -527,7 +588,8 @@ pub fn run(
                             (b.id, a.id)
                         };
                         let reason=format!("pHash={distance} cosine={cosine:?} model={VERSION}; priority aesthetic-if-both-known/pixels/PNG/confirmed-watermark-free/stable-id");
-                        repo.delete_media(&BTreeSet::from([remove]), Some(keep), &reason)?;
+                        let removed = BTreeSet::from([remove]);
+                        repo.delete_media_locked(&removed, Some(keep), &reason)?;
                         job.dedup_removed += 1;
                         pair.state = "automatic_removed".into();
                         if remove == id {
@@ -559,6 +621,7 @@ pub fn run(
                     }
                 ],
             ))?;
+            drop(guard);
             job.cursor += 1;
             repo.save_workflow(job)?;
             report(job);
@@ -640,6 +703,100 @@ mod tests {
     use super::*;
     use bdm_ports::IngestRepository;
     use sha2::Digest;
+
+    #[test]
+    fn edits_during_analysis_never_publish_stale_features_or_complete_new_work() {
+        for kind in ["dedup", "dedup-auto", "agent-dedup"] {
+            let mut f = crate::workflow_tests::fixture();
+            let root = f.directory.path().join("library");
+            let cancel = AtomicBool::new(false);
+            f.repo
+                .import(&f.post, &root, f.collection, 800, &cancel, &f.provider)
+                .unwrap();
+            let m = f.repo.list_media().unwrap().remove(0);
+            let db = f.directory.path().join("catalog.sqlite3");
+            let mut editor = SqliteCatalog::open(&db).unwrap();
+            let replacement = f.directory.path().join("different.png");
+            image::RgbImage::new(96, 64).save(&replacement).unwrap();
+            let mut job = f.repo.new_workflow(kind, vec![m.id]).unwrap();
+            let analyze = |path: &Path| {
+                let old = phash(path)?;
+                editor.overwrite_media_from_file(m.id, &m.sha256, &replacement, 1, false)?;
+                Ok(old)
+            };
+            run_with_phash(&mut f.repo, &mut job, &root, &cancel, |_| {}, analyze).unwrap();
+            assert_eq!(job.state, "deferred");
+            assert_eq!(job.deferred, vec![m.id]);
+            assert_eq!(job.dedup_removed, 0);
+            assert_eq!(f.repo.pending_analysis().unwrap(), vec![m.id]);
+            let sql = "SELECT COUNT(*) FROM visual_features";
+            let count: i64 = f.repo.connection.query_row(sql, [], |r| r.get(0)).unwrap();
+            assert_eq!(count, 0);
+            assert!(f.repo.list_candidates().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn auto_delete_requires_bound_embeddings_and_unchanged_files_on_both_sides() {
+        let mut f = crate::workflow_tests::fixture();
+        let root = f.directory.path().join("library");
+        let cancel = AtomicBool::new(false);
+        f.repo
+            .import(&f.post, &root, f.collection, 800, &cancel, &f.provider)
+            .unwrap();
+        let first = f.repo.list_media().unwrap().remove(0);
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(800, 800))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        f.provider.bytes = bytes.into_inner();
+        f.post.id += 1;
+        f.post.md5 = format!("{:x}", md5::Md5::digest(&f.provider.bytes));
+        f.post.file_size = f.provider.bytes.len() as u64;
+        f.repo
+            .import(&f.post, &root, f.collection, 800, &cancel, &f.provider)
+            .unwrap();
+        let second = f
+            .repo
+            .list_media()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.id != first.id)
+            .unwrap();
+        // Force a dual-signal match to isolate the final version checks.
+        let hash = format!("{:016x}", phash(&first.path).unwrap());
+        let mut vector = vec![0.0_f32; 384];
+        vector[0] = 1.0;
+        let json = serde_json::to_string(&vector).unwrap();
+        let insert = "INSERT INTO visual_features VALUES(?1,?2,?3,?4)";
+        for id in [first.id, second.id] {
+            let args = params![id, VERSION, hash, json];
+            f.repo.connection.execute(insert, args).unwrap();
+        }
+        let mark = "INSERT INTO visual_buckets VALUES(?1,?2,?3)";
+        let first_key = binding(&first.sha256);
+        let args = params![first.id, VERSION, first_key];
+        f.repo.connection.execute(mark, args).unwrap();
+        for changed in [false, true] {
+            if changed {
+                let second_key = binding(&second.sha256);
+                let args = params![second.id, VERSION, second_key];
+                f.repo.connection.execute(mark, args).unwrap();
+                std::fs::write(&second.path, b"externally changed").unwrap();
+            }
+            let mut job = f.repo.new_workflow("dedup-auto", vec![first.id]).unwrap();
+            job.review_similarity = Some(0.95);
+            run(&mut f.repo, &mut job, &root, &cancel, |_| {}).unwrap();
+            assert_eq!(job.dedup_removed, 0);
+            assert_eq!(f.repo.list_media().unwrap().len(), 2);
+            assert!(first.path.is_file() && second.path.is_file());
+            if changed {
+                assert_eq!(job.state, "deferred");
+            } else {
+                assert_eq!(job.dedup_review_pairs.len(), 1);
+            }
+        }
+    }
 
     #[test]
     fn relaxed_review_finds_cross_batch_variants_without_buckets_and_never_relaxes_deletion() {

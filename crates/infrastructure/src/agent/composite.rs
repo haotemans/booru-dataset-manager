@@ -48,7 +48,7 @@ pub(super) fn dispatch(
     match operation {
         "work_next" => next(service, parse(input)?),
         "work_apply_view" => apply_view(service, parse(input)?),
-        "work_finish" => finish(service, repo, parse(input)?),
+        "work_finish" => finish_next(service, repo, parse(input)?),
         _ => Err(error("unknown_operation", operation)),
     }
 }
@@ -199,6 +199,47 @@ fn child_matches_receipt(
     Ok(stored == actual)
 }
 
+// Keep pixels out of the durable write receipt. Replaying a completed finish
+// reuses the scoped claim, then revalidates its lease and current file.
+fn finish_next(
+    service: &AgentService,
+    repo: &mut SqliteCatalog,
+    args: WorkFinishArgs,
+) -> Result<ServiceReply, IngestError> {
+    let Some(owner) = args.payload.next_owner.clone() else {
+        return finish(service, repo, args);
+    };
+    if owner.trim().is_empty() || owner.len() > 128 || owner.chars().any(char::is_control) {
+        return Err(error("invalid_arguments", "Invalid next_owner"));
+    }
+    let request_id = format!(
+        "advance:{}",
+        digest(&json!([args.work_id, args.generation, args.request_id]))
+    );
+    let mut saved = finish(service, repo, args)?;
+    if saved.is_error || saved.metadata["next"]["operation"] != "work_next" {
+        return Ok(saved);
+    }
+    let Some(job_id) = saved.metadata["next"]["job_id"].as_i64() else {
+        return Ok(saved);
+    };
+    let following = service.execute(
+        "work_next",
+        json!({"job_id":job_id,"request_id":request_id,"owner":owner}),
+    );
+    saved.metadata["next"] = following.metadata["next"].clone();
+    saved.metadata["next_item_status"] = json!(if following.is_error {
+        "error"
+    } else if following.image.is_some() {
+        "ready"
+    } else {
+        "empty"
+    });
+    saved.metadata["next_item"] = following.metadata;
+    saved.image = following.image;
+    Ok(saved)
+}
+
 fn finish(
     service: &AgentService,
     repo: &mut SqliteCatalog,
@@ -234,7 +275,7 @@ fn finish(
         [input["work_id"].as_i64()],
         |r| Ok((r.get(0)?, r.get(1)?)),
     ))?;
-    let mut metadata = json!({"status":if is_error{"error"}else if stage=="annotation"{"partial"}else{"ok"},"work_id":input["work_id"],"assessment_saved":assessment_ok,"annotation_attempted":annotation.is_some(),"next_stage":stage,"next":last.metadata["next"],"code":last.metadata["code"],"assessment":assessment.metadata,"annotation":annotation.as_ref().map(|r|&r.metadata)});
+    let mut metadata = json!({"status":if is_error{"error"}else if stage=="annotation"{"partial"}else{"ok"},"work_id":input["work_id"],"assessment_saved":assessment_ok && assessment.metadata["screening_reason"].is_null(),"annotation_attempted":annotation.is_some(),"next_stage":stage,"next":last.metadata["next"],"code":last.metadata["code"],"assessment":assessment.metadata,"annotation":annotation.as_ref().map(|r|&r.metadata)});
     if !is_error && matches!(stage.as_str(), "completed" | "review" | "deferred") {
         metadata["next"] = json!({"operation":"work_next","tool":"bdm_work_next","job_id":job_id,"required":["owner","request_id"],"hint":"Use a new request_id to advance within this authorized job. If no item is available, inspect job status instead of busy-polling."});
     }
@@ -312,6 +353,60 @@ mod tests {
             )
             .unwrap()
     }
+    #[test]
+    fn finish_next_reuses_the_claim_and_preserves_the_first_save_on_release() {
+        let (f, _, m) = fixture();
+        f.repo.connection.execute("INSERT INTO media(md5,metadata,keep) SELECT 'next-preview',metadata,0 FROM media WHERE id=?1",[m.id]).unwrap();
+        let second = f.repo.connection.last_insert_rowid();
+        f.repo
+            .connection
+            .execute(
+                "UPDATE media SET metadata=json_set(metadata,'$.id',?1) WHERE id=?1",
+                [second],
+            )
+            .unwrap();
+        let (s, job) = ready(&f, vec![m.id, second], "curate", json!(["caption"]));
+        let first = take(&s, job, "first");
+        let mut input = finish_input(&first.metadata["work"], "save");
+        input["payload"]["next_owner"] = json!("worker");
+        let result = s.execute("work_finish", input.clone());
+        assert!(result.image.is_some(), "{}", result.metadata);
+        assert_eq!(result.metadata["next_item_status"], "ready");
+        let work = &result.metadata["next_item"]["work"];
+        assert_eq!(
+            result.metadata["next_item"]["claim"]["items"][0]["media_id"],
+            second
+        );
+        let replay = s.execute("work_finish", input.clone());
+        assert_eq!(replay.metadata["next_item"]["work"], *work);
+        assert!(replay.image.is_some());
+        ok(&s, "work_release", lease(work));
+        let stale = s.execute("work_finish", input);
+        assert!(!stale.is_error);
+        assert_eq!(stale.metadata["next_stage"], "completed");
+        assert_eq!(stale.metadata["next_item_status"], "error");
+        assert!(stale.image.is_none());
+        assert_eq!(audit_count(&f, "agent_annotation"), 1);
+    }
+
+    #[test]
+    fn finish_next_does_not_advance_outside_the_job() {
+        let (f, _, m) = fixture();
+        let (s, job) = ready(&f, vec![m.id], "curate", json!(["caption"]));
+        let first = take(&s, job, "first");
+        let mut input = finish_input(&first.metadata["work"], "save");
+        input["payload"]["next_owner"] = json!(" ");
+        assert!(s.execute("work_finish", input.clone()).is_error);
+        assert_eq!(audit_count(&f, "agent_assessment"), 0);
+        input["payload"]["next_owner"] = json!("worker");
+        let result = ok(&s, "work_finish", input.clone());
+        assert_eq!(result["next_item_status"], "empty");
+        assert_eq!(result["next"]["job_id"], job);
+        assert_eq!(result["next"]["operation"], "job_status");
+        input["payload"]["next_owner"] = json!("other");
+        assert!(s.execute("work_finish", input).is_error);
+    }
+
     #[test]
     fn next_claim_is_atomic_on_replay_and_does_not_claim_a_second_image() {
         let (f, _, m) = fixture();
@@ -398,6 +493,62 @@ mod tests {
         assert_eq!(count, 1);
     }
     #[test]
+    fn illustration_local_exclusion_skips_claim_and_preserves_original() {
+        let (f, _, m) = fixture();
+        f.repo.connection.execute(
+            "UPDATE media SET metadata=json_set(metadata,'$.post.tag_string','1girl comic') WHERE id=?1",
+            [m.id],
+        ).unwrap();
+        let s = service(&f, true);
+        let job = ok(&s, "job_submit", json!({"request_id":"local","media_ids":[m.id],"mode":"curate","illustration_minimum":7}))["job_id"].clone();
+        assert_eq!(ok(&s, "jobs_tick", json!({}))["stage"], "deferred");
+        let status = ok(&s, "job_status", json!({"job_id":job}));
+        assert_eq!(
+            status["items"][0]["result"]["screening_reason"],
+            "漫画与分镜"
+        );
+        assert_eq!(status["state"], "completed");
+        assert!(m.path.exists());
+        assert_eq!(audit_count(&f, "agent_assessment"), 0);
+    }
+
+    #[test]
+    fn illustration_gate_precedes_crop_and_finish() {
+        for (verdict, score, expected) in [
+            ("pass", 6, "deferred"),
+            ("uncertain", 9, "deferred"),
+            ("unfinished", 9, "deferred"),
+            ("pass", 7, "completed"),
+        ] {
+            let (f, _, m) = fixture();
+            let s = service(&f, true);
+            let job = ok(&s, "job_submit", json!({"request_id":"screen","media_ids":[m.id],"mode":"curate","outputs":["caption"],"illustration_minimum":7}))["job_id"].as_i64().unwrap();
+            ok(&s, "jobs_tick", json!({}));
+            let view = take(&s, job, "claim");
+            assert_eq!(view.metadata["illustration_filter"]["minimum"], 7);
+            let work = &view.metadata["work"];
+            let mut input = finish_input(work, "finish");
+            let a = &mut input["payload"]["assessment"];
+            a["screening"] = json!(verdict);
+            a["aesthetic"] = json!(score);
+            if verdict == "unfinished" {
+                a["crop_candidate"] = json!(true);
+                let result = ok(&s, "work_assess", leased_input(work, "proposal", a.clone()));
+                assert_eq!(result["next_stage"], "deferred");
+            } else {
+                let result = ok(&s, "work_finish", input);
+                assert_eq!(result["next_stage"], expected);
+                assert_eq!(result["annotation_attempted"], expected == "completed");
+            }
+            assert_eq!(
+                audit_count(&f, "agent_annotation"),
+                i64::from(expected == "completed")
+            );
+            assert!(m.path.exists());
+        }
+    }
+
+    #[test]
     fn finish_replay_never_duplicates_assessment_or_annotation() {
         let (f, _, m) = fixture();
         let (s, job) = ready(&f, vec![m.id], "curate", json!(["caption"]));
@@ -480,11 +631,13 @@ mod tests {
         let work = take(&s, job, "claim").metadata["work"].clone();
         let before = std::fs::read(m.path.with_extension("txt")).ok();
         let mut input = finish_input(&work, "bad-caption");
+        input["payload"]["next_owner"] = json!("worker");
         input["payload"]["annotation"]["caption"] = json!("");
         let rejected = s.execute("work_finish", input.clone());
         assert!(rejected.is_error);
         assert_eq!(rejected.metadata["assessment_saved"], true);
         assert_eq!(rejected.metadata["next_stage"], "annotation");
+        assert!(rejected.metadata.get("next_item").is_none());
         assert_eq!(std::fs::read(m.path.with_extension("txt")).ok(), before);
         assert_eq!(rejected.metadata, s.execute("work_finish", input).metadata);
         let mut fix = lease(&work);

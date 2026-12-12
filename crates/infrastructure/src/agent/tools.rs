@@ -266,9 +266,17 @@ fn review_summary(repo: &SqliteCatalog, m: &StoredMedia) -> Result<Value, Ingest
     Ok(repo.agent_review_value(m.id)?.map(|r|json!({"decision":r["decision"],"current":r["image_sha256"]==m.sha256,"stage":r["report"]["stage"],"crop_candidate":r["report"]["crop_candidate"],"requires_final_assessment":r["report"]["stage"]=="preliminary","aesthetic":r["report"]["aesthetic"],"training_suitability":r["report"]["training_suitability"],"reason":r["report"]["reason"].as_str().unwrap_or("").chars().take(160).collect::<String>()})).unwrap_or(Value::Null))
 }
 fn page(mut rows: Vec<Value>, field: &str) -> ServiceReply {
-    while rows.len() > 1 && serde_json::to_vec(&rows).is_ok_and(|b| b.len() > 7800) {
-        rows.pop();
+    // Serialize each row once, counting the array brackets and commas.
+    let mut bytes = 2;
+    let mut count = rows.len();
+    for (i, row) in rows.iter().enumerate() {
+        bytes += usize::from(i > 0) + row.to_string().len();
+        if i > 0 && bytes > 7800 {
+            count = i;
+            break;
+        }
     }
+    rows.truncate(count);
     let next = rows.last().and_then(|r| r["id"].as_i64());
     let action = if field == "collections" {
         json!({"tool":"bdm_list_media","hint":"Use the selected collection tag; no need to list collections again."})
@@ -506,7 +514,7 @@ pub(super) fn crop(
         }
         let saved = repo.commit_repair(m.id, &preview)?;
         let saved = if args.overwrite_original {
-            repo.commit_current_edit_overwrite(saved.id)?
+            repo.commit_current_edit_overwrite(saved.id, &saved.sha256)?
         } else {
             saved
         };
@@ -1256,6 +1264,7 @@ pub(super) fn delete_media(
         }
     }
     let mut ids = BTreeSet::new();
+    let mut versions = Vec::with_capacity(args.media_ids.len());
     for (index, &id) in args.media_ids.iter().enumerate() {
         if id <= 0 || !ids.insert(id) {
             return Err(guidance_error(
@@ -1269,9 +1278,9 @@ pub(super) fn delete_media(
             .expected_sha256
             .as_ref()
             .map_or(current.sha256.as_str(), |hashes| hashes[index].as_str());
-        media(repo, settings, id, Some(expected))?;
+        versions.push((id, expected.to_owned()));
     }
-    if let Some(survivor) = args.survivor_id {
+    let survivor_version = if let Some(survivor) = args.survivor_id {
         if survivor <= 0 || ids.contains(&survivor) {
             return Err(guidance_error(
                 "invalid_arguments",
@@ -1279,9 +1288,24 @@ pub(super) fn delete_media(
                 json!({"action":"correct_request","fields":["survivor_id"]}),
             ));
         }
-        media(repo, settings, survivor, None)?;
+        Some(media(repo, settings, survivor, None)?.sha256)
+    } else {
+        None
+    };
+    {
+        // Keep validation and journal creation in the same cross-process critical section.
+        let lock = repo.media_lock.clone();
+        let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        for (id, expected) in &versions {
+            media(repo, settings, *id, Some(expected))?;
+        }
+        if let Some((id, expected)) = args.survivor_id.zip(survivor_version.as_deref()) {
+            if media(repo, settings, id, None)?.sha256 != expected {
+                return Err(IngestError::Integrity);
+            }
+        }
+        repo.delete_media_locked(&ids, args.survivor_id, &args.reason)?;
     }
-    repo.delete_media(&ids, args.survivor_id, &args.reason)?;
     let deleted: Vec<i64> = ids.iter().copied().collect();
     repo.audit(
         "agent_delete_media",
@@ -1355,7 +1379,7 @@ pub(super) fn overwrite_media(
                 json!({"tool":"bdm_view_image","args":{"media_id":m.id,"original":false}}),
             ));
         }
-        let saved = repo.commit_current_edit_overwrite(m.id)?;
+        let saved = repo.commit_current_edit_overwrite(m.id, &args.expected_sha256)?;
         (saved, "commit_current_edit")
     };
     repo.audit(

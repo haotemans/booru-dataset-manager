@@ -58,10 +58,11 @@ pub(super) fn dispatch(
     }
     if matches!(
         operation,
-        "download_submit" | "download_query_submit" | "download_pixiv_submit"
+        "download_submit" | "download_query_submit" | "download_pixiv_submit" | "pipeline_submit"
     ) {
         let pixiv = operation == "download_pixiv_submit";
-        let query_mode = operation == "download_query_submit";
+        let pipeline = operation == "pipeline_submit";
+        let query_mode = pipeline || operation == "download_query_submit";
         let request = input["request_id"]
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
@@ -125,7 +126,16 @@ pub(super) fn dispatch(
         } else {
             source
         };
-        let parameters = if pixiv {
+        let parameters = if pipeline {
+            json!([
+                "pipeline",
+                query,
+                side,
+                source,
+                input["illustration_minimum"],
+                input["max_uploads"]
+            ])
+        } else if pixiv {
             json!([scope, side, source, pixiv_max_works])
         } else if let Some(ref query) = query {
             json!([query, side, source])
@@ -217,6 +227,12 @@ pub(super) fn dispatch(
             "INSERT INTO agent_downloads VALUES(?1,?2,?3,'queued',0)",
             params![id, request, fingerprint],
         ))?;
+        if pipeline {
+            storage(tx.execute(
+                "INSERT INTO agent_pipelines(download_id,options,baseline) VALUES(?1,?2,(SELECT coalesce(max(id),0) FROM media))",
+                params![id, input.to_string()],
+            ))?;
+        }
         storage(tx.commit())?;
         repo.audit(
             "agent_job_event",
@@ -258,13 +274,21 @@ fn replay(
 }
 
 pub(super) fn tick(service: &AgentService, repo: &mut SqliteCatalog) -> Result<Value, IngestError> {
+    tick_for(service, repo, 0)
+}
+
+pub(super) fn tick_for(
+    service: &AgentService,
+    repo: &mut SqliteCatalog,
+    target: i64,
+) -> Result<Value, IngestError> {
     let tx = storage(
         repo.connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
     )?;
     storage(tx.execute("UPDATE ingest_jobs SET metadata=json_set(metadata,'$.state','paused','$.error','Local worker stopped; resume continues the saved cursor') WHERE id IN (SELECT id FROM agent_downloads WHERE state IN ('running','pausing') AND expires<?1)",[now()]))?;
     storage(tx.execute("UPDATE agent_downloads SET state='paused' WHERE state IN ('running','pausing') AND expires<?1",[now()]))?;
-    let row:Option<(i64,String)>=storage(tx.query_row("SELECT a.id,i.metadata FROM agent_downloads a JOIN ingest_jobs i ON a.id=i.id WHERE a.state='queued' AND NOT EXISTS(SELECT 1 FROM agent_downloads active WHERE active.state IN ('running','pausing')) ORDER BY a.id LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?))).optional())?;
+    let row:Option<(i64,String)>=storage(tx.query_row("SELECT a.id,i.metadata FROM agent_downloads a JOIN ingest_jobs i ON a.id=i.id WHERE a.state='queued' AND (?1=0 OR a.id=?1) AND NOT EXISTS(SELECT 1 FROM agent_downloads active WHERE active.state IN ('running','pausing')) ORDER BY a.id LIMIT 1",[target],|r|Ok((r.get(0)?,r.get(1)?))).optional())?;
     let Some((id, raw)) = row else {
         storage(tx.commit())?;
         return Ok(json!({"processed":0}));

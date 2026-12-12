@@ -3,7 +3,9 @@ mod composite;
 mod control_params;
 pub(crate) mod downloads;
 pub mod jobs;
+pub mod monitor;
 mod params;
+mod pipeline;
 mod preview;
 pub mod service;
 mod state;
@@ -129,6 +131,9 @@ impl AgentServer {
 
 fn operation_tool(operation: &str) -> &'static str {
     match operation {
+        "pipeline" => "bdm_pipeline",
+        "quality_scan" => "bdm_quality_scan",
+        "aesthetic_scan" => "bdm_aesthetic_scan",
         "work_next" => "bdm_work_next",
         "work_apply_view" => "bdm_work_apply_view",
         "work_finish" => "bdm_work_finish",
@@ -158,6 +163,32 @@ fn operation_tool(operation: &str) -> &'static str {
 #[tool_router]
 impl AgentServer {
     #[tool(
+        description = "Queue a tag download once and prepare only newly imported IDs for curation. Submit with request_id and query. Daemon runs the queue; without it call advance for this download_id. Status returns job_id and counts. Default is local dedup, quality, preferences then Agent triage. Google uploads require explicit permission and max_uploads. Never deletes, crops or exports automatically."
+    )]
+    async fn bdm_pipeline(&self, Parameters(args): Parameters<Pipeline>) -> CallToolResult {
+        self.execute_operation("pipeline".into(), json!(args)).await
+    }
+
+    #[tool(
+        description = "Check 1..64 scoped IDs locally for integrity, dimensions, contrast, unresolved duplicate pairs and tag exclusions. Returns compact reasons and eligible IDs, no image transfer or edits."
+    )]
+    async fn bdm_quality_scan(&self, Parameters(args): Parameters<QualityScan>) -> CallToolResult {
+        self.execute_operation("quality_scan".into(), json!(args))
+            .await
+    }
+
+    #[tool(
+        description = "Check 1..20 IDs with local gates and reusable Gemini scores. Cache only by default. Set allow_google_upload=true only with authorization to send these originals to Google, which may charge. No annotation or deletion."
+    )]
+    async fn bdm_aesthetic_scan(
+        &self,
+        Parameters(args): Parameters<AestheticScan>,
+    ) -> CallToolResult {
+        self.execute_operation("aesthetic_scan".into(), json!(args))
+            .await
+    }
+
+    #[tool(
         description = "Claim ONE image and return its current pixels plus work lease in one call. request_id makes retries return the same claim, never silently claim another image. Use a new ID to advance; an empty claim remains empty on replay. Inspect the image before any decision. Expired/released lease replays fail rather than reclaim. Always sends pixels; display-only JPEG by default."
     )]
     async fn bdm_work_next(&self, Parameters(args): Parameters<WorkNextArgs>) -> CallToolResult {
@@ -177,7 +208,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "For a viewed final curation image, submit final assessment and requested annotation in one round trip. KEEP requires annotation; REJECT/DEFER forbid it; crop_candidate must be false. Server runs existing checks in order. These are separate recoverable writes: assessment may save even if annotation fails. Read both phase results; correct missing outputs via work_annotate. Exact retries resume/replay child receipts; changed inputs need a new ID. Never skips crop preview or post-crop inspection."
+        description = "Finish a viewed image. Optionally set payload.next_owner to receive the next same-job image in next_item after terminal success. Inspect it before any decision. Retry identical arguments to recover the same claim. KEEP requires annotation; REJECT/DEFER forbid it; crop_candidate must be false. Server runs existing checks in order. These are separate recoverable writes: assessment may save even if annotation fails. Read both phase results; correct missing outputs via work_annotate. Exact retries resume/replay child receipts; changed inputs need a new ID. Never skips crop preview or post-crop inspection."
     )]
     async fn bdm_work_finish(
         &self,
@@ -187,7 +218,7 @@ impl AgentServer {
             .await
     }
     #[tool(
-        description = "Plan, submit, inspect or control durable jobs. Each operation has its exact typed input in this schema. Read policy; plan/submit use media_ids OR an exact collection. Resume requested outputs only by default. jobs_tick runs local preflight, never hosted inference."
+        description = "Plan, submit, inspect or control durable jobs. Each operation has its exact typed input in this schema. Read policy; plan/submit use media_ids OR an exact collection. Resume requested outputs only by default. jobs_tick processes queued work including explicitly authorized screening."
     )]
     async fn bdm_job(&self, Parameters(args): Parameters<JobRequest>) -> CallToolResult {
         let request = json!(args);
@@ -294,6 +325,9 @@ impl AgentServer {
         if !matches!(
             args.operation.as_str(),
             "describe"
+                | "pipeline"
+                | "quality_scan"
+                | "aesthetic_scan"
                 | "character_repair"
                 | "doctor"
                 | "download_submit"

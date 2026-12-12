@@ -20,6 +20,24 @@ jobs:
       - run: cargo test --workspace --locked --no-fail-fast
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo build --locked -p bdm-desktop -p bdm-agent
+      - name: Capture native workbench and collection pages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y fonts-noto-cjk xvfb xauth libxkbcommon-x11-0 libgl1-mesa-dri libegl1 libgl1
+          xvfb-run -a -s "-screen 0 1600x1100x24" timeout 60s target/debug/bdm-desktop --capture "$RUNNER_TEMP/board" --capture-agent-board
+          test -s "$RUNNER_TEMP/board/capture.complete"
+          xvfb-run -a -s "-screen 0 1600x1100x24" timeout 60s target/debug/bdm-desktop --capture "$RUNNER_TEMP/collections" --capture-collections
+          test -s "$RUNNER_TEMP/collections/capture.complete"
+          test -s "$RUNNER_TEMP/collections/artists.png"
+          test -s "$RUNNER_TEMP/collections/characters.png"
+          cp "$RUNNER_TEMP/collections/"*.png "$RUNNER_TEMP/board/"
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: agent-board-screenshots
+          path: ${{ runner.temp }}/board/*.png
+          if-no-files-found: error
   check-modelscope:
     runs-on: ubuntu-latest
     steps:

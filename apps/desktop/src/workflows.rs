@@ -808,8 +808,24 @@ mod tests {
         }
     }
 }
+struct ExportCheck {
+    job: WorkflowJob,
+    pending: Receiver<Result<bdm_infrastructure::export::Preview, String>>,
+    preview: Option<bdm_infrastructure::export::Preview>,
+}
+
+impl ExportCheck {
+    fn matches(&self, job: &WorkflowJob) -> bool {
+        self.job.destination == job.destination
+            && self.job.mode == job.mode
+            && self.job.export_layout == job.export_layout
+            && self.job.ids == job.ids
+    }
+}
+
 #[derive(Default)]
 pub struct WorkflowSettings {
+    export_check: Option<ExportCheck>,
     pub overwrite_optimized: bool,
     pub optimize_hint: String,
     pub jobs: Vec<WorkflowJob>,
@@ -836,6 +852,112 @@ pub struct WorkflowSettings {
 }
 
 impl BdmApp {
+    fn configure_export(&self, job: &mut WorkflowJob) -> Result<(), String> {
+        job.mode = if self.action_mode == 0 {
+            "caption"
+        } else {
+            "tags"
+        }
+        .into();
+        let destination = std::path::Path::new(self.workflows.export_root.trim());
+        if !destination.is_absolute() {
+            return Err("请输入导出目录的绝对路径。".into());
+        }
+        job.destination = destination.display().to_string();
+        job.export_layout = if self.workflows.export_multires {
+            "multi-resolution"
+        } else if self.workflows.export_folders {
+            "folders"
+        } else {
+            "flat"
+        }
+        .into();
+        Ok(())
+    }
+
+    pub(crate) fn reset_export_check(&mut self) {
+        self.workflows.export_check = None;
+    }
+
+    pub(crate) fn check_export(
+        &mut self,
+        ctx: &egui::Context,
+        ids: Vec<i64>,
+    ) -> Result<(), String> {
+        let mut job = WorkflowJob {
+            ids,
+            ..Default::default()
+        };
+        self.configure_export(&mut job)?;
+        let path = self.catalog.path.clone().ok_or("本地数据库未打开。")?;
+        let (tx, pending) = mpsc::channel();
+        let repaint = ctx.clone();
+        let request = job.clone();
+        std::thread::Builder::new()
+            .name("export-preview".into())
+            .spawn(move || {
+                use bdm_infrastructure::catalog::SqliteCatalog;
+                let result = SqliteCatalog::connect_existing(&path, true)
+                    .map_err(|e| e.to_string())
+                    .and_then(|repo| {
+                        bdm_infrastructure::export::preview(&repo, &request)
+                            .map_err(|e| e.to_string())
+                    });
+                let _ = tx.send(result);
+                repaint.request_repaint();
+            })
+            .map_err(|e| e.to_string())?;
+        self.workflows.error = None;
+        self.workflows.export_check = Some(ExportCheck {
+            job,
+            pending,
+            preview: None,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn export_controls(&mut self, ui: &mut egui::Ui) -> &'static str {
+        if self.workflows.export_check.is_none() {
+            return "检查导出";
+        }
+        let mut job = WorkflowJob {
+            ids: self.action_ids(),
+            ..Default::default()
+        };
+        let valid = self.configure_export(&mut job).is_ok();
+        let Some(check) = self.workflows.export_check.as_mut() else {
+            return "检查导出";
+        };
+        if !valid || !check.matches(&job) {
+            self.reset_export_check();
+            return "检查导出";
+        }
+        if check.preview.is_none() {
+            match check.pending.try_recv() {
+                Ok(Ok(preview)) => check.preview = Some(preview),
+                Err(TryRecvError::Empty) => return "检查中…",
+                other => {
+                    self.workflows.error = Some(match other {
+                        Ok(Err(error)) => error,
+                        _ => "检查已中断，请重试。".into(),
+                    });
+                    self.reset_export_check();
+                    return "检查导出";
+                }
+            }
+        }
+        if let Some(preview) = &check.preview {
+            ui.label(&preview.summary);
+            ui.label("已有 TXT 将原样保留。若需全部使用新文本，请换用空目录。");
+            if ui.link("改用其他目录").clicked() {
+                self.workflows.export_root.clear();
+                self.reset_export_check();
+                return "检查导出";
+            }
+        }
+        "确认导出"
+    }
+
     pub fn workflow_active(&self) -> bool {
         self.workflows.pending.is_some() || self.similarity_review.is_saving()
     }
@@ -1001,25 +1123,14 @@ impl BdmApp {
             job.analysis_attempts.clear();
         }
         if job.kind == "export" && resume.is_none() {
-            job.mode = if self.action_mode == 0 {
-                "caption"
-            } else {
-                "tags"
+            self.configure_export(&mut job)?;
+            let Some(check) = self.workflows.export_check.take() else {
+                return Err("请先检查导出范围和已有 TXT。".into());
+            };
+            if !check.matches(&job) {
+                return Err("导出设置已变化，请重新检查。".into());
             }
-            .into();
-            let destination = std::path::Path::new(self.workflows.export_root.trim());
-            if !destination.is_absolute() {
-                return Err("请输入导出目录的绝对路径。".into());
-            }
-            job.destination = destination.display().to_string();
-            job.export_layout = if self.workflows.export_multires {
-                "multi-resolution"
-            } else if self.workflows.export_folders {
-                "folders"
-            } else {
-                "flat"
-            }
-            .into();
+            job.export_fingerprint = check.preview.ok_or("导出检查尚未完成。")?.fingerprint;
         }
         if job.kind.starts_with("dedup") && resume.is_none() && self.prefs.similar_image_review {
             job.review_similarity = Some(self.prefs.review_similarity);
@@ -1202,7 +1313,7 @@ impl BdmApp {
             match scope.mode.as_str() {
                 "tags" => "优化标签",
                 "caption" => "优化自然语言",
-                _ => "V4 联合视觉标注（自然语言 + 优化标签 + 文字 BBox）",
+                _ => "V4 联合视觉标注（自然语言 + 优化标签 + 文字 BBox + 美学评分）",
             }
         ));
         if !scope.user_hint.is_empty() {
@@ -1336,10 +1447,14 @@ impl BdmApp {
         let mut changed = false;
         let mut finished = false;
         let mut stopped = false;
+        let mut completed_export = None;
         loop {
             match receiver.try_recv() {
                 Ok(Event::Job(job)) => {
                     let job = *job;
+                    if job.state == "completed" && !job.export_summary.is_empty() {
+                        completed_export = Some(job.export_summary.clone());
+                    }
                     stopped |= matches!(job.state.as_str(), "paused" | "failed" | "interrupted");
                     if let Some(old) = self.workflows.jobs.iter_mut().find(|j| j.id == job.id) {
                         *old = job;
@@ -1373,6 +1488,9 @@ impl BdmApp {
                     break;
                 }
             }
+        }
+        if let Some(summary) = completed_export {
+            self.notify(ctx, &summary);
         }
         if done {
             if (stopped || !finished)
@@ -1804,6 +1922,9 @@ impl BdmApp {
                                     ));
                                 } else {
                                     ui.label(format!("{} / {}", job.cursor, job.ids.len()));
+                                    if !job.export_summary.is_empty() {
+                                        ui.label(&job.export_summary);
+                                    }
                                 }
                                 if job.dedup_stats_recorded {
                                     icon_stat(
@@ -1875,9 +1996,7 @@ impl BdmApp {
             crate::review_ui::section().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-                    egui::RichText::new(format!("待确认角色关系 · {}", pending.len()))
-                        .size(12.0)
-                        .color(AMBER),
+                    egui::RichText::new(format!("待确认角色关系 · {}", pending.len())).color(AMBER),
                 );
                 egui::ScrollArea::vertical()
                     .id_salt("character-pending-relations")
@@ -1917,7 +2036,6 @@ impl BdmApp {
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 egui::RichText::new(format!("已生效 {confirmed} · 待确认 {}", pending.len()))
-                    .size(12.0)
                     .color(MUTED),
             )
             .on_hover_text(
@@ -1954,7 +2072,7 @@ impl BdmApp {
                 self.process_discovered_relationships(ui.ctx());
             }
             if let Some(summary) = &self.workflows.relationship_summary {
-                ui.label(egui::RichText::new("处理状态").size(12.0).color(MUTED))
+                ui.label(egui::RichText::new("处理状态").color(MUTED))
                     .on_hover_text(summary);
             }
         });
@@ -1962,11 +2080,7 @@ impl BdmApp {
             ui.add_space(6.0);
             crate::review_ui::section().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(
-                    egui::RichText::new("待确认角色关系")
-                        .size(12.0)
-                        .color(AMBER),
-                );
+                ui.label(egui::RichText::new("待确认角色关系").color(AMBER));
                 egui::ScrollArea::vertical()
                     .id_salt("character-settings-pending-relations")
                     .max_height(100.0)
@@ -1978,7 +2092,7 @@ impl BdmApp {
             });
         }
         ui.add_space(10.0);
-        ui.label(egui::RichText::new("已生效关系").font(medium(13.0)));
+        ui.label("已生效关系");
         let relations: Vec<_> = self
             .workflows
             .rules
@@ -1988,11 +2102,7 @@ impl BdmApp {
             .cloned()
             .collect();
         if relations.is_empty() {
-            ui.label(
-                egui::RichText::new("暂无已生效关系。")
-                    .size(12.0)
-                    .color(MUTED),
-            );
+            ui.label(egui::RichText::new("暂无已生效关系。").color(MUTED));
         } else {
             egui::ScrollArea::vertical()
                 .id_salt("character-settings-confirmed-relations")
@@ -2006,7 +2116,6 @@ impl BdmApp {
         ui.add_space(6.0);
         ui.label(
             egui::RichText::new("拒绝关系后，刷新也不会自动恢复；重新手动添加可恢复。")
-                .size(12.0)
                 .color(MUTED),
         );
         ui.horizontal_wrapped(|ui| {
@@ -2052,10 +2161,10 @@ impl BdmApp {
         };
         ui.horizontal_wrapped(|ui| {
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new(format!("{} → {}", relation.base, relation.variant))
-                        .size(12.0),
-                )
+                egui::Label::new(egui::RichText::new(format!(
+                    "{} → {}",
+                    relation.base, relation.variant
+                )))
                 .wrap(),
             );
             ui.label(
@@ -2066,7 +2175,6 @@ impl BdmApp {
                 } else {
                     "待确认"
                 })
-                .size(12.0)
                 .color(MUTED),
             )
             .on_hover_text(&relation.evidence);

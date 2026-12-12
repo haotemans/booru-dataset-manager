@@ -2,6 +2,15 @@ use crate::{app::BdmApp, model::*, theme::*, widgets::*};
 use eframe::egui::{self, vec2, RichText, Sense, Stroke};
 use std::collections::BTreeSet;
 
+fn collection_search_key(value: &str) -> String {
+    value
+        .split(|ch: char| ch == '_' || ch.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 impl BdmApp {
     pub fn scope_media(&self) -> Vec<&Media> {
         if let Some(id) = self.context {
@@ -44,29 +53,22 @@ impl BdmApp {
             });
         });
         ui.add_space(12.0);
+        let query = collection_search_key(&self.query);
         let collections: Vec<_> = self
             .library
             .collections(self.prefs.page)
             .iter()
             .rev()
-            .filter(|c| {
-                c.tag
-                    .to_lowercase()
-                    .contains(&self.query.trim().to_lowercase())
-            })
+            .filter(|c| query.is_empty() || collection_search_key(&c.tag).contains(&query))
             .cloned()
             .collect();
         let total = collections.len();
         let pages = total.div_ceil(self.prefs.page_size).max(1);
         self.page_number = self.page_number.min(pages - 1);
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("{total} 个收藏"))
-                    .size(12.0)
-                    .color(MUTED),
-            );
+            ui.colored_label(MUTED, format!("{total} 个收藏"));
             if !self.selected.is_empty() {
-                badge(ui, &format!("{}", self.selected.len()), ACCENT);
+                ui.colored_label(ACCENT, format!("已选 {}", self.selected.len()));
                 if !self.collection_delete_mode
                     && icon_button(ui, "close", "取消选择", false).clicked()
                 {
@@ -228,13 +230,10 @@ impl BdmApp {
                             }
                             ui.add_space(8.0);
                             let title_text = c.tag.replace('_', " ");
-                            let title =
-                                egui::Label::new(RichText::new(title_text).font(medium(13.0)));
+                            let title = egui::Label::new(title_text);
                             ui.add(if is_query { title.wrap() } else { title.truncate() }).on_hover_text(&c.tag);
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!("{image_count}")).size(12.0).color(MUTED),
-                                );
+                                ui.colored_label(MUTED, image_count.to_string());
                                 let (icon_rect, response) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
                                 icon(ui, icon_rect, "image", MUTED);
                                 response.on_hover_text("本地图片");
@@ -243,8 +242,7 @@ impl BdmApp {
                                     |ui| {
                                         ui.label(
                                             RichText::new(c.api_count.map_or_else(|| if is_query { "标签合集".into() } else { "本地发现".into() }, |count| format!("API {count}")))
-                                                .color(MUTED)
-                                                .size(12.0),
+                                                .color(MUTED),
                                         )
                                         .on_hover_text(
                                             if is_query {
@@ -419,7 +417,7 @@ impl BdmApp {
                 .and_then(|id| self.library.collection(self.prefs.page, id))
                 .map(|c| c.tag.clone())
                 .unwrap_or_else(|| "全部图片".into());
-            ui.label(RichText::new(tag).color(MUTED).size(13.0));
+            ui.colored_label(MUTED, tag);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.action_buttons(ui);
             });
@@ -499,14 +497,13 @@ impl BdmApp {
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!("{} / {}", media.len(), self.scope_media().len()))
-                    .color(MUTED)
-                    .size(12.0),
+                    .color(MUTED),
             );
             if icon_button(ui, "check", "选择筛选结果", false).clicked() {
                 self.selected_media.extend(media.iter().map(|m| m.id));
             }
             if !self.selected_media.is_empty() {
-                badge(ui, &format!("已选 {}", self.selected_media.len()), ACCENT);
+                ui.colored_label(ACCENT, format!("已选 {}", self.selected_media.len()));
                 if icon_button(ui, "close", "清空选择", false).clicked() {
                     self.selected_media.clear();
                 }
@@ -685,7 +682,6 @@ impl BdmApp {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(format!("{} × {}", m.width, m.height))
-                                        .size(12.0)
                                         .color(MUTED),
                                 );
                                 ui.with_layout(
@@ -734,6 +730,55 @@ impl BdmApp {
 mod tests {
     use super::*;
     use crate::app::Dialog;
+
+    #[test]
+    fn collection_search_accepts_display_names_and_raw_tags() {
+        for (tag, visible) in [
+            ("sample_artist_a", "sample artist a"),
+            ("sample_character_a", "sample character a"),
+            ("示例_ABC", "示例 abc"),
+        ] {
+            let key = collection_search_key(tag);
+            assert_eq!(key, collection_search_key(visible));
+            assert_eq!(key, collection_search_key(&visible.to_uppercase()));
+        }
+        assert_eq!(collection_search_key("  sample__artist  "), "sample artist");
+        assert_eq!(
+            collection_search_key("blue_archive character"),
+            "blue archive character"
+        );
+    }
+
+    #[test]
+    fn collection_cards_use_body_text_for_names_and_counts() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let body = egui::TextStyle::Body.resolve(&ctx.style());
+        let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
+        for page in [Page::Artist, Page::Character] {
+            app.navigate(page);
+            let mut record = app.library.collections(page)[0].clone();
+            record.tag = "示例_ABC".into();
+            record.api_count = Some(123);
+            let output = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.collection_card(ui, &record, 230.0);
+                });
+            });
+            let mut found = 0;
+            for shape in output.shapes {
+                if let egui::Shape::Text(text) = shape.shape {
+                    if matches!(text.galley.text(), "示例 ABC" | "API 123" | "4") {
+                        found += 1;
+                        for section in &text.galley.job.sections {
+                            assert_eq!(section.format.font_id, body);
+                        }
+                    }
+                }
+            }
+            assert_eq!(found, 3);
+        }
+    }
 
     fn click_collection_ui(ctx: &egui::Context, app: &mut BdmApp, position: egui::Pos2) {
         let record = app.library.collections(app.prefs.page)[0].clone();
