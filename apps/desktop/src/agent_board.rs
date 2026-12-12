@@ -6,7 +6,7 @@ use bdm_infrastructure::{
     },
     catalog::SqliteCatalog,
 };
-use eframe::egui::{self, vec2, RichText, Sense};
+use eframe::egui::{self, vec2, Sense};
 use std::{
     path::PathBuf,
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -219,9 +219,9 @@ impl BdmApp {
             close = icon_button(ui, "back", "返回", false).clicked();
             ui.heading("Agent 工作台");
             if board.data.daemon {
-                badge(ui, "守护进程在线", ACCENT);
+                ui.colored_label(ACCENT, "• 守护进程在线");
             } else if live {
-                ui.weak("未检测到守护进程");
+                ui.colored_label(MUTED, "未检测到守护进程");
             }
             refresh = icon_button(ui, "refresh", "刷新任务", false).clicked();
         });
@@ -259,8 +259,8 @@ impl BdmApp {
                                 ui.selectable_value(&mut selection,Some(b.key),format!("{} · {}",name(b),label(&b.state)));
                             }
                         });
-                    badge(ui,label(&batch.state),if batch.live(){ACCENT}else{MUTED});
-                    if let Some(job)=batch.job{ui.weak(format!("任务 #{job}"));}
+                    ui.colored_label(if batch.live(){ACCENT}else{MUTED},format!("• {}",label(&batch.state)));
+                    if let Some(job)=batch.job{ui.colored_label(MUTED, format!("任务 #{job}"));}
                     if ui.button("复制接手指令").on_hover_text("粘贴给 Agent，接着当前进度处理").clicked(){
                         let scope=if batch.key>0{format!("download_id={}",batch.key)}else{format!("job_id={}",-batch.key)};
                         ui.ctx().copy_text(format!("接手 BDM {scope}，先查状态，沿用原任务和预算继续。不要重复下载或重试未确认的付费请求，遇到暂停或待复核项先告诉我。"));
@@ -281,25 +281,25 @@ impl BdmApp {
                     let total=items.len();
                     let (title,n)=if batch.phase=="screen" {("筛选",checked)}else{("已处理",done+review)};
                     ui.horizontal(|ui|{
-                        ui.label(RichText::new(format!("{title}  {n} / {total}")).font(medium(15.0)).color(INK))
+                        ui.colored_label(INK,format!("{title}  {n} / {total}"))
                             .on_hover_text("已处理包含待复核图片");
                         let ratio=n as f32/total as f32;
                         let width=(ui.available_width()-66.0).max(40.0);
                         ui.add(egui::ProgressBar::new(ratio).desired_width(width).desired_height(7.0).fill(ACCENT));
-                        ui.label(RichText::new(format!("{:.0}%",ratio*100.0)).font(medium(16.0)).color(ACCENT));
+                        ui.colored_label(ACCENT,format!("{:.0}%",ratio*100.0));
                     });
                 }
                 ui.horizontal_wrapped(|ui|{
                     if batch.key>0{
-                        ui.weak(format!("来源检查 {} 张 · 入库 {} 张",batch.examined,batch.imported));
+                        ui.colored_label(MUTED, format!("来源检查 {} 张 · 入库 {} 张",batch.examined,batch.imported));
                         ui.separator();
                         if batch.budget>0{
-                            ui.weak(format!("Google 已预留 {} / {} · 剩余 {} 次",batch.uploads,batch.budget,batch.budget.saturating_sub(batch.uploads)));
-                        }else{ui.weak("由 Agent 评估 · 未启用 Google 上传");}
+                            ui.colored_label(MUTED, format!("Google 已预留 {} / {} · 剩余 {} 次",batch.uploads,batch.budget,batch.budget.saturating_sub(batch.uploads)));
+                        }else{ui.colored_label(MUTED, "由 Agent 评估 · 未启用 Google 上传");}
                         ui.separator();
-                        ui.weak(format!("命中缓存 {cached} 张"));
+                        ui.colored_label(MUTED, format!("命中缓存 {cached} 张"));
                     }
-                    if let Some(minimum)=batch.minimum{ui.weak(format!("美学线 {minimum:.1} / 10"));}
+                    if let Some(minimum)=batch.minimum{ui.colored_label(MUTED, format!("美学线 {minimum:.1} / 10"));}
                 });
                 if let Some(message)=&batch.problem{ui.colored_label(DANGER,message);}
                 if batch.state=="failed" && batch.unconfirmed.is_some(){
@@ -344,7 +344,7 @@ impl BdmApp {
                         if icon_button(ui, "forward", "下一页", false).clicked() {
                             board.page = (board.page + 1).min(pages - 1);
                         }
-                        ui.weak(format!("{} / {pages}", board.page + 1));
+                        ui.colored_label(MUTED, format!("{} / {pages}", board.page + 1));
                         if icon_button(ui, "back", "上一页", false).clicked() {
                             board.page = board.page.saturating_sub(1);
                         }
@@ -443,18 +443,15 @@ impl BdmApp {
                                 open = Some(item.id);
                             }
                             ui.horizontal_wrapped(|ui| {
-                                badge(ui, label(reason_key(item)), color);
-                                ui.weak(format!("#{}", item.id));
+                                let status = label(reason_key(item));
+                                ui.colored_label(color, format!("• {status}"));
+                                ui.colored_label(MUTED, format!("#{}", item.id));
                                 if let Some(score) = item.score {
-                                    ui.label(
-                                        RichText::new(format!("{score:.1}"))
-                                            .font(medium(14.0))
-                                            .color(INK),
-                                    )
-                                    .on_hover_text("美学评分 / 10");
+                                    ui.colored_label(INK, format!("{score:.1}"))
+                                        .on_hover_text("美学评分 / 10");
                                 }
                                 if item.cached {
-                                    ui.weak("缓存");
+                                    ui.colored_label(MUTED, "缓存");
                                 }
                             });
                         });
@@ -479,16 +476,12 @@ impl BdmApp {
                     "在 Agent 中发出下载指令，这里会自动显示进度和待复核图片。",
                 );
                 ui.add_space(10.0);
-                ui.label(
-                    RichText::new("下载 blue_archive，开干")
-                        .font(medium(18.0))
-                        .color(ACCENT),
-                );
+                ui.colored_label(ACCENT, "下载 blue_archive，开干");
                 if ui.button("复制示例指令").clicked() {
                     ui.ctx().copy_text("下载 blue_archive，开干".into());
                 }
                 if !live {
-                    ui.weak("演示模式不连接真实任务。");
+                    ui.colored_label(MUTED, "演示模式不连接真实任务。");
                 }
             });
         }
@@ -554,6 +547,7 @@ mod tests {
             Item {
                 id: 3,
                 stage: "completed".into(),
+                score: Some(8.7),
                 ..Default::default()
             },
         ];
@@ -562,7 +556,17 @@ mod tests {
         let output = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| app.board_page(ui));
         });
-        assert!(!output.shapes.is_empty());
+        let body = egui::TextStyle::Body.resolve(&ctx.style());
+        for sample in ["• 视觉初审", "#1", "8.7", "67%", "复制接手指令"] {
+            let text = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == sample => Some(t),
+                _ => None,
+            });
+            let job = &text.unwrap_or_else(|| panic!("missing {sample}")).galley.job;
+            for section in &job.sections {
+                assert_eq!(section.format.font_id, body, "{sample}");
+            }
+        }
         let board = app.board.as_mut().unwrap();
         board.filter = 2;
         board.reason = Some("held".into());

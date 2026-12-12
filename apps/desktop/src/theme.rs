@@ -46,7 +46,8 @@ pub fn setup(ctx: &egui::Context) {
     }
     for (path, index) in [
         ("C:/Windows/Fonts/msyh.ttc", 1),
-        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
+        // Noto Sans CJK TTC face 2 uses Simplified Chinese glyphs.
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
         ("/System/Library/Fonts/PingFang.ttc", 0),
     ] {
         if load_font(&mut fonts, "cjk", path, index) {
