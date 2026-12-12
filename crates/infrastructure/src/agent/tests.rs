@@ -163,7 +163,9 @@ fn safebooru_linux_curation_handoff() {
         "import_local",
         json!({"paths":[path],"collection_id":f.collection,"reason":"Isolated Linux handoff smoke","model":"test","minimum_short_side":800}),
     );
-    let id = imported["items"][0]["id"].as_i64().expect("test image imported");
+    let id = imported["items"][0]["id"]
+        .as_i64()
+        .expect("test image imported");
     check_handoff(&f, id);
     println!("Safebooru smoke: local import, human review, Agent continuation and caption readback passed");
 }
