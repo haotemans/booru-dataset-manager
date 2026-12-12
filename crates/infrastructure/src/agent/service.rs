@@ -155,9 +155,15 @@ impl AgentService {
         let mut repo = self.connection(read_only)?;
         let settings = &self.settings;
         match operation {
-            "pipeline" => super::pipeline::dispatch(self, &mut repo, args!(super::control_params::Pipeline)),
-            "quality_scan" => super::pipeline::quality(self, &repo, args!(super::control_params::QualityScan)),
-            "aesthetic_scan" => super::pipeline::aesthetic(self, &repo, args!(super::control_params::AestheticScan)),
+            "pipeline" => {
+                super::pipeline::dispatch(self, &mut repo, args!(super::control_params::Pipeline))
+            }
+            "quality_scan" => {
+                super::pipeline::quality(self, &repo, args!(super::control_params::QualityScan))
+            }
+            "aesthetic_scan" => {
+                super::pipeline::aesthetic(self, &repo, args!(super::control_params::AestheticScan))
+            }
             "describe" => {
                 let name = input["operation"].as_str().unwrap_or("");
                 let mut schema=match name.trim_start_matches("work_") {

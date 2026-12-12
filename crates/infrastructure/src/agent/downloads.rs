@@ -127,7 +127,14 @@ pub(super) fn dispatch(
             source
         };
         let parameters = if pipeline {
-            json!(["pipeline", query, side, source, input["illustration_minimum"], input["max_uploads"]])
+            json!([
+                "pipeline",
+                query,
+                side,
+                source,
+                input["illustration_minimum"],
+                input["max_uploads"]
+            ])
         } else if pixiv {
             json!([scope, side, source, pixiv_max_works])
         } else if let Some(ref query) = query {
@@ -270,7 +277,11 @@ pub(super) fn tick(service: &AgentService, repo: &mut SqliteCatalog) -> Result<V
     tick_for(service, repo, 0)
 }
 
-pub(super) fn tick_for(service: &AgentService, repo: &mut SqliteCatalog, target: i64) -> Result<Value, IngestError> {
+pub(super) fn tick_for(
+    service: &AgentService,
+    repo: &mut SqliteCatalog,
+    target: i64,
+) -> Result<Value, IngestError> {
     let tx = storage(
         repo.connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),

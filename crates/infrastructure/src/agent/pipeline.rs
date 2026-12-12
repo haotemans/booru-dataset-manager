@@ -1,10 +1,13 @@
 //! Download-scoped, restartable preparation. No lease bypass and no automatic deletion.
 mod scan;
-use super::{control_params::{AestheticScan,Pipeline,QualityScan},downloads,jobs,tools,AgentService,ServiceReply};
-use crate::{catalog::SqliteCatalog,ingest::storage};
+use super::{
+    control_params::{AestheticScan, Pipeline, QualityScan},
+    downloads, jobs, tools, AgentService, ServiceReply,
+};
+use crate::{catalog::SqliteCatalog, ingest::storage};
 use bdm_ports::IngestError;
-use rusqlite::{params,OptionalExtension};
-use serde_json::{json,Value};
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
 
 pub(super) const SCHEMA: &str = "
@@ -24,237 +27,456 @@ fn fail(reason: &str) -> IngestError {
     IngestError::StorageDetails(json!({"code":"pipeline_error","message":reason}).to_string())
 }
 
-fn lock(service: &AgentService) -> Result<std::fs::File,IngestError> {
-    let file = storage(std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(service.catalog.with_extension("screen.lock")))?;
-    fs2::FileExt::try_lock_exclusive(&file).map_err(|_|fail("Screening busy; check status before retry"))?;
+fn lock(service: &AgentService) -> Result<std::fs::File, IngestError> {
+    let file = storage(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(service.catalog.with_extension("screen.lock")),
+    )?;
+    fs2::FileExt::try_lock_exclusive(&file)
+        .map_err(|_| fail("Screening busy; check status before retry"))?;
     Ok(file)
 }
 
-pub(super) fn quality(service: &AgentService,repo: &SqliteCatalog,args: QualityScan) -> Result<ServiceReply,IngestError> {
-    scan::Scan {side:args.minimum_short_side.unwrap_or(800),minimum:7.0,vision:false,upload:false,pipeline:None,client:None}.batch(service,repo,args.media_ids)
+pub(super) fn quality(
+    service: &AgentService,
+    repo: &SqliteCatalog,
+    args: QualityScan,
+) -> Result<ServiceReply, IngestError> {
+    scan::Scan {
+        side: args.minimum_short_side.unwrap_or(800),
+        minimum: 7.0,
+        vision: false,
+        upload: false,
+        pipeline: None,
+        client: None,
+    }
+    .batch(service, repo, args.media_ids)
 }
 
-pub(super) fn aesthetic(service: &AgentService,repo: &SqliteCatalog,args: AestheticScan) -> Result<ServiceReply,IngestError> {
+pub(super) fn aesthetic(
+    service: &AgentService,
+    repo: &SqliteCatalog,
+    args: AestheticScan,
+) -> Result<ServiceReply, IngestError> {
     if !service.settings.writes && args.allow_google_upload {
         return Err(fail("Upload requires writable service"));
     }
-    let _guard = args.allow_google_upload.then(||lock(service)).transpose()?;
-    scan::Scan {side:args.minimum_short_side.unwrap_or(800),minimum:args.illustration_minimum.unwrap_or(7.0),vision:true,upload:args.allow_google_upload,pipeline:None,client:None}.batch(service,repo,args.media_ids)
+    let _guard = args
+        .allow_google_upload
+        .then(|| lock(service))
+        .transpose()?;
+    scan::Scan {
+        side: args.minimum_short_side.unwrap_or(800),
+        minimum: args.illustration_minimum.unwrap_or(7.0),
+        vision: true,
+        upload: args.allow_google_upload,
+        pipeline: None,
+        client: None,
+    }
+    .batch(service, repo, args.media_ids)
 }
 
-fn status(repo: &SqliteCatalog,id:i64,after:i64) -> Result<Value,IngestError> {
+fn status(repo: &SqliteCatalog, id: i64, after: i64) -> Result<Value, IngestError> {
     let mut value=storage(repo.connection.query_row("SELECT p.stage,a.state,p.uploads,p.job_id,p.error,i.collection_id FROM agent_pipelines p JOIN agent_downloads a ON a.id=p.download_id JOIN ingest_jobs i ON i.id=a.id WHERE p.download_id=?1",[id],|r|Ok(json!({"download_id":id,"stage":r.get::<_,String>(0)?,"download_state":r.get::<_,String>(1)?,"uploads":r.get::<_,i64>(2)?,"job_id":r.get::<_,Option<i64>>(3)?,"error":r.get::<_,Option<String>>(4)?,"collection_id":r.get::<_,i64>(5)?}))).optional())?.ok_or_else(||fail("Unknown pipeline download_id"))?;
     let (total,checked,passed):(i64,i64,i64)=storage(repo.connection.query_row("SELECT count(*),count(result),count(*) FILTER(WHERE json_extract(result,'$.pass')=1) FROM agent_pipeline_items WHERE run=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))))?;
-    value["counts"]=json!({"imported":total,"checked":checked,"passed":passed});
+    value["counts"] = json!({"imported":total,"checked":checked,"passed":passed});
     let mut q=storage(repo.connection.prepare("SELECT result FROM agent_pipeline_items WHERE run=?1 AND media>?2 AND result IS NOT NULL ORDER BY media LIMIT 25"))?;
-    let raw:Vec<String>=storage(q.query_map(params![id,after],|r|r.get(0)).and_then(|rows|rows.collect()))?;
-    let items:Vec<Value>=raw.iter().take(24).map(|s|serde_json::from_str(s)).collect::<Result<_,_>>().map_err(|_|IngestError::Storage)?;
-    if raw.len()>24 {
-        value["next_after_id"]=items[23]["media_id"].clone();
+    let raw: Vec<String> = storage(
+        q.query_map(params![id, after], |r| r.get(0))
+            .and_then(|rows| rows.collect()),
+    )?;
+    let items: Vec<Value> = raw
+        .iter()
+        .take(24)
+        .map(|s| serde_json::from_str(s))
+        .collect::<Result<_, _>>()
+        .map_err(|_| IngestError::Storage)?;
+    if raw.len() > 24 {
+        value["next_after_id"] = items[23]["media_id"].clone();
     }
-    value["items"]=json!(items);
+    value["items"] = json!(items);
     if let Some(job) = value["job_id"].as_i64() {
-        let state=jobs::status(repo,job)?;
-        value["job_state"]=state["state"].clone();
-        value["work_counts"]=state["counts"].clone();
-        if state["state"]=="running" {
-            value["next"]=json!({"operation":"work_next","job_id":job,"required":["owner","request_id"]});
+        let state = jobs::status(repo, job)?;
+        value["job_state"] = state["state"].clone();
+        value["work_counts"] = state["counts"].clone();
+        if state["state"] == "running" {
+            value["next"] =
+                json!({"operation":"work_next","job_id":job,"required":["owner","request_id"]});
         }
-    } else if value["stage"]=="failed" {
-        value["next"]=json!({"operation":"pipeline","action":"retry","download_id":id});
-    } else if value["stage"]!="empty" {
-        value["next"]=json!({"operation":"pipeline","action":"advance","download_id":id,"hint":"Use status if a daemon is active; check download_control for paused or failed transfers."});
+    } else if value["stage"] == "failed" {
+        value["next"] = json!({"operation":"pipeline","action":"retry","download_id":id});
+    } else if value["stage"] != "empty" {
+        value["next"] = json!({"operation":"pipeline","action":"advance","download_id":id,"hint":"Use status if a daemon is active; check download_control for paused or failed transfers."});
     }
     Ok(value)
 }
 
-pub(super) fn dispatch(service:&AgentService,repo:&mut SqliteCatalog,args:Pipeline)->Result<ServiceReply,IngestError>{
-    if let Pipeline::Status{download_id,after_id}=args {
-        return Ok(ServiceReply::success(status(repo,download_id,after_id.unwrap_or(0))?));
+pub(super) fn dispatch(
+    service: &AgentService,
+    repo: &mut SqliteCatalog,
+    args: Pipeline,
+) -> Result<ServiceReply, IngestError> {
+    if let Pipeline::Status {
+        download_id,
+        after_id,
+    } = args
+    {
+        return Ok(ServiceReply::success(status(
+            repo,
+            download_id,
+            after_id.unwrap_or(0),
+        )?));
     }
     if !service.settings.writes {
         return Err(fail("Writable service required"));
     }
-    let id=match args {
-        Pipeline::Submit{request_id,query,source,minimum_short_side,illustration_minimum,allow_google_upload,max_uploads}=>{
-            let minimum=illustration_minimum.unwrap_or(7.0);
-            let budget=max_uploads.unwrap_or(0);
-            if !(0.0..=10.0).contains(&minimum) || allow_google_upload != (budget>0) || budget>10000 {
+    let id = match args {
+        Pipeline::Submit {
+            request_id,
+            query,
+            source,
+            minimum_short_side,
+            illustration_minimum,
+            allow_google_upload,
+            max_uploads,
+        } => {
+            let minimum = illustration_minimum.unwrap_or(7.0);
+            let budget = max_uploads.unwrap_or(0);
+            if !(0.0..=10.0).contains(&minimum)
+                || allow_google_upload != (budget > 0)
+                || budget > 10000
+            {
                 return Err(fail("Score must be 0..10; Google uploads require explicit permission and max_uploads 1..10000 together"));
             }
-            let reply=downloads::dispatch(service,repo,"pipeline_submit",json!({"request_id":request_id,"query":query,"source":source,"minimum_short_side":minimum_short_side.unwrap_or(800),"illustration_minimum":minimum,"max_uploads":budget}))?;
-            reply.metadata["download_id"].as_i64().ok_or(IngestError::Storage)?
+            let reply = downloads::dispatch(
+                service,
+                repo,
+                "pipeline_submit",
+                json!({"request_id":request_id,"query":query,"source":source,"minimum_short_side":minimum_short_side.unwrap_or(800),"illustration_minimum":minimum,"max_uploads":budget}),
+            )?;
+            reply.metadata["download_id"]
+                .as_i64()
+                .ok_or(IngestError::Storage)?
         }
-        Pipeline::Retry{download_id}=>{
-            let _guard=lock(service)?;
+        Pipeline::Retry { download_id } => {
+            let _guard = lock(service)?;
             storage(repo.connection.execute("UPDATE agent_pipelines SET stage=resume_stage,error=NULL WHERE download_id=?1 AND stage='failed'",[download_id]))?;
             download_id
         }
-        Pipeline::Advance{download_id}=>{
-            let state=status(repo,download_id,0)?;
-            if let Some(job)=state["job_id"].as_i64(){
+        Pipeline::Advance { download_id } => {
+            let state = status(repo, download_id, 0)?;
+            if let Some(job) = state["job_id"].as_i64() {
                 for _ in 0..64 {
-                    if jobs::tick_for(service,repo,job)?["processed"]==0 {break;}
+                    if jobs::tick_for(service, repo, job)?["processed"] == 0 {
+                        break;
+                    }
                 }
             } else {
-                if state["download_state"]=="queued" {
-                    downloads::tick_for(service,repo,download_id)?;
+                if state["download_state"] == "queued" {
+                    downloads::tick_for(service, repo, download_id)?;
                 }
-                advance(service,repo,download_id)?;
+                advance(service, repo, download_id)?;
             }
             download_id
         }
-        Pipeline::Status{..}=>unreachable!(),
+        Pipeline::Status { .. } => unreachable!(),
     };
-    Ok(ServiceReply::success(status(repo,id,0)?))
+    Ok(ServiceReply::success(status(repo, id, 0)?))
 }
 
-pub(super) fn pending(service:&AgentService,repo:&mut SqliteCatalog)->Result<Option<Value>,IngestError>{
+pub(super) fn pending(
+    service: &AgentService,
+    repo: &mut SqliteCatalog,
+) -> Result<Option<Value>, IngestError> {
     let id:Option<i64>=storage(repo.connection.query_row("SELECT download_id FROM agent_pipelines p JOIN agent_downloads a ON a.id=p.download_id WHERE p.stage IN ('download','screen') AND a.state='completed' ORDER BY download_id LIMIT 1",[],|r|r.get(0)).optional())?;
-    let Some(id)=id else {return Ok(None)};
-    Ok(Some(advance(service,repo,id)?))
+    let Some(id) = id else { return Ok(None) };
+    Ok(Some(advance(service, repo, id)?))
 }
 
-fn advance(service:&AgentService,repo:&mut SqliteCatalog,id:i64)->Result<Value,IngestError>{
-    let Ok(_guard)=lock(service) else {return Ok(json!({"processed":0,"busy":true}))};
+fn advance(
+    service: &AgentService,
+    repo: &mut SqliteCatalog,
+    id: i64,
+) -> Result<Value, IngestError> {
+    let Ok(_guard) = lock(service) else {
+        return Ok(json!({"processed":0,"busy":true}));
+    };
     let row:Option<(String,String)>=storage(repo.connection.query_row("SELECT p.stage,p.options FROM agent_pipelines p JOIN agent_downloads a ON a.id=p.download_id WHERE p.download_id=?1 AND p.stage IN ('download','screen') AND a.state='completed'",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional())?;
-    let Some((stage,raw))=row else {return Ok(json!({"processed":0}))};
-    let options:Value=storage(serde_json::from_str(&raw))?;
-    let result=if stage=="download" {prepare(service,repo,id)}else{screen(service,repo,id,&options)};
-    if let Err(err)=result {
-        let message=match err {
-            IngestError::StorageDetails(s)=>serde_json::from_str::<Value>(&s).ok().filter(|v|v["code"]=="pipeline_error").and_then(|v|v["message"].as_str().map(str::to_owned)),
-            _=>None,
-        }.unwrap_or_else(||"Preparation failed; inspect the local catalog and retry".to_string());
+    let Some((stage, raw)) = row else {
+        return Ok(json!({"processed":0}));
+    };
+    let options: Value = storage(serde_json::from_str(&raw))?;
+    let result = if stage == "download" {
+        prepare(service, repo, id)
+    } else {
+        screen(service, repo, id, &options)
+    };
+    if let Err(err) = result {
+        let message = match err {
+            IngestError::StorageDetails(s) => serde_json::from_str::<Value>(&s)
+                .ok()
+                .filter(|v| v["code"] == "pipeline_error")
+                .and_then(|v| v["message"].as_str().map(str::to_owned)),
+            _ => None,
+        }
+        .unwrap_or_else(|| "Preparation failed; inspect the local catalog and retry".to_string());
         storage(repo.connection.execute("UPDATE agent_pipelines SET resume_stage=stage,stage='failed',error=?2 WHERE download_id=?1",params![id,message]))?;
     }
     Ok(json!({"processed":1,"download_id":id,"phase":stage}))
 }
 
-fn prepare(service:&AgentService,repo:&mut SqliteCatalog,id:i64)->Result<(),IngestError>{
+fn prepare(service: &AgentService, repo: &mut SqliteCatalog, id: i64) -> Result<(), IngestError> {
     // Scope is proven by provider + post + import outcome, not a collection-wide diff.
-    storage(repo.connection.execute("INSERT OR IGNORE INTO agent_pipeline_items(run,media,sha)
+    storage(repo.connection.execute(
+        "INSERT OR IGNORE INTO agent_pipeline_items(run,media,sha)
         SELECT p.download_id,s.media_id,json_extract(m.metadata,'$.sha256')
         FROM agent_pipelines p JOIN ingest_outcomes o ON o.job_id=p.download_id
         JOIN media_sources s ON s.provider=o.provider AND s.post_id=o.post_id
         JOIN media m ON m.id=s.media_id JOIN ingest_jobs j ON j.id=o.job_id
         JOIN collection_media cm ON cm.media_id=m.id AND cm.collection_id=j.collection_id
-        WHERE p.download_id=?1 AND o.outcome='imported' AND m.id>p.baseline",[id]))?;
-    let mut q=storage(repo.connection.prepare("SELECT media FROM agent_pipeline_items WHERE run=?1 ORDER BY media LIMIT 10001"))?;
-    let ids:Vec<i64>=storage(q.query_map([id],|r|r.get(0)).and_then(|rows|rows.collect()))?;
+        WHERE p.download_id=?1 AND o.outcome='imported' AND m.id>p.baseline",
+        [id],
+    ))?;
+    let mut q = storage(repo.connection.prepare(
+        "SELECT media FROM agent_pipeline_items WHERE run=?1 ORDER BY media LIMIT 10001",
+    ))?;
+    let ids: Vec<i64> = storage(
+        q.query_map([id], |r| r.get(0))
+            .and_then(|rows| rows.collect()),
+    )?;
     drop(q);
-    if ids.len()>10000 {return Err(fail("More than 10000 imports; split into scoped jobs"));}
-    for media in &ids {
-        tools::media(repo,&service.settings,*media,None)?;
+    if ids.len() > 10000 {
+        return Err(fail("More than 10000 imports; split into scoped jobs"));
     }
-    if ids.len()>1 {
-        let mut job=repo.new_workflow("agent-dedup",ids.clone())?;
-        job.dismissed=true;
-        job.review_similarity=Some(0.95);
-        crate::visual::run(repo,&mut job,&service.settings.project_root.join("models/dinov3"),&AtomicBool::new(false), |_|{})?;
-        if job.state!="completed" {
-            return Err(fail("Dedup incomplete; verify DINOv3 and image integrity before retry"));
+    for media in &ids {
+        tools::media(repo, &service.settings, *media, None)?;
+    }
+    if ids.len() > 1 {
+        let mut job = repo.new_workflow("agent-dedup", ids.clone())?;
+        job.dismissed = true;
+        job.review_similarity = Some(0.95);
+        crate::visual::run(
+            repo,
+            &mut job,
+            &service.settings.project_root.join("models/dinov3"),
+            &AtomicBool::new(false),
+            |_| {},
+        )?;
+        if job.state != "completed" {
+            return Err(fail(
+                "Dedup incomplete; verify DINOv3 and image integrity before retry",
+            ));
         }
     }
-    storage(repo.connection.execute("UPDATE agent_pipelines SET stage=?2 WHERE download_id=?1",params![id,if ids.is_empty(){"empty"}else{"screen"}]))?;
+    storage(repo.connection.execute(
+        "UPDATE agent_pipelines SET stage=?2 WHERE download_id=?1",
+        params![id, if ids.is_empty() { "empty" } else { "screen" }],
+    ))?;
     Ok(())
 }
 
-fn screen(service:&AgentService,repo:&mut SqliteCatalog,id:i64,options:&Value)->Result<(),IngestError>{
-    let upload=options["max_uploads"].as_u64().unwrap_or_default()>0;
-    let mut batch=scan::Scan{side:options["minimum_short_side"].as_u64().ok_or(IngestError::Storage)? as u32,minimum:options["illustration_minimum"].as_f64().ok_or(IngestError::Storage)?,vision:upload,upload,pipeline:Some(id),client:None};
+fn screen(
+    service: &AgentService,
+    repo: &mut SqliteCatalog,
+    id: i64,
+    options: &Value,
+) -> Result<(), IngestError> {
+    let upload = options["max_uploads"].as_u64().unwrap_or_default() > 0;
+    let mut batch = scan::Scan {
+        side: options["minimum_short_side"]
+            .as_u64()
+            .ok_or(IngestError::Storage)? as u32,
+        minimum: options["illustration_minimum"]
+            .as_f64()
+            .ok_or(IngestError::Storage)?,
+        vision: upload,
+        upload,
+        pipeline: Some(id),
+        client: None,
+    };
     let mut q=storage(repo.connection.prepare("SELECT media,sha FROM agent_pipeline_items WHERE run=?1 AND result IS NULL ORDER BY media LIMIT ?2"))?;
-    let limit=if upload {1}else{64};
-    let chunk:Vec<(i64,String)>=storage(q.query_map(params![id,limit],|r|Ok((r.get(0)?,r.get(1)?))).and_then(|rows|rows.collect()))?;
+    let limit = if upload { 1 } else { 64 };
+    let chunk: Vec<(i64, String)> = storage(
+        q.query_map(params![id, limit], |r| Ok((r.get(0)?, r.get(1)?)))
+            .and_then(|rows| rows.collect()),
+    )?;
     drop(q);
-    for (media,sha) in chunk {
-        let result=batch.check(service,repo,media,Some(&sha))?;
-        storage(repo.connection.execute("UPDATE agent_pipeline_items SET result=?3 WHERE run=?1 AND media=?2",params![id,media,result.to_string()]))?;
+    for (media, sha) in chunk {
+        let result = batch.check(service, repo, media, Some(&sha))?;
+        storage(repo.connection.execute(
+            "UPDATE agent_pipeline_items SET result=?3 WHERE run=?1 AND media=?2",
+            params![id, media, result.to_string()],
+        ))?;
     }
-    let more:bool=storage(repo.connection.query_row("SELECT EXISTS(SELECT 1 FROM agent_pipeline_items WHERE run=?1 AND result IS NULL)",[id],|r|r.get(0)))?;
-    if more {return Ok(());}
-    let mut q=storage(repo.connection.prepare("SELECT media,sha FROM agent_pipeline_items WHERE run=?1 AND json_extract(result,'$.pass')=1 ORDER BY media"))?;
-    let passed:Vec<(i64,String)>=storage(q.query_map([id],|r|Ok((r.get(0)?,r.get(1)?))).and_then(|rows|rows.collect()))?;
-    drop(q);
-    if passed.is_empty(){
-        storage(repo.connection.execute("UPDATE agent_pipelines SET stage='empty' WHERE download_id=?1",[id]))?;
+    let more: bool = storage(repo.connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_pipeline_items WHERE run=?1 AND result IS NULL)",
+        [id],
+        |r| r.get(0),
+    ))?;
+    if more {
         return Ok(());
     }
-    let ids:Vec<i64>=passed.iter().map(|p|p.0).collect();
-    let mut input=json!({"mode":"curate","media_ids":ids,"illustration_minimum":batch.minimum,"overwrite":false,"request_id":format!("bdm-pipeline-{id}")});
-    let plan=jobs::plan(repo,&input)?;
-    for (item,(media,sha)) in plan["items"].as_array().ok_or(IngestError::Storage)?.iter().zip(&passed) {
-        if item["media_id"]!=*media || item["sha256"]!=*sha {
-            return Err(fail("Image changed after screening; inspect before continuing"));
+    let mut q=storage(repo.connection.prepare("SELECT media,sha FROM agent_pipeline_items WHERE run=?1 AND json_extract(result,'$.pass')=1 ORDER BY media"))?;
+    let passed: Vec<(i64, String)> = storage(
+        q.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .and_then(|rows| rows.collect()),
+    )?;
+    drop(q);
+    if passed.is_empty() {
+        storage(repo.connection.execute(
+            "UPDATE agent_pipelines SET stage='empty' WHERE download_id=?1",
+            [id],
+        ))?;
+        return Ok(());
+    }
+    let ids: Vec<i64> = passed.iter().map(|p| p.0).collect();
+    let mut input = json!({"mode":"curate","media_ids":ids,"illustration_minimum":batch.minimum,"overwrite":false,"request_id":format!("bdm-pipeline-{id}")});
+    let plan = jobs::plan(repo, &input)?;
+    for (item, (media, sha)) in plan["items"]
+        .as_array()
+        .ok_or(IngestError::Storage)?
+        .iter()
+        .zip(&passed)
+    {
+        if item["media_id"] != *media || item["sha256"] != *sha {
+            return Err(fail(
+                "Image changed after screening; inspect before continuing",
+            ));
         }
     }
-    input["expected_plan_sha256"]=json!(jobs::digest(&plan));
-    let job=jobs::dispatch(service,repo,"job_submit",input)?;
-    let job_id=job.metadata["job_id"].as_i64().ok_or(IngestError::Storage)?;
-    storage(repo.connection.execute("UPDATE agent_pipelines SET stage='curate',job_id=?2 WHERE download_id=?1",params![id,job_id]))?;
+    input["expected_plan_sha256"] = json!(jobs::digest(&plan));
+    let job = jobs::dispatch(service, repo, "job_submit", input)?;
+    let job_id = job.metadata["job_id"]
+        .as_i64()
+        .ok_or(IngestError::Storage)?;
+    storage(repo.connection.execute(
+        "UPDATE agent_pipelines SET stage='curate',job_id=?2 WHERE download_id=?1",
+        params![id, job_id],
+    ))?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::tests::{fixture,ok,service};
+    use crate::agent::tests::{fixture, ok, service};
 
     #[test]
     fn local_scans_are_bounded_and_do_not_touch_files() {
-        let (f,_,m)=fixture();
-        let s=service(&f,true);
-        let before=std::fs::read(&m.path).unwrap();
-        let args=json!({"media_ids":[m.id]});
-        let result=ok(&s,"quality_scan",args.clone());
-        assert_eq!(result["items"][0]["media_id"],m.id);
-        assert!(s.execute("quality_scan",json!({"media_ids":[m.id,m.id]})).is_error);
-        assert!(s.execute("aesthetic_scan",json!({"media_ids":[],"allow_google_upload":true})).is_error);
-        assert!(s.execute("aesthetic_scan",json!({"media_ids":[m.id],"illustration_minimum":11})).is_error);
-        assert_eq!(ok(&s,"aesthetic_scan",args)["passed_ids"],json!([]));
-        assert_eq!(std::fs::read(m.path).unwrap(),before);
+        let (f, _, m) = fixture();
+        let s = service(&f, true);
+        let before = std::fs::read(&m.path).unwrap();
+        let args = json!({"media_ids":[m.id]});
+        let result = ok(&s, "quality_scan", args.clone());
+        assert_eq!(result["items"][0]["media_id"], m.id);
+        assert!(
+            s.execute("quality_scan", json!({"media_ids":[m.id,m.id]}))
+                .is_error
+        );
+        assert!(
+            s.execute(
+                "aesthetic_scan",
+                json!({"media_ids":[],"allow_google_upload":true})
+            )
+            .is_error
+        );
+        assert!(
+            s.execute(
+                "aesthetic_scan",
+                json!({"media_ids":[m.id],"illustration_minimum":11})
+            )
+            .is_error
+        );
+        assert_eq!(ok(&s, "aesthetic_scan", args)["passed_ids"], json!([]));
+        assert_eq!(std::fs::read(m.path).unwrap(), before);
     }
 
     #[test]
     fn pipeline_is_idempotent_and_empty_download_cannot_claim_existing_collection() {
-        let (f,_,m)=fixture();
-        let s=service(&f,true);
-        let input=json!({"action":"submit","query":"blue_archive","request_id":"pipe1"});
-        let first=ok(&s,"pipeline",input.clone());
-        let id=first["download_id"].as_i64().unwrap();
-        assert_eq!(first["stage"],"download");
-        assert_eq!(ok(&s,"pipeline",input)["download_id"],id);
-        assert!(s.execute("pipeline",json!({"action":"submit","query":"other","request_id":"pipe1"})).is_error);
+        let (f, _, m) = fixture();
+        let s = service(&f, true);
+        let input = json!({"action":"submit","query":"blue_archive","request_id":"pipe1"});
+        let first = ok(&s, "pipeline", input.clone());
+        let id = first["download_id"].as_i64().unwrap();
+        assert_eq!(first["stage"], "download");
+        assert_eq!(ok(&s, "pipeline", input)["download_id"], id);
+        assert!(
+            s.execute(
+                "pipeline",
+                json!({"action":"submit","query":"other","request_id":"pipe1"})
+            )
+            .is_error
+        );
         assert!(s.execute("pipeline",json!({"action":"submit","query":"other","request_id":"pipe2","allow_google_upload":true})).is_error);
-        assert!(s.execute("pipeline",json!({"action":"submit","query":"other","request_id":"pipe3","max_uploads":2})).is_error);
-        f.repo.connection.execute("INSERT OR IGNORE INTO collection_media(collection_id,media_id) VALUES(?1,?2)",params![first["collection_id"].as_i64().unwrap(),m.id]).unwrap();
-        f.repo.connection.execute("UPDATE agent_downloads SET state='completed' WHERE id=?1",[id]).unwrap();
-        ok(&s,"jobs_tick",json!({}));
-        let result=ok(&s,"pipeline",json!({"action":"status","download_id":id}));
-        assert_eq!(result["stage"],"empty");
-        assert_eq!(result["counts"]["imported"],0);
+        assert!(
+            s.execute(
+                "pipeline",
+                json!({"action":"submit","query":"other","request_id":"pipe3","max_uploads":2})
+            )
+            .is_error
+        );
+        f.repo
+            .connection
+            .execute(
+                "INSERT OR IGNORE INTO collection_media(collection_id,media_id) VALUES(?1,?2)",
+                params![first["collection_id"].as_i64().unwrap(), m.id],
+            )
+            .unwrap();
+        f.repo
+            .connection
+            .execute(
+                "UPDATE agent_downloads SET state='completed' WHERE id=?1",
+                [id],
+            )
+            .unwrap();
+        ok(&s, "jobs_tick", json!({}));
+        let result = ok(&s, "pipeline", json!({"action":"status","download_id":id}));
+        assert_eq!(result["stage"], "empty");
+        assert_eq!(result["counts"]["imported"], 0);
         assert!(result["job_id"].is_null());
     }
 
     #[test]
     fn imported_image_is_screened_before_claim_and_cache_is_reused() {
-        let (f,_,m)=fixture();
-        let s=service(&f,true);
-        let first=ok(&s,"pipeline",json!({"action":"submit","query":"sky","request_id":"p"}));
-        let id=first["download_id"].as_i64().unwrap();
-        let db=&f.repo.connection;
-        db.execute("UPDATE agent_pipelines SET baseline=0 WHERE download_id=?1",[id]).unwrap();
-        db.execute("INSERT OR IGNORE INTO collection_media(collection_id,media_id) VALUES(?1,?2)",params![first["collection_id"].as_i64().unwrap(),m.id]).unwrap();
+        let (f, _, m) = fixture();
+        let s = service(&f, true);
+        let first = ok(
+            &s,
+            "pipeline",
+            json!({"action":"submit","query":"sky","request_id":"p"}),
+        );
+        let id = first["download_id"].as_i64().unwrap();
+        let db = &f.repo.connection;
+        db.execute(
+            "UPDATE agent_pipelines SET baseline=0 WHERE download_id=?1",
+            [id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR IGNORE INTO collection_media(collection_id,media_id) VALUES(?1,?2)",
+            params![first["collection_id"].as_i64().unwrap(), m.id],
+        )
+        .unwrap();
         db.execute("INSERT INTO ingest_outcomes(job_id,post_id,outcome,provider) SELECT ?1,post_id,'imported',provider FROM media_sources WHERE media_id=?2",params![id,m.id]).unwrap();
-        db.execute("UPDATE agent_downloads SET state='completed' WHERE id=?1",[id]).unwrap();
-        let action=json!({"action":"advance","download_id":id});
-        let first=ok(&s,"pipeline",action.clone());
-        assert_eq!(first["counts"]["imported"],1);
-        assert_eq!(first["stage"],"screen");
-        let result=ok(&s,"pipeline",action);
-        assert_eq!(result["counts"]["checked"],1);
-        assert_eq!(result["uploads"],0);
-        assert_eq!(result["items"][0]["media_id"],m.id);
-        assert_eq!(result["job_id"].is_number(),result["items"][0]["pass"]==true);
+        db.execute(
+            "UPDATE agent_downloads SET state='completed' WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+        let action = json!({"action":"advance","download_id":id});
+        let first = ok(&s, "pipeline", action.clone());
+        assert_eq!(first["counts"]["imported"], 1);
+        assert_eq!(first["stage"], "screen");
+        let result = ok(&s, "pipeline", action);
+        assert_eq!(result["counts"]["checked"], 1);
+        assert_eq!(result["uploads"], 0);
+        assert_eq!(result["items"][0]["media_id"], m.id);
+        assert_eq!(
+            result["job_id"].is_number(),
+            result["items"][0]["pass"] == true
+        );
     }
 }

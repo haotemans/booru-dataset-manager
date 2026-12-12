@@ -1,5 +1,5 @@
 //! Durable local control plane. SQLite transactions fence Agent leases; the
-//! daemon runs deterministic stages, never a hosted model or an external Agent.
+//! daemon prepares work. Google screening is opt-in and budgeted per pipeline.
 use super::{
     params::*,
     service::{AgentService, ServiceReply},
@@ -1121,7 +1121,11 @@ pub fn tick(service: &AgentService, repo: &mut SqliteCatalog) -> Result<Value, I
     tick_for(service, repo, 0)
 }
 
-pub(super) fn tick_for(service: &AgentService, repo: &mut SqliteCatalog, target: i64) -> Result<Value, IngestError> {
+pub(super) fn tick_for(
+    service: &AgentService,
+    repo: &mut SqliteCatalog,
+    target: i64,
+) -> Result<Value, IngestError> {
     let tx = storage(
         repo.connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),

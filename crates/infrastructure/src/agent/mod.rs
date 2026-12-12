@@ -161,19 +161,30 @@ fn operation_tool(operation: &str) -> &'static str {
 
 #[tool_router]
 impl AgentServer {
-    #[tool(description = "Queue a tag download once and prepare only newly imported IDs for curation. Submit with request_id and query. Daemon runs the queue; without it call advance for this download_id. Status returns job_id and counts. Default is local dedup, quality, preferences then Agent triage. Google uploads require explicit permission and max_uploads. Never deletes, crops or exports automatically.")]
+    #[tool(
+        description = "Queue a tag download once and prepare only newly imported IDs for curation. Submit with request_id and query. Daemon runs the queue; without it call advance for this download_id. Status returns job_id and counts. Default is local dedup, quality, preferences then Agent triage. Google uploads require explicit permission and max_uploads. Never deletes, crops or exports automatically."
+    )]
     async fn bdm_pipeline(&self, Parameters(args): Parameters<Pipeline>) -> CallToolResult {
         self.execute_operation("pipeline".into(), json!(args)).await
     }
 
-    #[tool(description = "Check 1..64 scoped IDs locally for integrity, dimensions, contrast, unresolved duplicate pairs and tag exclusions. Returns compact reasons and eligible IDs, no image transfer or edits.")]
+    #[tool(
+        description = "Check 1..64 scoped IDs locally for integrity, dimensions, contrast, unresolved duplicate pairs and tag exclusions. Returns compact reasons and eligible IDs, no image transfer or edits."
+    )]
     async fn bdm_quality_scan(&self, Parameters(args): Parameters<QualityScan>) -> CallToolResult {
-        self.execute_operation("quality_scan".into(), json!(args)).await
+        self.execute_operation("quality_scan".into(), json!(args))
+            .await
     }
 
-    #[tool(description = "Check 1..20 IDs with local gates and reusable Gemini scores. Cache only by default. Set allow_google_upload=true only with authorization to send these originals to Google, which may charge. No annotation or deletion.")]
-    async fn bdm_aesthetic_scan(&self, Parameters(args): Parameters<AestheticScan>) -> CallToolResult {
-        self.execute_operation("aesthetic_scan".into(), json!(args)).await
+    #[tool(
+        description = "Check 1..20 IDs with local gates and reusable Gemini scores. Cache only by default. Set allow_google_upload=true only with authorization to send these originals to Google, which may charge. No annotation or deletion."
+    )]
+    async fn bdm_aesthetic_scan(
+        &self,
+        Parameters(args): Parameters<AestheticScan>,
+    ) -> CallToolResult {
+        self.execute_operation("aesthetic_scan".into(), json!(args))
+            .await
     }
 
     #[tool(
@@ -206,7 +217,7 @@ impl AgentServer {
             .await
     }
     #[tool(
-        description = "Plan, submit, inspect or control durable jobs. Each operation has its exact typed input in this schema. Read policy; plan/submit use media_ids OR an exact collection. Resume requested outputs only by default. jobs_tick runs local preflight, never hosted inference."
+        description = "Plan, submit, inspect or control durable jobs. Each operation has its exact typed input in this schema. Read policy; plan/submit use media_ids OR an exact collection. Resume requested outputs only by default. jobs_tick processes queued work including explicitly authorized screening."
     )]
     async fn bdm_job(&self, Parameters(args): Parameters<JobRequest>) -> CallToolResult {
         let request = json!(args);
