@@ -24,6 +24,7 @@ pub struct ModelScopeSettings {
     token_saved: bool,
     config_open: bool,
     confirming_upload: bool,
+    config_error: Option<String>,
     error: Option<String>,
     status: Option<String>,
     pending: Option<Receiver<Result<TransferResult, String>>>,
@@ -44,7 +45,11 @@ impl ModelScopeSettings {
             }
             Ok(())
         })();
-        self.error = result.err();
+        self.config_error = result.err();
+    }
+
+    pub fn cancel_upload_confirmation(&mut self) {
+        self.confirming_upload = false;
     }
 
     fn target_matches_saved(&self) -> bool {
@@ -109,6 +114,7 @@ impl ModelScopeSettings {
         self.saved_site = self.site;
         self.token_saved = token_saved;
         self.token.clear();
+        self.config_error = None;
         self.error = None;
         self.status = None;
         Ok(())
@@ -129,6 +135,7 @@ impl ModelScopeSettings {
         self.token.clear();
         self.token_saved = false;
         self.shared.close();
+        self.config_error = None;
         self.error = None;
         self.status = None;
         Ok(())
@@ -211,21 +218,19 @@ impl BdmApp {
     }
 
     pub fn modelscope_settings_card(&mut self, ui: &mut egui::Ui) {
-        let capture = self.is_capture();
-        let available = !self.demo && !capture;
-        let idle = self.catalog_transfer_idle();
+        let available = !self.demo && !self.is_capture();
         let mut saved = false;
         let mut cleared = false;
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            setting_header(ui, "lock", "魔搭备份");
+            setting_header(ui, "lock", "魔搭仓库");
+            ui.label("魔搭作为长期存放的目标。上传和同步请到「备份与同步」。");
             ui.add_space(8.0);
             let settings = &mut self.modelscope;
-            let enabled = available && settings.pending.is_none() && !settings.shared.busy();
-            if !capture && (!enabled || !idle) {
-                settings.confirming_upload = false;
-            }
-            let fields_enabled = enabled && !settings.confirming_upload;
+            let fields_enabled = available
+                && settings.pending.is_none()
+                && !settings.shared.busy()
+                && !settings.confirming_upload;
             let blocker = settings.connection_blocker();
             ui.horizontal_wrapped(|ui| {
                 let (status, color) = if settings.saved_dataset.is_empty() {
@@ -309,7 +314,7 @@ impl BdmApp {
                     {
                         match settings.save(&paths::project_root()) {
                             Ok(()) => saved = true,
-                            Err(error) => settings.error = Some(error),
+                            Err(error) => settings.config_error = Some(error),
                         }
                     }
                     if ui
@@ -318,10 +323,51 @@ impl BdmApp {
                     {
                         match settings.clear_token() {
                             Ok(()) => cleared = true,
-                            Err(error) => settings.error = Some(error),
+                            Err(error) => settings.config_error = Some(error),
                         }
                     }
                 });
+            }
+            if let Some(error) = &settings.config_error {
+                ui.label(RichText::new(error).color(crate::theme::DANGER));
+            }
+        });
+        if saved {
+            self.notify(ui.ctx(), "魔搭设置已保存。");
+        } else if cleared {
+            self.notify(ui.ctx(), "已移除本机保存的魔搭令牌。");
+        }
+    }
+
+    pub fn backup_sync_page(&mut self, ui: &mut egui::Ui) {
+        let capture = self.is_capture();
+        let available = !self.demo && !capture;
+        let idle = self.catalog_transfer_idle();
+        let mut open_settings = false;
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width().min(840.0));
+            let settings = &mut self.modelscope;
+            let enabled = available && settings.pending.is_none() && !settings.shared.busy();
+            if !capture && (!enabled || !idle) {
+                settings.confirming_upload = false;
+            }
+            let fields_enabled = enabled && !settings.confirming_upload;
+            ui.horizontal_wrapped(|ui| {
+                if settings.saved_dataset.is_empty() {
+                    ui.label("尚未配置备份仓库");
+                } else {
+                    ui.label(format!(
+                        "魔搭仓库：{} · {}",
+                        settings.saved_site.endpoint(),
+                        settings.saved_dataset
+                    ));
+                }
+                if ui.button("仓库设置").clicked() {
+                    open_settings = true;
+                }
+            });
+            if let Some(reason) = settings.connection_blocker() {
+                ui.label(RichText::new(reason).color(crate::theme::MUTED));
             }
             let can_run = fields_enabled && settings.connection_blocker().is_none();
             ui.separator();
@@ -453,10 +499,9 @@ impl BdmApp {
         let shared_enabled =
             !self.modelscope.confirming_upload && self.modelscope.connection_blocker().is_none();
         ui.add_enabled_ui(shared_enabled, |ui| self.modelscope.shared.show_inline(ui));
-        if saved {
-            self.notify(ui.ctx(), "魔搭设置已保存。");
-        } else if cleared {
-            self.notify(ui.ctx(), "已移除本机保存的魔搭令牌。");
+        if open_settings {
+            self.modelscope.config_open = true;
+            self.navigate(crate::model::Page::Settings);
         }
     }
 }

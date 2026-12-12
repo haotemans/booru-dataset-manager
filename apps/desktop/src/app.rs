@@ -176,6 +176,7 @@ impl BdmApp {
     }
 
     pub fn navigate(&mut self, page: Page) {
+        self.modelscope.cancel_upload_confirmation();
         self.cancel_tag_lookup();
         self.catalog.kind = None;
         if self.catalog.edit_credentials {
@@ -437,6 +438,7 @@ impl BdmApp {
                             Page::Tags => self.tags_page(ui),
                             Page::Api => self.api_page(ui),
                             Page::Logs => self.logs_page(ui),
+                            Page::Backup => self.backup_sync_page(ui),
                             Page::Settings => self.settings_page(ui),
                         }
                     });
@@ -508,7 +510,7 @@ impl BdmApp {
         }
         let modelscope_upload = std::env::args().any(|arg| arg == "--capture-modelscope-upload");
         if modelscope_upload && self.capture_step == 0 && self.capture_frames == 0 {
-            self.navigate(Page::Settings);
+            self.navigate(Page::Backup);
             self.modelscope.capture_upload(false, false);
         }
         let download_queries = std::env::args().any(|arg| arg == "--capture-download-queries");
@@ -776,6 +778,9 @@ impl BdmApp {
                 if modelscope_upload {
                     let confirming = self.capture_step == 1;
                     let config_open = self.capture_step == 2;
+                    if config_open {
+                        self.navigate(Page::Settings);
+                    }
                     self.modelscope.capture_upload(confirming, config_open);
                     continue;
                 }
