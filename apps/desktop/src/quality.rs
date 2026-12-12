@@ -814,10 +814,7 @@ impl BdmApp {
                         )
                     };
                     let passed: Vec<_> = items.iter().filter(|(row, _, _)| passes(row)).collect();
-                    let ready = passed
-                        .iter()
-                        .filter(|(_, score, _)| *score == 100)
-                        .count();
+                    let ready = passed.iter().filter(|(_, score, _)| *score == 100).count();
                     let action = if !passed.is_empty()
                         && ui
                             .button(format!("标注质量和美学均通过的图 · {}", passed.len()))
