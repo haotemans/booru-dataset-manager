@@ -181,7 +181,6 @@ impl BdmApp {
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             setting_header(ui, "lock", "魔搭备份");
-            ui.label("将图库长期备份到魔搭私有数据集，供之后下载恢复。");
             ui.add_space(8.0);
             let settings = &mut self.modelscope;
             let enabled = available && settings.pending.is_none() && !settings.shared.busy();
@@ -295,6 +294,19 @@ impl BdmApp {
                     }
                 }
                 if ui
+                    .add_enabled(fields_enabled && idle, egui::Button::new("上传整库备份"))
+                    .on_disabled_hover_text("请先结束当前任务或关闭上传确认。")
+                    .clicked()
+                {
+                    match ModelScopeConfig::new(&settings.dataset) {
+                        Ok(_) => {
+                            settings.error = None;
+                            settings.confirming_upload = true;
+                        }
+                        Err(error) => settings.error = Some(error.to_string()),
+                    }
+                }
+                if ui
                     .add_enabled(
                         fields_enabled && idle,
                         egui::Button::new("B 机：下载并打开"),
@@ -319,19 +331,19 @@ impl BdmApp {
                     }
                 }
             });
-            ui.separator();
-            ui.label(RichText::new("上传整库备份").strong());
-            ui.label("包含图库数据库、关联图片和标注，不受当前筛选或选中项影响。");
-            ui.label("图片须符合魔搭的审核要求。上传校验不代表平台审核通过。");
             if settings.confirming_upload {
+                ui.separator();
+                ui.label(RichText::new("确认上传整库备份").strong());
                 ui.label(format!(
                     "目标：{} / {}",
                     settings.site.endpoint(),
                     settings.dataset.trim()
                 ));
+                ui.label("将图库数据库、关联图片和标注长期备份，不受当前筛选或选中项影响。");
+                ui.label("图片须符合魔搭的审核要求。上传校验不代表平台审核通过。");
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(enabled && idle, egui::Button::new("确认上传整库备份"))
+                        .add_enabled(enabled && idle, egui::Button::new("确认上传"))
                         .clicked()
                     {
                         settings.confirming_upload = false;
@@ -347,18 +359,6 @@ impl BdmApp {
                         settings.confirming_upload = false;
                     }
                 });
-            } else if ui
-                .add_enabled(enabled && idle, egui::Button::new("查看上传范围与目标"))
-                .on_disabled_hover_text("等当前图库任务结束后再上传。")
-                .clicked()
-            {
-                match ModelScopeConfig::new(&settings.dataset) {
-                    Ok(_) => {
-                        settings.error = None;
-                        settings.confirming_upload = true;
-                    }
-                    Err(error) => settings.error = Some(error.to_string()),
-                }
             }
             if let Some(status) = settings.shared.sync_status() {
                 ui.horizontal_wrapped(|ui| {
