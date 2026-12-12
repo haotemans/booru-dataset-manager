@@ -109,7 +109,7 @@ def prune_snapshot(db, job):
         coalesce(json_extract(metadata,'$.job_id')=?,0)
         OR coalesce(json_extract(metadata,'$.download_id') IN keep_runs,0)
         OR coalesce((action IN ('agent_annotation','agent_assessment','agent_review_cancel',
-            'agent_image_edit','agent_crop','agent_duplicate_decision')
+            'agent_image_edit','agent_crop','agent_restore','agent_overwrite_media','agent_duplicate_decision')
             AND coalesce(json_extract(metadata,'$.media_id'),json_extract(metadata,'$.id')) IN keep_media),0)
         ELSE 0 END""", (job,))
     keep("agent_handoffs", "job_id=?", (job,))

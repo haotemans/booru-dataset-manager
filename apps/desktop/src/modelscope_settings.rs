@@ -479,7 +479,8 @@ impl BdmApp {
                                 .desired_width(field_width),
                         );
                     }
-                    let remote = matches!(batch.mode, BatchMode::RepoBackup | BatchMode::RepoImport);
+                    let remote =
+                        matches!(batch.mode, BatchMode::RepoBackup | BatchMode::RepoImport);
                     let action = match batch.mode {
                         BatchMode::Export => "导出批次",
                         BatchMode::Import => "校验并导入",
