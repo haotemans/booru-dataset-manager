@@ -88,3 +88,7 @@ License selection is pending. Do not assume this project is licensed for redistr
 - **导出:** Choose tags or caption plus an absolute destination. The initial layout writes one `media_<id>/` folder per Keep image, selected text as `<basename>.txt`, and an integrity manifest. Existing output must match both image hash and text; conflicts stop the job rather than overwrite.
 
 For local DINOv3 development, run `powershell -File scripts/setup_analysis.ps1`; **系统设置 → 下载模型** downloads the pinned model and checks the published SHA-256. This machine's model is prepared under `models/dinov3/` and the isolated Python runtime under `target/analysis-runtime/`. Release packaging of that runtime remains pending. Images never leave the computer during DINOv3 analysis; this version's AI requests contain text only.
+
+## 批次迁移
+
+[把一个筛选与标注批次带到另一台机器](docs/portable-batch.md)：支持离线批次导出／导入、私有魔搭仓库备份／导入，以及从批次 JSON 选中恢复点。

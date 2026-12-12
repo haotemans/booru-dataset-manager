@@ -1,0 +1,423 @@
+"""Move one BDM curation batch offline without overwriting another library."""
+from __future__ import annotations
+
+import argparse
+from contextlib import closing
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import sys
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+from modelscope_backup import (
+    BACKUP_ID, DATABASE, VERSION, BackupError, ModelScope, backup_roots, catalog_version,
+    file_info, object_key, valid_dataset, validated_entries, windows_extended_path,
+    windows_path_spelling,
+)
+
+
+MANIFEST = "batch.json"
+FORMAT = "bdm-portable-batch-v1"
+
+# Copy only records required to open the selected job. Do not carry daemon
+# state, credentials, executable configuration or unrelated library records.
+MEDIA_TABLES = {
+    "media_sources": "media_id", "collection_media": "media_id",
+    "analysis_jobs": "media_id", "text_artifacts": "media_id",
+    "visual_features": "media_id", "visual_buckets": "media_id",
+    "media_quality": "media_id", "agent_reviews": "media_id",
+}
+OTHER_TABLES = {
+    "schema_migrations", "collections", "media", "ingest_jobs",
+    "ingest_outcomes", "import_journal", "tag_rules", "duplicate_candidates",
+    "workflow_jobs", "api_rate_state", "deletion_journal", "audit_log",
+    "agent_jobs", "agent_work", "agent_receipts", "agent_claims", "agent_handoffs",
+    "agent_daemon", "agent_downloads", "agent_pipelines", "agent_pipeline_items",
+    "agent_upload_intent", "agent_screen_cache",
+}
+SAFE_TABLES = OTHER_TABLES | MEDIA_TABLES.keys()
+
+
+def tables(db):
+    rows = db.execute(
+        "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'"
+    ).fetchall()
+    if any(kind not in ("table", "index") or table not in SAFE_TABLES
+           or (kind == "table" and not sql.lstrip().upper().startswith("CREATE TABLE "))
+           for kind, _, table, sql in rows):
+        raise BackupError("Unknown BDM catalog structure. Use the matching app version.")
+    return {name for kind, name, _, _ in rows if kind == "table"}
+
+
+def connect(path, *, readonly=False):
+    db = (sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+          if readonly else sqlite3.connect(path))
+    db.execute("PRAGMA trusted_schema=OFF")
+    db.execute("PRAGMA secure_delete=ON")
+    return db
+
+
+def select_batch(db, job):
+    present = tables(db)
+    if not {"agent_jobs", "agent_work", "media"} <= present:
+        raise BackupError("No Agent curation tasks are available.")
+    row = db.execute("SELECT state,plan FROM agent_jobs WHERE id=?", (job,)).fetchone()
+    if row is None or json.loads(row[1]).get("mode") != "curate":
+        raise BackupError("Choose an existing Agent curation job.")
+    if db.execute(
+        "SELECT 1 FROM agent_work WHERE job_id=? AND (busy<>0 OR stage IN ('recovery_required','local_running'))",
+        (job,),
+    ).fetchone():
+        raise BackupError("Finish or reconcile the in-flight step before exporting.")
+    db.execute("CREATE TEMP TABLE keep_media (id INTEGER PRIMARY KEY)")
+    db.execute("CREATE TEMP TABLE keep_runs (id INTEGER PRIMARY KEY)")
+    db.execute("INSERT INTO keep_media SELECT DISTINCT media_id FROM agent_work WHERE job_id=?", (job,))
+    if not db.execute("SELECT 1 FROM keep_media").fetchone():
+        raise BackupError("The selected batch has no images.")
+    if "agent_pipelines" in present:
+        db.execute("INSERT INTO keep_runs SELECT download_id FROM agent_pipelines WHERE job_id=?", (job,))
+        if "agent_upload_intent" in present and db.execute(
+            "SELECT 1 FROM agent_upload_intent WHERE run IN keep_runs"
+        ).fetchone():
+            raise BackupError("Reconcile the pending Google upload before exporting.")
+        if "agent_pipeline_items" in present:
+            db.execute("INSERT OR IGNORE INTO keep_media SELECT media FROM agent_pipeline_items WHERE run IN keep_runs")
+    if db.execute("SELECT 1 FROM keep_media WHERE id NOT IN (SELECT id FROM media)").fetchone():
+        raise BackupError("The batch references a missing image. Repair the source catalog first.")
+    return present, row[0]
+
+
+def prune_snapshot(db, job):
+    present, state = select_batch(db, job)
+
+    def keep(table, condition, args=()):
+        if table in present:
+            db.execute(f"DELETE FROM {table} WHERE NOT ({condition})", args)
+
+    for table in ("agent_claims", "agent_daemon", "agent_screen_cache",
+                  "agent_upload_intent", "api_rate_state", "agent_receipts"):
+        keep(table, "0")
+    for table, column in MEDIA_TABLES.items():
+        keep(table, f"{column} IN keep_media")
+    keep("duplicate_candidates", "first_id IN keep_media AND second_id IN keep_media")
+    keep("audit_log", """CASE WHEN json_valid(metadata) THEN
+        coalesce(json_extract(metadata,'$.job_id')=?,0)
+        OR coalesce(json_extract(metadata,'$.download_id') IN keep_runs,0)
+        OR coalesce((action IN ('agent_annotation','agent_assessment','agent_review_cancel',
+            'agent_image_edit','agent_crop','agent_duplicate_decision')
+            AND coalesce(json_extract(metadata,'$.media_id'),json_extract(metadata,'$.id')) IN keep_media),0)
+        ELSE 0 END""", (job,))
+    keep("agent_handoffs", "job_id=?", (job,))
+    keep("agent_pipeline_items", "run IN keep_runs")
+    keep("agent_pipelines", "download_id IN keep_runs")
+    keep("agent_downloads", "id IN keep_runs")
+    keep("ingest_outcomes", "job_id IN keep_runs")
+    keep("ingest_jobs", "id IN keep_runs")
+    keep("agent_work", "job_id=?", (job,))
+    keep("agent_jobs", "id=?", (job,))
+    keep("workflow_jobs", "id=?", (job,))
+    keep("media", "id IN keep_media")
+    keep("collections", """id IN (SELECT collection_id FROM collection_media
+        UNION SELECT collection_id FROM ingest_jobs)""")
+    db.execute("""UPDATE agent_work SET lease=NULL, owner=NULL, expires=0,
+                  generation=generation+1, viewed=NULL, preview=NULL""")
+    if state in {"running", "queued"}:
+        db.execute("UPDATE agent_jobs SET state='paused'")
+        db.execute("UPDATE workflow_jobs SET metadata=json_set(metadata,'$.state','paused')")
+        state = "paused"
+    return state
+
+
+def media_paths(item):
+    image = Path(windows_path_spelling(item["path"]))
+    yield item, "path", image, item["sha256"], False
+    yield item, "thumbnail", Path(windows_path_spelling(item["thumbnail"])), None, False
+    edit = item.get("edit") or {}
+    if edit.get("mask"):
+        yield edit, "mask", Path(windows_path_spelling(edit["mask"])), None, False
+    archive = edit.get("source_archive")
+    if archive:
+        yield archive, "path", Path(windows_path_spelling(archive["path"])), archive["sha256"], False
+    else:
+        ext = item["post"]["file_ext"]
+        if ext in {"png", "jpg", "jpeg", "webp"}:
+            source_sha = item.get("source_sha256")
+            yield None, None, image.with_name(f"downloaded-original.{ext}"), source_sha, not source_sha or source_sha == item["sha256"]
+    for suffix in (".raw_tags.txt", ".tags.txt", ".txt"):
+        yield None, None, image.with_suffix(suffix), None, True
+
+
+def portable_path(path, roots):
+    if not path.is_absolute() or ".." in path.parts:
+        raise BackupError("Media metadata contains an invalid path.")
+    for index, root in enumerate(roots):
+        if path.is_relative_to(root) and path.resolve() == root.resolve() / path.relative_to(root):
+            return f"{'library' if index == 0 else f'library-{index}'}/{path.relative_to(root).as_posix()}"
+    raise BackupError("A requested media file is outside its configured library roots.")
+
+
+def snapshot_files(db, roots, stage):
+    files = {}
+    for media_id, raw in db.execute("SELECT id,metadata FROM media").fetchall():
+        item = json.loads(raw)
+        paths = list(media_paths(item))
+        if paths[0][2].parent.joinpath(".repair-journal.json").exists():
+            raise BackupError("Recover the pending edit before exporting.")
+        for obj, key, path, expected, optional in paths:
+            rel = portable_path(path, roots)
+            if optional and not path.exists():
+                continue
+            if not path.is_file():
+                raise BackupError("A required image or edit file is missing.")
+            info = file_info(path)
+            if expected and info["sha256"] != expected:
+                raise BackupError("An image no longer matches the catalog checksum.")
+            if rel not in files:
+                out = stage / rel
+                out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, out)
+                files[rel] = (path, info)
+                if file_info(out) != info:
+                    raise BackupError("A media file changed while it was being exported.")
+            if obj is not None:
+                obj[key] = rel
+        db.execute("UPDATE media SET metadata=? WHERE id=?", (json.dumps(item, ensure_ascii=False), media_id))
+    return files
+
+
+def publish(stage, destination):
+    # Claim the destination name before publishing, so even an empty pre-existing
+    # user directory is never replaced. Consumers only accept a complete marker.
+    destination.mkdir()
+    try:
+        for child in sorted(stage.iterdir(), key=lambda p: 2 if p.name == MANIFEST else int(p.name == DATABASE)):
+            os.replace(child, destination / child.name)
+    except BaseException:
+        shutil.rmtree(destination)
+        raise
+
+
+def export_batch(data, job_id, destination, libraries=()):
+    source = data.resolve()
+    destination = destination.parent.resolve() / destination.name
+    db_path = source / DATABASE
+    if not db_path.is_file() or destination.exists() or destination.is_symlink():
+        raise BackupError("Choose an existing BDM catalog and a new export directory.")
+    roots = [Path(windows_path_spelling(str(root))) for root in backup_roots(source, libraries)]
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".bdm-batch-", dir=destination.parent) as tmp:
+        stage = Path(tmp)
+        catalog = stage / DATABASE
+        with closing(connect(db_path, readonly=True)) as live:
+            version = live.execute("PRAGMA data_version").fetchone()
+            with closing(connect(catalog)) as db:
+                live.backup(db)
+                db.execute("PRAGMA journal_mode=DELETE")
+                schema = catalog_version(db)
+                with db:
+                    state = prune_snapshot(db, job_id)
+                    files = snapshot_files(db, roots, stage)
+                    catalog_version(db)
+                db.execute("VACUUM")
+            if (any(file_info(path) != info for path, info in files.values())
+                    or live.execute("PRAGMA data_version").fetchone() != version):
+                raise BackupError("The source catalog or files changed. Close BDM and retry.")
+        now = datetime.now(timezone.utc)
+        identifier = now.strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex[:12]
+        manifest = {
+            "kind": FORMAT, "format": VERSION, "id": identifier, "schema": schema,
+            "job_id": job_id, "state": state, "roots": [f"root-{i}" for i in range(len(roots))],
+            "files": {key: info for key, (_, info) in files.items()} | {DATABASE: file_info(catalog)},
+        }
+        validated_entries(manifest, identifier)
+        (stage / MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        publish(stage, destination)
+    return manifest
+
+
+def checked_payload(bundle, stage, entries):
+    for name, info in entries.items():
+        source = bundle / name
+        if not source.is_file() or source.resolve() != source:
+            raise BackupError("The batch has a missing file or unsafe link.")
+        target = stage / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+        if file_info(target) != info:
+            raise BackupError(f"Portable batch checksum mismatch: {name}")
+
+
+def read_manifest(bundle):
+    path = bundle / MANIFEST
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 32 * 1024 * 1024:
+        raise BackupError("Invalid batch manifest.")
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(manifest, dict) or manifest.get("kind") != FORMAT or not BACKUP_ID.fullmatch(manifest.get("id", ""))
+            or type(manifest.get("job_id")) is not int or manifest["job_id"] < 1
+            or not isinstance(manifest.get("files"), dict)
+            or not isinstance(manifest.get("roots"), list)
+            or not 1 <= len(manifest["roots"]) <= 64
+            or manifest["roots"] != [f"root-{i}" for i in range(len(manifest["roots"]))]
+            or any(not isinstance(info, dict) or type(info.get("size")) is not int
+                   or not isinstance(info.get("sha256"), str)
+                   for info in manifest["files"].values())):
+        raise BackupError("Invalid batch manifest.")
+    return manifest, validated_entries(manifest, manifest["id"])
+
+
+def import_batch(bundle, destination):
+    if bundle.name == MANIFEST:
+        if bundle.is_symlink():
+            raise BackupError("Choose a regular batch.json file.")
+        bundle = bundle.parent
+    bundle = bundle.resolve()
+    destination = destination.parent.resolve() / destination.name
+    manifest, entries = read_manifest(bundle)
+    if destination.exists() or destination.is_symlink() or destination.is_relative_to(bundle):
+        raise BackupError("Choose a new data directory outside the batch folder.")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".bdm-batch-", dir=destination.parent) as tmp:
+        stage = Path(tmp)
+        checked_payload(bundle, stage, entries)
+        (stage / "library").mkdir(exist_ok=True)
+        with closing(connect(stage / DATABASE)) as db:
+            schema = catalog_version(db)
+            present, state = select_batch(db, manifest["job_id"])
+            if (schema != manifest["schema"] or state != manifest["state"]
+                    or state in {"running", "queued"}
+                    or db.execute("SELECT COUNT(*) FROM agent_jobs").fetchone() != (1,)
+                    or db.execute("SELECT 1 FROM agent_work WHERE lease IS NOT NULL OR owner IS NOT NULL").fetchone()
+                    or db.execute("SELECT 1 FROM media WHERE id NOT IN keep_media").fetchone()):
+                raise BackupError("Catalog and manifest do not describe one portable, stopped batch.")
+            for name in ("agent_claims", "agent_daemon", "agent_receipts", "agent_upload_intent"):
+                if name in present and db.execute(f"SELECT 1 FROM {name}").fetchone():
+                    raise BackupError("The package contains active session state.")
+            with db:
+                for media_id, raw in db.execute("SELECT id,metadata FROM media").fetchall():
+                    item = json.loads(raw)
+                    for obj, key, path, expected, optional in list(media_paths(item)):
+                        rel = path.as_posix()
+                        info = entries.get(rel)
+                        if optional and info is None:
+                            continue
+                        if info is None or rel == DATABASE or (expected and expected != info["sha256"]):
+                            raise BackupError("The catalog references an unverified file.")
+                        if obj is not None:
+                            absolute = str(destination.joinpath(*rel.split("/")))
+                            obj[key] = windows_extended_path(absolute) if os.name == "nt" else absolute
+                    db.execute("UPDATE media SET metadata=? WHERE id=?", (json.dumps(item, ensure_ascii=False), media_id))
+                catalog_version(db)
+        publish(stage, destination)
+    return manifest
+
+
+def repository_backup(bundle, remote):
+    if bundle.name == MANIFEST:
+        bundle = bundle.parent
+    bundle = bundle.resolve()
+    manifest, entries = read_manifest(bundle)
+    with TemporaryDirectory(prefix="bdm-batch-verify-") as tmp:
+        scratch = Path(tmp)
+        # Validate a full local import before publishing anything.
+        import_batch(bundle, scratch / "verified")
+        checked_payload(bundle, scratch / "objects", entries)
+        readback = scratch / "readback.bin"
+        verified = set()
+        for name, info in entries.items():
+            key = object_key(info)
+            if key in verified:
+                continue
+            if not remote.fetch(key, readback, info, missing_ok=True):
+                remote.upload(key, scratch / "objects" / name)
+                remote.fetch(key, readback, info)
+            readback.unlink()
+            verified.add(key)
+        manifest_file = scratch / MANIFEST
+        shutil.copyfile(bundle / MANIFEST, manifest_file)
+        staged_manifest, _ = read_manifest(scratch)
+        if staged_manifest != manifest:
+            raise BackupError("The local manifest changed during upload.")
+        info = file_info(manifest_file)
+        key = f"portable-batches/{manifest['id']}/{MANIFEST}"
+        if not remote.fetch(key, readback, info, missing_ok=True):
+            remote.upload(key, manifest_file)
+            remote.fetch(key, readback, info)
+    return manifest
+
+
+def repository_import(remote, batch_id, destination, manifest_path=None):
+    if manifest_path is not None:
+        if manifest_path.name != MANIFEST:
+            raise BackupError("Choose a batch.json manifest.")
+        supplied, _ = read_manifest(manifest_path.parent)
+        if batch_id and batch_id != supplied["id"]:
+            raise BackupError("The supplied manifest is for a different batch.")
+        batch_id = supplied["id"]
+    if not batch_id or not BACKUP_ID.fullmatch(batch_id):
+        raise BackupError("Choose an exported batch ID or batch.json.")
+    with TemporaryDirectory(prefix="bdm-batch-fetch-") as tmp:
+        bundle = Path(tmp)
+        path = bundle / MANIFEST
+        remote.fetch(f"portable-batches/{batch_id}/{MANIFEST}", path,
+                     file_info(manifest_path) if manifest_path else None)
+        manifest, entries = read_manifest(bundle)
+        if manifest["id"] != batch_id:
+            raise BackupError("The repository manifest ID did not match the requested batch.")
+        for name, info in entries.items():
+            target = bundle / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            remote.fetch(object_key(info), target, info)
+        return import_batch(bundle, destination)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    export = commands.add_parser("export")
+    export.add_argument("--data", type=Path, required=True)
+    export.add_argument("--job", type=int, required=True)
+    export.add_argument("--library", type=Path, action="append", default=[])
+    export.add_argument("--destination", type=Path, required=True)
+    recover = commands.add_parser("import")
+    recover.add_argument("--bundle", type=Path, required=True)
+    recover.add_argument("--destination", type=Path, required=True)
+    push = commands.add_parser("repo-backup")
+    push.add_argument("--bundle", type=Path, required=True)
+    pull = commands.add_parser("repo-import")
+    pull.add_argument("--id")
+    pull.add_argument("--manifest", type=Path)
+    pull.add_argument("--destination", type=Path, required=True)
+    for repository in (push, pull):
+        repository.add_argument("--dataset", required=True)
+        repository.add_argument("--revision", default="master")
+        repository.add_argument("--site", choices=("modelscope.cn", "modelscope.ai"))
+    args = parser.parse_args()
+    try:
+        if args.command == "export":
+            result = export_batch(args.data, args.job, args.destination, args.library)
+        elif args.command == "import":
+            result = import_batch(args.bundle, args.destination)
+        else:
+            token = os.getenv("MODELSCOPE_TOKEN", "").strip()
+            if not valid_dataset(args.dataset) or not token:
+                raise BackupError("Provide a private ModelScope dataset and set MODELSCOPE_TOKEN locally.")
+            remote = ModelScope(args.dataset, args.revision, token, site=args.site)
+            result = (repository_backup(args.bundle, remote) if args.command == "repo-backup"
+                      else repository_import(remote, args.id, args.destination, args.manifest))
+        report = {"batch_id": result["id"], "job_id": result["job_id"], "state": result["state"]}
+        if hasattr(args, "destination"):
+            report["destination"] = str(args.destination.absolute())
+        print(json.dumps(report, ensure_ascii=False))
+    except Exception as exc:
+        # SDK errors may include signed URLs; do not print remote exception text.
+        print(f"BDM batch: {str(exc) if isinstance(exc, BackupError) else type(exc).__name__}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

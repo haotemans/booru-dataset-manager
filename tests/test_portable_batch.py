@@ -1,0 +1,219 @@
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import struct
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+import zlib
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from modelscope_backup import BackupError, DATABASE, file_info
+from portable_batch import MANIFEST, export_batch, import_batch, repository_backup, repository_import
+
+
+class FakeRepository:
+    def __init__(self):
+        self.objects = {}
+
+    def upload(self, key, path):
+        self.objects[key] = path.read_bytes()
+
+    def fetch(self, key, target, expected=None, missing_ok=False):
+        if key not in self.objects:
+            if missing_ok:
+                return False
+            raise BackupError("not found")
+        target.write_bytes(self.objects[key])
+        if expected is not None and file_info(target) != expected:
+            raise BackupError("remote checksum mismatch")
+        return True
+
+
+class PortableBatchTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.data = self.root / "source"
+        library = self.data / "library"
+        library.mkdir(parents=True)
+        self.catalog = self.data / DATABASE
+        self.bundle = self.root / "export"
+        with sqlite3.connect(self.catalog) as db:
+            db.executescript("""PRAGMA user_version=7;
+                CREATE TABLE collections(id INTEGER PRIMARY KEY);
+                CREATE TABLE media(id INTEGER PRIMARY KEY, metadata TEXT);
+                CREATE TABLE ingest_jobs(id INTEGER PRIMARY KEY, collection_id INTEGER REFERENCES collections(id));
+                CREATE TABLE collection_media(collection_id INTEGER REFERENCES collections(id), media_id INTEGER REFERENCES media(id));
+                CREATE TABLE text_artifacts(media_id INTEGER REFERENCES media(id), content TEXT);
+                CREATE TABLE workflow_jobs(id INTEGER PRIMARY KEY, metadata TEXT);
+                CREATE TABLE agent_jobs(id INTEGER PRIMARY KEY REFERENCES workflow_jobs(id), state TEXT, plan TEXT);
+                CREATE TABLE agent_work(id INTEGER PRIMARY KEY, job_id INTEGER REFERENCES agent_jobs(id), media_id INTEGER REFERENCES media(id), stage TEXT, busy INTEGER, lease TEXT, owner TEXT, expires INTEGER, generation INTEGER, viewed TEXT, preview TEXT);
+                CREATE TABLE agent_handoffs(job_id INTEGER REFERENCES agent_jobs(id), human INTEGER);
+                CREATE TABLE audit_log(action TEXT, metadata TEXT);
+                CREATE TABLE agent_claims(request_id TEXT, response TEXT);
+                INSERT INTO collections VALUES (5),(6);
+                INSERT INTO workflow_jobs VALUES (9,'{"state":"running"}'),(10,'{"state":"running"}');
+                INSERT INTO agent_jobs VALUES(9,'running','{"mode":"curate"}'),(10,'running','{"mode":"curate"}');
+                INSERT INTO agent_handoffs VALUES (9,1),(10,0);
+                INSERT INTO agent_claims VALUES('request_1','live-lease-secret');
+                INSERT INTO audit_log VALUES('agent_annotation','{"id":1,"reason":"kept"}'),
+                                            ('agent_annotation','{"id":3,"reason":"private other batch"}');
+            """)
+            for n in (1, 2, 3):
+                folder = library / str(n)
+                folder.mkdir()
+                image = folder / "current.png"
+                image.write_bytes(f"cropped pixels {n}".encode())
+                sidecar = image.with_suffix(".txt")
+                sidecar.write_text(f"caption {n}")
+                original = folder / "downloaded-original.jpg"
+                original.write_bytes(f"original pixels {n}".encode())
+                meta = {
+                    "path": str(image), "thumbnail": str(image),
+                    "sha256": file_info(image)["sha256"],
+                    "post": {"id": n, "file_ext": "jpg", "file_url": f"https://example.test/{n}.jpg"},
+                    "edit": {"crop": [3, 4, 800, 800], "source_archive": {
+                        "path": str(original), "sha256": file_info(original)["sha256"]}},
+                }
+                db.execute("INSERT INTO media VALUES(?,?)", (n, json.dumps(meta)))
+                db.execute("INSERT INTO collection_media VALUES(?,?)", (5 if n < 3 else 6, n))
+                db.execute("INSERT INTO text_artifacts VALUES(?,?)", (n, f"caption {n}"))
+                db.execute("INSERT INTO agent_work VALUES(?,?,?,?,0,?,?,?,?,?,?)", (
+                    n + 20, 9 if n < 3 else 10, n, "completed" if n == 1 else "final",
+                    "lease-token-" + str(n), "my-pc", 4000, 3, "view-proof", "preview-proof",
+                ))
+
+    def assert_restored(self, received):
+        with sqlite3.connect(received / DATABASE) as db:
+            self.assertEqual(db.execute("SELECT id FROM media ORDER BY id").fetchall(), [(1,), (2,)])
+            self.assertEqual(db.execute("SELECT id,state FROM agent_jobs").fetchall(), [(9, "paused")])
+            self.assertEqual(db.execute("SELECT human FROM agent_handoffs").fetchall(), [(1,)])
+            self.assertEqual(db.execute(
+                "SELECT id,stage,owner,lease,generation FROM agent_work ORDER BY id"
+            ).fetchall(), [(21, "completed", None, None, 4), (22, "final", None, None, 4)])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM audit_log").fetchone(), (1,))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM agent_claims").fetchone(), (0,))
+            self.assertEqual(db.execute("SELECT content FROM text_artifacts ORDER BY media_id").fetchall(),
+                             [("caption 1",), ("caption 2",)])
+            item = json.loads(db.execute("SELECT metadata FROM media WHERE id=1").fetchone()[0])
+        image = Path(item["path"])
+        self.assertEqual(image.read_bytes(), b"cropped pixels 1")
+        self.assertEqual(image.with_suffix(".txt").read_text(), "caption 1")
+        self.assertEqual(Path(item["edit"]["source_archive"]["path"]).read_bytes(), b"original pixels 1")
+        self.assertEqual(item["post"]["file_url"], "https://example.test/1.jpg")
+        self.assertEqual(item["edit"]["crop"], [3, 4, 800, 800])
+        self.assertFalse((received / "library" / "3").exists())
+
+    def test_offline_export_then_import_from_json(self):
+        export_batch(self.data, 9, self.bundle)
+        self.assertNotIn(b"live-lease-secret", (self.bundle / DATABASE).read_bytes())
+        self.assertNotIn(b"private other batch", (self.bundle / DATABASE).read_bytes())
+        with sqlite3.connect(self.catalog) as db:
+            self.assertEqual(db.execute("SELECT lease FROM agent_work WHERE id=21").fetchone()[0],
+                             "lease-token-1")
+        shutil.rmtree(self.data)
+        received = self.root / "new-machine"
+        import_batch(self.bundle / MANIFEST, received)
+        self.assert_restored(received)
+
+    def test_repository_backup_and_json_restore(self):
+        export_batch(self.data, 9, self.bundle)
+        repository = FakeRepository()
+        manifest = repository_backup(self.bundle, repository)
+        self.assertTrue(list(repository.objects)[-1].endswith("batch.json"))
+        selection = self.root / MANIFEST
+        shutil.copyfile(self.bundle / MANIFEST, selection)
+        shutil.rmtree(self.data)
+        shutil.rmtree(self.bundle)
+        received = self.root / "new-machine"
+        repository_import(repository, manifest["id"], received, selection)
+        self.assert_restored(received)
+
+    def test_tamper_rejected_without_partial_import_or_overwrite(self):
+        export_batch(self.data, 9, self.bundle)
+        (self.bundle / "library/1/current.png").write_bytes(b"wrong pixels")
+        received = self.root / "new-machine"
+        with self.assertRaises(BackupError):
+            import_batch(self.bundle, received)
+        self.assertFalse(received.exists())
+        received.mkdir()
+        (received / "leave-alone").touch()
+        with self.assertRaises(BackupError):
+            import_batch(self.bundle, received)
+        self.assertEqual(list(received.iterdir()), [received / "leave-alone"])
+
+    def test_in_flight_work_is_not_copied(self):
+        with sqlite3.connect(self.catalog) as db:
+            db.execute("UPDATE agent_work SET busy=1 WHERE id=22")
+        with self.assertRaisesRegex(BackupError, "in-flight"):
+            export_batch(self.data, 9, self.bundle)
+        self.assertFalse(self.bundle.exists())
+
+
+def png(path, seed):
+    def chunk(name, value):
+        return struct.pack(">I", len(value)) + name + value + struct.pack(">I", zlib.crc32(name + value))
+    width, height = 832, 832
+    pixels = bytearray()
+    for y in range(height):
+        pixels.append(0)
+        for x in range(width):
+            pixels.extend(((x + seed) % 256, (y * 3 + seed) % 256, (x + y * 2) % 256))
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+                     + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""))
+
+
+@unittest.skipUnless(os.environ.get("BDM_TEST_BIN"), "requires the compiled BDM CLI")
+class RealCatalogTests(unittest.TestCase):
+    def cli(self, data, command, payload=None, output=None):
+        binary = Path(os.environ["BDM_TEST_BIN"]).resolve()
+        args = [str(binary), command, "--catalog", str(data / DATABASE), "--project-root",
+                str(data), "--library-root", str(data / "library"), "--allow-writes"]
+        if payload is not None:
+            args += ["--input", "-"]
+        if output:
+            args += ["--output", str(output)]
+        result = subprocess.run(args, input=json.dumps(payload), capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def test_exported_job_can_resume_with_compiled_bdm(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source, bundle, received = (root / name for name in ("source", "bundle", "received"))
+            (source / "library").mkdir(parents=True)
+            self.cli(source, "init")
+            with sqlite3.connect(source / DATABASE) as db:
+                db.execute("INSERT INTO collections(category,tag) VALUES(0,'portable-fixture')")
+            paths = [source / f"{n}.png" for n in (1, 2)]
+            for n, path in enumerate(paths):
+                png(path, n)
+            assets = self.cli(source, "import_local", {
+                "paths": [str(path) for path in paths], "collection_id": 1, "model": "test",
+                "reason": "Offline portability fixture", "minimum_short_side": 800,
+            })["items"]
+            ids = [item["id"] for item in assets]
+            self.assertEqual(len(ids), 2)
+            job = self.cli(source, "job_submit", {
+                "media_ids": ids, "mode": "curate", "request_id": "portable-ci-batch",
+            })["job_id"]
+            with sqlite3.connect(source / DATABASE) as db:
+                db.execute("UPDATE agent_work SET stage='completed' WHERE media_id=?", (ids[0],))
+                db.execute("UPDATE agent_work SET stage='annotation' WHERE media_id=?", (ids[1],))
+                work_id = db.execute("SELECT id FROM agent_work WHERE media_id=?", (ids[1],)).fetchone()[0]
+            export_batch(source, job, bundle)
+            shutil.rmtree(source)
+            import_batch(bundle / MANIFEST, received)
+            self.assertEqual(self.cli(received, "job_status", {"job_id": job})["state"], "paused")
+            self.cli(received, "job_control", {"job_id": job, "action": "resume"})
+            item = self.cli(received, "work_claim", {"job_id": job, "owner": "target-agent"})["items"][0]
+            self.assertEqual((item["work_id"], item["stage"]), (work_id, "annotation"))
+            output = root / "inspected.png"
+            view = {key: item[key] for key in ("work_id", "lease_token", "generation", "expected_sha256")}
+            self.cli(received, "work_view", view, output)
+            self.assertTrue(output.read_bytes().startswith(b"\x89PNG"))

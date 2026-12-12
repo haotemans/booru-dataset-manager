@@ -20,6 +20,11 @@ jobs:
       - run: cargo test --workspace --locked --no-fail-fast
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo build --locked -p bdm-desktop -p bdm-agent
+      - name: Test offline batch transfer with BDM
+        if: runner.os == 'Linux'
+        env:
+          BDM_TEST_BIN: target/debug/bdm
+        run: python3 -m unittest discover -s tests -p 'test_portable_batch.py' -v
       - name: Smoke-test BDM handoff with one General Safebooru image
         if: runner.os == 'Linux' && github.event.pull_request.number == 29
         run: |
@@ -77,7 +82,7 @@ jobs:
           $scripts = Join-Path $package 'scripts'
           New-Item -ItemType Directory -Path $scripts -Force
           Copy-Item -LiteralPath target/release/bdm-desktop.exe,target/release/bdm.exe -Destination $package -Force
-          Copy-Item -LiteralPath scripts/modelscope_backup.py,scripts/modelscope_catalog.py,scripts/modelscope_mcp.py,scripts/pixel_art_publish.py -Destination $scripts -Force
+          Copy-Item -LiteralPath scripts/modelscope_backup.py,scripts/modelscope_catalog.py,scripts/modelscope_mcp.py,scripts/pixel_art_publish.py,scripts/portable_batch.py -Destination $scripts -Force
           New-Item -ItemType File -Path (Join-Path $package 'portable.flag') -Force
       - name: Upload Windows package
         uses: actions/upload-artifact@v4
