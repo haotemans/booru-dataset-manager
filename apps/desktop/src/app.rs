@@ -322,7 +322,12 @@ impl BdmApp {
             .frame(egui::Frame::none().fill(BG).inner_margin(page_margin))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
-                    .id_salt(("page", self.prefs.page as u8, self.gallery, self.quality.is_some()))
+                    .id_salt((
+                        "page",
+                        self.prefs.page as u8,
+                        self.gallery,
+                        self.quality.is_some(),
+                    ))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if self.quality.is_some() {

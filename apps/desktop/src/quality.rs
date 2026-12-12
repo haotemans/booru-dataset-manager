@@ -76,7 +76,11 @@ impl Row {
             score -= 30;
         }
         if !self.texts[mode] {
-            reasons.push(if mode == 0 { "描述未就绪" } else { "标签未就绪" });
+            reasons.push(if mode == 0 {
+                "描述未就绪"
+            } else {
+                "标签未就绪"
+            });
             score -= 30;
         }
         if self.size.0.min(self.size.1) < minimum {
@@ -178,7 +182,38 @@ fn scan(
 }
 
 #[derive(Default)]
+struct Scores {
+    mode: usize,
+    minimum: u32,
+    deleting: BTreeSet<usize>,
+    order: Vec<(usize, u32, Vec<&'static str>)>,
+}
+
+impl Scores {
+    fn update(&mut self, rows: &[Row], mode: usize, minimum: u32, deleting: &BTreeSet<usize>) {
+        if self.order.len() == rows.len()
+            && self.mode == mode
+            && self.minimum == minimum
+            && self.deleting == *deleting
+        {
+            return;
+        }
+        self.deleting.clone_from(deleting);
+        self.mode = mode;
+        self.minimum = minimum;
+        self.order.clear();
+        for (i, row) in rows.iter().enumerate() {
+            let (score, reasons) = row.assess(mode, minimum, deleting.contains(&row.id));
+            self.order.push((i, score, reasons));
+        }
+        self.order
+            .sort_by_key(|(i, score, _)| (*score, rows[*i].id));
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Center {
+    scores: Scores,
     report: Option<Report>,
     pending: Option<Receiver<Update>>,
     error: Option<String>,
@@ -245,7 +280,7 @@ impl Center {
             .name("quality-scan".into())
             .spawn(move || {
                 let result = scan(&path, &ids, |n| {
-                    if n % 8 == 0 {
+                    if n.is_multiple_of(8) {
                         repaint.request_repaint();
                     }
                     tx.send(Update::Progress(n)).is_ok()
@@ -331,7 +366,11 @@ impl BdmApp {
         ui.horizontal(|ui| {
             exit = icon_button(ui, "back", "返回", false).clicked();
             ui.heading("数据集质量中心");
-            let scope = if self.gallery { "图库筛选结果" } else { "全库" };
+            let scope = if self.gallery {
+                "图库筛选结果"
+            } else {
+                "全库"
+            };
             badge(ui, scope, ACCENT);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if center.pending.is_none() {
@@ -376,15 +415,23 @@ impl BdmApp {
                     hint(ui, "按检查时的状态统计，编辑后请重新检查。");
                 }
             });
-            let mut items = Vec::with_capacity(total);
-            for row in &report.rows {
-                let deleting = self.pending_deletion.contains(&row.id);
-                let (score, reasons) = row.assess(center.mode, center.minimum, deleting);
-                items.push((row, score, reasons));
-            }
-            items.sort_by_key(|(row, score, _)| (*score, row.id));
+            center.scores.update(
+                &report.rows,
+                center.mode,
+                center.minimum,
+                &self.pending_deletion,
+            );
+            let mut items: Vec<_> = center
+                .scores
+                .order
+                .iter()
+                .map(|(i, score, reasons)| (&report.rows[*i], *score, reasons))
+                .collect();
             let ready = items.iter().filter(|(_, s, _)| *s == 100).count();
-            let missing = items.iter().filter(|(r, _, _)| !r.texts[center.mode]).count();
+            let missing = items
+                .iter()
+                .filter(|(r, _, _)| !r.texts[center.mode])
+                .count();
             ui.add_space(14.0);
             ui.columns(4, |cols| {
                 let cards = [
@@ -417,10 +464,7 @@ impl BdmApp {
             ui.add_space(8.0);
             let query = center.query.trim().to_lowercase();
             ui.columns(2, |cols| {
-                let ranks = [
-                    ("来源标签", &report.tags),
-                    ("角色占比", &report.characters),
-                ];
+                let ranks = [("来源标签", &report.tags), ("角色占比", &report.characters)];
                 for (i, (title, values)) in ranks.into_iter().enumerate() {
                     let tag = distribution(&mut cols[i], title, values, total, &query);
                     if let Some(name) = tag {
@@ -431,7 +475,10 @@ impl BdmApp {
             });
             ui.add_space(16.0);
             ui.horizontal_wrapped(|ui| {
-                for (i, label) in ["全部", "检查通过", "需要复核", "文本未就绪"].iter().enumerate() {
+                for (i, label) in ["全部", "检查通过", "需要复核", "文本未就绪"]
+                    .iter()
+                    .enumerate()
+                {
                     if ui.selectable_value(&mut center.filter, i, *label).changed() {
                         center.page = 0;
                     }
@@ -450,13 +497,14 @@ impl BdmApp {
                     3 => !row.texts[center.mode],
                     _ => true,
                 };
-                state && center.term.as_ref().is_none_or(|(character, name)| {
-                    if *character {
-                        row.characters.contains(name)
-                    } else {
-                        row.tags.contains(name)
-                    }
-                })
+                state
+                    && center.term.as_ref().is_none_or(|(character, name)| {
+                        if *character {
+                            row.characters.contains(name)
+                        } else {
+                            row.tags.contains(name)
+                        }
+                    })
             });
             let pages = items.len().div_ceil(16).max(1);
             center.page = center.page.min(pages - 1);
@@ -537,6 +585,20 @@ mod tests {
         assert_eq!(row.assess(1, 768, false).0, 60);
         row.pixels = Pixels::Missing;
         assert_eq!(row.assess(1, 768, false).0, 0);
+    }
+
+    #[test]
+    fn rescoring_tracks_text_mode_and_pending_deletions() {
+        let mut scores = Scores::default();
+        let rows = vec![sample()];
+        let mut deleting = BTreeSet::new();
+        scores.update(&rows, 1, 768, &deleting);
+        assert_eq!(scores.order[0].1, 100);
+        scores.update(&rows, 0, 768, &deleting);
+        assert_eq!(scores.order[0].1, 70);
+        deleting.insert(7);
+        scores.update(&rows, 0, 768, &deleting);
+        assert_eq!(scores.order[0].1, 0);
     }
 
     #[test]
