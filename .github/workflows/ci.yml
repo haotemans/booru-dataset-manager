@@ -36,6 +36,7 @@ jobs:
           test -s "$RUNNER_TEMP/backup/capture.complete"
           test -s "$RUNNER_TEMP/backup/modelscope-upload.png"
           test -s "$RUNNER_TEMP/backup/modelscope-upload-confirm.png"
+          test -s "$RUNNER_TEMP/backup/modelscope-connection-settings.png"
           cp "$RUNNER_TEMP/backup/"*.png "$RUNNER_TEMP/board/"
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Linux'

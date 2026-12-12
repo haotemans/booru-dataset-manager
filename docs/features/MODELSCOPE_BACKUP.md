@@ -21,10 +21,10 @@ The backup and restore controls transfer a complete backup with the format descr
 
 ## Windows transfer between two computers
 
-Open **系统设置 → 魔搭备份** in BDM on both computers. Select the same ModelScope site and enter the same private dataset ID. Save a write-capable Access Token on A and a token with dataset read access on B. The Windows Credential Manager stores the token. Leave the token field blank to reuse a saved token.
+Open **系统设置 → 魔搭备份** in BDM on both computers. Expand **连接配置** on each machine, select the same ModelScope site, and enter the same private dataset ID. Save a write-capable Access Token on A and a token with dataset read access on B. The Windows Credential Manager stores the token. Leave the token field blank to reuse the saved token for the current target. Save configuration changes before running backup, restore, or shared-catalog actions. Enter a new token when switching sites.
 
 1. On A, pause background catalog jobs and finish pending edits. Click **上传整库备份**, review the dataset and backup scope, then click **确认上传**. Wait for verification to finish; this is not a ModelScope moderation result. Leave the catalog idle during upload.
-2. On B, click **B 机：下载并打开**. After verification, BDM saves and closes the current window, then starts in the received catalog. Each backup ID gets its own data folder under `dist/modelscope-received`. A repeated download of the same version opens the existing local copy. Use **返回本机图库** in the same settings card to switch back.
+2. On B, click **下载备份并打开**. After verification, BDM saves and closes the current window, then starts in the received catalog. Each backup ID gets its own data folder under `dist/modelscope-received`. A repeated download of the same version opens the existing local copy. Use **返回本机图库** in the same settings card to switch back.
 
 The desktop uses the existing `scripts/modelscope_backup.py` command. Use the bundled Python runtime, the configured ModelScope MCP Python environment in `target/modelscope-mcp/venv`, or install the dependencies below into a Python interpreter available on `PATH`. `BDM_MODELSCOPE_PYTHON` can select a specific interpreter.
 
