@@ -1,7 +1,7 @@
 //! Independent, read-only aesthetic screening; does not write annotations.
 pub mod preferences;
-use preferences::{Flags, ALL, RULES};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use preferences::{Flags, ALL, RULES};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path, time::Duration};
@@ -196,7 +196,10 @@ mod tests {
         response["answers"]["unfinished"]["noul"] = json!(0.9);
         assert!(!parse(&response).unwrap().passes(0.0));
         response["answers"]["unfinished"]["noul"] = json!(0.5);
-        assert_eq!(parse(&response).unwrap().hold(7.0, ALL), Some(("完成度不足", true)));
+        assert_eq!(
+            parse(&response).unwrap().hold(7.0, ALL),
+            Some(("完成度不足", true))
+        );
         response["answers"]["unfinished"]["noul"] = json!(0.1);
         let result = parse(&response).unwrap();
         assert_eq!(result.score, 8.0);

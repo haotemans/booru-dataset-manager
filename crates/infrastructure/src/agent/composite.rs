@@ -234,7 +234,7 @@ fn finish(
         [input["work_id"].as_i64()],
         |r| Ok((r.get(0)?, r.get(1)?)),
     ))?;
-    let mut metadata = json!({"status":if is_error{"error"}else if stage=="annotation"{"partial"}else{"ok"},"work_id":input["work_id"],"assessment_saved":assessment_ok,"annotation_attempted":annotation.is_some(),"next_stage":stage,"next":last.metadata["next"],"code":last.metadata["code"],"assessment":assessment.metadata,"annotation":annotation.as_ref().map(|r|&r.metadata)});
+    let mut metadata = json!({"status":if is_error{"error"}else if stage=="annotation"{"partial"}else{"ok"},"work_id":input["work_id"],"assessment_saved":assessment_ok && assessment.metadata["screening_reason"].is_null(),"annotation_attempted":annotation.is_some(),"next_stage":stage,"next":last.metadata["next"],"code":last.metadata["code"],"assessment":assessment.metadata,"annotation":annotation.as_ref().map(|r|&r.metadata)});
     if !is_error && matches!(stage.as_str(), "completed" | "review" | "deferred") {
         metadata["next"] = json!({"operation":"work_next","tool":"bdm_work_next","job_id":job_id,"required":["owner","request_id"],"hint":"Use a new request_id to advance within this authorized job. If no item is available, inspect job status instead of busy-polling."});
     }
@@ -408,7 +408,10 @@ mod tests {
         let job = ok(&s, "job_submit", json!({"request_id":"local","media_ids":[m.id],"mode":"curate","illustration_minimum":7}))["job_id"].clone();
         assert_eq!(ok(&s, "jobs_tick", json!({}))["stage"], "deferred");
         let status = ok(&s, "job_status", json!({"job_id":job}));
-        assert_eq!(status["items"][0]["result"]["screening_reason"], "漫画与分镜");
+        assert_eq!(
+            status["items"][0]["result"]["screening_reason"],
+            "漫画与分镜"
+        );
         assert_eq!(status["state"], "completed");
         assert!(m.path.exists());
         assert_eq!(audit_count(&f, "agent_assessment"), 0);
@@ -416,7 +419,12 @@ mod tests {
 
     #[test]
     fn illustration_gate_precedes_crop_and_finish() {
-        for (verdict, score, expected) in [("pass", 6, "deferred"), ("uncertain", 9, "deferred"), ("unfinished", 9, "deferred"), ("pass", 7, "completed")] {
+        for (verdict, score, expected) in [
+            ("pass", 6, "deferred"),
+            ("uncertain", 9, "deferred"),
+            ("unfinished", 9, "deferred"),
+            ("pass", 7, "completed"),
+        ] {
             let (f, _, m) = fixture();
             let s = service(&f, true);
             let job = ok(&s, "job_submit", json!({"request_id":"screen","media_ids":[m.id],"mode":"curate","outputs":["caption"],"illustration_minimum":7}))["job_id"].as_i64().unwrap();
@@ -437,7 +445,10 @@ mod tests {
                 assert_eq!(result["next_stage"], expected);
                 assert_eq!(result["annotation_attempted"], expected == "completed");
             }
-            assert_eq!(audit_count(&f, "agent_annotation"), i64::from(expected == "completed"));
+            assert_eq!(
+                audit_count(&f, "agent_annotation"),
+                i64::from(expected == "completed")
+            );
             assert!(m.path.exists());
         }
     }

@@ -1,6 +1,9 @@
 use crate::{app::BdmApp, theme::*, widgets::*};
 use bdm_infrastructure::{
-    aesthetic_screen::{preferences::{local_reason, tag_hits, Flags, ALL, RULES}, Client, Decision, ScreenError},
+    aesthetic_screen::{
+        preferences::{local_reason, tag_hits, Flags, ALL, RULES},
+        Client, Decision, ScreenError,
+    },
     ai::AestheticReview,
     catalog::SqliteCatalog,
     editing::hash,
@@ -822,7 +825,11 @@ impl BdmApp {
                     _ => true,
                 };
                 state
-                    && (!screening.held_only || local_reason(row.hits, screening.enabled).is_some() || screening.decision(row).is_some_and(|d| d.hold(screening.minimum, screening.enabled).is_some()))
+                    && (!screening.held_only
+                        || local_reason(row.hits, screening.enabled).is_some()
+                        || screening.decision(row).is_some_and(|d| {
+                            d.hold(screening.minimum, screening.enabled).is_some()
+                        }))
                     && rating_matches(row.rating(), center.rating_filter, center.rating_min)
                     && center.term.as_ref().is_none_or(|(character, name)| {
                         if *character {
@@ -859,7 +866,7 @@ impl BdmApp {
                             self.pending_deletion.contains(&row.id),
                             screening.decision(row),
                             screening.minimum,
-                                screening.enabled,
+                            screening.enabled,
                         )
                     };
                     let passed: Vec<_> = items.iter().filter(|(row, _, _)| passes(row)).collect();
@@ -912,7 +919,10 @@ impl BdmApp {
                     badge(ui, &format!("准备度 {score}"), color);
                     if let Some(label) = local_reason(row.hits, screening.enabled) {
                         badge(ui, &format!("标签排除 · {label}"), AMBER);
-                    } else if let Some((label, uncertain)) = screening.decision(row).and_then(|d| d.hold(screening.minimum, screening.enabled)) {
+                    } else if let Some((label, uncertain)) = screening
+                        .decision(row)
+                        .and_then(|d| d.hold(screening.minimum, screening.enabled))
+                    {
                         let status = if uncertain { "待复核" } else { "未通过" };
                         badge(ui, &format!("{status} · {label}"), AMBER);
                     }
@@ -1057,7 +1067,7 @@ mod tests {
                 verdict: Ok(Decision {
                     score: 8.0,
                     passes_probability: 0.9,
-            exclusions: [0.0; RULES.len()],
+                    exclusions: [0.0; RULES.len()],
                 }),
             },
         );

@@ -183,7 +183,10 @@ pub fn plan(repo: &SqliteCatalog, input: &Value) -> Result<Value, IngestError> {
     }
     if let Some(minimum) = input.get("illustration_minimum") {
         if mode != "curate" || !minimum.as_f64().is_some_and(|v| (0.0..=10.0).contains(&v)) {
-            return Err(error("invalid_arguments", "illustration_minimum requires curate and a number in 0..10"));
+            return Err(error(
+                "invalid_arguments",
+                "illustration_minimum requires curate and a number in 0..10",
+            ));
         }
     }
     let mut ids: BTreeSet<i64> = input["media_ids"]
@@ -885,22 +888,38 @@ fn work(
             let screening = payload.as_object_mut().unwrap().remove("screening");
             let mut args: AssessArgs = serde_json::from_value(payload)
                 .map_err(|e| error("invalid_arguments", &e.to_string()))?;
-            if let Some(minimum) = plan["illustration_minimum"].as_f64().filter(|_| stage == "triage") {
-                let verdict = screening.as_ref().and_then(Value::as_str).unwrap_or("uncertain");
+            if let Some(minimum) = plan["illustration_minimum"]
+                .as_f64()
+                .filter(|_| stage == "triage")
+            {
+                let verdict = screening
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .unwrap_or("uncertain");
                 let reason = match verdict {
                     "pass" => match args.aesthetic {
                         Some(score) if (minimum..=10.0).contains(&score) => None,
                         Some(score) if (0.0..minimum).contains(&score) => Some("美学分不足"),
                         _ => Some("评分待复核"),
                     },
-                    other => Some(RULES.iter().find(|r| r.0 == other).map_or("内容待复核", |r| r.1)),
+                    other => Some(
+                        RULES
+                            .iter()
+                            .find(|r| r.0 == other)
+                            .map_or("内容待复核", |r| r.1),
+                    ),
                 };
                 if let Some(reason) = reason {
-                    let reply = ServiceReply::success(json!({"decision":"defer","screening_reason":reason,"aesthetic":args.aesthetic,"files_deleted":0}));
+                    let reply = ServiceReply::success(
+                        json!({"decision":"defer","screening_reason":reason,"aesthetic":args.aesthetic,"files_deleted":0}),
+                    );
                     return Ok((reply, "deferred".into(), sha.clone()));
                 }
             } else if screening.is_some() && !plan["illustration_minimum"].is_number() {
-                return Err(error("invalid_arguments","screening requires illustration_minimum"));
+                return Err(error(
+                    "invalid_arguments",
+                    "screening requires illustration_minimum",
+                ));
             }
             args.stage = if stage == "triage" && args.crop_candidate {
                 AssessmentStage::Preliminary
@@ -1216,7 +1235,10 @@ pub fn tick(service: &AgentService, repo: &mut SqliteCatalog) -> Result<Value, I
                 if let Some(reason) = reason {
                     storage(repo.connection.execute(
                         "UPDATE agent_work SET result=?2 WHERE id=?1",
-                        params![id, json!({"screening_reason":reason,"source":"local"}).to_string()],
+                        params![
+                            id,
+                            json!({"screening_reason":reason,"source":"local"}).to_string()
+                        ],
                     ))?;
                     return Ok("deferred".into());
                 }

@@ -20,14 +20,19 @@ pub fn tag_hits(tags: &str) -> Flags {
         match tag.to_ascii_lowercase().as_str() {
             "futa" | "futanari" => hits[0] = true,
             "furry" | "anthro" => hits[1] = true,
-            "comic" | "4koma" | "manga_page" | "comic_strip" | "storyboard" | "1koma" => hits[2] = true,
+            "comic" | "4koma" | "manga_page" | "comic_strip" | "storyboard" | "1koma" => {
+                hits[2] = true
+            }
             "3d" | "3dcg" | "3d_render" => hits[3] = true,
             "realistic" | "photorealistic" | "photo" | "photograph" => hits[4] = true,
             "male_focus_only" | "yaoi" | "boys_love" | "male_only" => hits[5] = true,
             "unfinished" | "wip" | "work_in_progress" | "rough_sketch" => hits[6] = true,
             "guro" | "gore" | "body_horror" | "grotesque" | "ryona" => hits[7] = true,
-            "1boy" | "2boys" | "3boys" | "4boys" | "5boys" | "6+boys" | "multiple_boys" => male = true,
-            "1girl" | "2girls" | "3girls" | "4girls" | "5girls" | "6+girls" | "multiple_girls" | "female_focus" => female = true,
+            "1boy" | "2boys" | "3boys" | "4boys" | "5boys" | "6+boys" | "multiple_boys" => {
+                male = true
+            }
+            "1girl" | "2girls" | "3girls" | "4girls" | "5girls" | "6+girls" | "multiple_girls"
+            | "female_focus" => female = true,
             "solo" => solo = true,
             _ => {}
         }
@@ -38,7 +43,11 @@ pub fn tag_hits(tags: &str) -> Flags {
 }
 
 pub fn local_reason(hits: Flags, enabled: Flags) -> Option<&'static str> {
-    RULES.iter().enumerate().find(|(i, _)| hits[*i] && enabled[*i]).map(|(_, r)| r.1)
+    RULES
+        .iter()
+        .enumerate()
+        .find(|(i, _)| hits[*i] && enabled[*i])
+        .map(|(_, r)| r.1)
 }
 
 #[cfg(test)]
@@ -47,10 +56,28 @@ mod tests {
 
     #[test]
     fn exact_source_tags_only() {
-        for tags in ["comic", "4koma", "3D", "realistic", "photo", "solo 1boy", "yaoi", "guro", "furry", "futanari", "unfinished"] {
+        for tags in [
+            "comic",
+            "4koma",
+            "3D",
+            "realistic",
+            "photo",
+            "solo 1boy",
+            "yaoi",
+            "guro",
+            "furry",
+            "futanari",
+            "unfinished",
+        ] {
             assert!(local_reason(tag_hits(tags), ALL).is_some(), "{tags}");
         }
-        for tags in ["1girl animal_ears fox_tail blue_archive school_uniform", "male_focus 2boys 1girl", "lineart monochrome text watermark", "comic_market furry_ears", "2boys"] {
+        for tags in [
+            "1girl animal_ears fox_tail blue_archive school_uniform",
+            "male_focus 2boys 1girl",
+            "lineart monochrome text watermark",
+            "comic_market furry_ears",
+            "2boys",
+        ] {
             assert_eq!(local_reason(tag_hits(tags), ALL), None, "{tags}");
         }
         assert_eq!(local_reason(tag_hits("comic"), [false; RULES.len()]), None);
