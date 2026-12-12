@@ -106,9 +106,10 @@ fn status(repo: &SqliteCatalog, id: i64, after: Option<i64>) -> Result<Value, In
             [job],
             |r| r.get(0),
         ))?;
-        let mut q = storage(repo.connection.prepare(
-            "SELECT stage,count(*) FROM agent_work WHERE job_id=?1 GROUP BY stage",
-        ))?;
+        let mut q = storage(
+            repo.connection
+                .prepare("SELECT stage,count(*) FROM agent_work WHERE job_id=?1 GROUP BY stage"),
+        )?;
         let counts: serde_json::Map<String, Value> = storage(
             q.query_map([job], |r| {
                 Ok((r.get::<_, String>(0)?, json!(r.get::<_, i64>(1)?)))
@@ -398,13 +399,17 @@ mod tests {
                 .unwrap();
         };
         save(&mut m, 200);
-        f.repo.connection.execute(
-            "INSERT INTO agent_screen_cache VALUES(?1,?2)",
-            params![
-                format!("gemini-decision-1:illustration-v1:{}", m.sha256),
-                json!({"score":8.0,"passes_probability":0.9,"exclusions":[0,0,0,0,0,0,0,0]}).to_string()
-            ],
-        ).unwrap();
+        f.repo
+            .connection
+            .execute(
+                "INSERT INTO agent_screen_cache VALUES(?1,?2)",
+                params![
+                    format!("gemini-decision-1:illustration-v1:{}", m.sha256),
+                    json!({"score":8.0,"passes_probability":0.9,"exclusions":[0,0,0,0,0,0,0,0]})
+                        .to_string()
+                ],
+            )
+            .unwrap();
         let check = |id: i64, minimum: i64| {
             ok(
                 &s,
@@ -416,6 +421,40 @@ mod tests {
         let held = check(m.id, 9);
         assert_eq!(held["items"][0]["cached"], true);
         assert_eq!(held["passed_ids"], json!([]));
+        let run = ok(
+            &s,
+            "pipeline",
+            json!({"action":"submit","query":"cache_test","request_id":"cache1"}),
+        );
+        let id = run["download_id"].as_i64().unwrap();
+        f.repo
+            .connection
+            .execute(
+                "UPDATE agent_downloads SET state='completed' WHERE id=?1",
+                [id],
+            )
+            .unwrap();
+        f.repo
+            .connection
+            .execute(
+                "UPDATE agent_pipelines SET stage='screen' WHERE download_id=?1",
+                [id],
+            )
+            .unwrap();
+        f.repo
+            .connection
+            .execute(
+                "INSERT INTO agent_pipeline_items(run,media,sha) VALUES(?1,?2,?3)",
+                params![id, m.id, m.sha256],
+            )
+            .unwrap();
+        let action = json!({"action":"advance","download_id":id});
+        let queued = ok(&s, "pipeline", action.clone());
+        assert_eq!(queued["stage"], "curate");
+        let ready = ok(&s, "pipeline", action.clone());
+        assert_eq!(ready["work_counts"]["triage"], 1);
+        assert_eq!(ready["next"]["tool"], "bdm_work_next");
+        assert_eq!(ok(&s, "pipeline", action)["job_id"], queued["job_id"]);
         save(&mut m, 180);
         assert_eq!(check(m.id, 7)["items"][0]["reason"], "not_scored");
     }
