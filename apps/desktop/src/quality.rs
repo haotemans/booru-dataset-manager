@@ -278,7 +278,7 @@ impl Scores {
 const DECISION_BATCH: usize = 20;
 
 enum DecisionUpdate {
-    Item(usize, Result<Decision, &'static str>),
+    Item(usize, String, Result<Decision, &'static str>),
     Done(Option<&'static str>),
 }
 
@@ -293,9 +293,14 @@ impl Drop for DecisionJob {
     }
 }
 
+struct ScreeningResult {
+    sha: String,
+    verdict: Result<Decision, &'static str>,
+}
+
 struct Screening {
     minimum: f64,
-    results: BTreeMap<usize, Result<Decision, &'static str>>,
+    results: BTreeMap<usize, ScreeningResult>,
     job: Option<DecisionJob>,
     error: Option<&'static str>,
     approved_upload: bool,
@@ -314,9 +319,14 @@ impl Default for Screening {
 }
 
 impl Screening {
-    fn decision(&self, id: usize) -> Option<Decision> {
-        self.results
-            .get(&id)
+    fn result(&self, row: &Row) -> Option<&Result<Decision, &'static str>> {
+        let (_, sha) = row.source.as_ref()?;
+        let result = self.results.get(&row.id)?;
+        (result.sha == *sha).then_some(&result.verdict)
+    }
+
+    fn decision(&self, row: &Row) -> Option<Decision> {
+        self.result(row)
             .and_then(|result| result.as_ref().ok())
             .copied()
     }
@@ -348,7 +358,7 @@ impl Screening {
                             Err(ScreenError::Local(error)) => Err(error),
                             Err(ScreenError::Service(error)) => return Err(error),
                         };
-                        if tx.send(DecisionUpdate::Item(id, result)).is_err() {
+                        if tx.send(DecisionUpdate::Item(id, sha, result)).is_err() {
                             break;
                         }
                         repaint.request_repaint();
@@ -369,8 +379,8 @@ impl Screening {
         let Some(job) = &self.job else { return };
         loop {
             match job.receiver.try_recv() {
-                Ok(DecisionUpdate::Item(id, value)) => {
-                    self.results.insert(id, value);
+                Ok(DecisionUpdate::Item(id, sha, verdict)) => {
+                    self.results.insert(id, ScreeningResult { sha, verdict });
                 }
                 Ok(DecisionUpdate::Done(error)) => {
                     self.error = error;
@@ -556,9 +566,11 @@ impl BdmApp {
             };
             badge(ui, scope, ACCENT);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if center.pending.is_none() {
+                if center.pending.is_none() && center.screening.job.is_none() {
                     refresh = tool_button(ui, "refresh", "重新检查", false).clicked();
-                } else if tool_button(ui, "close", "停止检查", false).clicked() {
+                } else if center.pending.is_some()
+                    && tool_button(ui, "close", "停止检查", false).clicked()
+                {
                     exit = true;
                 }
             });
@@ -567,7 +579,13 @@ impl BdmApp {
             return;
         }
         if refresh {
-            self.quality = Some(Center::start(self, ui.ctx(), center.mode));
+            let mut next = Center::start(self, ui.ctx(), center.mode);
+            center
+                .screening
+                .results
+                .retain(|_, result| result.verdict.is_ok());
+            next.screening = center.screening;
+            self.quality = Some(next);
             return;
         }
         ui.add_space(16.0);
@@ -691,7 +709,7 @@ impl BdmApp {
                                 center.minimum,
                                 self.pending_deletion.contains(&row.id),
                             )
-                                && !screening.results.get(&row.id).is_some_and(Result::is_ok)
+                                && screening.result(row).is_none()
                         })
                         .filter_map(|row| {
                             row.source
@@ -809,7 +827,7 @@ impl BdmApp {
                         row.screened_pass(
                             center.minimum,
                             self.pending_deletion.contains(&row.id),
-                            screening.decision(row.id),
+                            screening.decision(row),
                             screening.minimum,
                         )
                     };
@@ -861,7 +879,7 @@ impl BdmApp {
                     ui.label(format!("{} × {}", row.size.0, row.size.1));
                     let color = if *score == 100 { ACCENT } else { AMBER };
                     badge(ui, &format!("准备度 {score}"), color);
-                    match screening.results.get(&row.id) {
+                    match screening.result(row) {
                         Some(Ok(result)) => {
                             let passes = row.screened_pass(
                                 center.minimum,
@@ -980,6 +998,26 @@ mod tests {
         row.duplicate = false;
         row.pixels = Pixels::Changed;
         assert!(!row.screened_pass(768, false, Some(passed), 7.0));
+    }
+
+    #[test]
+    fn screening_score_is_bound_to_the_checked_pixels() {
+        let mut screening = Screening::default();
+        let mut row = sample();
+        row.source = Some((PathBuf::from("test.png"), "original".into()));
+        screening.results.insert(
+            row.id,
+            ScreeningResult {
+                sha: "original".into(),
+                verdict: Ok(Decision {
+                    score: 8.0,
+                    passes_probability: 0.9,
+                }),
+            },
+        );
+        assert!(screening.decision(&row).is_some());
+        row.source = Some((PathBuf::from("test.png"), "modified".into()));
+        assert!(screening.decision(&row).is_none());
     }
 
     #[test]
