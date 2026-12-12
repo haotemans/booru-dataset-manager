@@ -1,5 +1,6 @@
 import json
 import os
+from contextlib import closing
 from pathlib import Path
 import shutil
 import sqlite3
@@ -10,7 +11,7 @@ from tempfile import TemporaryDirectory
 import unittest
 import zlib
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+sys.path.insert(0, os.environ.get("BDM_TEST_SCRIPTS") or str(Path(__file__).resolve().parents[1] / "scripts"))
 from modelscope_backup import BackupError, DATABASE, file_info
 from portable_batch import MANIFEST, export_batch, import_batch, repository_backup, repository_import
 
@@ -43,7 +44,7 @@ class PortableBatchTests(unittest.TestCase):
         library.mkdir(parents=True)
         self.catalog = self.data / DATABASE
         self.bundle = self.root / "export"
-        with sqlite3.connect(self.catalog) as db:
+        with closing(sqlite3.connect(self.catalog)) as db, db:
             db.executescript("""PRAGMA user_version=7;
                 CREATE TABLE collections(id INTEGER PRIMARY KEY);
                 CREATE TABLE media(id INTEGER PRIMARY KEY, metadata TEXT);
@@ -89,7 +90,7 @@ class PortableBatchTests(unittest.TestCase):
                 ))
 
     def assert_restored(self, received):
-        with sqlite3.connect(received / DATABASE) as db:
+        with closing(sqlite3.connect(received / DATABASE)) as db, db:
             self.assertEqual(db.execute("SELECT id FROM media ORDER BY id").fetchall(), [(1,), (2,)])
             self.assertEqual(db.execute("SELECT id,state FROM agent_jobs").fetchall(), [(9, "paused")])
             self.assertEqual(db.execute("SELECT human FROM agent_handoffs").fetchall(), [(1,)])
@@ -113,7 +114,7 @@ class PortableBatchTests(unittest.TestCase):
         export_batch(self.data, 9, self.bundle)
         self.assertNotIn(b"live-lease-secret", (self.bundle / DATABASE).read_bytes())
         self.assertNotIn(b"private other batch", (self.bundle / DATABASE).read_bytes())
-        with sqlite3.connect(self.catalog) as db:
+        with closing(sqlite3.connect(self.catalog)) as db, db:
             self.assertEqual(db.execute("SELECT lease FROM agent_work WHERE id=21").fetchone()[0],
                              "lease-token-1")
         shutil.rmtree(self.data)
@@ -148,7 +149,7 @@ class PortableBatchTests(unittest.TestCase):
         self.assertEqual(list(received.iterdir()), [received / "leave-alone"])
 
     def test_in_flight_work_is_not_copied(self):
-        with sqlite3.connect(self.catalog) as db:
+        with closing(sqlite3.connect(self.catalog)) as db, db:
             db.execute("UPDATE agent_work SET busy=1 WHERE id=22")
         with self.assertRaisesRegex(BackupError, "in-flight"):
             export_batch(self.data, 9, self.bundle)
@@ -188,7 +189,7 @@ class RealCatalogTests(unittest.TestCase):
             source, bundle, received = (root / name for name in ("source", "bundle", "received"))
             (source / "library").mkdir(parents=True)
             self.cli(source, "init")
-            with sqlite3.connect(source / DATABASE) as db:
+            with closing(sqlite3.connect(source / DATABASE)) as db, db:
                 db.execute("INSERT INTO collections(category,tag) VALUES(0,'portable-fixture')")
             paths = [source / f"{n}.png" for n in (1, 2)]
             for n, path in enumerate(paths):
@@ -202,7 +203,7 @@ class RealCatalogTests(unittest.TestCase):
             job = self.cli(source, "job_submit", {
                 "media_ids": ids, "mode": "curate", "request_id": "portable-ci-batch",
             })["job_id"]
-            with sqlite3.connect(source / DATABASE) as db:
+            with closing(sqlite3.connect(source / DATABASE)) as db, db:
                 db.execute("UPDATE agent_work SET stage='completed' WHERE media_id=?", (ids[0],))
                 db.execute("UPDATE agent_work SET stage='annotation' WHERE media_id=?", (ids[1],))
                 work_id = db.execute("SELECT id FROM agent_work WHERE media_id=?", (ids[1],)).fetchone()[0]

@@ -90,3 +90,15 @@ jobs:
           name: bdm-desktop-windows
           path: ${{ runner.temp }}/bdm-windows-package/
           if-no-files-found: error
+      - uses: actions/download-artifact@v4
+        with:
+          name: bdm-desktop-windows
+          path: ${{ runner.temp }}/bdm-downloaded
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify batch transfer with the downloaded Windows package
+        env:
+          BDM_TEST_BIN: ${{ runner.temp }}/bdm-downloaded/bdm.exe
+          BDM_TEST_SCRIPTS: ${{ runner.temp }}/bdm-downloaded/scripts
+        run: python -m unittest discover -s tests -p 'test_portable_batch.py' -v
