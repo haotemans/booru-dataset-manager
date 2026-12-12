@@ -14,6 +14,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+const PAGE_SIZE: usize = 24;
+
+fn board_columns(width: f32) -> usize {
+    (width / 166.0).floor().clamp(1.0, 12.0) as usize
+}
+
 #[derive(Default)]
 pub(crate) struct Board {
     data: Snapshot,
@@ -376,9 +382,11 @@ impl BdmApp {
             close = icon_button(ui, "back", "返回", false).clicked();
             ui.heading("Agent 工作台");
             if board.data.daemon {
-                ui.colored_label(ACCENT, "• 守护进程在线");
+                ui.colored_label(ACCENT, "●")
+                    .on_hover_text("守护进程在线");
             } else if live {
-                ui.colored_label(MUTED, "未检测到守护进程");
+                ui.colored_label(MUTED, "○")
+                    .on_hover_text("未检测到守护进程");
             }
             refresh = icon_button(ui, "refresh", "刷新任务", false).clicked();
         });
@@ -412,8 +420,7 @@ impl BdmApp {
                 if save {
                     match manual.submit() {
                         Ok(()) => {
-                            board.manual_status =
-                                Some("人工审核已保存；交给 Agent 后从标注继续。".into());
+                            board.manual_status = Some("审核已保存 · 待标注".into());
                             board.control_error = None;
                             board.manual = None;
                             refresh = true;
@@ -441,16 +448,21 @@ impl BdmApp {
             panel().show(ui,|ui|{
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui|{
-                    egui::ComboBox::from_id_salt("agent_runs").width(280.0)
+                    egui::ComboBox::from_id_salt("agent_runs").width(190.0)
                         .selected_text(name(batch)).show_ui(ui,|ui|{
                             ui.selectable_value(&mut selection,None,"自动跟随进行中的任务");
                             for b in &board.data.batches{
                                 ui.selectable_value(&mut selection,Some(b.key),format!("{} · {}",name(b),label(&b.state)));
                             }
                         });
-                    ui.colored_label(if batch.live(){ACCENT}else{MUTED},format!("• {}",label(&batch.state)));
-                    if let Some(job)=batch.job{ui.colored_label(MUTED, format!("任务 #{job}"));}
-                    if ui.button("复制接手指令").on_hover_text("粘贴给 Agent，接着当前进度处理").clicked(){
+                    let job_hint = batch.job.map_or_else(String::new, |job| format!("任务 #{job}"));
+                    ui.colored_label(if batch.live(){ACCENT}else{MUTED},label(&batch.state))
+                        .on_hover_text(job_hint);
+                    if batch.budget > 0 {
+                        ui.colored_label(MUTED, format!("Google 余 {}", batch.budget.saturating_sub(batch.uploads)))
+                            .on_hover_text(format!("已预留 {} / {} 次 · 缓存命中 {cached} 张", batch.uploads, batch.budget));
+                    }
+                    if ui.button("复制接手").on_hover_text("复制接手指令，粘贴给 Agent 接着当前进度处理").clicked(){
                         let scope=if batch.key>0{format!("download_id={}",batch.key)}else{format!("job_id={}",-batch.key)};
                         ui.ctx().copy_text(format!("接手 BDM {scope}，先查状态，沿用原任务和预算继续。不要重复下载或重试未确认的付费请求，遇到暂停或待复核项先告诉我。"));
                     }
@@ -461,7 +473,7 @@ impl BdmApp {
                                 if ui.button("交给 Agent").clicked() {
                                     action = Some((Some(job), batch.key, "handoff_agent"));
                                 }
-                                if ui.add_enabled(board.manual.is_none(), egui::Button::new("领取下一张待审")).clicked() {
+                                if ui.add_enabled(board.manual.is_none(), egui::Button::new("领取下一张")).clicked() {
                                     manual_open = Some(job);
                                 }
                             } else {
@@ -483,40 +495,34 @@ impl BdmApp {
                         }
                     }
                 });
-                ui.add_space(4.0);
                 if !items.is_empty(){
                     let total=items.len();
-                    let (title,n)=if batch.phase=="screen" {("筛选",checked)}else{("已处理",done+review)};
+                    let n=if batch.phase=="screen" {checked}else{done+review};
+                    let title=if batch.phase=="screen" {"筛选进度"}else{"已处理（含待复核）"};
+                    let mut details=format!("{title} · {n}/{total}");
+                    if batch.key>0 {
+                        details.push_str(&format!("\n来源检查 {} 张 · 入库 {} 张",batch.examined,batch.imported));
+                        if batch.budget==0 {
+                            details.push_str("\n未启用 Google 上传");
+                        }
+                    }
+                    if let Some(minimum)=batch.minimum {
+                        details.push_str(&format!("\n美学线 {minimum:.1}/10"));
+                    }
                     ui.horizontal(|ui|{
-                        ui.colored_label(INK,format!("{title}  {n} / {total}"))
-                            .on_hover_text("已处理包含待复核图片");
+                        ui.colored_label(INK,format!("{n}/{total}")).on_hover_text(details.as_str());
                         let ratio=n as f32/total as f32;
-                        let width=(ui.available_width()-66.0).max(40.0);
-                        ui.add(egui::ProgressBar::new(ratio).desired_width(width).desired_height(7.0).fill(ACCENT));
-                        ui.colored_label(ACCENT,format!("{:.0}%",ratio*100.0));
+                        let width=ui.available_width().max(1.0);
+                        ui.add(egui::ProgressBar::new(ratio).desired_width(width).desired_height(5.0).fill(ACCENT))
+                            .on_hover_text(details.as_str());
                     });
                 }
-                ui.horizontal_wrapped(|ui|{
-                    if batch.key>0{
-                        ui.colored_label(MUTED, format!("来源检查 {} 张 · 入库 {} 张",batch.examined,batch.imported));
-                        ui.separator();
-                        if batch.budget>0{
-                            ui.colored_label(MUTED, format!("Google 已预留 {} / {} · 剩余 {} 次",batch.uploads,batch.budget,batch.budget.saturating_sub(batch.uploads)));
-                        }else{ui.colored_label(MUTED, "由 Agent 评估 · 未启用 Google 上传");}
-                        ui.separator();
-                        ui.colored_label(MUTED, format!("命中缓存 {cached} 张"));
-                    }
-                    if let Some(minimum)=batch.minimum{ui.colored_label(MUTED, format!("美学线 {minimum:.1} / 10"));}
-                });
                 if let Some(message)=&batch.problem{ui.colored_label(DANGER,message);}
                 if batch.state=="failed" && batch.unconfirmed.is_some(){
                     ui.colored_label(AMBER,"有未确认的 Google 请求，重试前请先核实计费。");
                 }
-                if batch.live() && active==0 && batch.job.is_some() {
-                    hint(ui,"暂无图片被领取。可让 Agent 继续当前任务。");
-                }
             });
-            ui.add_space(10.0);
+            ui.add_space(6.0);
             let counts = [items.len(), active, review, done];
             let mut reasons = std::collections::BTreeMap::new();
             for item in items.iter().filter(|item| item.review()) {
@@ -528,7 +534,7 @@ impl BdmApp {
                 board.page = 0;
             }
             ui.horizontal_wrapped(|ui| {
-                for (i, title) in ["全部图片", "正在处理", "待复核", "已完成"]
+                for (i, title) in ["全部", "处理中", "待复核", "完成"]
                     .iter()
                     .enumerate()
                 {
@@ -538,13 +544,30 @@ impl BdmApp {
                         board.reason = None;
                     }
                 }
+                if board.filter == 2 && !reasons.is_empty() {
+                    let selected = board.reason.as_deref().map_or("原因", label);
+                    egui::ComboBox::from_id_salt("review_reason")
+                        .width(96.0)
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_value(&mut board.reason, None, "所有原因").changed() {
+                                board.page = 0;
+                            }
+                            for (key, count) in &reasons {
+                                let title = format!("{} {count}", label(key));
+                                if ui.selectable_value(&mut board.reason, Some(key.to_string()), title).changed() {
+                                    board.page = 0;
+                                }
+                            }
+                        });
+                }
                 let n = board
                     .reason
                     .as_deref()
                     .and_then(|key| reasons.get(key))
                     .copied()
                     .unwrap_or(counts[board.filter]);
-                let pages = n.div_ceil(12).max(1);
+                let pages = n.div_ceil(PAGE_SIZE).max(1);
                 board.page = board.page.min(pages - 1);
                 if pages > 1 {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -558,25 +581,6 @@ impl BdmApp {
                     });
                 }
             });
-            if board.filter == 2 && !reasons.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .selectable_value(&mut board.reason, None, "所有原因")
-                        .changed()
-                    {
-                        board.page = 0;
-                    }
-                    for (key, count) in &reasons {
-                        let title = format!("{}  {count}", label(key));
-                        if ui
-                            .selectable_value(&mut board.reason, Some(key.to_string()), title)
-                            .changed()
-                        {
-                            board.page = 0;
-                        }
-                    }
-                });
-            }
             let mut rows: Vec<_> = items
                 .iter()
                 .filter(|item| matches_filter(item, board.filter))
@@ -588,7 +592,7 @@ impl BdmApp {
                 })
                 .collect();
             rows.sort_by_key(|i| (!i.active, !i.review()));
-            ui.add_space(10.0);
+            ui.add_space(6.0);
             if rows.is_empty() {
                 hint(
                     ui,
@@ -599,11 +603,10 @@ impl BdmApp {
                     },
                 );
             }
-            let limit = if board.filter == 2 { 4.0 } else { 6.0 };
-            let columns = (ui.available_width() / 208.0).floor().clamp(1.0, limit) as usize;
+            let columns = board_columns(ui.available_width());
             let mut open = None;
             for chunk in rows
-                .chunks(12)
+                .chunks(PAGE_SIZE)
                 .nth(board.page)
                 .unwrap_or_default()
                 .chunks(columns)
@@ -618,7 +621,7 @@ impl BdmApp {
                             INK
                         };
                         let frame = egui::Frame::none()
-                            .inner_margin(7.0)
+                            .inner_margin(5.0)
                             .rounding(10.0)
                             .fill(if item.active {
                                 SOFT
@@ -638,7 +641,7 @@ impl BdmApp {
                                 && (item.review() || item.stage == "completed")
                                 && self.ingest.stored.contains_key(&item.id);
                             let (rect, response) = ui.allocate_exact_size(
-                                vec2(w, (w * 0.86).clamp(118.0, 260.0)),
+                                vec2(w, (w * 0.72).clamp(76.0, 150.0)),
                                 if can_open {
                                     Sense::click()
                                 } else {
@@ -646,25 +649,26 @@ impl BdmApp {
                                 },
                             );
                             self.paint_media(ui, rect, item.id);
+                            let status = label(reason_key(item));
+                            let mut detail = format!("#{} · {status}", item.id);
+                            if item.cached {
+                                detail.push_str(" · 缓存命中");
+                            }
                             if can_open && response.clicked() {
                                 open = Some(item.id);
                             }
-                            ui.horizontal_wrapped(|ui| {
-                                let status = label(reason_key(item));
-                                ui.colored_label(color, format!("• {status}"));
-                                ui.colored_label(MUTED, format!("#{}", item.id));
+                            response.on_hover_text(detail.as_str());
+                            ui.horizontal(|ui| {
+                                ui.colored_label(color, status).on_hover_text(detail.as_str());
                                 if let Some(score) = item.score {
                                     ui.colored_label(INK, format!("{score:.1}"))
                                         .on_hover_text("美学评分 / 10");
-                                }
-                                if item.cached {
-                                    ui.colored_label(MUTED, "缓存");
                                 }
                             });
                         });
                     }
                 });
-                ui.add_space(10.0);
+                ui.add_space(6.0);
             }
             if let Some(id) = open {
                 let order = rows
@@ -747,6 +751,14 @@ mod tests {
     use crate::model::{Page, Preferences};
 
     #[test]
+    fn board_density_follows_viewport_width() {
+        assert_eq!(board_columns(160.0), 1);
+        assert_eq!(board_columns(640.0), 3);
+        assert_eq!(board_columns(1328.0), 8);
+        assert_eq!(board_columns(3840.0), 12);
+    }
+
+    #[test]
     fn agent_board_renders_live_review_and_completed_items() {
         let ctx = egui::Context::default();
         crate::theme::setup(&ctx);
@@ -785,7 +797,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| app.board_page(ui));
         });
         let body = egui::TextStyle::Body.resolve(&ctx.style());
-        for sample in ["• 视觉初审", "#1", "8.7", "67%", "复制接手指令"] {
+        for sample in ["视觉初审", "8.7", "2/3", "复制接手"] {
             let text = output.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(t) if t.galley.text() == sample => Some(t),
                 _ => None,
