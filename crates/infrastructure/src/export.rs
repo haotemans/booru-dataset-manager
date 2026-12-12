@@ -9,8 +9,40 @@ use std::{
 };
 
 mod annotations;
+mod report;
+pub use report::{preview, Preview};
 #[cfg(test)]
 mod tests;
+
+fn validate_layout(job: &WorkflowJob, destination: &Path) -> Result<(), IngestError> {
+    if !destination.exists() {
+        return Ok(());
+    }
+    if job.export_layout == "multi-resolution" {
+        for entry in storage(fs::read_dir(destination))? {
+            let path = storage(entry)?.path();
+            if path.is_file() && is_image_path(&path) {
+                return Err(IngestError::StorageDetails(
+                    "多分辨率副本请使用独立目录，避免与原分辨率训练集混合。".into(),
+                ));
+            }
+        }
+    } else if job.export_layout == "flat"
+        && bdm_domain::training::RESOLUTIONS
+            .into_iter()
+            .any(|resolution| {
+                destination
+                    .join(resolution.to_string())
+                    .join(".bdm-manifests/training-config.json")
+                    .is_file()
+            })
+    {
+        return Err(IngestError::StorageDetails(
+            "此目录已有多分辨率副本，请为原分辨率扁平导出选择独立目录。".into(),
+        ));
+    }
+    Ok(())
+}
 
 pub fn run(
     repo: &mut SqliteCatalog,
@@ -22,36 +54,32 @@ pub fn run(
     if !destination.is_absolute() || !matches!(job.mode.as_str(), "tags" | "caption") {
         return Err(IngestError::Storage);
     }
-    storage(fs::create_dir_all(destination))?;
-    let all = repo.list_media()?;
-    let artifacts = repo.list_artifacts()?;
-    let rules = repo.tag_rules()?;
     job.state = "running".into();
+    job.error = None;
+    job.export_summary.clear();
+    if job.cursor == 0 {
+        job.accepted.clear();
+    }
     repo.save_workflow(job)?;
     let result: Result<(), IngestError> = (|| {
-        if job.export_layout == "multi-resolution" {
-            for entry in storage(fs::read_dir(destination))? {
-                let path = storage(entry)?.path();
-                if path.is_file() && is_image_path(&path) {
-                    return Err(IngestError::StorageDetails(
-                        "多分辨率副本请使用独立目录，避免与原分辨率训练集混合。".into(),
-                    ));
-                }
+        let all = repo.list_media()?;
+        let plan = report::Plan::build(
+            job,
+            destination,
+            &all,
+            &repo.list_artifacts()?,
+            &repo.tag_rules()?,
+        )?;
+        if !job.export_fingerprint.is_empty() {
+            if job.export_fingerprint != plan.fingerprint()? {
+                return Err(IngestError::StorageDetails(
+                    "导出内容已变化，请返回导出窗口重新检查。".into(),
+                ));
             }
-        } else if job.export_layout == "flat"
-            && bdm_domain::training::RESOLUTIONS
-                .into_iter()
-                .any(|resolution| {
-                    destination
-                        .join(resolution.to_string())
-                        .join(".bdm-manifests/training-config.json")
-                        .is_file()
-                })
-        {
-            return Err(IngestError::StorageDetails(
-                "此目录已有多分辨率副本，请为原分辨率扁平导出选择独立目录。".into(),
-            ));
+            job.export_fingerprint.clear();
         }
+        storage(fs::create_dir_all(destination))?;
+        validate_layout(job, destination)?;
         while job.cursor < job.ids.len() {
             if cancel.load(Ordering::Relaxed) {
                 job.state = "paused".into();
@@ -62,45 +90,11 @@ pub fn run(
                 job.cursor += 1;
                 continue;
             };
-            let text = artifacts.iter().find(|a| {
-                a.media_id == id
-                    && a.kind == job.mode
-                    && a.state == "complete"
-                    && !a.content.trim().is_empty()
-            });
-            let base = format!("media_{id}");
-            let has_existing_text = match job.export_layout.as_str() {
-                "flat" => destination.join(format!("{base}.txt")).is_file(),
-                "multi-resolution" => {
-                    bdm_domain::training::RESOLUTIONS
-                        .into_iter()
-                        .any(|resolution| {
-                            destination
-                                .join(resolution.to_string())
-                                .join(format!("{base}.txt"))
-                                .is_file()
-                        })
-                }
-                _ => destination
-                    .join(&base)
-                    .join(format!("{base}.txt"))
-                    .is_file(),
+            let Some(content) = plan.content.get(&id) else {
+                job.cursor += 1;
+                continue;
             };
-            if text.is_none() && !has_existing_text {
-                job.cursor += 1;
-                continue;
-            }
-            if !media.keep {
-                job.cursor += 1;
-                continue;
-            }
-            let content = text.map_or_else(String::new, |text| {
-                if job.mode == "tags" {
-                    bdm_domain::tags::filter_media_tags(&text.content, true, media, &rules)
-                } else {
-                    bdm_domain::tags::filter_media_caption(&text.content, media, &rules)
-                }
-            });
+            let base = format!("media_{id}");
             let directory = destination.join(&base);
             let image_name = format!("{base}.{}", media.current_extension());
             let original = storage(fs::read(&media.path))?;
@@ -134,7 +128,8 @@ pub fn run(
                         let bytes = training_variant(&image, &plan)?;
                         let variant_name = format!("{base}.png");
                         let variant_root = destination.join(resolution.to_string());
-                        if text.is_none() && !variant_root.join(format!("{base}.txt")).is_file() {
+                        let txt = variant_root.join(format!("{base}.txt"));
+                        if content.trim().is_empty() && !txt.is_file() {
                             continue;
                         }
                         storage(fs::create_dir_all(&variant_root))?;
@@ -150,7 +145,7 @@ pub fn run(
                             &base,
                             &variant_name,
                             &bytes,
-                            &content,
+                            content,
                             &variant,
                         )?;
                         exported = true;
@@ -168,7 +163,7 @@ pub fn run(
                         &base,
                         &image_name,
                         &original,
-                        &content,
+                        content,
                         &manifest,
                     )?;
                 }
@@ -185,7 +180,7 @@ pub fn run(
                 &base,
                 &image_name,
                 &original,
-                &content,
+                content,
                 &manifest,
                 &directory.join("manifest.json"),
             )?;
@@ -206,6 +201,7 @@ pub fn run(
                     }
                 }
             }
+            plan.finish(destination, job)?;
             job.state = "completed".into();
         }
         Ok(())
@@ -463,7 +459,11 @@ fn recover_export_update(
         cleanup_export_images(root, base, Some(old), &next)?;
         let text = root.join(format!("{base}.txt"));
         if text.is_file() {
-            next["text_sha256"] = file_sha(&text)?.into();
+            let actual = file_sha(&text)?;
+            if next["text_sha256"].as_str() != Some(actual.as_str()) {
+                next["text_kind"] = "unknown".into();
+            }
+            next["text_sha256"] = actual.into();
         }
         atomic_write(manifest_path, &storage(serde_json::to_vec(&next))?)?;
     } else {
@@ -551,13 +551,23 @@ fn write_managed_pair(
     }
     let mut next = manifest.clone();
     if text_path.exists() {
-        next["text_sha256"] = file_sha(&text_path)?.into();
+        let actual = file_sha(&text_path)?;
         next["text_preserved"] = true.into();
-        if let Some(prior) = &prior_manifest {
-            next["text_kind"] = prior["text_kind"].clone();
-        }
+        let kind = prior_manifest
+            .as_ref()
+            .filter(|prior| prior["text_sha256"].as_str() == Some(actual.as_str()))
+            .and_then(|prior| prior["text_kind"].as_str())
+            .unwrap_or("unknown");
+        next["text_kind"] = kind.into();
+        next["text_sha256"] = actual.into();
     } else {
-        atomic_write(&text_path, content.as_bytes())?;
+        if content.trim().is_empty() {
+            return Err(IngestError::Integrity);
+        }
+        let mut temp = storage(tempfile::NamedTempFile::new_in(root))?;
+        storage(temp.write_all(content.as_bytes()))?;
+        storage(temp.as_file().sync_all())?;
+        storage(temp.persist_noclobber(&text_path).map_err(|e| e.error))?;
     }
     if let Some(previous) = &prior_manifest {
         atomic_write(

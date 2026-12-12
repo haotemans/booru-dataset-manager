@@ -29,6 +29,10 @@ pub struct WorkflowJob {
     pub destination: String,
     /// "flat" for training-ready image/TXT pairs; empty means legacy folder layout.
     pub export_layout: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub export_fingerprint: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub export_summary: String,
     /// Optional precision refinement hint sent to V4 joint annotation.
     #[serde(default)]
     pub user_hint: String,

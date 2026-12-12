@@ -808,8 +808,24 @@ mod tests {
         }
     }
 }
+struct ExportCheck {
+    job: WorkflowJob,
+    pending: Receiver<Result<bdm_infrastructure::export::Preview, String>>,
+    preview: Option<bdm_infrastructure::export::Preview>,
+}
+
+impl ExportCheck {
+    fn matches(&self, job: &WorkflowJob) -> bool {
+        self.job.destination == job.destination
+            && self.job.mode == job.mode
+            && self.job.export_layout == job.export_layout
+            && self.job.ids == job.ids
+    }
+}
+
 #[derive(Default)]
 pub struct WorkflowSettings {
+    export_check: Option<ExportCheck>,
     pub overwrite_optimized: bool,
     pub optimize_hint: String,
     pub jobs: Vec<WorkflowJob>,
@@ -836,6 +852,112 @@ pub struct WorkflowSettings {
 }
 
 impl BdmApp {
+    fn configure_export(&self, job: &mut WorkflowJob) -> Result<(), String> {
+        job.mode = if self.action_mode == 0 {
+            "caption"
+        } else {
+            "tags"
+        }
+        .into();
+        let destination = std::path::Path::new(self.workflows.export_root.trim());
+        if !destination.is_absolute() {
+            return Err("请输入导出目录的绝对路径。".into());
+        }
+        job.destination = destination.display().to_string();
+        job.export_layout = if self.workflows.export_multires {
+            "multi-resolution"
+        } else if self.workflows.export_folders {
+            "folders"
+        } else {
+            "flat"
+        }
+        .into();
+        Ok(())
+    }
+
+    pub(crate) fn reset_export_check(&mut self) {
+        self.workflows.export_check = None;
+    }
+
+    pub(crate) fn check_export(
+        &mut self,
+        ctx: &egui::Context,
+        ids: Vec<i64>,
+    ) -> Result<(), String> {
+        let mut job = WorkflowJob {
+            ids,
+            ..Default::default()
+        };
+        self.configure_export(&mut job)?;
+        let path = self.catalog.path.clone().ok_or("本地数据库未打开。")?;
+        let (tx, pending) = mpsc::channel();
+        let repaint = ctx.clone();
+        let request = job.clone();
+        std::thread::Builder::new()
+            .name("export-preview".into())
+            .spawn(move || {
+                use bdm_infrastructure::catalog::SqliteCatalog;
+                let result = SqliteCatalog::connect_existing(&path, true)
+                    .map_err(|e| e.to_string())
+                    .and_then(|repo| {
+                        bdm_infrastructure::export::preview(&repo, &request)
+                            .map_err(|e| e.to_string())
+                    });
+                let _ = tx.send(result);
+                repaint.request_repaint();
+            })
+            .map_err(|e| e.to_string())?;
+        self.workflows.error = None;
+        self.workflows.export_check = Some(ExportCheck {
+            job,
+            pending,
+            preview: None,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn export_controls(&mut self, ui: &mut egui::Ui) -> &'static str {
+        if self.workflows.export_check.is_none() {
+            return "检查导出";
+        }
+        let mut job = WorkflowJob {
+            ids: self.action_ids(),
+            ..Default::default()
+        };
+        let valid = self.configure_export(&mut job).is_ok();
+        let Some(check) = self.workflows.export_check.as_mut() else {
+            return "检查导出";
+        };
+        if !valid || !check.matches(&job) {
+            self.reset_export_check();
+            return "检查导出";
+        }
+        if check.preview.is_none() {
+            match check.pending.try_recv() {
+                Ok(Ok(preview)) => check.preview = Some(preview),
+                Err(TryRecvError::Empty) => return "检查中…",
+                other => {
+                    self.workflows.error = Some(match other {
+                        Ok(Err(error)) => error,
+                        _ => "检查已中断，请重试。".into(),
+                    });
+                    self.reset_export_check();
+                    return "检查导出";
+                }
+            }
+        }
+        if let Some(preview) = &check.preview {
+            ui.label(&preview.summary);
+            ui.label("已有 TXT 将原样保留。若需全部使用新文本，请换用空目录。");
+            if ui.link("改用其他目录").clicked() {
+                self.workflows.export_root.clear();
+                self.reset_export_check();
+                return "检查导出";
+            }
+        }
+        "确认导出"
+    }
+
     pub fn workflow_active(&self) -> bool {
         self.workflows.pending.is_some() || self.similarity_review.is_saving()
     }
@@ -1001,25 +1123,14 @@ impl BdmApp {
             job.analysis_attempts.clear();
         }
         if job.kind == "export" && resume.is_none() {
-            job.mode = if self.action_mode == 0 {
-                "caption"
-            } else {
-                "tags"
+            self.configure_export(&mut job)?;
+            let Some(check) = self.workflows.export_check.take() else {
+                return Err("请先检查导出范围和已有 TXT。".into());
+            };
+            if !check.matches(&job) {
+                return Err("导出设置已变化，请重新检查。".into());
             }
-            .into();
-            let destination = std::path::Path::new(self.workflows.export_root.trim());
-            if !destination.is_absolute() {
-                return Err("请输入导出目录的绝对路径。".into());
-            }
-            job.destination = destination.display().to_string();
-            job.export_layout = if self.workflows.export_multires {
-                "multi-resolution"
-            } else if self.workflows.export_folders {
-                "folders"
-            } else {
-                "flat"
-            }
-            .into();
+            job.export_fingerprint = check.preview.ok_or("导出检查尚未完成。")?.fingerprint;
         }
         if job.kind.starts_with("dedup") && resume.is_none() && self.prefs.similar_image_review {
             job.review_similarity = Some(self.prefs.review_similarity);
@@ -1336,10 +1447,14 @@ impl BdmApp {
         let mut changed = false;
         let mut finished = false;
         let mut stopped = false;
+        let mut completed_export = None;
         loop {
             match receiver.try_recv() {
                 Ok(Event::Job(job)) => {
                     let job = *job;
+                    if job.state == "completed" && !job.export_summary.is_empty() {
+                        completed_export = Some(job.export_summary.clone());
+                    }
                     stopped |= matches!(job.state.as_str(), "paused" | "failed" | "interrupted");
                     if let Some(old) = self.workflows.jobs.iter_mut().find(|j| j.id == job.id) {
                         *old = job;
@@ -1373,6 +1488,9 @@ impl BdmApp {
                     break;
                 }
             }
+        }
+        if let Some(summary) = completed_export {
+            self.notify(ctx, &summary);
         }
         if done {
             if (stopped || !finished)
@@ -1804,6 +1922,9 @@ impl BdmApp {
                                     ));
                                 } else {
                                     ui.label(format!("{} / {}", job.cursor, job.ids.len()));
+                                    if !job.export_summary.is_empty() {
+                                        ui.label(&job.export_summary);
+                                    }
                                 }
                                 if job.dedup_stats_recorded {
                                     icon_stat(

@@ -124,6 +124,9 @@ impl BdmApp {
         if open && !close && self.dialog.is_none() {
             self.dialog = Some(dialog);
         } else {
+            if matches!(&dialog, Dialog::Action(_)) {
+                self.reset_export_check();
+            }
             if matches!(&dialog, Dialog::Add) {
                 self.cancel_tag_lookup();
                 if self.catalog.edit_credentials {
@@ -798,6 +801,15 @@ impl BdmApp {
             }
         }
             });
+        let export_label = if kind == "导出" {
+            let label = self.export_controls(ui);
+            if let Some(error) = &self.workflows.error {
+                ui.label(RichText::new(error).color(AMBER));
+            }
+            label
+        } else {
+            ""
+        };
         ui.add_space(16.0);
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -806,6 +818,7 @@ impl BdmApp {
                         !self.demo
                             && !self.is_capture()
                             && !self.workflow_active()
+                            && export_label != "检查中…"
                             && (!self.ingest_active() || kind == "去重")
                             && !self.action_snapshot.is_empty()
                             && matches!(kind, "优化" | "去重" | "导出"),
@@ -814,6 +827,8 @@ impl BdmApp {
                                 ui,
                                 if kind == "去重" {
                                     "开始筛查"
+                                } else if kind == "导出" {
+                                    export_label
                                 } else {
                                     kind
                                 },
@@ -831,9 +846,17 @@ impl BdmApp {
                     } else {
                         "optimize"
                     };
-                    match self.start_workflow(ui.ctx(), operation, ids, None) {
+                    let result = if export_label == "检查导出" {
+                        self.check_export(ui.ctx(), ids)
+                    } else {
+                        self.start_workflow(ui.ctx(), operation, ids, None)
+                    };
+                    match result {
                         Ok(()) if self.workflow_active() => {
-                            self.notify(ui.ctx(), "任务已启动，可在总览查看进度。")
+                            self.notify(ui.ctx(), "任务已启动，可在总览查看进度。");
+                            if kind == "导出" {
+                                return true;
+                            }
                         }
                         Ok(()) => {}
                         Err(error) => self.workflows.error = Some(error),

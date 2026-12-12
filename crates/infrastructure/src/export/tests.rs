@@ -214,3 +214,94 @@ fn unowned_png_collision_and_changed_source_do_not_erase_existing_files() {
         }
     }
 }
+
+fn export_fixture() -> (crate::workflow_tests::Fixture, WorkflowJob, std::path::PathBuf) {
+    use bdm_ports::IngestRepository;
+    let mut f = crate::workflow_tests::fixture();
+    let cancel = AtomicBool::new(false);
+    let library = f.directory.path().join("library");
+    f.repo
+        .import(&f.post, &library, f.collection, 800, &cancel, &f.provider)
+        .unwrap();
+    let m = f.repo.list_media().unwrap().remove(0);
+    f.repo.set_media_keep(m.id, true).unwrap();
+    f.repo
+        .write_artifact(&m, "caption", "A landscape.", "test", "complete")
+        .unwrap();
+    let root = f.directory.path().join("training");
+    let mut job = f.repo.new_workflow("export", vec![m.id]).unwrap();
+    job.destination = root.display().to_string();
+    job.mode = "caption".into();
+    job.export_layout = "flat".into();
+    (f, job, root)
+}
+
+#[test]
+fn export_preview_is_read_only_and_rechecks_approval_before_writing() {
+    let (mut f, mut job, root) = export_fixture();
+    let check = preview(&f.repo, &job).unwrap();
+    assert!(check.summary.contains("新增 TXT 1"));
+    assert!(!root.exists());
+    job.export_fingerprint = check.fingerprint;
+    fs::create_dir(&root).unwrap();
+    let base = format!("media_{}", job.ids[0]);
+    let txt = root.join(format!("{base}.txt"));
+    fs::write(&txt, b"Manual\r\n").unwrap();
+    let cancel = AtomicBool::new(false);
+    assert!(run(&mut f.repo, &mut job, &root, &cancel, |_| {}).is_err());
+    assert!(!root.join(format!("{base}.png")).exists());
+    assert_eq!(fs::read(&txt).unwrap(), b"Manual\r\n");
+    let refreshed = preview(&f.repo, &job).unwrap();
+    assert!(refreshed.summary.contains("类型未知 1"));
+    job.export_fingerprint = refreshed.fingerprint;
+    run(&mut f.repo, &mut job, &root, &cancel, |_| {}).unwrap();
+    assert_eq!(fs::read(&txt).unwrap(), b"Manual\r\n");
+    assert!(job.export_summary.contains("类型未知 1"));
+}
+
+#[test]
+fn switching_text_kind_reports_preserved_caption_and_never_replaces_reports() {
+    let (mut f, mut job, root) = export_fixture();
+    let cancel = AtomicBool::new(false);
+    run(&mut f.repo, &mut job, &root, &cancel, |_| {}).unwrap();
+    let report = root.join(format!("bdm-export-{}.json", job.id));
+    let original = fs::read(&report).unwrap();
+    job.mode = "tags".into();
+    job.cursor = 0;
+    let check = preview(&f.repo, &job).unwrap();
+    assert!(check.summary.contains("类型冲突 1"));
+    job.export_fingerprint = check.fingerprint;
+    run(&mut f.repo, &mut job, &root, &cancel, |_| {}).unwrap();
+    assert_eq!(fs::read(&report).unwrap(), original);
+    let next = root.join(format!("bdm-export-{}-1.json", job.id));
+    let data: serde_json::Value = serde_json::from_slice(&fs::read(next).unwrap()).unwrap();
+    assert_eq!(data["requested_kind"], "tags");
+    assert_eq!(data["items"][0]["text_kind"], "caption");
+    assert_eq!(data["items"][0]["type_conflict"], true);
+    assert_eq!(data["items"][0]["action"], "preserved");
+    let txt = root.join(format!("media_{}.txt", job.ids[0]));
+    assert_eq!(fs::read_to_string(txt).unwrap(), "A landscape.");
+}
+
+#[test]
+fn partial_multires_reports_skipped_tiers_instead_of_creating_blank_text() {
+    let (mut f, mut job, root) = export_fixture();
+    let id = job.ids[0];
+    job.export_layout = "multi-resolution".into();
+    f.repo
+        .connection
+        .execute("DELETE FROM text_artifacts WHERE media_id=?1", [id])
+        .unwrap();
+    let dir = root.join("768");
+    fs::create_dir_all(&dir).unwrap();
+    let name = format!("media_{id}.txt");
+    fs::write(dir.join(&name), b"handwritten").unwrap();
+    let check = preview(&f.repo, &job).unwrap();
+    assert!(check.summary.contains("跳过 3"));
+    job.export_fingerprint = check.fingerprint;
+    let cancel = AtomicBool::new(false);
+    run(&mut f.repo, &mut job, &root, &cancel, |_| {}).unwrap();
+    assert!(job.export_summary.contains("沿用 1"));
+    assert!(job.export_summary.contains("跳过 3"));
+    assert!(!root.join("1024").join(name).exists());
+}
