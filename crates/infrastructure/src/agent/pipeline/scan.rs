@@ -114,6 +114,18 @@ impl Scan {
             if !self.upload {
                 return Ok(json!({"media_id":id,"reason":"not_scored"}));
             }
+            if let Some(run) = self.pipeline {
+                let (pending, full): (bool, bool) = storage(repo.connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agent_upload_intent WHERE run=?1),uploads>=json_extract(options,'$.max_uploads') FROM agent_pipelines WHERE download_id=?1",
+                    [run], |r| Ok((r.get(0)?, r.get(1)?)),
+                ))?;
+                if pending {
+                    return Err(fail("Prior upload outcome unknown. Check status before explicitly retrying a possibly billed request."));
+                }
+                if full {
+                    return Ok(json!({"media_id":id,"reason":"upload_limit"}));
+                }
+            }
             if self.client.is_none() {
                 let key = std::env::var("GEMINI_API_KEY")
                     .ok()
@@ -122,14 +134,23 @@ impl Scan {
                 self.client = Some(Client::new(key).map_err(fail)?);
             }
             if let Some(run) = self.pipeline {
-                let reserved = storage(repo.connection.execute("UPDATE agent_pipelines SET uploads=uploads+1 WHERE download_id=?1 AND uploads < json_extract(options,'$.max_uploads')",[run]))?;
+                let tx = storage(repo.connection.unchecked_transaction())?;
+                let reserved = storage(tx.execute("UPDATE agent_pipelines SET uploads=uploads+1 WHERE download_id=?1 AND uploads < json_extract(options,'$.max_uploads')",[run]))?;
                 if reserved == 0 {
                     return Ok(json!({"media_id":id,"reason":"upload_limit"}));
                 }
+                storage(tx.execute(
+                    "INSERT INTO agent_upload_intent VALUES(?1,?2,?3)",
+                    params![run,id,m.sha256],
+                ))?;
+                storage(tx.commit())?;
             }
             let d = match self.client.as_ref().unwrap().screen(&m.path, &m.sha256) {
                 Ok(d) => d,
                 Err(ScreenError::Local(reason)) => {
+                    if let Some(run) = self.pipeline {
+                        storage(repo.connection.execute("DELETE FROM agent_upload_intent WHERE run=?1", [run]))?;
+                    }
                     return Ok(json!({"media_id":id,"reason":reason}))
                 }
                 Err(ScreenError::Service(reason)) => return Err(fail(reason)),
@@ -140,6 +161,12 @@ impl Scan {
             ))?;
             d
         };
+        if let Some(run) = self.pipeline {
+            storage(repo.connection.execute(
+                "DELETE FROM agent_upload_intent WHERE run=?1 AND media=?2 AND sha=?3",
+                params![run,id,m.sha256],
+            ))?;
+        }
         let hold = decision.hold(self.minimum, ALL);
         Ok(
             json!({"media_id":id,"score":decision.score,"pass":hold.is_none(),"reason":hold.map(|h|h.0),"review":hold.is_some_and(|h|h.1),"cached":hit}),

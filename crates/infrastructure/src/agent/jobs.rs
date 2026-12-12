@@ -22,6 +22,10 @@ pub(crate) const SCHEMA:&str="
 CREATE TABLE IF NOT EXISTS agent_jobs(id INTEGER PRIMARY KEY REFERENCES workflow_jobs(id),request_id TEXT UNIQUE NOT NULL,fingerprint TEXT NOT NULL,plan TEXT NOT NULL,options TEXT NOT NULL,state TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS agent_work(id INTEGER PRIMARY KEY,job_id INTEGER NOT NULL REFERENCES agent_jobs(id),media_id INTEGER NOT NULL REFERENCES media(id),sha TEXT NOT NULL,revision TEXT NOT NULL,stage TEXT NOT NULL,lease TEXT,owner TEXT,expires INTEGER NOT NULL DEFAULT 0,generation INTEGER NOT NULL DEFAULT 0,busy INTEGER NOT NULL DEFAULT 0,viewed TEXT,preview TEXT,last_error TEXT,result TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS agent_work_live_media ON agent_work(media_id) WHERE lease IS NOT NULL;
+CREATE INDEX IF NOT EXISTS agent_claimable ON agent_work(job_id,id) WHERE lease IS NULL AND stage IN ('triage','crop','final','annotation');
+CREATE INDEX IF NOT EXISTS agent_expiry ON agent_work(expires) WHERE lease IS NOT NULL;
+CREATE INDEX IF NOT EXISTS agent_recovery ON agent_work(job_id) WHERE stage='recovery_required';
+CREATE INDEX IF NOT EXISTS agent_busy_deadline ON agent_work(expires) WHERE busy=1;
 CREATE INDEX IF NOT EXISTS agent_work_ready ON agent_work(job_id,stage,id);
 CREATE TABLE IF NOT EXISTS agent_receipts(work_id INTEGER NOT NULL,request_id TEXT NOT NULL,fingerprint TEXT NOT NULL,response TEXT,state TEXT NOT NULL,lease_proof TEXT NOT NULL,PRIMARY KEY(work_id,request_id));
 CREATE TABLE IF NOT EXISTS agent_claims(request_id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,response TEXT NOT NULL);
@@ -583,10 +587,13 @@ fn claim(repo: &mut SqliteCatalog, input: &Value) -> Result<ServiceReply, Ingest
         }
     }
     storage(tx.execute("UPDATE agent_work SET stage='recovery_required',lease=NULL,owner=NULL,busy=0,last_error='Ambiguous interrupted write: inspect current artifacts before retry' WHERE busy=1 AND expires<?1",[at]))?;
-    storage(tx.execute("UPDATE agent_work SET lease=NULL,owner=NULL,viewed=NULL,preview=NULL WHERE busy=0 AND expires<?1",[at]))?;
-    let mut q=storage(tx.prepare("SELECT w.id FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id WHERE j.state='running' AND w.stage IN ('triage','crop','final','annotation') AND w.lease IS NULL AND (?1=0 OR w.job_id=?1) AND NOT EXISTS(SELECT 1 FROM agent_work active WHERE active.media_id=w.media_id AND active.lease IS NOT NULL) ORDER BY w.id LIMIT ?2"))?;
+    storage(tx.execute("UPDATE agent_work SET lease=NULL,owner=NULL,viewed=NULL,preview=NULL WHERE lease IS NOT NULL AND busy=0 AND expires<?1",[at]))?;
+    let job = input["job_id"].as_i64().unwrap_or(0);
+    let scope = if job == 0 { "?1=0" } else { "w.job_id=?1" };
+    let sql = format!("SELECT w.id FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id WHERE j.state='running' AND w.stage IN ('triage','crop','final','annotation') AND w.lease IS NULL AND {scope} AND NOT EXISTS(SELECT 1 FROM agent_work active WHERE active.media_id=w.media_id AND active.lease IS NOT NULL) ORDER BY w.id LIMIT ?2");
+    let mut q = storage(tx.prepare(&sql))?;
     let ids: Vec<i64> = storage(
-        q.query_map(params![input["job_id"].as_i64().unwrap_or(0), limit], |r| {
+        q.query_map(params![job, limit], |r| {
             r.get(0)
         })
         .and_then(|r| r.collect()),

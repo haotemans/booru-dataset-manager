@@ -207,7 +207,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "For a viewed final curation image, submit final assessment and requested annotation in one round trip. KEEP requires annotation; REJECT/DEFER forbid it; crop_candidate must be false. Server runs existing checks in order. These are separate recoverable writes: assessment may save even if annotation fails. Read both phase results; correct missing outputs via work_annotate. Exact retries resume/replay child receipts; changed inputs need a new ID. Never skips crop preview or post-crop inspection."
+        description = "Finish a viewed image. Optionally set payload.next_owner to receive the next same-job image in next_item after terminal success. Inspect it before any decision. Retry identical arguments to recover the same claim. KEEP requires annotation; REJECT/DEFER forbid it; crop_candidate must be false. Server runs existing checks in order. These are separate recoverable writes: assessment may save even if annotation fails. Read both phase results; correct missing outputs via work_annotate. Exact retries resume/replay child receipts; changed inputs need a new ID. Never skips crop preview or post-crop inspection."
     )]
     async fn bdm_work_finish(
         &self,

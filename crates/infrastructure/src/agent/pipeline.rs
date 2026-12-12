@@ -20,6 +20,11 @@ CREATE TABLE IF NOT EXISTS agent_pipeline_items(
  run INTEGER NOT NULL, media INTEGER NOT NULL, sha TEXT NOT NULL, result TEXT,
  PRIMARY KEY(run,media)
 );
+CREATE INDEX IF NOT EXISTS agent_pipeline_remaining ON agent_pipeline_items(run,media) WHERE result IS NULL;
+CREATE INDEX IF NOT EXISTS agent_pipeline_ready ON agent_pipelines(stage,download_id);
+CREATE TABLE IF NOT EXISTS agent_upload_intent(
+ run INTEGER PRIMARY KEY, media INTEGER NOT NULL, sha TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS agent_screen_cache(key TEXT PRIMARY KEY,result TEXT NOT NULL);
 ";
 
@@ -80,9 +85,13 @@ pub(super) fn aesthetic(
 }
 
 fn status(repo: &SqliteCatalog, id: i64, after: Option<i64>) -> Result<Value, IngestError> {
-    let mut value=storage(repo.connection.query_row("SELECT p.stage,a.state,p.uploads,p.job_id,p.error,i.collection_id FROM agent_pipelines p JOIN agent_downloads a ON a.id=p.download_id JOIN ingest_jobs i ON i.id=a.id WHERE p.download_id=?1",[id],|r|Ok(json!({"download_id":id,"stage":r.get::<_,String>(0)?,"download_state":r.get::<_,String>(1)?,"uploads":r.get::<_,i64>(2)?,"job_id":r.get::<_,Option<i64>>(3)?,"error":r.get::<_,Option<String>>(4)?,"collection_id":r.get::<_,i64>(5)?}))).optional())?.ok_or_else(||fail("Unknown pipeline download_id"))?;
+    let mut value=storage(repo.connection.query_row("SELECT p.stage,a.state,p.uploads,p.job_id,p.error,i.collection_id,json_extract(p.options,'$.max_uploads'),(SELECT media FROM agent_upload_intent WHERE run=p.download_id) FROM agent_pipelines p JOIN agent_downloads a ON a.id=p.download_id JOIN ingest_jobs i ON i.id=a.id WHERE p.download_id=?1",[id],|r|Ok(json!({"download_id":id,"stage":r.get::<_,String>(0)?,"download_state":r.get::<_,String>(1)?,"uploads":r.get::<_,i64>(2)?,"job_id":r.get::<_,Option<i64>>(3)?,"error":r.get::<_,Option<String>>(4)?,"collection_id":r.get::<_,i64>(5)?,"max_uploads":r.get::<_,u64>(6)?,"unconfirmed_upload":r.get::<_,Option<i64>>(7)?}))).optional())?.ok_or_else(||fail("Unknown pipeline download_id"))?;
     let (total,checked,passed):(i64,i64,i64)=storage(repo.connection.query_row("SELECT count(*),count(result),count(*) FILTER(WHERE json_extract(result,'$.pass')=1) FROM agent_pipeline_items WHERE run=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))))?;
-    value["counts"] = json!({"imported":total,"checked":checked,"passed":passed});
+    value["counts"] = json!({"imported":total,"checked":checked,"passed":passed,"held":checked-passed,"remaining":total-checked});
+    value["uploads_remaining"] = json!(value["max_uploads"]
+        .as_u64()
+        .unwrap_or_default()
+        .saturating_sub(value["uploads"].as_u64().unwrap_or_default()));
     if let Some(after) = after {
         let mut q=storage(repo.connection.prepare("SELECT result FROM agent_pipeline_items WHERE run=?1 AND media>?2 AND result IS NOT NULL ORDER BY media LIMIT 25"))?;
         let raw: Vec<String> = storage(
@@ -126,6 +135,8 @@ fn status(repo: &SqliteCatalog, id: i64, after: Option<i64>) -> Result<Value, In
         }
     } else if value["stage"] == "failed" {
         value["next"] = json!({"operation":"pipeline","action":"retry","download_id":id});
+    } else if matches!(value["download_state"].as_str(), Some("paused" | "failed" | "deferred")) {
+        value["next"] = json!({"operation":"download_control","download_id":id,"action":if value["download_state"]=="paused" {"resume"} else {"retry"}});
     } else if value["stage"] != "empty" {
         value["next"] = json!({"operation":"pipeline","action":"advance","download_id":id,"hint":"Use status if a daemon is active; check download_control for paused or failed transfers."});
     }
@@ -177,7 +188,12 @@ pub(super) fn dispatch(
         }
         Pipeline::Retry { download_id } => {
             let _guard = lock(service)?;
-            storage(repo.connection.execute("UPDATE agent_pipelines SET stage=resume_stage,error=NULL WHERE download_id=?1 AND stage='failed'",[download_id]))?;
+            let tx = storage(repo.connection.transaction())?;
+            let changed = storage(tx.execute("UPDATE agent_pipelines SET stage=resume_stage,error=NULL WHERE download_id=?1 AND stage='failed'",[download_id]))?;
+            if changed == 1 {
+                storage(tx.execute("DELETE FROM agent_upload_intent WHERE run=?1", [download_id]))?;
+            }
+            storage(tx.commit())?;
             download_id
         }
         Pipeline::Advance { download_id } => {
@@ -312,7 +328,7 @@ fn screen(
         client: None,
     };
     let mut q=storage(repo.connection.prepare("SELECT media,sha FROM agent_pipeline_items WHERE run=?1 AND result IS NULL ORDER BY media LIMIT ?2"))?;
-    let limit = if upload { 1 } else { 64 };
+    let limit = 64;
     let chunk: Vec<(i64, String)> = storage(
         q.query_map(params![id, limit], |r| Ok((r.get(0)?, r.get(1)?)))
             .and_then(|rows| rows.collect()),
@@ -320,10 +336,15 @@ fn screen(
     drop(q);
     for (media, sha) in chunk {
         let result = batch.check(service, repo, media, Some(&sha))?;
+        // A tick may consume a whole run of cache hits or local exclusions.
+        // Yield after the first network attempt to keep daemon controls responsive.
         storage(repo.connection.execute(
             "UPDATE agent_pipeline_items SET result=?3 WHERE run=?1 AND media=?2",
             params![id, media, result.to_string()],
         ))?;
+        if batch.client.is_some() {
+            break;
+        }
     }
     let more: bool = storage(repo.connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_pipeline_items WHERE run=?1 AND result IS NULL)",
@@ -449,7 +470,17 @@ mod tests {
             )
             .unwrap();
         let action = json!({"action":"advance","download_id":id});
+        let db = &f.repo.connection;
+        db.execute("UPDATE agent_pipelines SET uploads=1,options=json_set(options,'$.max_uploads',1) WHERE download_id=?1",[id]).unwrap();
+        db.execute(
+            "INSERT INTO agent_upload_intent VALUES(?1,?2,?3)",
+            params![id, m.id, m.sha256],
+        )
+        .unwrap();
+        // Already-cached scores recover an interrupted transaction even at the cap.
         let queued = ok(&s, "pipeline", action.clone());
+        assert!(queued["unconfirmed_upload"].is_null());
+        assert_eq!(queued["uploads_remaining"], 0);
         assert_eq!(queued["stage"], "curate");
         let ready = ok(&s, "pipeline", action.clone());
         assert_eq!(ready["work_counts"]["triage"], 1);
@@ -457,6 +488,25 @@ mod tests {
         assert_eq!(ok(&s, "pipeline", action)["job_id"], queued["job_id"]);
         save(&mut m, 180);
         assert_eq!(check(m.id, 7)["items"][0]["reason"], "not_scored");
+        let mut scan = scan::Scan {
+            side: 800,
+            minimum: 7.0,
+            vision: true,
+            upload: true,
+            pipeline: Some(id),
+            client: None,
+        };
+        db.execute(
+            "INSERT INTO agent_upload_intent VALUES(?1,?2,?3)",
+            params![id, m.id, m.sha256],
+        )
+        .unwrap();
+        assert!(scan.check(&s, &f.repo, m.id, None).is_err());
+        assert!(scan.client.is_none());
+        db.execute("DELETE FROM agent_upload_intent WHERE run=?1", [id]).unwrap();
+        let blocked = scan.check(&s, &f.repo, m.id, None).unwrap();
+        assert_eq!(blocked["reason"], "upload_limit");
+        assert!(scan.client.is_none());
     }
 
     #[test]

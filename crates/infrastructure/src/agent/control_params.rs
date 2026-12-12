@@ -47,6 +47,10 @@ pub type WorkApplyViewArgs = WorkWriteArgs<ApplyViewPayload>;
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FinishPayload {
+    /// Optional owner for one same-job claim and preview after a terminal save.
+    /// Omit when stopping. Retries reuse the original claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_owner: Option<String>,
     /// Final judgement only: crop_candidate must be false. Preview/apply any
     /// needed crop and view the saved current image before this call.
     pub assessment: AssessmentPayload,
