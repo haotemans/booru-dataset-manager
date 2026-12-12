@@ -215,7 +215,11 @@ fn unowned_png_collision_and_changed_source_do_not_erase_existing_files() {
     }
 }
 
-fn export_fixture() -> (crate::workflow_tests::Fixture, WorkflowJob, std::path::PathBuf) {
+fn export_fixture() -> (
+    crate::workflow_tests::Fixture,
+    WorkflowJob,
+    std::path::PathBuf,
+) {
     use bdm_ports::IngestRepository;
     let mut f = crate::workflow_tests::fixture();
     let cancel = AtomicBool::new(false);

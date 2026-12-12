@@ -124,8 +124,8 @@ impl Plan {
                 }
                 _ => String::new(),
             };
-            let digest = (!text.trim().is_empty())
-                .then(|| format!("{:x}", Sha256::digest(text.as_bytes())));
+            let digest =
+                (!text.trim().is_empty()).then(|| format!("{:x}", Sha256::digest(text.as_bytes())));
             let mut eligible = false;
             for &size in &sizes {
                 let mut row = Entry {
@@ -171,7 +171,11 @@ impl Plan {
     fn summary(&self) -> String {
         let count = |action: &str| self.rows.iter().filter(|r| r.action == action).count();
         let conflicts = self.rows.iter().filter(|r| r.type_conflict).count();
-        let unknown = self.rows.iter().filter(|r| r.text_kind == "unknown").count();
+        let unknown = self
+            .rows
+            .iter()
+            .filter(|r| r.text_kind == "unknown")
+            .count();
         let review = self.rows.iter().filter(|r| r.needs_review).count();
         format!(
             "按输出项统计 · 新增 TXT {} · 沿用 {} · 跳过 {}\n待复核 {review} 项，其中类型冲突 {conflicts}、类型未知 {unknown}",
