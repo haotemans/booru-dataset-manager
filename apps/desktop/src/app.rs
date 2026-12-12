@@ -468,6 +468,11 @@ impl BdmApp {
         let Some(dir) = self.capture_dir.clone() else {
             return;
         };
+        let board = std::env::args().any(|arg| arg == "--capture-agent-board");
+        if board && self.capture_step == 0 && self.capture_frames == 0 {
+            self.library = crate::model::Library::demo();
+            self.capture_board();
+        }
         let task_status = std::env::args().any(|arg| arg == "--capture-task-status");
         let training_idle = std::env::args().any(|arg| arg == "--capture-training-idle");
         let training_crop =
@@ -606,7 +611,7 @@ impl BdmApp {
             }
         }
         if self.capture_step
-            >= if download_queries {
+            >= if board || download_queries {
                 2
             } else if task_status || source_settings || training_crop {
                 1
@@ -695,7 +700,13 @@ impl BdmApp {
                     image::save_buffer(
                         dir.join(format!(
                             "{}.png",
-                            if training_crop {
+                            if board {
+                                if self.capture_step == 0 {
+                                    "agent-board"
+                                } else {
+                                    "agent-review"
+                                }
+                            } else if training_crop {
                                 "training-crop"
                             } else if source_settings {
                                 "source-settings"
@@ -732,6 +743,10 @@ impl BdmApp {
                 self.capture_step += 1;
                 self.capture_frames = 0;
                 self.capture_waiting = false;
+                if board {
+                    self.capture_review_filter();
+                    continue;
+                }
                 if download_queries {
                     if self.capture_step == 1 {
                         self.begin_add_collection();

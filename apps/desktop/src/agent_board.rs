@@ -135,6 +135,62 @@ impl Board {
 }
 
 impl BdmApp {
+    pub(crate) fn capture_board(&mut self) {
+        let items = (0..24)
+            .map(|id| {
+                let stage = match id {
+                    0 => "triage",
+                    1 => "crop",
+                    2..=5 => "held",
+                    6..=19 => "completed",
+                    _ => "waiting",
+                };
+                Item {
+                    id,
+                    active: id < 2,
+                    stage: stage.into(),
+                    reason: match id {
+                        2 => Some("short_side".into()),
+                        3 => Some("low_contrast".into()),
+                        4 => Some("pending_duplicate".into()),
+                        5 => Some("upload_limit".into()),
+                        _ => None,
+                    },
+                    cached: (6..10).contains(&id),
+                    score: (6..20).contains(&id).then_some(7.0 + (id % 8) as f64 * 0.3),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        self.board = Some(Board {
+            data: Snapshot {
+                batches: vec![Batch {
+                    key: 28,
+                    label: "blue_archive".into(),
+                    phase: "curate".into(),
+                    state: "running".into(),
+                    job: Some(36),
+                    imported: 24,
+                    examined: 32,
+                    uploads: 8,
+                    budget: 12,
+                    minimum: Some(7.0),
+                    ..Default::default()
+                }],
+                selected: Some(28),
+                items,
+                daemon: true,
+            },
+            ..Default::default()
+        });
+    }
+
+    pub(crate) fn capture_review_filter(&mut self) {
+        if let Some(board) = &mut self.board {
+            board.filter = 2;
+        }
+    }
+
     pub(crate) fn open_board(&mut self) {
         self.board = Some(Board::default());
     }
