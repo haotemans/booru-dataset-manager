@@ -3,6 +3,7 @@ mod composite;
 mod control_params;
 pub(crate) mod downloads;
 pub mod jobs;
+pub mod monitor;
 mod params;
 mod pipeline;
 mod preview;

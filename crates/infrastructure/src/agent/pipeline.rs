@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS agent_pipeline_items(
  run INTEGER NOT NULL, media INTEGER NOT NULL, sha TEXT NOT NULL, result TEXT,
  PRIMARY KEY(run,media)
 );
+CREATE INDEX IF NOT EXISTS agent_monitor_jobs ON agent_pipelines(job_id);
+CREATE INDEX IF NOT EXISTS agent_monitor_media ON agent_work(job_id,media_id);
 CREATE INDEX IF NOT EXISTS agent_pipeline_remaining ON agent_pipeline_items(run,media) WHERE result IS NULL;
 CREATE INDEX IF NOT EXISTS agent_pipeline_ready ON agent_pipelines(stage,download_id);
 CREATE TABLE IF NOT EXISTS agent_upload_intent(

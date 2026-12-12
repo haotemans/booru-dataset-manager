@@ -1,0 +1,146 @@
+//! Read-only projection for the desktop. Never expose lease tokens, credentials or raw requests.
+use super::jobs;
+use bdm_ports::IngestError;
+use crate::ingest::storage;
+use rusqlite::{Connection, OpenFlags, params};
+use std::{path::Path, time::Duration};
+
+#[derive(Default)]
+pub struct Snapshot {
+    pub batches: Vec<Batch>,
+    pub selected: Option<i64>,
+    pub items: Vec<Item>,
+    pub daemon: bool,
+}
+
+#[derive(Default)]
+pub struct Batch {
+    /// Positive for a pipeline download, negative for an independent work job.
+    pub key: i64,
+    pub label: String,
+    pub phase: String,
+    pub job: Option<i64>,
+    pub state: String,
+    pub imported: usize,
+    pub examined: usize,
+    pub uploads: usize,
+    pub budget: usize,
+    pub unconfirmed: Option<i64>,
+    pub minimum: Option<f64>,
+    pub problem: Option<String>,
+}
+
+#[derive(Default)]
+pub struct Item {
+    pub id: usize,
+    pub stage: String,
+    pub reason: Option<String>,
+    pub score: Option<f64>,
+    pub cached: bool,
+    pub active: bool,
+    pub changed: bool,
+}
+
+impl Item {
+    pub fn review(&self) -> bool {
+        self.changed || matches!(self.stage.as_str(), "held" | "deferred" | "review" | "failed" | "recovery_required")
+    }
+}
+
+impl Batch {
+    pub fn live(&self) -> bool {
+        matches!(self.state.as_str(), "queued" | "running" | "pausing" | "screen" | "prepare")
+    }
+}
+
+pub fn read(path: &Path, selected: Option<i64>) -> Result<Snapshot, IngestError> {
+    let mut db = storage(Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY))?;
+    storage(db.busy_timeout(Duration::from_millis(150)))?;
+    let tx = storage(db.transaction())?;
+    let installed: bool = storage(tx.query_row(
+        "SELECT count(*)=3 FROM sqlite_master WHERE type='table' AND name IN ('agent_jobs','agent_pipelines','agent_upload_intent')",
+        [], |r|r.get(0),
+    ))?;
+    if !installed {return Ok(Snapshot::default());}
+    let daemon = storage(tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_daemon WHERE heartbeat>?1)",[jobs::now()-10],|r|r.get(0)))?;
+    let mut stmt=storage(tx.prepare(
+        "SELECT * FROM (
+         SELECT p.download_id AS k, json_extract(i.metadata,'$.tag') AS label,p.stage AS phase,p.job_id,
+         CASE WHEN j.id IS NOT NULL THEN j.state
+              WHEN a.state!='completed' THEN a.state
+              WHEN p.stage='download' THEN 'prepare' ELSE p.stage END AS state,
+         coalesce(json_extract(i.metadata,'$.progress.imported'),0), coalesce(json_extract(i.metadata,'$.progress.examined'),0),
+         p.uploads,coalesce(json_extract(p.options,'$.max_uploads'),0),u.media,json_extract(p.options,'$.illustration_minimum'),p.error
+         FROM agent_pipelines p JOIN agent_downloads a ON a.id=p.download_id
+         JOIN ingest_jobs i ON i.id=a.id LEFT JOIN agent_jobs j ON j.id=p.job_id
+         LEFT JOIN agent_upload_intent u ON u.run=p.download_id
+         UNION ALL
+         SELECT -j.id,coalesce(json_extract(j.options,'$.mode'),'curate'),'curate',j.id,j.state,0,0,0,0,NULL,json_extract(j.options,'$.illustration_minimum'),NULL
+         FROM agent_jobs j WHERE NOT EXISTS(SELECT 1 FROM agent_pipelines p WHERE p.job_id=j.id)
+        ) ORDER BY state IN ('running','queued','prepare','screen','pausing') DESC, abs(k) DESC LIMIT 40"
+    ))?;
+    let mut batches: Vec<Batch> = storage(stmt.query_map([],|r|Ok(Batch{
+        key:r.get(0)?,label:r.get(1)?,phase:r.get(2)?,job:r.get(3)?,state:r.get(4)?,imported:r.get(5)?,examined:r.get(6)?,
+        uploads:r.get(7)?,budget:r.get(8)?,unconfirmed:r.get(9)?,minimum:r.get(10)?,problem:r.get(11)?,
+    })).and_then(|rows|rows.collect()))?;
+    drop(stmt);
+    let Some(index)=batches.iter().position(|b| Some(b.key)==selected).or_else(||(!batches.is_empty()).then_some(0)) else {
+        return Ok(Snapshot{daemon,..Default::default()});
+    };
+    let b=&mut batches[index];
+    let key=b.key;
+    let mut q=storage(tx.prepare(
+        "WITH scope(media,sha,screen) AS (
+          SELECT media,sha,result FROM agent_pipeline_items WHERE run=?1
+          UNION ALL SELECT media_id,sha,NULL FROM agent_work WHERE job_id=?2 AND ?1<0
+        )
+        SELECT s.media,coalesce(w.stage, CASE WHEN s.screen IS NULL THEN 'waiting'
+            WHEN json_extract(s.screen,'$.pass')=1 THEN 'passed' ELSE 'held' END),
+            coalesce(json_extract(w.result,'$.screening_reason'),json_extract(s.screen,'$.reason')),
+            coalesce(json_extract(w.result,'$.aesthetic'),json_extract(s.screen,'$.score')),
+            coalesce(json_extract(s.screen,'$.cached'),0),
+            coalesce(w.lease IS NOT NULL AND w.expires>?3,0),
+            m.id IS NULL OR json_extract(m.metadata,'$.sha256') IS NOT coalesce(w.sha,s.sha)
+        FROM scope s LEFT JOIN agent_work w ON w.job_id=?2 AND w.media_id=s.media
+        LEFT JOIN media m ON m.id=s.media ORDER BY s.media"
+    ))?;
+    let items:Vec<Item>=storage(q.query_map(params![key,b.job,jobs::now()],|r|Ok(Item{
+        id:r.get(0)?,stage:r.get(1)?,reason:r.get(2)?,score:r.get(3)?,cached:r.get(4)?,active:r.get(5)?,changed:r.get(6)?,
+    })).and_then(|rows|rows.collect()))?;
+    Ok(Snapshot{batches,selected:Some(key),items,daemon})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::tests::{fixture,ok,service};
+
+    #[test]
+    fn desktop_monitor_tracks_scoped_work_without_claiming_or_changing_it() {
+        let (f,_,m)=fixture();
+        let s=service(&f,true);
+        let path=&s.catalog;
+        assert!(read(path,None).unwrap().batches.is_empty());
+        let submit=ok(&s,"pipeline",json!({"action":"submit","query":"blue_archive","request_id":"desk"}));
+        let run=submit["download_id"].as_i64().unwrap();
+        let view=read(path,None).unwrap();
+        assert_eq!(view.selected,Some(run));
+        assert_eq!(view.batches[0].label,"blue_archive");
+        assert_eq!(view.batches[0].state,"queued");
+        let job=ok(&s,"job_submit",json!({"mode":"curate","request_id":"desk-job","media_ids":[m.id]}))["job_id"].as_i64().unwrap();
+        ok(&s,"jobs_tick",json!({}));
+        let view=read(path,Some(-job)).unwrap();
+        assert!(!view.items[0].active);
+        ok(&s,"work_claim",json!({"owner":"desktop-test","job_id":job,"limit":1}));
+        let view=read(path,Some(-job)).unwrap();
+        assert_eq!(view.items[0].id,m.id as usize);
+        assert!(view.items[0].active);
+        assert!(read(path,Some(run)).unwrap().items.is_empty());
+        f.repo.connection.execute("INSERT INTO agent_pipeline_items VALUES(?1,?2,?3,?4)",params![run,m.id,m.sha256,json!({"reason":"low_contrast","cached":true,"score":4.5}).to_string()]).unwrap();
+        let view=read(path,Some(run)).unwrap();
+        assert!(view.items[0].review());
+        assert!(view.items[0].cached);
+        assert_eq!(view.items[0].score,Some(4.5));
+        assert!(!view.items[0].changed);
+    }
+}

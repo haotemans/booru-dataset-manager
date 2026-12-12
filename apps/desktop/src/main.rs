@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agent_board;
 mod agent_sync;
 mod api_profiles;
 mod app;

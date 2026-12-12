@@ -19,6 +19,7 @@ pub struct BdmApp {
     pub library: Library,
     pub demo: bool,
     pub gallery: bool,
+    pub(crate) board: Option<crate::agent_board::Board>,
     pub(crate) quality: Option<crate::quality::Center>,
     pub context: Option<usize>,
     pub query: String,
@@ -122,6 +123,7 @@ impl BdmApp {
             },
             demo,
             gallery: false,
+            board: None,
             quality: None,
             context: None,
             query: String::new(),
@@ -184,6 +186,7 @@ impl BdmApp {
         if matches!(self.dialog, Some(Dialog::Add)) {
             self.dialog = None;
         }
+        self.board = None;
         self.quality = None;
         self.prefs.page = page;
         self.gallery = false;
@@ -291,16 +294,19 @@ impl BdmApp {
             .show(ctx, |ui| {
                 ui.add_space(6.0);
                 for page in Page::ALL.into_iter().take(5) {
-                    if nav_button(ui, page.icon(), page.title(), self.prefs.page == page).clicked()
+                    if nav_button(ui, page.icon(), page.title(), self.board.is_none() && self.prefs.page == page).clicked()
                     {
                         self.navigate(page);
                     }
                     ui.add_space(4.0);
                 }
+                if nav_button(ui, "spark", "Agent 工作台", self.board.is_some()).clicked() {
+                    self.open_board();
+                }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.add_space(6.0);
                     for page in Page::ALL.into_iter().skip(5).rev() {
-                        if nav_button(ui, page.icon(), page.title(), self.prefs.page == page)
+                        if nav_button(ui, page.icon(), page.title(), self.board.is_none() && self.prefs.page == page)
                             .clicked()
                         {
                             self.navigate(page);
@@ -329,10 +335,15 @@ impl BdmApp {
                         "page",
                         self.prefs.page as u8,
                         self.gallery,
+                        self.board.is_some(),
                         self.quality.is_some(),
                     ))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        if self.board.is_some() {
+                            self.board_page(ui);
+                            return;
+                        }
                         if self.quality.is_some() {
                             self.quality_page(ui);
                             return;
@@ -388,6 +399,9 @@ impl BdmApp {
                                         }
                                     }
                                     if self.gallery || self.prefs.page == Page::Dashboard {
+                                        if !self.gallery && tool_button(ui, "spark", "Agent 工作台", false).clicked() {
+                                            self.open_board();
+                                        }
                                         let button = tool_button(ui, "check", "质量中心", false);
                                         if button.clicked() {
                                             self.open_quality(ctx);
