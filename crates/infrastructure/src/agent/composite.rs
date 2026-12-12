@@ -398,6 +398,51 @@ mod tests {
         assert_eq!(count, 1);
     }
     #[test]
+    fn illustration_local_exclusion_skips_claim_and_preserves_original() {
+        let (f, _, m) = fixture();
+        f.repo.connection.execute(
+            "UPDATE media SET metadata=json_set(metadata,'$.post.tag_string','1girl comic') WHERE id=?1",
+            [m.id],
+        ).unwrap();
+        let s = service(&f, true);
+        let job = ok(&s, "job_submit", json!({"request_id":"local","media_ids":[m.id],"mode":"curate","illustration_minimum":7}))["job_id"].clone();
+        assert_eq!(ok(&s, "jobs_tick", json!({}))["stage"], "deferred");
+        let status = ok(&s, "job_status", json!({"job_id":job}));
+        assert_eq!(status["items"][0]["result"]["screening_reason"], "漫画与分镜");
+        assert_eq!(status["state"], "completed");
+        assert!(m.path.exists());
+        assert_eq!(audit_count(&f, "agent_assessment"), 0);
+    }
+
+    #[test]
+    fn illustration_gate_precedes_crop_and_finish() {
+        for (verdict, score, expected) in [("pass", 6, "deferred"), ("uncertain", 9, "deferred"), ("unfinished", 9, "deferred"), ("pass", 7, "completed")] {
+            let (f, _, m) = fixture();
+            let s = service(&f, true);
+            let job = ok(&s, "job_submit", json!({"request_id":"screen","media_ids":[m.id],"mode":"curate","outputs":["caption"],"illustration_minimum":7}))["job_id"].as_i64().unwrap();
+            ok(&s, "jobs_tick", json!({}));
+            let view = take(&s, job, "claim");
+            assert_eq!(view.metadata["illustration_filter"]["minimum"], 7);
+            let work = &view.metadata["work"];
+            let mut input = finish_input(work, "finish");
+            let a = &mut input["payload"]["assessment"];
+            a["screening"] = json!(verdict);
+            a["aesthetic"] = json!(score);
+            if verdict == "unfinished" {
+                a["crop_candidate"] = json!(true);
+                let result = ok(&s, "work_assess", leased_input(work, "proposal", a.clone()));
+                assert_eq!(result["next_stage"], "deferred");
+            } else {
+                let result = ok(&s, "work_finish", input);
+                assert_eq!(result["next_stage"], expected);
+                assert_eq!(result["annotation_attempted"], expected == "completed");
+            }
+            assert_eq!(audit_count(&f, "agent_annotation"), i64::from(expected == "completed"));
+            assert!(m.path.exists());
+        }
+    }
+
+    #[test]
     fn finish_replay_never_duplicates_assessment_or_annotation() {
         let (f, _, m) = fixture();
         let (s, job) = ready(&f, vec![m.id], "curate", json!(["caption"]));

@@ -5,6 +5,7 @@ use super::{
     service::{AgentService, ServiceReply},
     tools, Settings,
 };
+use crate::aesthetic_screen::preferences::{local_reason, tag_hits, ALL, RULES};
 use crate::{catalog::SqliteCatalog, ingest::storage, workflows::WorkflowJob};
 use bdm_ports::IngestError;
 use rusqlite::{params, OptionalExtension};
@@ -156,6 +157,7 @@ pub fn plan(repo: &SqliteCatalog, input: &Value) -> Result<Value, IngestError> {
         o.keys().any(|key| {
             ![
                 "mode",
+                "illustration_minimum",
                 "media_ids",
                 "collection",
                 "outputs",
@@ -178,6 +180,11 @@ pub fn plan(repo: &SqliteCatalog, input: &Value) -> Result<Value, IngestError> {
     let mode = input["mode"].as_str().unwrap_or("curate");
     if !matches!(mode, "curate" | "annotate" | "bucket" | "export") {
         return Err(error("unsupported_mode","Modes: curate, annotate, bucket, export. Download uses the existing ingestion command."));
+    }
+    if let Some(minimum) = input.get("illustration_minimum") {
+        if mode != "curate" || !minimum.as_f64().is_some_and(|v| (0.0..=10.0).contains(&v)) {
+            return Err(error("invalid_arguments", "illustration_minimum requires curate and a number in 0..10"));
+        }
     }
     let mut ids: BTreeSet<i64> = input["media_ids"]
         .as_array()
@@ -235,9 +242,11 @@ pub fn plan(repo: &SqliteCatalog, input: &Value) -> Result<Value, IngestError> {
             "export_layout: flat or multi-resolution",
         ));
     }
-    Ok(
-        json!({"mode":mode,"items":items,"outputs":outputs,"overwrite":input["overwrite"].as_bool().unwrap_or(false),"destination":input["destination"],"text_kind":input["text_kind"],"export_layout":layout,"scope_count":ids.len(),"effects":if mode=="bucket"{"read_geometry_only"}else if mode=="export"{"managed_export"}else{"selected_annotations_and_review; crop only after explicit Agent preview/apply"}}),
-    )
+    let mut result = json!({"mode":mode,"items":items,"outputs":outputs,"overwrite":input["overwrite"].as_bool().unwrap_or(false),"destination":input["destination"],"text_kind":input["text_kind"],"export_layout":layout,"scope_count":ids.len(),"effects":if mode=="bucket"{"read_geometry_only"}else if mode=="export"{"managed_export"}else{"selected_annotations_and_review; crop only after explicit Agent preview/apply"}});
+    if let Some(minimum) = input.get("illustration_minimum") {
+        result["illustration_minimum"] = minimum.clone();
+    }
+    Ok(result)
 }
 
 fn submit(repo: &mut SqliteCatalog, input: Value) -> Result<ServiceReply, IngestError> {
@@ -743,6 +752,13 @@ fn work(
         })?;
         let full = !args.original && args.bbox_1000_xyxy.is_none();
         let mut result = tools::view(repo, &settings, args)?;
+        if stage == "triage" && plan["illustration_minimum"].is_number() {
+            result.metadata["illustration_filter"] = json!({
+                "minimum": plan["illustration_minimum"],
+                "exclusions": RULES.iter().map(|(key, _, description)| (key.to_string(), json!(description))).collect::<serde_json::Map<String,Value>>(),
+                "instructions": "Before crop or annotation inspect the image. Submit screening=pass, uncertain or an exclusion key, plus aesthetic (0..10). For excluded, uncertain or low scores use work_assess with decision=defer, no crop or annotation. Human animal ears, school themes, lettering and removable edge marks alone are allowed."
+            });
+        }
         if full {
             let changed=storage(repo.connection.execute("UPDATE agent_work SET viewed=?5,expires=?6 WHERE id=?1 AND lease=?2 AND generation=?3 AND expires>?4 AND EXISTS(SELECT 1 FROM agent_jobs WHERE id=job_id AND state='running')",params![id,token,generation,now(),sha,now()+600]))?;
             if changed != 1 {
@@ -866,8 +882,26 @@ fn work(
             Ok((result, "final".into(), updated.sha256))
         }
         "assess" => {
+            let screening = payload.as_object_mut().unwrap().remove("screening");
             let mut args: AssessArgs = serde_json::from_value(payload)
                 .map_err(|e| error("invalid_arguments", &e.to_string()))?;
+            if let Some(minimum) = plan["illustration_minimum"].as_f64().filter(|_| stage == "triage") {
+                let verdict = screening.as_ref().and_then(Value::as_str).unwrap_or("uncertain");
+                let reason = match verdict {
+                    "pass" => match args.aesthetic {
+                        Some(score) if (minimum..=10.0).contains(&score) => None,
+                        Some(score) if (0.0..minimum).contains(&score) => Some("美学分不足"),
+                        _ => Some("评分待复核"),
+                    },
+                    other => Some(RULES.iter().find(|r| r.0 == other).map_or("内容待复核", |r| r.1)),
+                };
+                if let Some(reason) = reason {
+                    let reply = ServiceReply::success(json!({"decision":"defer","screening_reason":reason,"aesthetic":args.aesthetic,"files_deleted":0}));
+                    return Ok((reply, "deferred".into(), sha.clone()));
+                }
+            } else if screening.is_some() && !plan["illustration_minimum"].is_number() {
+                return Err(error("invalid_arguments","screening requires illustration_minimum"));
+            }
             args.stage = if stage == "triage" && args.crop_candidate {
                 AssessmentStage::Preliminary
             } else {
@@ -974,7 +1008,7 @@ fn work(
                 .media_by_id(media_id)?
                 .ok_or(IngestError::InvalidMedia)?;
             let revision = annotation_revision(repo, &current)?;
-            let summary = json!({"stage":next,"status":reply.metadata["status"],"saved":reply.metadata["saved"],"preserved":reply.metadata["preserved"],"warning":reply.metadata["warning"],"bucket_plan":reply.metadata["bucket_plan"],"sha256":new_sha});
+            let summary = json!({"stage":next,"status":reply.metadata["status"],"screening_reason":reply.metadata["screening_reason"],"aesthetic":reply.metadata["aesthetic"],"saved":reply.metadata["saved"],"preserved":reply.metadata["preserved"],"warning":reply.metadata["warning"],"bucket_plan":reply.metadata["bucket_plan"],"sha256":new_sha});
             let tx = storage(
                 repo.connection
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
@@ -1168,6 +1202,24 @@ pub fn tick(service: &AgentService, repo: &mut SqliteCatalog) -> Result<Value, I
                     "revision_conflict",
                     "Snapshot changed before preflight",
                 ));
+            }
+            if plan["illustration_minimum"].is_number() {
+                let duplicate: bool = storage(repo.connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM duplicate_candidates WHERE (first_id=?1 OR second_id=?1) AND json_extract(metadata,'$.state')='pending')",
+                    [media], |row| row.get(0),
+                ))?;
+                let reason = if duplicate {
+                    Some("待确认重复")
+                } else {
+                    local_reason(tag_hits(&m.post.tag_string), ALL)
+                };
+                if let Some(reason) = reason {
+                    storage(repo.connection.execute(
+                        "UPDATE agent_work SET result=?2 WHERE id=?1",
+                        params![id, json!({"screening_reason":reason,"source":"local"}).to_string()],
+                    ))?;
+                    return Ok("deferred".into());
+                }
             }
             if plan["mode"] == "annotate" && plan["overwrite"] != true {
                 let mut complete = true;

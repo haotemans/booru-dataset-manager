@@ -1,6 +1,6 @@
 use crate::{app::BdmApp, theme::*, widgets::*};
 use bdm_infrastructure::{
-    aesthetic_screen::{Client, Decision, ScreenError},
+    aesthetic_screen::{preferences::{local_reason, tag_hits, Flags, ALL, RULES}, Client, Decision, ScreenError},
     ai::AestheticReview,
     catalog::SqliteCatalog,
     editing::hash,
@@ -58,6 +58,7 @@ struct Row {
     texts: [bool; 2],
     duplicate: bool,
     pixels: Pixels,
+    hits: Flags,
     source: Option<(PathBuf, String)>,
     aesthetics: Option<AestheticReview>,
     tags: BTreeSet<String>,
@@ -97,9 +98,11 @@ impl Row {
         deleting: bool,
         decision: Option<Decision>,
         minimum_aesthetic: f64,
+        enabled: Flags,
     ) -> bool {
         self.technical_pass(minimum_side, deleting)
-            && decision.is_some_and(|value| value.passes(minimum_aesthetic))
+            && local_reason(self.hits, enabled).is_none()
+            && decision.is_some_and(|value| value.hold(minimum_aesthetic, enabled).is_none())
     }
 
     fn rating(&self) -> Option<f64> {
@@ -236,6 +239,7 @@ fn scan(
             texts,
             duplicate: duplicates.contains(&m.id),
             pixels,
+            hits: tag_hits(&m.post.tag_string),
             source: Some((m.path.clone(), m.sha256.clone())),
             aesthetics,
             tags: names(&m.post.tag_string),
@@ -299,6 +303,8 @@ struct ScreeningResult {
 }
 
 struct Screening {
+    enabled: Flags,
+    held_only: bool,
     minimum: f64,
     results: BTreeMap<usize, ScreeningResult>,
     job: Option<DecisionJob>,
@@ -310,6 +316,8 @@ impl Default for Screening {
     fn default() -> Self {
         Self {
             minimum: 7.0,
+            enabled: ALL,
+            held_only: false,
             results: BTreeMap::new(),
             job: None,
             error: None,
@@ -442,6 +450,7 @@ impl Center {
                     texts: [m.caption, m.optimized],
                     duplicate: false,
                     pixels: Pixels::Good,
+                    hits: [false; RULES.len()],
                     source: None,
                     aesthetics: None,
                     tags: m.tags.iter().cloned().collect(),
@@ -692,7 +701,7 @@ impl BdmApp {
                 }
             });
             let screening = &mut center.screening;
-            egui::CollapsingHeader::new("先筛图：本地质量 → Gemini 美学")
+            egui::CollapsingHeader::new("本地质量 → 标签预筛 → Gemini 内容与美学")
                 .default_open(true)
                 .show(ui, |ui| {
                     hint(ui, "只发送本地质量通过的图片；不要求先有标注。评分未过、未评或异常的图片不进入下方流程，也不会删除。");
@@ -701,7 +710,26 @@ impl BdmApp {
                             .step_by(0.1)
                             .text("美学通过线"),
                     );
-                    let candidates: Vec<_> = report
+                    ui.add_enabled_ui(screening.job.is_none(), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("排除");
+                        for (i, (_, label, _)) in RULES.iter().enumerate() {
+                            if ui.checkbox(&mut screening.enabled[i], *label).changed() {
+                                screening.approved_upload = false;
+                                center.page = 0;
+                            }
+                        }
+                    });
+                });
+                let local_count = report.rows.iter().filter(|row| row.technical_pass(center.minimum, self.pending_deletion.contains(&row.id)) && local_reason(row.hits, screening.enabled).is_some()).count();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("本地标签拦下 {local_count} 张，免上传"));
+                    if ui.checkbox(&mut screening.held_only, "只看偏好排除、低分和待复核").changed() {
+                        center.page = 0;
+                    }
+                });
+                hint(ui, "兽耳娘、校园题材、完整黑白插画可通过。启用的排除项概率 ≥ 75% 则排除，超过 25% 且不足 75% 待复核。筛选不删除原图。");
+                let candidates: Vec<_> = report
                         .rows
                         .iter()
                         .filter(|row| {
@@ -709,6 +737,7 @@ impl BdmApp {
                                 center.minimum,
                                 self.pending_deletion.contains(&row.id),
                             )
+                                && local_reason(row.hits, screening.enabled).is_none()
                                 && screening.result(row).is_none()
                         })
                         .filter_map(|row| {
@@ -733,7 +762,7 @@ impl BdmApp {
                         if ui
                             .add_enabled(
                                 screening.approved_upload,
-                                egui::Button::new("开始美学筛选"),
+                                egui::Button::new("开始内容与美学筛选"),
                             )
                             .clicked()
                         {
@@ -793,6 +822,7 @@ impl BdmApp {
                     _ => true,
                 };
                 state
+                    && (!screening.held_only || local_reason(row.hits, screening.enabled).is_some() || screening.decision(row).is_some_and(|d| d.hold(screening.minimum, screening.enabled).is_some()))
                     && rating_matches(row.rating(), center.rating_filter, center.rating_min)
                     && center.term.as_ref().is_none_or(|(character, name)| {
                         if *character {
@@ -829,6 +859,7 @@ impl BdmApp {
                             self.pending_deletion.contains(&row.id),
                             screening.decision(row),
                             screening.minimum,
+                                screening.enabled,
                         )
                     };
                     let passed: Vec<_> = items.iter().filter(|(row, _, _)| passes(row)).collect();
@@ -879,6 +910,12 @@ impl BdmApp {
                     ui.label(format!("{} × {}", row.size.0, row.size.1));
                     let color = if *score == 100 { ACCENT } else { AMBER };
                     badge(ui, &format!("准备度 {score}"), color);
+                    if let Some(label) = local_reason(row.hits, screening.enabled) {
+                        badge(ui, &format!("标签排除 · {label}"), AMBER);
+                    } else if let Some((label, uncertain)) = screening.decision(row).and_then(|d| d.hold(screening.minimum, screening.enabled)) {
+                        let status = if uncertain { "待复核" } else { "未通过" };
+                        badge(ui, &format!("{status} · {label}"), AMBER);
+                    }
                     match screening.result(row) {
                         Some(Ok(result)) => {
                             let passes = row.screened_pass(
@@ -886,6 +923,7 @@ impl BdmApp {
                                 self.pending_deletion.contains(&row.id),
                                 Some(*result),
                                 screening.minimum,
+                                screening.enabled,
                             );
                             badge(
                                 ui,
@@ -967,6 +1005,7 @@ mod tests {
             texts: [false, true],
             duplicate: false,
             pixels: Pixels::Good,
+            hits: [false; RULES.len()],
             source: None,
             aesthetics: None,
             tags: BTreeSet::from(["sky".into()]),
@@ -982,22 +1021,28 @@ mod tests {
         let passed = Decision {
             score: 8.0,
             passes_probability: 0.9,
+            exclusions: [0.0; RULES.len()],
         };
         let unsure = Decision {
             score: 8.0,
             passes_probability: 0.6,
+            exclusions: [0.0; RULES.len()],
         };
         assert!(row.technical_pass(768, false));
-        assert!(row.screened_pass(768, false, Some(passed), 7.0));
-        assert!(!row.screened_pass(768, false, None, 7.0));
-        assert!(!row.screened_pass(768, false, Some(unsure), 7.0));
-        assert!(!row.screened_pass(768, false, Some(passed), 9.0));
-        assert!(!row.screened_pass(768, true, Some(passed), 7.0));
+        assert!(row.screened_pass(768, false, Some(passed), 7.0, ALL));
+        assert!(!row.screened_pass(768, false, None, 7.0, ALL));
+        assert!(!row.screened_pass(768, false, Some(unsure), 7.0, ALL));
+        assert!(!row.screened_pass(768, false, Some(passed), 9.0, ALL));
+        assert!(!row.screened_pass(768, true, Some(passed), 7.0, ALL));
+        row.hits = tag_hits("comic");
+        assert!(!row.screened_pass(768, false, Some(passed), 7.0, ALL));
+        row.hits = tag_hits("1girl cat_ears school_uniform");
+        assert!(row.screened_pass(768, false, Some(passed), 7.0, ALL));
         row.duplicate = true;
-        assert!(!row.screened_pass(768, false, Some(passed), 7.0));
+        assert!(!row.screened_pass(768, false, Some(passed), 7.0, ALL));
         row.duplicate = false;
         row.pixels = Pixels::Changed;
-        assert!(!row.screened_pass(768, false, Some(passed), 7.0));
+        assert!(!row.screened_pass(768, false, Some(passed), 7.0, ALL));
     }
 
     #[test]
@@ -1012,6 +1057,7 @@ mod tests {
                 verdict: Ok(Decision {
                     score: 8.0,
                     passes_probability: 0.9,
+            exclusions: [0.0; RULES.len()],
                 }),
             },
         );

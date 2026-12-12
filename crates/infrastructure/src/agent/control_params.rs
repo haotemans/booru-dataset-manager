@@ -220,6 +220,9 @@ macro_rules! job_plan_args {
         #[serde(deny_unknown_fields)]
         pub struct $name {
             pub mode: JobMode,
+            /// Curate only. Enable the illustration preset and require this aesthetic minimum (0..10).
+            #[serde(skip_serializing_if="Option::is_none")]
+            pub illustration_minimum: Option<f64>,
             /// Supply 1..10000 distinct IDs OR an exact collection tag, never both.
             #[serde(skip_serializing_if="Option::is_none")]
             pub media_ids: Option<Vec<i64>>,
