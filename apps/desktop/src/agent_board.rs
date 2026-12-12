@@ -22,6 +22,7 @@ pub(crate) struct Board {
     error: Option<String>,
     control_error: Option<String>,
     filter: usize,
+    reason: Option<String>,
     page: usize,
 }
 
@@ -73,6 +74,14 @@ fn name(batch: &Batch) -> String {
     }
 }
 
+fn reason_key(item: &Item) -> &str {
+    if item.changed {
+        "changed"
+    } else {
+        item.reason.as_deref().unwrap_or(&item.stage)
+    }
+}
+
 fn matches_filter(item: &Item, filter: usize) -> bool {
     match filter {
         1 => item.active,
@@ -87,7 +96,7 @@ fn panel() -> egui::Frame {
         .fill(PANEL)
         .stroke(egui::Stroke::new(1.0_f32, LINE))
         .rounding(12.0)
-        .inner_margin(16.0)
+        .inner_margin(vec2(14.0, 10.0))
 }
 
 impl Board {
@@ -99,6 +108,7 @@ impl Board {
                 Ok(Ok(data)) => {
                     if self.data.selected != data.selected {
                         self.page = 0;
+                        self.reason = None;
                     }
                     self.data = data;
                     self.error = None;
@@ -224,7 +234,7 @@ impl BdmApp {
         if let Some(error) = &board.control_error {
             ui.colored_label(DANGER, error);
         }
-        ui.add_space(16.0);
+        ui.add_space(6.0);
         let mut action = None;
         let mut selection = board.pinned;
         if let Some(batch) = board
@@ -266,34 +276,28 @@ impl BdmApp {
                         }
                     }
                 });
-                ui.add_space(14.0);
-                ui.columns(4,|cols|{
-                    let values=[
-                        ("本批入库",if batch.key>0{batch.imported}else{items.len()}),
-                        ("正在处理",active),("待复核",review),("已完成",done)];
-                    for (i,(title,n)) in values.into_iter().enumerate(){
-                        cols[i].label(RichText::new(title).size(13.0).color(MUTED));
-                        if cols[i].add(egui::Button::new(RichText::new(n.to_string()).font(medium(26.0)).color(if i==2 && n>0{AMBER}else{INK})).frame(false)).clicked(){
-                            board.filter=i;
-                            board.page=0;
-                        }
-                    }
-                });
-                ui.add_space(10.0);
+                ui.add_space(4.0);
                 if !items.is_empty(){
                     let total=items.len();
-                    let (title,n)=if batch.phase=="screen" {("筛选进度",checked)}else{("已处理（含复核）",done+review)};
-                    ui.label(format!("{title}  {n} / {total}"));
-                    ui.add(egui::ProgressBar::new(n as f32/total as f32).desired_height(6.0).fill(ACCENT));
+                    let (title,n)=if batch.phase=="screen" {("筛选",checked)}else{("已处理",done+review)};
+                    ui.horizontal(|ui|{
+                        ui.label(RichText::new(format!("{title}  {n} / {total}")).font(medium(15.0)).color(INK))
+                            .on_hover_text("已处理包含待复核图片");
+                        let ratio=n as f32/total as f32;
+                        let width=(ui.available_width()-66.0).max(40.0);
+                        ui.add(egui::ProgressBar::new(ratio).desired_width(width).desired_height(7.0).fill(ACCENT));
+                        ui.label(RichText::new(format!("{:.0}%",ratio*100.0)).font(medium(16.0)).color(ACCENT));
+                    });
                 }
-                ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui|{
                     if batch.key>0{
-                        ui.weak(format!("来源检查 {} 张",batch.examined));
+                        ui.weak(format!("来源检查 {} 张 · 入库 {} 张",batch.examined,batch.imported));
                         ui.separator();
                         if batch.budget>0{
-                            ui.weak(format!("Google 已预留 {} / {} · 余 {} · 命中缓存 {cached}",batch.uploads,batch.budget,batch.budget.saturating_sub(batch.uploads)));
+                            ui.weak(format!("Google 已预留 {} / {} · 剩余 {} 次",batch.uploads,batch.budget,batch.budget.saturating_sub(batch.uploads)));
                         }else{ui.weak("由 Agent 评估 · 未启用 Google 上传");}
+                        ui.separator();
+                        ui.weak(format!("命中缓存 {cached} 张"));
                     }
                     if let Some(minimum)=batch.minimum{ui.weak(format!("美学线 {minimum:.1} / 10"));}
                 });
@@ -305,35 +309,56 @@ impl BdmApp {
                     hint(ui,"暂无图片被领取。可让 Agent 继续当前任务。");
                 }
             });
-            ui.add_space(20.0);
-            ui.horizontal_wrapped(|ui| {
-                for (i, title) in ["全部图片", "正在处理", "待复核", "已完成"]
-                    .iter()
-                    .enumerate()
-                {
-                    if ui.selectable_value(&mut board.filter, i, *title).changed() {
-                        board.page = 0;
+            ui.add_space(10.0);
+            let counts = [items.len(), active, review, done];
+            let mut reasons = std::collections::BTreeMap::new();
+            for item in items.iter().filter(|item| item.review()) {
+                *reasons.entry(reason_key(item)).or_insert(0usize) += 1;
+            }
+            if let Some(reason) = board.reason.as_deref() {
+                if !reasons.contains_key(reason) {
+                    board.reason = None;
+                    board.page = 0;
+                }
+            }
+            ui.horizontal_wrapped(|ui|{
+                for (i,title) in ["全部图片","正在处理","待复核","已完成"].iter().enumerate(){
+                    let text=format!("{title}  {}",counts[i]);
+                    if ui.selectable_value(&mut board.filter,i,text).changed(){
+                        board.page=0;
+                        board.reason=None;
                     }
                 }
+                let n=board.reason.as_deref().and_then(|key|reasons.get(key)).copied().unwrap_or(counts[board.filter]);
+                let pages=n.div_ceil(12).max(1);
+                board.page=board.page.min(pages-1);
+                if pages>1{
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                        if icon_button(ui,"forward","下一页",false).clicked(){board.page=(board.page+1).min(pages-1);}
+                        ui.weak(format!("{} / {pages}",board.page+1));
+                        if icon_button(ui,"back","上一页",false).clicked(){board.page=board.page.saturating_sub(1);}
+                    });
+                }
             });
-            let mut rows: Vec<_> = items
-                .iter()
-                .filter(|item| matches_filter(item, board.filter))
-                .collect();
-            rows.sort_by_key(|i| (!i.active, !i.review()));
-            let pages = rows.len().div_ceil(12).max(1);
-            board.page = board.page.min(pages - 1);
-            if pages > 1 {
-                ui.horizontal(|ui| {
-                    if icon_button(ui, "back", "上一页", false).clicked() {
-                        board.page = board.page.saturating_sub(1);
+            if board.filter == 2 && !reasons.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.selectable_value(&mut board.reason, None, "所有原因").changed() {
+                        board.page = 0;
                     }
-                    ui.label(format!("{} / {pages}", board.page + 1));
-                    if icon_button(ui, "forward", "下一页", false).clicked() {
-                        board.page = (board.page + 1).min(pages - 1);
+                    for (key, count) in &reasons {
+                        let title = format!("{}  {count}", label(key));
+                        if ui.selectable_value(&mut board.reason, Some(key.to_string()), title).changed() {
+                            board.page = 0;
+                        }
                     }
                 });
             }
+            let mut rows: Vec<_> = items
+                .iter()
+                .filter(|item| matches_filter(item, board.filter))
+                .filter(|item| board.reason.as_deref().is_none_or(|key| reason_key(item) == key))
+                .collect();
+            rows.sort_by_key(|i| (!i.active, !i.review()));
             ui.add_space(10.0);
             if rows.is_empty() {
                 hint(
@@ -345,7 +370,8 @@ impl BdmApp {
                     },
                 );
             }
-            let columns = (ui.available_width() / 215.0).floor().clamp(1.0, 6.0) as usize;
+            let limit = if board.filter == 2 { 4.0 } else { 6.0 };
+            let columns = (ui.available_width() / 208.0).floor().clamp(1.0, limit) as usize;
             let mut open = None;
             for chunk in rows
                 .chunks(12)
@@ -360,12 +386,18 @@ impl BdmApp {
                         } else if item.review() {
                             AMBER
                         } else {
-                            MUTED
+                            INK
                         };
                         let frame = egui::Frame::none()
-                            .inner_margin(9.0)
+                            .inner_margin(7.0)
                             .rounding(10.0)
-                            .fill(if item.active { SOFT } else { PANEL })
+                            .fill(if item.active {
+                                SOFT
+                            } else if item.review() {
+                                egui::Color32::from_rgb(255, 249, 238)
+                            } else {
+                                PANEL
+                            })
                             .stroke(egui::Stroke::new(
                                 1.0_f32,
                                 if item.active { ACCENT } else { LINE },
@@ -388,21 +420,14 @@ impl BdmApp {
                             if can_open && response.clicked() {
                                 open = Some(item.id);
                             }
-                            ui.horizontal_wrapped(|ui| {
-                                ui.weak(format!("#{}", item.id));
-                                if let Some(score) = item.score {
-                                    ui.label(format!("{score:.1} / 10"));
+                            ui.horizontal_wrapped(|ui|{
+                                badge(ui,label(reason_key(item)),color);
+                                ui.weak(format!("#{}",item.id));
+                                if let Some(score)=item.score {
+                                    ui.label(RichText::new(format!("{score:.1}")).font(medium(14.0)).color(INK)).on_hover_text("美学评分 / 10");
                                 }
-                                if item.cached {
-                                    ui.weak("缓存");
-                                }
+                                if item.cached {ui.weak("缓存");}
                             });
-                            let reason = if item.changed {
-                                "图像已变更"
-                            } else {
-                                label(item.reason.as_deref().unwrap_or(&item.stage))
-                            };
-                            ui.colored_label(color, reason);
                         });
                     }
                 });
