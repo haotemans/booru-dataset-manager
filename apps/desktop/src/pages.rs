@@ -394,11 +394,20 @@ impl BdmApp {
                     setting_header(ui, "image", "图片查看");
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(
+                        let original = ui.checkbox(
                             &mut self.prefs.auto_load_review_original,
                             "审核时自动加载原图",
-                        )
-                        .on_hover_text(
+                        );
+                        #[cfg(test)]
+                        {
+                            if std::mem::take(&mut self.ingest.reveal_original_setting) {
+                                original.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            let hit = original.interact_rect.intersect(ui.clip_rect());
+                            self.ingest.original_setting_button =
+                                (original.enabled() && hit.is_positive()).then_some(hit);
+                        }
+                        original.on_hover_text(
                             "默认使用缩略图。开启后，打开审核和切图自动加载原图；仍可手动切换。设置自动保存。",
                         );
                         let (rect, response) =

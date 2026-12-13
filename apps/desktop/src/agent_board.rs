@@ -236,6 +236,16 @@ fn name(batch: &Batch) -> String {
     }
 }
 
+// A pipeline key is its download ID. Standalone jobs share the "curate"
+// phase in the monitor, but their label is the actual operation.
+fn curation_job(batch: &Batch) -> Option<i64> {
+    if batch.key > 0 || batch.label == "curate" {
+        batch.job
+    } else {
+        None
+    }
+}
+
 fn reason_key(item: &Item) -> &str {
     if item.changed {
         "changed"
@@ -271,6 +281,8 @@ impl Board {
                     if self.data.selected != data.selected {
                         self.page = 0;
                         self.reason = None;
+                        self.manual_status = None;
+                        self.control_error = None;
                     }
                     self.data = data;
                     self.error = None;
@@ -461,12 +473,17 @@ impl BdmApp {
                         ui.colored_label(MUTED, format!("Google 余 {}", batch.budget.saturating_sub(batch.uploads)))
                             .on_hover_text(format!("已预留 {} / {} 次 · 缓存命中 {cached} 张", batch.uploads, batch.budget));
                     }
+                    if let Some(job) = curation_job(batch) {
+                        if ui.button(format!("任务 #{job}")).on_hover_text("复制审图任务 ID，用于批次导出").clicked() {
+                            ui.ctx().copy_text(job.to_string());
+                        }
+                    }
                     if ui.button("复制接手").on_hover_text("复制接手指令，粘贴给 Agent 接着当前进度处理").clicked(){
                         let scope=if batch.key>0{format!("download_id={}",batch.key)}else{format!("job_id={}",-batch.key)};
                         ui.ctx().copy_text(format!("接手 BDM {scope}，先查状态，沿用原任务和预算继续。不要重复下载或重试未确认的付费请求，遇到暂停或待复核项先告诉我。"));
                     }
                     if live && board.error.is_none() && batch.phase == "curate" && batch.state == "running" {
-                        if let Some(job) = batch.job {
+                        if let Some(job) = curation_job(batch) {
                             if board.data.human_turn {
                                 ui.colored_label(ACCENT, "当前：我");
                                 if ui.button("交给 Agent").clicked() {
@@ -757,6 +774,26 @@ impl BdmApp {
 mod tests {
     use super::*;
     use crate::model::{Page, Preferences};
+
+    #[test]
+    fn handoff_and_export_use_curation_job_not_download_id() {
+        let mut batch = Batch {
+            key: 28,
+            label: "blue_archive".into(),
+            phase: "curate".into(),
+            ..Default::default()
+        };
+        assert_eq!(curation_job(&batch), None);
+        batch.job = Some(36);
+        assert_eq!(curation_job(&batch), Some(36));
+        batch.key = -36;
+        batch.label = "curate".into();
+        assert_eq!(curation_job(&batch), Some(36));
+        for mode in ["annotate", "bucket", "export"] {
+            batch.label = mode.into();
+            assert_eq!(curation_job(&batch), None);
+        }
+    }
 
     #[test]
     fn board_density_follows_viewport_width() {

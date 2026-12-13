@@ -9,6 +9,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 import zlib
 
 sys.path.insert(0, os.environ.get("BDM_TEST_SCRIPTS") or str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -147,6 +148,98 @@ class PortableBatchTests(unittest.TestCase):
         with self.assertRaises(BackupError):
             import_batch(self.bundle, received)
         self.assertEqual(list(received.iterdir()), [received / "leave-alone"])
+
+    def test_low_space_aborts_before_bulk_transfer(self):
+        repository = FakeRepository()
+        received = self.root / "new-machine"
+        with patch("portable_batch.shutil.disk_usage") as usage:
+            usage.return_value.free = 0
+            with self.assertRaisesRegex(BackupError, "空间不足"):
+                export_batch(self.data, 9, self.bundle)
+            self.assertFalse(self.bundle.exists())
+        manifest = export_batch(self.data, 9, self.bundle)
+        with patch("portable_batch.shutil.disk_usage") as usage:
+            usage.return_value.free = 0
+            with self.assertRaisesRegex(BackupError, "空间不足"):
+                import_batch(self.bundle, received)
+            with self.assertRaisesRegex(BackupError, "空间不足"):
+                repository_backup(self.bundle, repository)
+        self.assertFalse(repository.objects)
+        repository_backup(self.bundle, repository)
+        with patch("portable_batch.shutil.disk_usage") as usage, \
+                patch.object(repository, "fetch", wraps=repository.fetch) as fetch:
+            usage.return_value.free = sum(i["size"] for i in manifest["files"].values()) - 1
+            with self.assertRaisesRegex(BackupError, "空间不足"):
+                repository_import(repository, manifest["id"], received)
+            usage.assert_called_once_with(received.parent)
+            self.assertEqual(fetch.call_count, 1)
+            self.assertTrue(fetch.call_args.args[0].endswith(MANIFEST))
+        self.assertFalse(received.exists())
+        self.assertFalse(list(self.root.glob(".bdm-batch-*")))
+
+    def test_backup_needs_only_one_object_or_catalog_workspace(self):
+        # Sidecars make this batch larger than the space available for staging.
+        for n in (1, 2):
+            (self.data / "library" / str(n) / "current.txt").write_bytes(bytes([n]) * 131072)
+        manifest = export_batch(self.data, 9, self.bundle)
+        limit = max(2 * manifest["files"][DATABASE]["size"], 131072)
+        self.assertGreater(sum(i["size"] for i in manifest["files"].values()), limit)
+        repository = FakeRepository()
+        upload = repository.upload
+
+        def inspect_upload(key, path):
+            self.assertEqual(path.parent.parent, self.bundle.parent)
+            size = sum(p.stat().st_size for p in path.parent.rglob("*") if p.is_file())
+            self.assertLessEqual(size, limit)
+            upload(key, path)
+
+        with patch("portable_batch.shutil.disk_usage") as usage, \
+                patch.object(repository, "upload", side_effect=inspect_upload):
+            usage.return_value.free = limit
+            repository_backup(self.bundle, repository)
+            usage.assert_called_once_with(self.bundle.parent)
+        self.assertTrue(list(repository.objects)[-1].endswith(MANIFEST))
+        self.assertEqual(file_info(self.bundle / DATABASE), manifest["files"][DATABASE])
+
+    def test_backup_rechecks_snapshot_if_source_changes(self):
+        manifest = export_batch(self.data, 9, self.bundle)
+        repository = FakeRepository()
+        fetch = repository.fetch
+
+        def change_before_copy(*args, **kwargs):
+            (self.bundle / "library/1/current.png").write_bytes(b"changed during upload")
+            return fetch(*args, **kwargs)
+
+        with patch.object(repository, "fetch", side_effect=change_before_copy):
+            with self.assertRaisesRegex(BackupError, "checksum mismatch"):
+                repository_backup(self.bundle, repository)
+        self.assertNotIn(f"portable-batches/{manifest['id']}/{MANIFEST}", repository.objects)
+        self.assertNotIn(b"changed during upload", repository.objects.values())
+        self.assertFalse(list(self.root.glob(".bdm-batch-*")))
+
+    def test_remote_restore_stages_on_destination_and_rechecks_download(self):
+        manifest = export_batch(self.data, 9, self.bundle)
+        repository = FakeRepository()
+        repository_backup(self.bundle, repository)
+        received = self.root / "target-volume" / "received"
+        fetch = repository.fetch
+
+        def corrupt_download(key, target, *args, **kwargs):
+            self.assertTrue(target.is_relative_to(received.parent))
+            result = fetch(key, target, *args, **kwargs)
+            if not key.endswith(MANIFEST):
+                target.write_bytes(b"incomplete")
+            return result
+
+        with patch.object(repository, "fetch", side_effect=corrupt_download):
+            with self.assertRaisesRegex(BackupError, "checksum mismatch"):
+                repository_import(repository, manifest["id"], received)
+        self.assertFalse(list(received.parent.iterdir()))
+        received.mkdir()
+        with patch.object(repository, "fetch") as fetch:
+            with self.assertRaises(BackupError):
+                repository_import(repository, manifest["id"], received)
+            fetch.assert_not_called()
 
     def test_extra_roots_use_a_collision_free_folder_under_library(self):
         names = ["catalog.sqlite3", "library/BDM-TRANSFERRED-ROOTS/current.png",
