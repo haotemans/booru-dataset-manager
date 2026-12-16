@@ -1,10 +1,23 @@
 # DINOv3 visual identity and representative selection
 
-Background/content-variant review (2026-10-22): “筛查背景／内容变化的相似图” defaults on for new scans with an adjustable DINOv3 review threshold (default 0.95, range 0.85–0.995). Presets 0.95/0.92/0.90 and the numeric control persist across restarts; each job snapshots its setting. This is candidate retrieval only, not automatic subject segmentation or identity proof. Whole-image features can still miss heavy background changes or confuse different poses. Automatic deletion retains pHash ≤2 AND compatible cosine ≥0.997. Small libraries (up to 2,000 feature rows) use streamed exact cosine comparison across compatible cached features; larger libraries add one-bit adjacent LSH buckets with existing retrieval caps and remain approximate. Automatic import batches search the full cached library; manual scans retain their selected scope. Human rejections survive rescans. No new model or inference is required when cached vectors are valid.
+## BDM V2：相似性只进入人工复核
 
-Dashboard now shows per-job automatic removals and discovered-pair counts, one latest completed job and collapsed history, with direct review/rescan entry points. Old jobs explicitly lack statistics. Candidates are sorted by cosine, paginated five per page, shown in larger paired previews with dimensions and original-view entry restricted to the pair. The review threshold can be lowered when variants are missing, with increased false positives expected; only explicit review actions delete those candidates.
+V2 覆盖 D-123–132 中允许视觉双信号自动删除的旧规则。自动导入后筛查（`dedup-auto`）、手动筛查（`dedup`）、Agent 筛查（`agent-dedup`）及旧任务续跑都只登记候选。即使 pHash 距离 ≤2、兼容 DINOv3 余弦 ≥0.997 且特征已绑定当前文件，也不改原图、提示词、来源和收藏。历史统计 `dedup_removed` 原值保留；新扫描不再累加。双命中不是字节同一性的证明。
 
-Current implementation uses the final product decisions D-123–132: pHash distance ≤2 AND compatible DINOv3 cosine ≥0.997 permit permanent deduplication with survivor ranking, association consolidation and audit history. A single signal remains review-only. These later decisions supersede the older non-destructive duplicate-grouping policy below; meaningful difference sets, broad associations and crop proposals remain separate. See [current delivery and verification](../planning/WORKFLOW_DELIVERY.md) for implemented scope and pending evaluation.
+“筛查背景／内容变化的相似图”默认门槛 0.95（0.85–0.995；快捷值 0.95、0.92、0.90），按任务保存。下调门槛可能增加误报。最多 2,000 条兼容特征时流式精确比较；更大图库仍用有限的近似候选。自动批次检索整个索引，手动任务遵循范围。已选“两张都保留”不会因重扫再次进入待审。恢复忽略项只将原配对改回待审，校验 `media.metadata` 中工作文件的 SHA-256 及磁盘内容；**不代表恢复已删除文件**。
+
+### 中断恢复与边界
+
+- 桌面端打开图库时，`recover_deletions` 把无法证明授权来源的旧日志转为 `ReviewRequiredV1`。重复打开不会自动继续删除。未解决的条目仍在 `deletion_journal` 中，备份与搬迁继续受阻。恢复标签及同步侧车文件时跳过这些条目，避免覆盖残留的手改文本。
+- `held_deletion_ids` 查询待核对 ID。经人工核对后，`keep_interrupted_deletion(id, expected_sha256)` 只解除匹配的挂起状态，并写入审计。文件变更、缺少当前标签或文本不符均不能解除。**旧版在中断前已经转移的来源、收藏和文本关联不会自动回滚。** 没有可信反向映射时应以核实过的备份或人工记录对账；不要清空日志或直接换回旧程序。上述接口尚未接入桌面恢复面板。
+- 用户明确确认的删除仍可执行，且不可逆。新请求仅处理指定项，不重放其他挂起条目；拒绝已变化的文件、非普通文件和未知目录项。逐项提交关联变更及完成审计。进程在文件移除与数据库提交之间中断时，SQLite 不能复原已移除的文件，需保留日志和有效备份。此处不承诺回收站、多卷故障恢复、无竞争文件替换防护或 Agent 最终授权策略。
+- 不新增表、模型、外发请求或原图副本。SHA-256 流式校验需要顺序读取所检查的文件。候选量可能增加，需人工复核；不以自动删图控制磁盘占用。
+
+云端离线复现（合成临时图库，缓存向量不代表真实模型效果）：
+
+```sh
+cargo test --offline --locked -p bdm-infrastructure --lib -- desktop_startup_skips_held deletion_ network_download_overlaps_dual_signal_dedup visual_review_decisions_preserve visual::tests
+```
 
 ## Separate concepts
 
