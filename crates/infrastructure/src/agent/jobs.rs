@@ -2008,6 +2008,7 @@ fn daemon_loop(
     use std::time::{Duration, Instant};
     let mut last_heartbeat = Instant::now();
     let mut next_schedule_poll = Instant::now();
+    let mut idle = idle_poll::IdlePoll::default();
     loop {
         let stop: Option<bool> = repo
             .connection
@@ -2022,8 +2023,8 @@ fn daemon_loop(
             Some(false) => {}
             None => return Err("Daemon lost its catalog registration".into()),
         }
-        // Keep the 250 ms drain/queue poll, not a heartbeat write on every poll.
-        if last_heartbeat.elapsed() >= Duration::from_secs(3) {
+        // Idle queue polling never postpones the independent heartbeat.
+        if last_heartbeat.elapsed() >= idle_poll::HEARTBEAT_INTERVAL {
             let updated = repo.connection.execute(
                 "UPDATE agent_daemon SET heartbeat=?1 WHERE id=1 AND pid=?2 AND stop=0 AND heartbeat>0",
                 params![now(),pid],
@@ -2043,10 +2044,18 @@ fn daemon_loop(
                 }
                 next_schedule_poll = Instant::now() + Duration::from_secs(15);
             }
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(idle.delay(
+                Instant::now(),
+                last_heartbeat + idle_poll::HEARTBEAT_INTERVAL,
+                schedule_binding.map(|_| next_schedule_poll),
+            ));
+        } else {
+            idle.worked();
         }
     }
 }
+
+mod idle_poll;
 
 #[cfg(test)]
 mod daemon_tests;

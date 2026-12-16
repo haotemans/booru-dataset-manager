@@ -37,6 +37,8 @@ Preview options in view/work_view/work_preview: preview={max_edge:256..2048,form
 work operations put preview inside payload. Default PNG; JPEG display previews require .jpg/.jpeg output.
 work_next uses top-level preview; work_apply_view uses payload={crop,preview}. These two new image operations default to JPEG.
 Stored training images and native PNG crops are never recompressed by preview options.
+Local Agent resources: BDM_AGENT_RESOURCE_PROFILE=eco|balanced|performance (balanced default);
+BDM_AGENT_WORK_SLOTS=1..4 and BDM_AGENT_PREVIEW_CACHE_MIB=0..64 override the profile.
 Examples: bdm job_plan ... --input plan.json
           bdm job_submit ... --input plan.json --allow-writes
           bdm daemon-serve ... --allow-writes";
@@ -128,16 +130,17 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         println!("{}", json!({"initialized":true}));
         return Ok(true);
     }
+    if operation == "mcp-serve" {
+        bdm_infrastructure::agent::serve_stdio(&catalog, &project, &library, writes)?;
+        return Ok(true);
+    }
     // Read-only diagnostics never create auxiliary tables or make recovery writes, even
     // when the caller passes a shared set of write-enabled CLI flags.
     let diagnostic = matches!(operation.as_str(), "changes" | "watch" | "catalog_health");
-    let service = AgentService::open(&catalog, &project, &library, writes && !diagnostic)?;
+    let service =
+        AgentService::open_for_command_line(&catalog, &project, &library, writes && !diagnostic)?;
     if operation == "daemon-serve" {
         jobs::serve_daemon_with_refresh_schedules(service, enable_refresh_schedules)?;
-        return Ok(true);
-    }
-    if operation == "mcp-serve" {
-        bdm_infrastructure::agent::serve_stdio(&catalog, &project, &library, writes)?;
         return Ok(true);
     }
     let input: Value = if let Some(file) = flags.get("--input") {

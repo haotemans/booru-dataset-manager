@@ -26,7 +26,7 @@ The daemon runs in the foreground so a supervisor can own its lifetime. On Windo
 ### 守护进程状态与重启（BDM V2）
 
 - `bdm status`、`bdm doctor`、MCP 的 `bdm_agent(operation="doctor")` 与桌面工作台读取同一个状态投影。无历史登记时 `daemon` 为 `null`。有登记时保留 `pid`、`alive`，增加 `owner_locked`、`stop_requested`。只读查询不创建锁文件。
-- 只有原有的系统独占锁仍被占用且 SQLite 心跳在最近 10 秒以内，才判定在线。进程被强制结束后，旧心跳不能单独证明在线。`owner_locked=true` 且 `alive=false` 表示锁仍被占用但心跳过期或系统时间变化，应先检查长任务，不要删除锁文件或强行接管。空闲队列仍每 250 ms 检查，心跳改为每 3 秒一次；这没有消除同库心跳对备份变更检测的影响。
+- 只有原有的系统独占锁仍被占用且 SQLite 心跳在最近 10 秒以内，才判定在线。进程被强制结束后，旧心跳不能单独证明在线。`owner_locked=true` 且 `alive=false` 表示锁仍被占用但心跳过期或系统时间变化，应先检查长任务，不要删除锁文件或强行接管。空闲队列从 250 ms 起退避至最多 1 s，发现任务后恢复初始间隔；独立心跳仍每 3 秒一次，订阅轮询也保留独立期限。同库心跳仍可能影响备份变更检测。
 - `daemon_stop --allow-writes` 仍可直接请求当前实例在本次操作结束时退出。自动化客户端建议从最新状态读取 PID，并通过 `--input` 传入 `{"expected_pid":1234}`，将示例数字换成刚读取的 PID。如果当前 PID 不同则拒绝请求；无进程时返回 `{"stop_requested":false,"reason":"offline"}`，不为下一次启动排队。PID 可能被系统复用，不能作为跨重启的永久身份或授权凭据。停止请求不是退出回执，应等待进程退出并复查锁状态。
 - 重启仍使用原来的 `daemon-serve`，不创建第二个服务或重置任务。已提交的记录由原来的 SQLite 队列与幂等回执恢复。不可确定是否产生过文件副作用的任务保留原恢复规则，请先检查 `recovery_required`，不要盲目重跑。
 - 复验：`cargo test --locked -p bdm-agent --test cli` 覆盖独占、强杀、立即重启和过期停止请求；`cargo test --locked -p bdm-infrastructure --lib agent::jobs::daemon_tests` 通过独立客户端提交合成图片分桶任务，关闭提交端后启动守护进程，再次启动并重放同一请求，核对桌面状态及分桶审计记录只出现一次。桌面状态投影测试不等于真实 Windows 界面验收。
@@ -330,3 +330,25 @@ starting the request. Apply backoff and normally use the original request ID
 for retried idempotent mutations. Disconnecting a caller does not release its
 slot before the underlying blocking call finishes. These limits do not replace
 persistent job leases and do not cap separate CLI, GUI, or daemon processes.
+
+### 本地 Agent 资源配置
+
+启动前设置 `BDM_AGENT_RESOURCE_PROFILE`。不设则保持均衡模式。由同一个有效配置驱动 MCP 阻塞任务准入和编码预览 LRU：
+
+| 配置 | MCP 普通任务槽（含图片处理） | Agent 编码预览缓存 |
+| --- | ---: | ---: |
+| `eco` | 1 | 16 MiB |
+| `balanced`（默认） | 2 | 32 MiB |
+| `performance` | 3 | 64 MiB |
+
+可用 `BDM_AGENT_WORK_SLOTS`（1–4）与 `BDM_AGENT_PREVIEW_CACHE_MIB`（0–64，0 不留缓存）单独覆盖。最多保留 32 个预览；缓存预算仅统计缓存保留的编码字节，不算响应持有的图、Base64、解码缓冲或整个进程的内存。设置不改变输出像素、图像准入规则或独立的两个控制槽；非法配置在 CLI/MCP 打开目录前拒绝，不回显原值。配置仅在启动时读取。
+
+示例（PowerShell，应与启动命令处于同一环境）：
+
+```powershell
+$env:BDM_AGENT_RESOURCE_PROFILE = 'eco'
+$env:BDM_AGENT_PREVIEW_CACHE_MIB = '16'
+bdm.exe mcp-serve --catalog ABS_DB --project-root ABS_DIR --library-root ABS_DIR
+```
+
+`bdm policy` / `bdm_policy` 返回当前配置和实际上限。一个 stdio 实例的所有 MCP 请求共享其工作槽；它不是全机、跨进程、跨图库的限额，也不对 Python/DINO 内部线程、GUI 缩略图缓存、后台下载并发或外部模型执行量作承诺。未实施系统级软内存限制或动态 CPU 调速。现有下载策略/授权、租约和视觉宿主授权保持不变。

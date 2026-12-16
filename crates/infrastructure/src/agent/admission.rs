@@ -3,7 +3,6 @@
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-pub(super) const WORK_LIMIT: usize = 2;
 pub(super) const CONTROL_LIMIT: usize = 2;
 
 #[derive(Clone)]
@@ -12,16 +11,14 @@ pub(super) struct Admission {
     control: Arc<Semaphore>,
 }
 
-impl Default for Admission {
-    fn default() -> Self {
+impl Admission {
+    pub(super) fn new(resources: bdm_config::AgentResources) -> Self {
         Self {
-            work: Arc::new(Semaphore::new(WORK_LIMIT)),
+            work: Arc::new(Semaphore::new(resources.work_slots())),
             control: Arc::new(Semaphore::new(CONTROL_LIMIT)),
         }
     }
-}
 
-impl Admission {
     pub(super) fn work(&self) -> Option<OwnedSemaphorePermit> {
         self.work.clone().try_acquire_owned().ok()
     }
@@ -44,7 +41,7 @@ mod tests {
 
     #[test]
     fn server_clones_share_work_cap_and_reserved_control_is_independent() {
-        let admission = Admission::default();
+        let admission = Admission::new(bdm_config::AgentResources::default());
         let another_client = admission.clone();
         let image = admission.work().unwrap();
         let crop = another_client.operation("work_apply_view").unwrap();
@@ -61,50 +58,71 @@ mod tests {
     }
 
     #[test]
-    fn saturated_mcp_work_returns_busy_while_a_real_lease_can_renew() {
+    fn configured_mcp_work_caps_return_busy_while_a_real_lease_can_renew() {
         use crate::agent::{
             tests::{fixture, start_work},
-            AgentServer,
+            AgentServer, WorkControlArgs, WorkViewArgs,
         };
+        use rmcp::handler::server::wrapper::Parameters;
         use serde_json::{json, Value};
 
         let (f, _, m) = fixture();
         let (_service, work, _) = start_work(&f, m.id, "annotate");
         let path = f.directory.path();
-        let server = AgentServer::open(
-            &path.join("catalog.sqlite3"),
-            path,
-            &path.join("library"),
-            true,
-        )
-        .unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let first = server.admission.work().unwrap();
-        let second = server.admission.work().unwrap();
-        let work_envelope = json!({
-            "work_id":work["work_id"],
-            "lease_token":work["lease_token"],
-            "generation":work["generation"]
-        });
-        let blocked =
-            rt.block_on(server.execute_operation("work_view".into(), work_envelope.clone()));
-        let body: Value =
-            serde_json::from_str(&blocked.content[0].as_text().unwrap().text).unwrap();
-        assert_eq!(body["error"]["code"], "server_busy");
-        assert_eq!(body["error"]["retryable"], true);
-        let standalone = rt.block_on(server.task(true, |_, _| {
-            panic!("Overloaded adapter must not start its task");
-        }));
-        let body: Value =
-            serde_json::from_str(&standalone.content[0].as_text().unwrap().text).unwrap();
-        assert_eq!(body["error"]["code"], "server_busy");
-        let renewed = rt.block_on(server.execute_operation("work_heartbeat".into(), work_envelope));
-        assert_ne!(serde_json::to_value(renewed).unwrap()["isError"], true);
-        drop((first, second));
-        let passed = rt.block_on(server.execute_operation("jobs_list".into(), json!({})));
-        assert_ne!(serde_json::to_value(passed).unwrap()["isError"], true);
+        for (mode, override_slots, capacity) in [
+            ("eco", None, 1),
+            ("balanced", None, 2),
+            ("performance", None, 3),
+            ("eco", Some("4"), 4),
+        ] {
+            let resources =
+                bdm_config::AgentResources::parse(Some(mode), override_slots, None).unwrap();
+            let server = AgentServer::open_with_resources(
+                &path.join("catalog.sqlite3"),
+                path,
+                &path.join("library"),
+                true,
+                resources,
+            )
+            .unwrap();
+            let permits = (0..capacity)
+                .map(|_| server.admission.work().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                server.service.policy().metadata["mcp_admission"]["work"],
+                capacity
+            );
+            let work_envelope = json!({
+                "work_id":work["work_id"],
+                "lease_token":work["lease_token"],
+                "generation":work["generation"]
+            });
+            let args = serde_json::from_value::<WorkViewArgs>(work_envelope.clone()).unwrap();
+            let blocked = rt.block_on(server.bdm_work_view(Parameters(args)));
+            let body: Value =
+                serde_json::from_str(&blocked.content[0].as_text().unwrap().text).unwrap();
+            assert_eq!(body["error"]["code"], "server_busy");
+            assert_eq!(body["error"]["retryable"], true);
+            let standalone = rt.block_on(server.task(true, |_, _| {
+                panic!("Overloaded adapter must not start its task");
+            }));
+            let body: Value =
+                serde_json::from_str(&standalone.content[0].as_text().unwrap().text).unwrap();
+            assert_eq!(body["error"]["code"], "server_busy");
+            let mut heartbeat = work_envelope.clone();
+            heartbeat["action"] = json!("heartbeat");
+            let args = serde_json::from_value::<WorkControlArgs>(heartbeat).unwrap();
+            let renewed = rt.block_on(server.bdm_work_control(Parameters(args)));
+            assert_ne!(serde_json::to_value(renewed).unwrap()["isError"], true);
+            drop(permits);
+            let args = serde_json::from_value::<WorkViewArgs>(work_envelope).unwrap();
+            let passed = rt.block_on(server.bdm_work_view(Parameters(args)));
+            assert_ne!(serde_json::to_value(&passed).unwrap()["isError"], true);
+            assert_eq!(passed.content.len(), 2, "real MCP image plus metadata");
+        }
     }
 }

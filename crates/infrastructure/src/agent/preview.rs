@@ -11,8 +11,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::VecDeque, sync::Arc};
 
-const MAX_BYTES: usize = 32 * 1024 * 1024;
-const MAX_ENTRIES: usize = 32;
+pub(super) const MAX_ENTRIES: usize = 32;
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -68,7 +67,7 @@ mod tests {
         let bytes: Arc<[u8]> = Arc::from(vec![0; 4 * 1024 * 1024]);
         for i in 0..12 {
             cache.insert(format!("large-{i}"), entry(bytes.clone()));
-            assert!(cache.bytes <= MAX_BYTES);
+            assert!(cache.bytes <= cache.max_bytes);
             assert!(cache.entries.len() <= MAX_ENTRIES);
         }
         assert!(cache.get("large-0").is_none());
@@ -113,12 +112,25 @@ struct Cached {
     token: String,
     facts: Value,
 }
-#[derive(Default)]
 pub(super) struct Cache {
+    max_bytes: usize,
     entries: VecDeque<(String, Cached)>,
     bytes: usize,
 }
+impl Default for Cache {
+    fn default() -> Self {
+        Self::new(bdm_config::AgentResources::default().preview_cache_max_bytes())
+    }
+}
 impl Cache {
+    pub(super) fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            entries: VecDeque::new(),
+            bytes: 0,
+        }
+    }
+
     fn get(&mut self, key: &str) -> Option<Cached> {
         let index = self.entries.iter().position(|(k, _)| k == key)?;
         let entry = self.entries.remove(index)?;
@@ -133,10 +145,10 @@ impl Cache {
             }
         }
         let len = value.image.bytes.len();
-        if len > MAX_BYTES {
+        if self.max_bytes == 0 || len > self.max_bytes {
             return;
         }
-        while self.bytes + len > MAX_BYTES || self.entries.len() >= MAX_ENTRIES {
+        while self.bytes + len > self.max_bytes || self.entries.len() >= MAX_ENTRIES {
             if let Some((_, old)) = self.entries.pop_front() {
                 self.bytes -= old.image.bytes.len();
             } else {

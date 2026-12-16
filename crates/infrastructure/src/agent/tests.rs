@@ -1292,7 +1292,7 @@ fn safe_download_queue_keeps_its_route_on_resume_and_reuses_source_identity() {
 
 #[test]
 fn complete_annotation_is_skipped_and_job_status_pages_keep_full_counts() {
-    let (f, _, m) = fixture();
+    let (mut f, _, m) = fixture();
     let (s, item, _) = start_work(&f, m.id, "annotate");
     ok(&s, "work_view", leased_input(&item, "v", json!({})));
     ok(
@@ -1321,26 +1321,25 @@ fn complete_annotation_is_skipped_and_job_status_pages_keep_full_counts() {
         .unwrap()
         .is_empty());
     // Synthetic catalog rows exercise pagination without downloading or writing
-    // hundreds of image copies. Only list/status operations use these rows.
+    // hundreds of image copies. Batch fixture setup into one transaction so
+    // the test does not pay two durable commits per synthetic row.
+    let tx = f.repo.connection.transaction().unwrap();
     let mut ids = vec![m.id];
     for index in 0..129 {
-        f.repo
-            .connection
-            .execute(
-                "INSERT INTO media(md5,metadata,keep) SELECT ?2,metadata,0 FROM media WHERE id=?1",
-                rusqlite::params![m.id, format!("synthetic-page-{index}")],
-            )
-            .unwrap();
-        let id = f.repo.connection.last_insert_rowid();
-        f.repo
-            .connection
-            .execute(
-                "UPDATE media SET metadata=json_set(metadata,'$.id',?1) WHERE id=?1",
-                [id],
-            )
-            .unwrap();
+        tx.execute(
+            "INSERT INTO media(md5,metadata,keep) SELECT ?2,metadata,0 FROM media WHERE id=?1",
+            rusqlite::params![m.id, format!("synthetic-page-{index}")],
+        )
+        .unwrap();
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "UPDATE media SET metadata=json_set(metadata,'$.id',?1) WHERE id=?1",
+            [id],
+        )
+        .unwrap();
         ids.push(id);
     }
+    tx.commit().unwrap();
     let submitted = ok(
         &s,
         "job_submit",

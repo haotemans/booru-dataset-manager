@@ -122,10 +122,32 @@ impl AgentServer {
         library_root: &Path,
         writes: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_with_resources(
+            catalog,
+            project_root,
+            library_root,
+            writes,
+            Default::default(),
+        )
+    }
+
+    fn open_with_resources(
+        catalog: &Path,
+        project_root: &Path,
+        library_root: &Path,
+        writes: bool,
+        resources: bdm_config::AgentResources,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         Ok(Self {
-            service: AgentService::open(catalog, project_root, library_root, writes)?,
+            service: AgentService::open_with_resources(
+                catalog,
+                project_root,
+                library_root,
+                writes,
+                resources,
+            )?,
             tool_router: Self::tool_router(),
-            admission: admission::Admission::default(),
+            admission: admission::Admission::new(resources),
         })
     }
 
@@ -634,7 +656,9 @@ pub fn serve_stdio(
     library_root: &Path,
     writes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let server = AgentServer::open(catalog, project_root, library_root, writes)?;
+    let resources = bdm_config::AgentResources::from_environment()?;
+    let server =
+        AgentServer::open_with_resources(catalog, project_root, library_root, writes, resources)?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
