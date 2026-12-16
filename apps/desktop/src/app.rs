@@ -532,7 +532,7 @@ impl BdmApp {
                     dismissed: false,
                     id: index as i64 + 1,
                     tag: tag.into(),
-                    state: "completed".into(),
+                    state: ["cancelled", "interrupted"][index].into(),
                     progress: bdm_domain::ingest::IngestProgress {
                         examined: 1129,
                         imported: 1021,

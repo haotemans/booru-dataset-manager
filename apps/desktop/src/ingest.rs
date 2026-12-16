@@ -289,6 +289,133 @@ mod tests {
     }
 
     #[test]
+    fn only_managed_downloads_offer_pause_and_unknown_states_have_no_action() {
+        for active in [false, true] {
+            assert_eq!(download_action(true, active, "running"), Some("暂停"));
+            assert_eq!(download_action(true, active, "queued"), Some("暂停"));
+            assert_eq!(download_action(true, active, "paused"), Some("继续"));
+            assert_eq!(download_action(true, active, "pausing"), None);
+            assert_eq!(download_action(true, active, "cancelled"), None);
+            for managed in [false, true] {
+                assert_eq!(download_action(managed, active, "unknown"), None);
+                assert_eq!(download_action(managed, active, "completed"), None);
+            }
+        }
+        assert_eq!(download_action(false, true, "running"), None);
+        assert_eq!(download_action(false, true, "cancelled"), None);
+        assert_eq!(download_action(false, false, "running"), None);
+        assert_eq!(download_action(false, false, "queued"), Some("启动"));
+        assert_eq!(download_action(false, false, "interrupted"), Some("继续"));
+        for state in ["cancelled", "deferred", "failed"] {
+            assert_eq!(download_action(false, false, state), Some("重试"));
+        }
+    }
+
+    #[test]
+    fn desktop_cancel_stops_the_batch_and_offers_retry_only_after_worker_exit() {
+        use bdm_domain::catalog::{CollectionKind, SourceTag};
+        use bdm_infrastructure::{catalog::SqliteCatalog, providers::UnavailableProvider};
+        use bdm_ports::{CatalogError, CollectionRepository, IngestError};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalog.sqlite3");
+        let mut repo = SqliteCatalog::open(&path).unwrap();
+        let record = repo
+            .add(
+                CollectionKind::Artist,
+                &SourceTag {
+                    provider: bdm_domain::sources::SourceProvider::Danbooru,
+                    id: 1,
+                    name: "test_artist".into(),
+                    category: 1,
+                    post_count: 1,
+                },
+            )
+            .unwrap()
+            .record;
+        let mut job = repo
+            .new_job(record.id, record.name, directory.path().join("images"), 800)
+            .unwrap();
+        let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), false, None);
+        app.catalog.path = Some(path);
+        let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        app.ingest.pending = Some(receiver);
+        app.ingest.cancel = Some(cancel.clone());
+
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let frame = |app: &mut BdmApp, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(1050.0, 720.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.dashboard(ui));
+                },
+            )
+            .shapes
+            .into_iter()
+            .filter_map(|shape| match shape.shape {
+                egui::Shape::Text(t) => {
+                    Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.0))
+                }
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>()
+        };
+        // A slow first source lookup need not send a progress row before cancellation.
+        frame(&mut app, vec![]);
+        let shown = frame(&mut app, vec![]);
+        assert!(!shown.contains_key("暂无进行中的任务"));
+        let pos = shown["取消本批"];
+        for pressed in [true, false] {
+            frame(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        assert!(cancel.load(Ordering::Relaxed));
+        let provider = UnavailableProvider(CatalogError::Network);
+        assert_eq!(
+            bdm_application::ingest::run_with_fallback(
+                &provider,
+                &provider,
+                &mut repo,
+                &mut job,
+                &cancel,
+                |progress| sender.send(progress.clone()).unwrap()
+            ),
+            Err(IngestError::Cancelled)
+        );
+        app.poll_ingest(&ctx);
+        let waiting = frame(&mut app, vec![]);
+        assert!(waiting.contains_key("取消中"));
+        assert!(!waiting.contains_key("重试"));
+        drop(sender);
+        app.poll_ingest(&ctx);
+        let finished = frame(&mut app, vec![]);
+        assert_eq!(repo.list_jobs().unwrap()[0].state, "cancelled");
+        assert!(finished.contains_key("已取消") && finished.contains_key("重试"));
+        for absent in ["取消本批", "取消中", "暂停", "继续"] {
+            assert!(!finished.contains_key(absent), "{absent}");
+        }
+    }
+
+    #[test]
     fn active_download_keeps_text_work_manual() {
         let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), false, None);
         let path =
@@ -305,6 +432,21 @@ mod tests {
         assert!(error.contains("正在下载"));
         assert!(app.workflows.jobs.is_empty());
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+// Agent-owned downloads have independent pause/resume controls. A local
+// worker only has one cancellation signal for the entire batch.
+fn download_action(managed: bool, local_active: bool, state: &str) -> Option<&'static str> {
+    match (managed, state) {
+        (true, "running" | "queued") => Some("暂停"),
+        (true, "paused") => Some("继续"),
+        (true, "failed" | "deferred") => Some("重试"),
+        (false, _) if local_active => None,
+        (false, "cancelled" | "failed" | "deferred") => Some("重试"),
+        (false, "interrupted") => Some("继续"),
+        (false, "queued") => Some("启动"),
+        _ => None,
     }
 }
 
@@ -670,7 +812,12 @@ impl BdmApp {
                 .list_jobs()
                 .map_err(|e| e.to_string())?
                 .into_iter()
-                .find(|j| j.id == id && j.state != "completed")
+                .find(|j| {
+                    j.id == id
+                        && !j.dismissed
+                        && download_action(false, false, &j.state).is_some()
+                        && !bdm_infrastructure::agent::jobs::managed_download(&repo, j.id)
+                })
                 .ok_or("任务已变化。")?]
         } else {
             let ids = if let Some(id) = self.context {
@@ -906,12 +1053,32 @@ impl BdmApp {
             .filter(|job| !job.dismissed && job.state != "completed")
             .cloned()
             .collect();
-        if jobs.is_empty() {
+        if jobs.is_empty() && !self.ingest_active() {
             return;
         }
         egui::Frame::none().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("图片下载").size(12.0).color(MUTED));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("图片下载").size(12.0).color(MUTED));
+                if let Some(cancel) = &self.ingest.cancel {
+                    let requested = cancel.load(Ordering::Relaxed);
+                    let label = if requested {
+                        "取消中"
+                    } else {
+                        "取消本批"
+                    };
+                    if ui
+                        .add_enabled(
+                            !requested && !self.demo && !self.is_capture(),
+                            egui::Button::new(label).small(),
+                        )
+                        .on_hover_text("停止本批桌面下载，保留已入库的图片；不影响 Agent 任务。")
+                        .clicked()
+                    {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
             ui.add_space(10.0);
             for (index, job) in jobs.into_iter().rev().take(6).enumerate() {
                 if index > 0 {
@@ -930,21 +1097,7 @@ impl BdmApp {
                     .is_some_and(|repo| {
                         bdm_infrastructure::agent::jobs::managed_download(&repo, job.id)
                     });
-                let action = if managed {
-                    if matches!(job.state.as_str(), "running" | "queued") {
-                        Some("暂停")
-                    } else if job.state == "pausing" {
-                        None
-                    } else {
-                        Some("继续")
-                    }
-                } else if active && job.state == "running" {
-                    Some("暂停")
-                } else if !active && job.state != "completed" {
-                    Some("继续")
-                } else {
-                    None
-                };
+                let action = download_action(managed, active, &job.state);
                 let mut clear = false;
                 let clicked = task_row(
                     ui,
@@ -1014,10 +1167,6 @@ impl BdmApp {
                         })();
                         if let Err(error) = result {
                             self.ingest.error = Some(error);
-                        }
-                    } else if active {
-                        if let Some(cancel) = &self.ingest.cancel {
-                            cancel.store(true, Ordering::Relaxed);
                         }
                     } else if let Err(error) = self.start_ingest(ui.ctx(), Some(job.id)) {
                         self.ingest.error = Some(error);

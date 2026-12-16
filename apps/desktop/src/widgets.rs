@@ -206,10 +206,10 @@ pub fn nav_button(ui: &mut Ui, kind: &str, label: &str, selected: bool) -> Respo
         ui.painter().rect_filled(rect.shrink(1.0), 7.0, SOFT);
     } else if response.hovered() || response.has_focus() {
         ui.painter().rect_filled(rect.shrink(1.0), 7.0, NAV);
-        if response.has_focus() {
-            ui.painter()
-                .rect_stroke(rect.shrink(1.0), 7.0, Stroke::new(1.0_f32, HOVER_LINE));
-        }
+    }
+    if response.has_focus() {
+        ui.painter()
+            .rect_stroke(rect.shrink(1.0), 7.0, Stroke::new(1.5_f32, ACCENT));
     }
     let color = if selected {
         ACCENT
@@ -857,4 +857,34 @@ pub fn coverage_bar(
         INK,
     );
     response.on_hover_text(format!("{hint} · {count} / {total}"))
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    #[test]
+    fn focus_ring_remains_visible_on_the_selected_navigation_item() {
+        let ctx = egui::Context::default();
+        let mut id = egui::Id::NULL;
+        let draw = |id: &mut egui::Id, selected| {
+            ctx.run(Default::default(), |ctx| {
+                egui::SidePanel::left("navigation").show(ctx, |ui| {
+                    *id = nav_button(ui, "artist", "画师", selected).id;
+                });
+            })
+            .shapes
+            .iter()
+            .any(|s| {
+                matches!(&s.shape,
+                Shape::Rect(r) if r.stroke.color == ACCENT && r.stroke.width >= 1.5)
+            })
+        };
+        assert!(!draw(&mut id, true));
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        assert!(draw(&mut id, true));
+        assert!(draw(&mut id, false));
+        ctx.memory_mut(|memory| memory.surrender_focus(id));
+        assert!(!draw(&mut id, false));
+    }
 }
