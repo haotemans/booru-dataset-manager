@@ -173,6 +173,60 @@ class ModelScopeBackupTests(unittest.TestCase):
             self.write()
         self.assertEqual(self.remote.files[backup.LATEST], latest)
 
+    def test_lost_pointer_readback_can_be_rechecked_without_upload(self):
+        self.write()
+        prior = json.loads(self.remote.files[backup.LATEST])['id']
+        fetch = self.remote.fetch
+
+        def disconnected(key, *args, **kwargs):
+            if key == backup.LATEST:
+                raise OSError('injected offline readback')
+            return fetch(key, *args, **kwargs)
+
+        with patch.object(self.remote, 'fetch', side_effect=disconnected):
+            with self.assertRaises(backup.PublicationUnconfirmed) as raised:
+                self.write()
+        new = raised.exception.backup_id
+        self.assertNotEqual(prior, new)
+        uploads = self.remote.uploads.copy()
+        self.assertEqual(backup.backup_status(self.remote, new), {'status': 'verified', 'backup_id': new})
+        self.assertEqual(backup.backup_status(self.remote, prior),
+                         {'status': 'not_latest', 'backup_id': prior, 'latest_id': new})
+        self.assertEqual(self.remote.uploads, uploads)
+        for version in (prior, new):
+            destination = self.root / ('restore-' + version)
+            self.assertEqual(backup.restore(destination, self.remote, version), version)
+            self.assertTrue((destination / backup.DATABASE).is_file())
+
+    def test_lost_pointer_write_response_recovers_by_readback_only(self):
+        upload = self.remote.upload
+
+        def lost_response(key, source):
+            upload(key, source)
+            if key == backup.LATEST:
+                raise OSError('injected lost acknowledgement')
+
+        with patch.object(self.remote, 'upload', side_effect=lost_response):
+            new = self.write()
+        self.assertEqual(backup.backup_status(self.remote, new)['status'], 'verified')
+        self.assertEqual(self.remote.uploads.count(backup.LATEST), 1)
+
+    def test_pointer_not_written_stays_unconfirmed_until_read_only_check(self):
+        upload = self.remote.upload
+
+        def reject_pointer(key, source):
+            if key == backup.LATEST:
+                raise OSError('injected failed write')
+            upload(key, source)
+
+        with patch.object(self.remote, 'upload', side_effect=reject_pointer):
+            with self.assertRaises(backup.PublicationUnconfirmed) as raised:
+                self.write()
+        new = raised.exception.backup_id
+        uploads = self.remote.uploads.copy()
+        self.assertEqual(backup.backup_status(self.remote, new), {'status': 'not_latest', 'backup_id': new})
+        self.assertEqual(self.remote.uploads, uploads)
+
     def test_deleted_media_is_excluded_from_new_restore(self):
         first = self.write()
         self.db.execute('PRAGMA foreign_keys=ON')

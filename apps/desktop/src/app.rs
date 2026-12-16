@@ -178,6 +178,7 @@ impl BdmApp {
     }
 
     pub fn navigate(&mut self, page: Page) {
+        self.modelscope.cancel_upload_confirmation();
         self.cancel_tag_lookup();
         self.catalog.kind = None;
         if self.catalog.edit_credentials {
@@ -440,6 +441,7 @@ impl BdmApp {
                             Page::Tags => self.tags_page(ui),
                             Page::Api => self.api_page(ui),
                             Page::Logs => self.logs_page(ui),
+                            Page::Backup => self.backup_sync_page(ui),
                             Page::Settings => self.settings_page(ui),
                         }
                     });
@@ -510,6 +512,11 @@ impl BdmApp {
         let source_settings = std::env::args().any(|arg| arg == "--capture-source-settings");
         if source_settings && self.capture_step == 0 && self.capture_frames == 0 {
             self.navigate(Page::Settings);
+        }
+        let modelscope_upload = std::env::args().any(|arg| arg == "--capture-modelscope-upload");
+        if modelscope_upload && self.capture_step == 0 && self.capture_frames == 0 {
+            self.navigate(Page::Backup);
+            self.modelscope.capture_upload(false, false);
         }
         let download_queries = std::env::args().any(|arg| arg == "--capture-download-queries");
         if download_queries && self.capture_step == 0 && self.capture_frames == 0 {
@@ -624,7 +631,9 @@ impl BdmApp {
             }
         }
         if self.capture_step
-            >= if collections || board || download_queries {
+            >= if modelscope_upload {
+                3
+            } else if collections || board || download_queries {
                 2
             } else if task_status || source_settings || training_crop {
                 1
@@ -725,6 +734,12 @@ impl BdmApp {
                                 "download-history"
                             } else if training_crop {
                                 "training-crop"
+                            } else if modelscope_upload {
+                                match self.capture_step {
+                                    0 => "modelscope-upload",
+                                    1 => "modelscope-upload-confirm",
+                                    _ => "modelscope-connection-settings",
+                                }
                             } else if source_settings {
                                 "source-settings"
                             } else if download_queries {
@@ -768,6 +783,15 @@ impl BdmApp {
                 }
                 if board {
                     self.capture_review_filter();
+                    continue;
+                }
+                if modelscope_upload {
+                    let confirming = self.capture_step == 1;
+                    let config_open = self.capture_step == 2;
+                    if config_open {
+                        self.navigate(Page::Settings);
+                    }
+                    self.modelscope.capture_upload(confirming, config_open);
                     continue;
                 }
                 if download_queries {

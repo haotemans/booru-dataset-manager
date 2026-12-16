@@ -33,7 +33,7 @@ jobs:
       - run: cargo test --workspace --locked --no-fail-fast
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo build --locked -p bdm-desktop -p bdm-agent
-      - name: Capture native workbench and collection pages
+      - name: Capture native workbench, collection, and backup pages
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
@@ -55,6 +55,12 @@ jobs:
           done
           test -s "$RUNNER_TEMP/collections/characters.png"
           cp "$RUNNER_TEMP/collections/"*.png "$RUNNER_TEMP/board/"
+          xvfb-run -a -s "-screen 0 1600x1100x24" timeout 60s target/debug/bdm-desktop --capture "$RUNNER_TEMP/backup" --capture-modelscope-upload
+          test -s "$RUNNER_TEMP/backup/capture.complete"
+          test -s "$RUNNER_TEMP/backup/modelscope-upload.png"
+          test -s "$RUNNER_TEMP/backup/modelscope-upload-confirm.png"
+          test -s "$RUNNER_TEMP/backup/modelscope-connection-settings.png"
+          cp "$RUNNER_TEMP/backup/"*.png "$RUNNER_TEMP/board/"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: runner.os == 'Linux'
         with:
