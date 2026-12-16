@@ -244,11 +244,17 @@ mod tests {
         let mut other = original.clone();
         other.id = 0;
         other.post.md5 = "ab".repeat(16);
-        assert_eq!(f.repo.commit_media(&other, None, None), Err(IngestError::Integrity));
+        assert_eq!(
+            f.repo.commit_media(&other, None, None),
+            Err(IngestError::Integrity)
+        );
         // A newly staged media row racing the same MD5.
         other.post.md5.clone_from(&original.post.md5);
         other.post.tag_string = "must_not_overwrite".to_owned();
-        assert_eq!(f.repo.commit_media(&other, None, None), Err(IngestError::Integrity));
+        assert_eq!(
+            f.repo.commit_media(&other, None, None),
+            Err(IngestError::Integrity)
+        );
         assert_eq!(f.repo.list_media().unwrap(), vec![original.clone()]);
         let key = f.post.source_key().unwrap();
         assert_eq!(

@@ -402,7 +402,7 @@ Each W06/W07 media result is idempotent, with a current SHA and lease fencing. G
 
 **Accepted now:** W06 quality-first policy A: high-confidence unsuitable images, including **confidently poor aesthetics under an approved style-aware premium dataset standard**, enter the existing pending-deletion review in an explicitly selected quality-screen workflow. Borderline/uncertain art is deferred and withheld from premium export, not assumed good. Human final batch approval, immutable raw source, and manual overrides remain protected.
 
-**Still open (proposal rather than acceptance):** 
+**Still open (proposal rather than acceptance):**
 1. Which exact W06 reason-code thresholds qualify for high-confidence routing in v1, **including `AESTHETIC_BELOW_STANDARD`**, and what per-style calibration/evidence is mandatory for each?
 2. Caption Profile default: `detailed-grounded-en@1` versus compact vs user-selectable; desired length is derived from scene complexity, not a constant count.
 3. When all selected outputs are requested, should an image with `defer` still receive partial annotation, or wait for a retry/review? Recommendation: preserve existing data and do not automatically export until required checks pass.

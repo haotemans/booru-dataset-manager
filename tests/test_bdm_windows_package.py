@@ -59,7 +59,8 @@ class PackageTests(unittest.TestCase):
         self.verify()
         self.assertFalse((self.copy / ".env").exists())
         self.assertEqual(json.loads((self.copy / "BUILD.json").read_bytes()), self.build)
-        self.assertEqual(len((self.copy / "SHA256SUMS").read_text().splitlines()), 8)
+        self.assertEqual(len((self.copy / "SHA256SUMS").read_text().splitlines()), 9)
+        self.assertTrue((self.copy / "scripts" / "portable_batch.py").is_file())
 
     def test_wrong_attempt_rejected_even_for_same_commit(self):
         self.build["attempt"] = 2
