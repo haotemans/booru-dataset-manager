@@ -168,6 +168,7 @@ impl BdmApp {
                                 .jobs
                                 .iter()
                                 .any(|job| !job.dismissed && job.state != "completed")
+                                && !self.ingest_active()
                                 && self.actionable_workflows().is_empty()
                                 && self.pending_similarity_pairs().is_empty()
                                 && !self.workflows.metadata_active
@@ -764,6 +765,8 @@ mod tests {
                 for label in [
                     "图片下载",
                     "dashboard_download_fixture",
+                    "已中断",
+                    "已暂停",
                     "去重",
                     "文本优化",
                     "导出",

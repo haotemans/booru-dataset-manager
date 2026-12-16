@@ -43,6 +43,16 @@ jobs:
           xvfb-run -a -s "-screen 0 1600x1100x24" timeout 60s target/debug/bdm-desktop --capture "$RUNNER_TEMP/collections" --capture-collections
           test -s "$RUNNER_TEMP/collections/capture.complete"
           test -s "$RUNNER_TEMP/collections/artists.png"
+          # Run the desktop renderer with synthetic jobs, never a user catalog.
+          for mode in normal compact; do
+            extra=()
+            if [[ "$mode" == compact ]]; then extra+=(--compact); fi
+            dest="$RUNNER_TEMP/download-$mode"
+            xvfb-run -a -s "-screen 0 1600x1100x24" timeout 60s target/debug/bdm-desktop --capture "$dest" --capture-task-status "${extra[@]}"
+            test -s "$dest/capture.complete"
+            test -s "$dest/01-overview-empty.png"
+            cp "$dest/01-overview-empty.png" "$RUNNER_TEMP/board/download-status-$mode.png"
+          done
           test -s "$RUNNER_TEMP/collections/characters.png"
           cp "$RUNNER_TEMP/collections/"*.png "$RUNNER_TEMP/board/"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
