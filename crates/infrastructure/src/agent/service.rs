@@ -169,6 +169,7 @@ impl AgentService {
                     | "status"
                     | "jobs_list"
                     | "job_status"
+                    | "artist"
                     | "job_plan"
                     | "policy"
                     | "download_status"
@@ -182,6 +183,16 @@ impl AgentService {
             }
             "quality_scan" => {
                 super::pipeline::quality(self, &repo, args!(super::control_params::QualityScan))
+            }
+            "artist" => repo
+                .artist(args!(crate::artists::Query))
+                .map(ServiceReply::success),
+            "artist_edit" => {
+                if !settings.writes {
+                    return Err(IngestError::StorageDetails(json!({"code":"read_only","message":"Manual artist edits require a write-enabled host."}).to_string()));
+                }
+                repo.artist_edit(args!(crate::artists::Edit))
+                    .map(ServiceReply::success)
             }
             "aesthetic_scan" => {
                 super::pipeline::aesthetic(self, &repo, args!(super::control_params::AestheticScan))

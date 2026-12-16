@@ -132,6 +132,40 @@ fn mcp_lists_complete_typed_payloads_and_keeps_legacy_entry() {
 }
 
 #[test]
+fn artist_mcp_observes_cli_edits_but_exposes_no_edit_tool() {
+    let (f, _, _) = fixture();
+    let path = f.directory.path();
+    let db = path.join("catalog.sqlite3");
+    let library = path.join("library");
+    let server = AgentServer::open(&db, path, &library, true).unwrap();
+    let client = AgentService::open(&db, path, &library, true).unwrap();
+    let tools = serde_json::to_value(server.tool_router.list_all()).unwrap();
+    let tools = tools.as_array().unwrap();
+    assert!(!tools.iter().any(|t| t["name"] == "bdm_artist_edit"));
+    let tool = tools.iter().find(|t| t["name"] == "bdm_artist").unwrap();
+    assert_eq!(tool["inputSchema"]["type"], "object");
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    let create = json!({"action":"create","display_name":"登记","account":{"pixiv_uid":"777"}});
+    assert!(serde_json::from_value::<crate::artists::Query>(create.clone()).is_err());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let denied = runtime.block_on(server.bdm_agent(Parameters(OperationArgs {
+        operation: "artist_edit".into(),
+        input: create.clone(),
+    })));
+    assert_eq!(serde_json::to_value(denied).unwrap()["isError"], true);
+    let reply = client.execute("artist_edit", create);
+    assert!(!reply.is_error);
+    let request = Parameters(crate::artists::Query::Lookup {
+        account: crate::artists::Account::PixivUid("777".into()),
+    });
+    let (observed, _) = metadata(runtime.block_on(server.bdm_artist(request)));
+    assert_eq!(observed["artist_id"], reply.metadata["artist_id"]);
+}
+
+#[test]
 fn typed_mcp_job_view_and_annotation_use_existing_durable_state() {
     let (f, _, m) = fixture();
     let server = AgentServer::open(
