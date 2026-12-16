@@ -20,7 +20,10 @@ mod protocol;
 mod results;
 #[cfg(test)]
 mod tests;
-pub use protocol::{AestheticRating, AestheticReview, AnnotationDetails, TextRegion, VisualRegion};
+pub use protocol::{
+    AestheticRating, AestheticReview, AnnotationDetails, SubjectInstance, TextRegion,
+    TrainingAnnotation, VisualRegion,
+};
 use protocol::{BatchResponse, ItemResult};
 
 /// Approval belongs to one explicit dispatch scope and is never saved as a profile preference.

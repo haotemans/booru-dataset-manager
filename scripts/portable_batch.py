@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from contextlib import closing, redirect_stdout
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -42,16 +43,32 @@ OTHER_TABLES = {
 }
 SAFE_TABLES = OTHER_TABLES | MEDIA_TABLES.keys()
 
+# Pin precisely the extension DDL shipped by catalog/changes_v1.sql. In
+# particular, a trigger must never become trusted by matching a name alone.
+EVENT_SIGNATURE = "1871b968eec7522ab3711fa1d6e0125d3d7ba1f6e6d7ba541d9a36effd9b4c27"
+EVENT_TABLE = "bdm_catalog_evt_v1"
+
 
 def tables(db):
     rows = db.execute(
-        "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'"
+        "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE lower(substr(name,1,7)) <> 'sqlite_'"
     ).fetchall()
+    feed = [row for row in rows if row[1].lower().startswith("bdm_catalog_evt_")]
+    if feed:
+        digest = sha256()
+        for row in sorted(feed, key=lambda item: item[1]):
+            for field in row:
+                if not isinstance(field, str):
+                    raise BackupError("Invalid BDM change-feed object.")
+                digest.update(field.replace("\r\n", "\n").encode() + b"\0")
+        if digest.hexdigest() != EVENT_SIGNATURE:
+            raise BackupError("Unknown BDM change-feed schema.")
+        rows = [row for row in rows if row not in feed]
     if any(kind not in ("table", "index") or table not in SAFE_TABLES
            or (kind == "table" and not sql.lstrip().upper().startswith("CREATE TABLE "))
            for kind, _, table, sql in rows):
         raise BackupError("Unknown BDM catalog structure. Use the matching app version.")
-    return {name for kind, name, _, _ in rows if kind == "table"}
+    return {name for kind, name, _, _ in rows + feed if kind == "table"}
 
 
 def connect(path, *, readonly=False):
@@ -130,7 +147,7 @@ def prune_snapshot(db, job):
         db.execute("UPDATE agent_jobs SET state='paused'")
         db.execute("UPDATE workflow_jobs SET metadata=json_set(metadata,'$.state','paused')")
         state = "paused"
-    return state
+    return state, present
 
 
 def media_paths(item):
@@ -227,8 +244,13 @@ def export_batch(data, job_id, destination, libraries=()):
                 db.execute("PRAGMA journal_mode=DELETE")
                 schema = catalog_version(db)
                 with db:
-                    state = prune_snapshot(db, job_id)
+                    state, present = prune_snapshot(db, job_id)
                     files = snapshot_files(db, roots, stage)
+                    if EVENT_TABLE in present:
+                        # Erase both old identifiers and events created by pruning.
+                        # The staged copy is a new catalog, never a continuation.
+                        db.execute("DELETE FROM bdm_catalog_evt_v1")
+                        db.execute("DELETE FROM sqlite_sequence WHERE name=?", (EVENT_TABLE,))
                     catalog_version(db)
                 db.execute("VACUUM")
             if (any(file_info(path) != info for path, info in files.values())
@@ -310,7 +332,7 @@ def rebase_batch_catalog(stage, destination, manifest, entries, mapped):
                 or db.execute("SELECT 1 FROM agent_work WHERE lease IS NOT NULL OR owner IS NOT NULL").fetchone()
                 or db.execute("SELECT 1 FROM media WHERE id NOT IN keep_media").fetchone()):
             raise BackupError("Catalog and manifest do not describe one portable, stopped batch.")
-        for name in ("agent_claims", "agent_daemon", "agent_receipts", "agent_upload_intent"):
+        for name in ("agent_claims", "agent_daemon", "agent_receipts", "agent_upload_intent", EVENT_TABLE):
             if name in present and db.execute(f"SELECT 1 FROM {name}").fetchone():
                 raise BackupError("The package contains active session state.")
         with db:

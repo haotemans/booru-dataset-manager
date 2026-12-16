@@ -155,7 +155,10 @@ fn restore_stage(media: &StoredMedia, nonce: &str) -> Result<(), IngestError> {
     crate::ingest::publication::promote(&stage, media.path.parent().ok_or(IngestError::Integrity)?)
 }
 
-fn verify_delete_text(db: &rusqlite::Connection, media: &StoredMedia) -> Result<(), IngestError> {
+pub(crate) fn verify_delete_text(
+    db: &rusqlite::Connection,
+    media: &StoredMedia,
+) -> Result<(), IngestError> {
     for (kind, ext) in [("tags", "tags.txt"), ("caption", "txt")] {
         let saved: Option<String> = storage(
             db.query_row(

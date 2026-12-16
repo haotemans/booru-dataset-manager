@@ -992,18 +992,31 @@ fn delete_rejected_requires_confirm_and_reject_decision_and_preserves_survivor()
         .is_error
     );
 
-    ok(
-        &s,
-        "pair",
-        json!({
-            "first_id": first,
-            "second_id": second,
-            "expected_sha256": [m1.sha256, m2.sha256],
-            "survivor_id": first,
-            "reason": "duplicate",
-            "model": "test-model"
-        }),
+    let pair_input = json!({
+        "first_id": first,
+        "second_id": second,
+        "expected_sha256": [m1.sha256, m2.sha256],
+        "survivor_id": first,
+        "reason": "duplicate",
+        "model": "test-model"
+    });
+    assert_eq!(
+        s.execute("pair", pair_input.clone()).metadata["code"],
+        "invalid_transition"
     );
+    // Supply candidate evidence from a fixture; no external DINO or graphics
+    // service is used here. Re-encoded source pixels still need to match.
+    f.repo
+        .save_candidate(&bdm_domain::dedup::DuplicateCandidate {
+            first,
+            second,
+            phash_distance: Some(0),
+            cosine: Some(1.0),
+            model_version: Some("synthetic-test".into()),
+            state: "pending".into(),
+        })
+        .unwrap();
+    ok(&s, "pair", pair_input);
 
     // Must pass confirm=true.
     assert!(
@@ -1474,6 +1487,8 @@ fn annotations_use_local_identity_format_preserve_source_manual_bytes_and_qualit
     let raw = fs::read(m.path.with_extension("raw_tags.txt")).unwrap();
     tools::assess(&mut f.repo, &settings, assessment(&m, Decision::Keep)).unwrap();
     let mut args = AnnotationArgs {
+        training: None,
+        expected_annotation_revision: None,
         media_id: m.id,
         expected_sha256: m.sha256.clone(),
         caption: Some("A colorful landscape with textured strokes.".into()),
@@ -1755,6 +1770,8 @@ fn payload(result: &ServiceReply) -> serde_json::Value {
 
 fn annotation_args(m: &bdm_domain::ingest::StoredMedia) -> AnnotationArgs {
     AnnotationArgs {
+        training: None,
+        expected_annotation_revision: None,
         media_id: m.id,
         expected_sha256: m.sha256.clone(),
         caption: Some("A landscape painted with textured strokes.".into()),
@@ -2804,6 +2821,8 @@ fn agent_character_review_blocks_ambiguous_keep_until_overridden_and_supports_de
             &mut f.repo,
             &settings,
             AnnotationArgs {
+                training: None,
+                expected_annotation_revision: None,
                 media_id: m.id,
                 expected_sha256: m.sha256.clone(),
                 caption: Some("Two dog-eared girls eating waffles side by side.".into()),
@@ -2895,3 +2914,5 @@ fn agent_character_review_blocks_ambiguous_keep_until_overridden_and_supports_de
     );
     assert_eq!(approved["decision"], "keep");
 }
+
+mod training;

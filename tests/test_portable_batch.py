@@ -111,6 +111,20 @@ class PortableBatchTests(unittest.TestCase):
         self.assertEqual(item["edit"]["crop"], [3, 4, 800, 800])
         self.assertFalse((received / "library" / "3").exists())
 
+    def test_unknown_trigger_and_imitation_feed_fail_closed(self):
+        for sql in [
+            "CREATE TRIGGER extra AFTER UPDATE ON media BEGIN SELECT 1; END",
+            "CREATE TRIGGER bdm_catalog_evt_media_update AFTER UPDATE ON media BEGIN SELECT 1; END",
+            "CREATE TABLE bdm_catalog_evt_v1(id INTEGER PRIMARY KEY)",
+        ]:
+            with self.subTest(sql=sql), closing(sqlite3.connect(self.catalog)) as db:
+                db.execute(sql)
+                with self.assertRaises(BackupError):
+                    export_batch(self.data, 9, self.bundle)
+                self.assertFalse(self.bundle.exists())
+                kind, name = sql.split()[1:3]
+                db.execute(f"DROP {kind} {name.split('(')[0]}")
+
     def test_offline_export_then_import_from_json(self):
         export_batch(self.data, 9, self.bundle)
         self.assertNotIn(b"live-lease-secret", (self.bundle / DATABASE).read_bytes())
@@ -323,6 +337,9 @@ class RealCatalogTests(unittest.TestCase):
                 work_id = db.execute("SELECT id FROM agent_work WHERE media_id=?", (ids[1],)).fetchone()[0]
             manifest = export_batch(source, job, bundle, [extra])
             self.assertTrue(any(name.startswith("library-1/") for name in manifest["files"]))
+            with closing(sqlite3.connect(bundle / DATABASE)) as copy, closing(sqlite3.connect(source / DATABASE)) as live:
+                self.assertIsNone(copy.execute("SELECT 1 FROM bdm_catalog_evt_v1").fetchone())
+                self.assertIsNotNone(live.execute("SELECT 1 FROM bdm_catalog_evt_v1").fetchone())
             shutil.rmtree(source)
             shutil.rmtree(extra)
             import_batch(bundle / MANIFEST, received)

@@ -107,6 +107,10 @@ macro_rules! annotation_args {
     pub special_elements: Option<Vec<String>>,
     /// Optional compound-composition regions. Omit to preserve; [] clears. Use regions for important insets/overlays, not mandatory segmentation of simple images.
     pub visual_regions: Option<Vec<crate::ai::VisualRegion>>,
+    /// Complete dense training bundle on the final accepted image; omit to preserve.
+    /// A leased job must authorize both caption and regions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub training: Option<crate::ai::TrainingAnnotation>,
     pub reason: String,
     pub model: String,
     }
@@ -115,6 +119,9 @@ macro_rules! annotation_args {
 annotation_args!(AnnotationArgs {
     pub media_id: i64,
     pub expected_sha256: String,
+    /// Echo the latest full view's annotation_revision for standalone training replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_annotation_revision: Option<String>,
     /// Nonempty reasons defer for human review; never delete the image.
     pub review_reasons: Option<Vec<String>>,
     #[serde(default)]
@@ -122,7 +129,11 @@ annotation_args!(AnnotationArgs {
     #[serde(default)]
     pub overwrite: bool,
 });
-annotation_args!(AnnotationPayload {});
+annotation_args!(AnnotationPayload {
+    /// Optional measured usage for one actual host inference. Never report the same call twice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_usage: Option<super::vision::HostUsage>,
+});
 
 pub type Region = crate::ai::TextRegion;
 
@@ -200,6 +211,9 @@ assessment_args!(AssessArgs {
     pub stage: AssessmentStage,
 });
 assessment_args!(AssessmentPayload {
+    /// Optional measured usage for one actual host inference. Never report the same call twice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_usage: Option<super::vision::HostUsage>,
     /// Illustration triage only. Report pass, uncertain or the exclusion key from work_view.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screening: Option<String>,
@@ -220,7 +234,7 @@ pub struct PairArgs {
     pub second_id: i64,
     /// Same order as first_id, second_id.
     pub expected_sha256: [String; 2],
-    /// Null means keep both; otherwise reject the other image into the queue.
+    /// Null keeps both. Only unedited pixel-identical pending candidates may queue the other for human review.
     pub survivor_id: Option<i64>,
     pub reason: String,
     pub model: String,

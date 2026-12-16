@@ -29,14 +29,26 @@ impl CatalogObserver {
         Ok(Self { connection })
     }
 
-    pub fn snapshot(&self) -> Result<AgentSnapshot, IngestError> {
-        // Read the version before the rows: a concurrent commit will either be
-        // included now or cause another refresh on the next poll.
-        let revision = storage(
+    /// A cheap process-local change detector, NOT a replayable event cursor.
+    pub fn revision(&self) -> Result<i64, IngestError> {
+        storage(
             self.connection
                 .pragma_query_value(None, "data_version", |r| r.get(0)),
-        )?;
-        read_snapshot(&self.connection, revision)
+        )
+    }
+
+    pub fn snapshot(&self) -> Result<AgentSnapshot, IngestError> {
+        read_snapshot(&self.connection, self.revision()?)
+    }
+
+    /// Skip the rejection join on idle polls. Read the version before the rows:
+    /// a concurrent commit will be included now or detected on the next poll.
+    pub fn snapshot_if_changed(&self, last: i64) -> Result<Option<AgentSnapshot>, IngestError> {
+        let revision = self.revision()?;
+        if revision == last {
+            return Ok(None);
+        }
+        read_snapshot(&self.connection, revision).map(Some)
     }
 }
 

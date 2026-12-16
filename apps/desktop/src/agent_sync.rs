@@ -47,12 +47,10 @@ impl BdmApp {
             self.agent_sync.revision = -1;
             self.agent_sync.queued.clear();
         }
-        let Ok(state) = self.agent_sync.observer.as_ref().unwrap().1.snapshot() else {
+        let observer = &self.agent_sync.observer.as_ref().unwrap().1;
+        let Ok(Some(state)) = observer.snapshot_if_changed(self.agent_sync.revision) else {
             return;
         };
-        if state.revision == self.agent_sync.revision {
-            return;
-        }
         if let Err(error) = self.reload_media() {
             self.form_error = error;
             return;

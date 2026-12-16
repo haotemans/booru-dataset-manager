@@ -97,3 +97,77 @@ are backed up; the original crop selection is regenerated at native scale,
 never at its previous smaller area ceiling. Missing/invalid original files prevent
 changes. Only 32-alignment edge trimming remains. Legacy saved crop plans without
 `native=true` retain their old meaning when read; they are not silently relabeled.
+
+## Leased A/B comparison (CLI and MCP)
+
+For a curate job, view the current image and flag a preliminary crop candidate.
+Use `work_preview` once for A (protect the composition), then for B (an alternative
+only if warranted). Inspect **both returned images**. Each response identifies
+`preview_slot`; `crop_comparison` contains the retained A/B proofs and their
+actual native selections. Repeating a selection does not consume another slot;
+a third distinct preview replaces the least recently previewed one. The receipt
+is scoped to this lease and current SHA, and survives a client restart.
+
+Example second preview payload for a 960×1280 image, after a 3:4 proposal
+for the same area:
+
+```json
+{
+  "ratio": "4:5",
+  "bbox_1000_xyxy": [0, 0, 1000, 940],
+  "reason": "Retain the full width while trimming the bottom strip",
+  "model": "unknown",
+  "composition": {
+    "protected_regions": [[100, 100, 900, 800]],
+    "removed_regions": [[0, 960, 1000, 1000]],
+    "predicted_benefits": ["Remove an empty margin"],
+    "risks": ["Less space below the subject"]
+  }
+}
+```
+
+`composition` is optional for existing clients. Protected and removed boxes
+are half-open xyxy normalized to 0..1000 in the **full current image**, not
+the display or proposal. Up to 32 boxes per list; up to 8 observations per
+list of at most 256 UTF-8 bytes each. After 32-pixel alignment the server
+requires complete protection and zero intersection with removed boxes.
+It cannot verify that the Agent identified the correct subject or visually
+inspected the previews.
+
+Echo the chosen ratio, input bbox and native `preview_sha256` with reason and
+model into `work_apply` or `work_apply_view`, **not** a slot alone. Leased
+crops always preserve the verified original. Inspect the saved image again
+before final assessment. For ORIGINAL use `crop_outcome=not_improved` on
+final assessment; for a replan preview again, or hand off to human review
+through existing controls. Handoff, expiry or release discards the previews.
+Do not send the extra composition fields inside the apply payload.
+
+## Oversized static PNGs
+
+Local import, checked preflight and Agent `view` support non-interlaced,
+non-animated PNGs with either edge over 16,384 or over 256 MiB of decoded
+pixels. The source is still subject to the **64 MiB encoded import limit**;
+the streaming path additionally requires at most 32,768 pixels per edge
+and 320,000,000 pixels total. PNG row decoding has a 16 MiB ancillary data
+budget. One row-streaming operation runs at a time per process. The entire
+compressed stream is read and checked, even for a small region: this bounds
+memory, **not** I/O time. JPEG and WebP do not have this fallback.
+
+The checked source bytes are retained unchanged. If flattening is requested,
+oversized images with transparent pixels (or 16-bit alpha, for which the
+8-bit preview cannot prove opacity) are refused. Use `flatten_transparency:
+false` to preserve transparency. No reduced image is substituted for an
+original or used as input to a native edit. Full-resolution edit, export and
+other decoders may still reject images over their own resource limits.
+
+The 384px thumbnail and 256..2048px Agent views use an alpha-weighted box
+reduction with nearest-integer aspect fit, no upscaling. `view_transform`
+records the decoded-byte estimate, decoder type, EXIF orientation and the
+selected native rectangle in source pixels. No implicit orientation is
+applied. First inspect the entire view, then request a normalized
+`bbox_1000_xyxy` for a detail. The full-resolution selection remains in
+`native_view_dimensions`; do not use returned JPEG/PNG dimensions as native
+coordinates. Repeat requests reuse the revision-bound display cache.
+
+Run the opt-in large synthetic import and viewing test with
+`cargo test --locked -p bdm-infrastructure --lib extreme_portrait_10000_by_30300 -- --ignored --nocapture`.

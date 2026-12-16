@@ -219,6 +219,7 @@ dependencies = [
  "image",
  "keyring",
  "md-5",
+ "png",
  "reqwest",
  "rmcp",
  "rusqlite",

@@ -354,47 +354,50 @@ impl BdmApp {
         });
     }
 
-    pub fn filtered_media(&self) -> Vec<Media> {
+    pub fn filtered_media(&self) -> Vec<&Media> {
+        self.filtered_media_with_scope().1
+    }
+
+    // Keep the expensive variable-length tag strings in the library. Reuse
+    // one vector of references for filtering, ordering and the total count.
+    fn filtered_media_with_scope(&self) -> (usize, Vec<&Media>) {
         let tokens: Vec<_> = self
             .query
             .split_whitespace()
             .map(str::to_lowercase)
             .collect();
-        let mut media: Vec<_> = self
-            .scope_media()
-            .into_iter()
-            .filter(|m| {
-                tokens
-                    .iter()
-                    .all(|q| m.tags.iter().any(|tag| tag.contains(q)))
-                    && match self.review_filter {
-                        1 => m.keep,
-                        2 => !m.keep,
-                        3 => !m.optimized,
-                        4 => !m.caption,
-                        5 => m.optimized,
-                        6 => m.caption,
-                        7 => m.optimized && m.caption,
-                        _ => true,
-                    }
-                    && (self.source_filter == 0
-                        || if self.demo {
-                            (m.id % 2 + 1) == self.source_filter
+        let mut media = self.scope_media();
+        let scope_count = media.len();
+        media.retain(|m| {
+            tokens
+                .iter()
+                .all(|q| m.tags.iter().any(|tag| tag.contains(q)))
+                && match self.review_filter {
+                    1 => m.keep,
+                    2 => !m.keep,
+                    3 => !m.optimized,
+                    4 => !m.caption,
+                    5 => m.optimized,
+                    6 => m.caption,
+                    7 => m.optimized && m.caption,
+                    _ => true,
+                }
+                && (self.source_filter == 0
+                    || if self.demo {
+                        (m.id % 2 + 1) == self.source_filter
+                    } else {
+                        let provider = if self.source_filter == 1 {
+                            bdm_domain::sources::SourceProvider::Danbooru
                         } else {
-                            let provider = if self.source_filter == 1 {
-                                bdm_domain::sources::SourceProvider::Danbooru
-                            } else {
-                                bdm_domain::sources::SourceProvider::Gelbooru
-                            };
-                            self.ingest
-                                .source_providers
-                                .get(&m.id)
-                                .is_some_and(|sources| sources.contains(&provider))
-                        })
-                    && (!self.minimum_only || (m.width >= 1600 && m.height >= 1600))
-            })
-            .cloned()
-            .collect();
+                            bdm_domain::sources::SourceProvider::Gelbooru
+                        };
+                        self.ingest
+                            .source_providers
+                            .get(&m.id)
+                            .is_some_and(|sources| sources.contains(&provider))
+                    })
+                && (!self.minimum_only || (m.width >= 1600 && m.height >= 1600))
+        });
         media.sort_by(|a, b| match self.sort {
             1 => a.id.cmp(&b.id),
             2 => (b.width * b.height)
@@ -403,7 +406,23 @@ impl BdmApp {
             3 => b.rating.cmp(&a.rating).then(b.id.cmp(&a.id)),
             _ => b.id.cmp(&a.id),
         });
-        media
+        (scope_count, media)
+    }
+
+    // The page owns only the displayed cards so that callbacks may mutate the
+    // library. Selection still refers to the entire filtered scope, not the page.
+    fn gallery_window(&self) -> (usize, usize, usize, Vec<Media>) {
+        let (scope_count, media) = self.filtered_media_with_scope();
+        let total = media.len();
+        let pages = total.div_ceil(self.prefs.page_size).max(1);
+        let page = self.page_number.min(pages - 1);
+        let visible = media
+            .into_iter()
+            .skip(page * self.prefs.page_size)
+            .take(self.prefs.page_size)
+            .cloned()
+            .collect();
+        (scope_count, total, page, visible)
     }
 
     pub fn gallery_page(&mut self, ui: &mut egui::Ui) {
@@ -497,14 +516,13 @@ impl BdmApp {
         });
         ui.add_space(12.0);
         self.training_sets(ui);
-        let media = self.filtered_media();
+        let (scope_count, total, page, visible) = self.gallery_window();
+        self.page_number = page;
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!("{} / {}", media.len(), self.scope_media().len()))
-                    .color(MUTED),
-            );
+            ui.label(RichText::new(format!("{total} / {scope_count}")).color(MUTED));
             if icon_button(ui, "check", "选择筛选结果", false).clicked() {
-                self.selected_media.extend(media.iter().map(|m| m.id));
+                let ids: Vec<_> = self.filtered_media().into_iter().map(|m| m.id).collect();
+                self.selected_media.extend(ids);
             }
             if !self.selected_media.is_empty() {
                 ui.colored_label(ACCENT, format!("已选 {}", self.selected_media.len()));
@@ -550,20 +568,13 @@ impl BdmApp {
             });
         });
         ui.add_space(10.0);
-        if media.is_empty() {
+        if total == 0 {
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 empty(ui, "没有符合条件的图片", "", "image");
             });
             return;
         }
-        let pages = media.len().div_ceil(self.prefs.page_size).max(1);
-        self.page_number = self.page_number.min(pages - 1);
-        let visible: Vec<_> = media
-            .iter()
-            .skip(self.page_number * self.prefs.page_size)
-            .take(self.prefs.page_size)
-            .collect();
         let columns = ((ui.available_width() + 14.0) / 205.0).floor().max(1.0) as usize;
         let width = (ui.available_width() - 14.0 * (columns - 1) as f32) / columns as f32;
         if self.prefs.layout == GalleryLayout::Grid {
@@ -579,7 +590,7 @@ impl BdmApp {
         } else {
             let mut heights = vec![0.0_f32; columns];
             let mut lanes = vec![Vec::new(); columns];
-            for m in visible {
+            for m in &visible {
                 let lane = heights
                     .iter()
                     .enumerate()
@@ -604,7 +615,7 @@ impl BdmApp {
             });
         }
         ui.add_space(14.0);
-        self.pagination(ui, media.len(), "media_pagination");
+        self.pagination(ui, total, "media_pagination");
     }
 
     fn media_card(&mut self, ui: &mut egui::Ui, m: &Media, width: f32, height: f32) {
@@ -985,6 +996,56 @@ mod tests {
         assert!(app.selected_media.contains(&media.id));
         assert!(app.dialog.is_none());
     }
+    #[test]
+    fn gallery_borrows_filtered_tags_and_owns_only_the_visible_page() {
+        let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
+        app.gallery = true;
+        app.prefs.page_size = 20;
+        let original = app.library.media[0].clone();
+        app.library.media = (1..=1_001)
+            .map(|id| Media {
+                id,
+                keep: id % 2 == 0,
+                tags: vec![format!("item_{id}")],
+                ..original.clone()
+            })
+            .collect();
+        app.review_filter = 1;
+        app.page_number = usize::MAX;
+        let results = app.filtered_media();
+        assert_eq!(results.len(), 500);
+        assert!(std::ptr::eq(results[0], &app.library.media[999]));
+        let (scope, total, page, visible) = app.gallery_window();
+        assert_eq!((scope, total, page, visible.len()), (1_001, 500, 24, 20));
+        assert_eq!(visible[0].id, 40);
+        assert_eq!(visible[19].id, 2);
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        for layout in [GalleryLayout::Grid, GalleryLayout::Masonry] {
+            app.prefs.layout = layout;
+            let frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(1050.0, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.gallery_page(ui));
+                },
+            );
+            assert!(frame.shapes.iter().any(
+                |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "500 / 1001")
+            ));
+            assert_eq!(app.page_number, 24);
+        }
+        app.open_media(40);
+        assert_eq!(app.review_order.len(), 500);
+        assert_eq!(app.review_order.first(), Some(&1_000));
+        assert_eq!(app.review_order.last(), Some(&2));
+    }
+
     #[test]
     fn coverage_filters_match_dashboard_numerators() {
         let mut prefs = Preferences::default();

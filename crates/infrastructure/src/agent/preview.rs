@@ -36,6 +36,9 @@ pub struct PreviewOptions {
 }
 
 #[cfg(test)]
+mod large_png_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     fn entry(bytes: Arc<[u8]>) -> Cached {
@@ -180,6 +183,87 @@ pub(super) fn prepare(
     options: &PreviewOptions,
     load: impl FnOnce() -> Result<(DynamicImage, Value), IngestError>,
 ) -> Result<Prepared, IngestError> {
+    prepare_sized(settings, source, options, None, load)
+}
+
+pub(super) fn prepare_view(
+    settings: &Settings,
+    source: &str,
+    options: &PreviewOptions,
+    path: &std::path::Path,
+    dims: (u32, u32),
+    selection: bdm_domain::editing::CropRect,
+) -> Result<Prepared, IngestError> {
+    use crate::ingest::{large_png, storage};
+    use image::{ImageDecoder, ImageReader};
+    use std::io::Seek;
+
+    let native = (selection.width, selection.height);
+    prepare_sized(settings, source, options, Some(native), || {
+        let mut file = std::io::BufReader::new(storage(std::fs::File::open(path))?);
+        let mut reader = storage(ImageReader::new(&mut file).with_guessed_format())?;
+        let format = reader.format().ok_or(IngestError::InvalidMedia)?;
+        // The JPEG reader buffers all encoded bytes before exposing dimensions.
+        if format != ImageFormat::Png && storage(std::fs::metadata(path))?.len() > 64 * 1024 * 1024
+        {
+            return Err(IngestError::InvalidMedia);
+        }
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(large_png::MAX_EDGE);
+        limits.max_image_height = Some(large_png::MAX_EDGE);
+        limits.max_alloc = Some(large_png::FULL_DECODE_BUDGET);
+        reader.limits(limits);
+        let mut decoder = reader
+            .into_decoder()
+            .map_err(|_| IngestError::InvalidMedia)?;
+        if decoder.dimensions() != dims || !selection.valid(dims) {
+            return Err(IngestError::Integrity);
+        }
+        let orientation = decoder
+            .orientation()
+            .map_err(|_| IngestError::InvalidMedia)?
+            .to_exif();
+        let full_decode_bytes = decoder.total_bytes();
+        let streamed = large_png::oversized(dims, full_decode_bytes);
+        let display = if streamed {
+            if format != ImageFormat::Png {
+                return Err(super::contract::feedback(
+                    "preview_decode_limit",
+                    "Full decoder exceeds the viewing budget. Only static non-interlaced PNG supports row streaming.",
+                    None,
+                ));
+            }
+            drop(decoder);
+            storage(file.rewind())?;
+            large_png::render(file, dims, selection, u32::from(options.max_edge), false)?
+        } else {
+            let image =
+                DynamicImage::from_decoder(decoder).map_err(|_| IngestError::InvalidMedia)?;
+            if native == dims {
+                image
+            } else {
+                image.crop_imm(selection.x, selection.y, selection.width, selection.height)
+            }
+        };
+        Ok((
+            display,
+            json!({
+                "source_dimensions":dims, "native_selection":selection,
+                "exif_orientation":orientation,"orientation_applied":false,
+                "full_decode_bytes":full_decode_bytes,
+                "decoder":if streamed {"png_rows"} else {"full"}
+            }),
+        ))
+    })
+}
+
+fn prepare_sized(
+    settings: &Settings,
+    source: &str,
+    options: &PreviewOptions,
+    native_override: Option<(u32, u32)>,
+    load: impl FnOnce() -> Result<(DynamicImage, Value), IngestError>,
+) -> Result<Prepared, IngestError> {
     options.validate()?;
     let key = format!(
         "{:x}",
@@ -198,9 +282,9 @@ pub(super) fn prepare(
         return Ok(Prepared { value, hit: true });
     }
     let (image, facts) = load()?;
-    let native = image.dimensions();
+    let native = native_override.unwrap_or_else(|| image.dimensions());
     let edge = u32::from(options.max_edge);
-    let display = if native.0 > edge || native.1 > edge {
+    let display = if image.width() > edge || image.height() > edge {
         image.thumbnail(edge, edge)
     } else {
         image

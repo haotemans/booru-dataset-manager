@@ -168,6 +168,21 @@ impl SqliteCatalog {
         paths: &[PathBuf],
         minimum_short_side: u32,
     ) -> Result<LocalImportPreview, IngestError> {
+        self.preview_local_files_with_policy(
+            root,
+            paths,
+            minimum_short_side,
+            bdm_domain::ingest::default_flatten_transparency(),
+        )
+    }
+
+    pub(crate) fn preview_local_files_with_policy(
+        &self,
+        root: &Path,
+        paths: &[PathBuf],
+        minimum_short_side: u32,
+        flatten: bool,
+    ) -> Result<LocalImportPreview, IngestError> {
         if !(1..=64).contains(&paths.len()) || !valid_minimum_short_side(minimum_short_side) {
             return Err(IngestError::InvalidMedia);
         }
@@ -218,6 +233,14 @@ impl SqliteCatalog {
                 duplicate_of_index: None,
             };
             let source = read_capped_bytes(&item.path).and_then(|bytes| {
+                if image::guess_format(&bytes).ok() == Some(image::ImageFormat::Png) {
+                    let dims = import_dimensions(&bytes, image::ImageFormat::Png)?;
+                    if large_png::import_preview(&bytes, dims, minimum_short_side, flatten)?
+                        .is_some()
+                    {
+                        return Ok((bytes, [dims.0, dims.1]));
+                    }
+                }
                 let (_, image) = decode_static_image(&bytes, None, minimum_short_side)?;
                 Ok((bytes, [image.width(), image.height()]))
             });

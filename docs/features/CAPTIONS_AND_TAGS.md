@@ -50,3 +50,49 @@ New successful image-based Tag and Caption jobs do **not** require a human text-
 This does not remove the **image upload authorization** step, which is a privacy/permission gate separate from text-result review.
 
 Training export already writes one image and same-basename `media_<id>.txt` in the export, choosing the current Tag or Caption artifact by the selected export mode. The internal `.tags.txt` filename is intentionally not used as the training sidecar.
+
+## Final-image training bundle (Agent v3, additive)
+
+A full current-image view advertises `training_instances_v1`. After a final
+`keep` with an explicit retained-elements inventory, `annotate` or
+`work_annotate` may submit a complete optional `training` object. A leased
+plan must request both `caption` and `regions`; a regular `caption` is
+still needed to fulfill the existing TXT target. Example field:
+
+```json
+{
+  "training": {
+    "short_caption": "Two figures face each other.",
+    "long_caption": "The figure at left wears a blue coat. The other figure stands at right in a white dress.",
+    "instances": [
+      {"instance_id":"left","character_tag":"hero","variant_tag":"hero_blue","bbox_1000_xyxy":[0,0,450,1000],"tags":["blue coat"],"caption":"The left figure wears a blue coat."},
+      {"instance_id":"right","character_tag":"hero","variant_tag":"hero_white","bbox_1000_xyxy":[510,120,984,990],"tags":["white dress"],"caption":"The right figure wears a white dress."}
+    ]
+  }
+}
+```
+
+The example assumes both variants occur in source metadata and have verified
+direct relations to the named character, and both clothing tags are verified
+general tags. Omit uncertain identity fields. The local validator cannot infer
+who is where. It rejects unknown bindings, duplicate IDs or boxes, unknown or
+noncanonical tags, known identity names in anonymous prose, empty bundles,
+out-of-bounds or empty regions. Limits: 64 instances, 64 tags per instance,
+2,048 bytes per short or instance caption, 8,192 per long caption, 128 KiB
+serialized bundle. Coordinates are integer edges relative to the top-left of
+the current image, 0–1000, with exclusive right/bottom. Use the existing
+floor(edge × source dimension / 1000) mapping for source pixels, not preview
+dimensions. `TrainingAnnotation::inline_bbox_caption()` derives inline box
+text; the structured data remains authoritative.
+
+Omit `training` to preserve a current bundle. If an imported bundle is stale,
+the full view hides it and sets `training_requires_refresh`; an independent
+successful save archives that stale bundle in the local audit log rather
+than binding old boxes to new pixels. Replacement requires `overwrite` and an
+unchanged lease revision, or `expected_annotation_revision` from a fresh
+standalone full view. Updated descriptions and instance records are stored
+together in `annotation_details.training`, keyed by the enclosing
+`image_sha256`, and included in the existing export index. They do not alter
+the raw sidecar or create additional TXT files. A passed local check does not
+verify visual accuracy, confidence, caption completeness, identity placement,
+or all cross-caption contradictions. Inspect the actual pixels.

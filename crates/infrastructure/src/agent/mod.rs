@@ -1,4 +1,6 @@
 //! Local stdio MCP adapter. The client supplies the vision/reasoning model.
+mod admission;
+mod changes;
 mod collection_scope;
 mod composite;
 pub mod contract;
@@ -13,6 +15,7 @@ pub mod service;
 pub mod source_use;
 mod state;
 mod tools;
+mod vision;
 pub use service::{AgentService, ServiceReply};
 pub use state::{snapshot, AgentSnapshot, CatalogObserver};
 pub use tools::DeletionReview;
@@ -56,12 +59,23 @@ fn mcp_reply(reply: ServiceReply) -> CallToolResult {
     }
 }
 
+fn overloaded() -> CallToolResult {
+    mcp_reply(ServiceReply::error(json!({
+        "error": {
+            "code": "server_busy",
+            "message": "This request did not start. Retry after an in-flight BDM operation completes.",
+            "retryable": true
+        }
+    })))
+}
+
 pub const POLICY: &str = include_str!("policy.txt");
 
 #[derive(Clone)]
 pub struct AgentServer {
     service: AgentService,
     tool_router: ToolRouter<Self>,
+    admission: admission::Admission,
 }
 
 type CropPreviews = std::collections::BTreeMap<(i64, String, [u32; 4]), (String, String)>;
@@ -81,9 +95,19 @@ impl AgentServer {
         operation: String,
         input: serde_json::Value,
     ) -> CallToolResult {
+        let Some(permit) = self.admission.operation(&operation) else {
+            return overloaded();
+        };
         let service = self.service.clone();
-        match tokio::task::spawn_blocking(move || service.execute(&operation, input)).await {
-            Ok(reply) => mcp_reply(reply),
+        match tokio::task::spawn_blocking(move || {
+            // Dropping the caller future must not return capacity while
+            // the blocking worker still owns the underlying operation.
+            let _permit = permit;
+            mcp_reply(service.execute(&operation, input))
+        })
+        .await
+        {
+            Ok(reply) => reply,
             Err(_) => mcp_reply(ServiceReply::error(
                 json!({"error":{"code":"worker_failed","message":"Inspect job status before retrying a write"}}),
             )),
@@ -99,6 +123,7 @@ impl AgentServer {
         Ok(Self {
             service: AgentService::open(catalog, project_root, library_root, writes)?,
             tool_router: Self::tool_router(),
+            admission: admission::Admission::default(),
         })
     }
 
@@ -108,8 +133,12 @@ impl AgentServer {
             + Send
             + 'static,
     {
+        let Some(permit) = self.admission.work() else {
+            return overloaded();
+        };
         let service = self.service.clone();
         let outcome = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let mut repo = service.connection(read_only)?;
             let settings = &service.settings;
             let outcome = task(&mut repo, settings);
@@ -123,11 +152,11 @@ impl AgentServer {
                     );
                 }
             }
-            outcome
+            outcome.map(mcp_reply)
         })
         .await;
         match outcome {
-            Ok(Ok(result)) => mcp_reply(result),
+            Ok(Ok(result)) => result,
             Ok(Err(error)) => mcp_reply(tools::error_result(error)),
             Err(_) => CallToolResult::error(vec![ContentBlock::text(
                 "Local tool failed; inspect the image again before retrying.",
@@ -140,6 +169,7 @@ fn operation_tool(operation: &str) -> &'static str {
     match operation {
         "pipeline" => "bdm_pipeline",
         "artist" => "bdm_artist",
+        "changes" => "bdm_changes",
         "quality_scan" => "bdm_quality_scan",
         "aesthetic_scan" => "bdm_aesthetic_scan",
         "work_next" => "bdm_work_next",
@@ -354,6 +384,7 @@ impl AgentServer {
                 | "character_relations_discover"
                 | "character_relations_decide"
                 | "character_override"
+                | "changes"
                 | "doctor"
                 | "download_submit"
                 | "download_query_submit"
@@ -399,6 +430,17 @@ impl AgentServer {
     )]
     fn bdm_policy(&self) -> CallToolResult {
         mcp_reply(self.service.policy())
+    }
+
+    #[tool(
+        description = "Read one page of committed local catalog invalidations, after an exclusive event ID. Refresh affected state before saving next_cursor. If snapshot_required, refresh the full state first and resume at the returned head. Do not reuse a cursor after changing/restoring catalogs.",
+        annotations(read_only_hint = true)
+    )]
+    async fn bdm_changes(
+        &self,
+        Parameters(args): Parameters<changes::ChangesArgs>,
+    ) -> CallToolResult {
+        self.execute_operation("changes".into(), json!(args)).await
     }
 
     #[tool(
@@ -491,7 +533,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Resolve a visually inspected duplicate pair using both fresh image hashes. Select one survivor to queue the other, or null to keep both. Collection associations are preserved when queued duplicates are finally deleted."
+        description = "Resolve a pending scanned pair after viewing both current images. Only unedited pixel-identical originals without conflicting reviews are eligible to queue one for human deletion review. Use null to keep distinct variants; leave uncertain pairs pending."
     )]
     async fn bdm_resolve_duplicates(
         &self,

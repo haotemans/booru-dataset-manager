@@ -143,13 +143,30 @@ macro_rules! crop_payload {
         }
     };
 }
+#[derive(Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct CropComposition {
+    /// Full current-image xyxy in 0..1000. Every protected rectangle must fit after alignment.
+    pub protected_regions: Vec<[u32; 4]>,
+    /// Full current-image xyxy in 0..1000. Must be disjoint from the final native selection.
+    pub removed_regions: Vec<[u32; 4]>,
+    pub predicted_benefits: Vec<String>,
+    pub risks: Vec<String>,
+}
+
 crop_payload!(CropPreviewPayload {
+    /// Optional visual rationale for the candidate. A second distinct preview enables A/B comparison.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub composition: Option<CropComposition>,
     #[serde(default="PreviewOptions::compact")]
     pub preview: PreviewOptions,
 });
 crop_payload!(CropApplyPayload {
     /// Echo the exact inspected crop preview's SHA, never a display file hash.
     pub preview_sha256: String,
+    /// Optional measured host usage for the crop decision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_usage: Option<super::vision::HostUsage>,
 });
 
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -219,6 +236,10 @@ macro_rules! job_plan_args {
         #[serde(deny_unknown_fields)]
         pub struct $name {
             pub mode: JobMode,
+            /// Optional external-host routing and per-job Agent lease limit. Curate/annotate only.
+            #[serde(default, deserialize_with="super::params::supplied", skip_serializing_if="Option::is_none")]
+            #[schemars(with="super::vision::Profile")]
+            pub vision_agent: Option<super::vision::Profile>,
             /// Curate only. Enable the illustration preset and require this aesthetic minimum (0..10).
             #[serde(skip_serializing_if="Option::is_none")]
             pub illustration_minimum: Option<f64>,
@@ -270,6 +291,9 @@ pub struct JobStatusArgs {
     pub limit: Option<u32>,
     #[serde(default)]
     pub include_plan: bool,
+    /// Aggregate optional host reports from successful write receipts for this job.
+    #[serde(default)]
+    pub include_usage: bool,
 }
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -473,6 +497,7 @@ pub const SCHEMA_OPERATIONS: &[&str] = &[
     "policy",
     "doctor",
     "status",
+    "changes",
     "collections",
     "dataset",
     "list",
@@ -533,6 +558,7 @@ pub fn operation_schema(operation: &str) -> Option<serde_json::Value> {
         "quality_scan" => schema!(QualityScan),
         "aesthetic_scan" => schema!(AestheticScan),
         "pipeline" => schema!(Pipeline),
+        "changes" => schema!(super::changes::ChangesArgs),
         "collections" | "list" => schema!(ListArgs),
         "dataset" => schema!(crate::datasets::Command),
         "view" => schema!(ViewArgs),

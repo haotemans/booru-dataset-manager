@@ -8,6 +8,8 @@ use bdm_domain::ingest::StoredMedia;
 use eframe::egui::{self, vec2, Rect, RichText, Sense};
 use std::sync::mpsc::Receiver;
 
+mod training;
+
 pub struct ReviewState {
     pub tab: usize,
     pub auto_advance: bool,
@@ -539,7 +541,7 @@ impl BdmApp {
                 });
                 ui.checkbox(&mut self.media_review.show_annotation_boxes, "显示标注框")
                     .on_hover_text(
-                        "文字、水印、贴纸等区域；仅显示与当前图片哈希一致的标注，不修改图片像素。",
+                        "人物、文字、水印、贴纸等区域；仅显示与当前图片哈希一致的标注，不修改图片像素。",
                     );
                 ui.label(
                     RichText::new("← → 切图 · 滚轮缩放 · 双击适应")
@@ -768,10 +770,7 @@ impl BdmApp {
         if !self.media_review.show_annotation_boxes {
             return;
         }
-        let Some(details) = self.workflows.annotation_details.get(&id) else {
-            return;
-        };
-        let Some(current) = self.ingest.stored.get(&id) else {
+        let Some(details) = self.current_review_details(id) else {
             return;
         };
         let draw = |bbox: [i64; 4], label: &str, color: egui::Color32| {
@@ -790,9 +789,26 @@ impl BdmApp {
             );
             painter.galley(at + vec2(2.0, 1.0), text, color);
         };
-        for (bbox, label, color) in annotation_boxes(details, &current.sha256) {
+        for (bbox, label, color) in annotation_boxes(details) {
             draw(bbox, label, color);
         }
+    }
+
+    fn current_review_details(
+        &self,
+        id: usize,
+    ) -> Option<&bdm_infrastructure::ai::AnnotationDetails> {
+        if self.image_editor.visible
+            && self.image_editor.show_preview
+            && (self.image_editor.preview.is_some() || self.image_editor.texture.is_some())
+        {
+            return None;
+        }
+        let sha = &self.ingest.stored.get(&id)?.sha256;
+        self.workflows
+            .annotation_details
+            .get(&id)
+            .filter(|d| !sha.is_empty() && d.image_sha256.as_ref() == Some(sha))
     }
 
     fn review_info(&mut self, ui: &mut egui::Ui, media: &Media, height: f32) {
@@ -891,7 +907,11 @@ impl BdmApp {
             .min_scrolled_height(body_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if content.is_empty() {
+                let details = self.current_review_details(id);
+                let training = details.and_then(|d| d.training.as_ref()).filter(|_| tab == 2);
+                if content.is_empty() && training.is_some() {
+                    ui.label(RichText::new("暂无独立 TXT 描述").size(12.0).color(MUTED));
+                } else if content.is_empty() {
                     ui.add_space((body_height * 0.23).max(12.0));
                     ui.vertical_centered(|ui| {
                         let (rect, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
@@ -1010,7 +1030,11 @@ impl BdmApp {
                         ui.add_space(16.0);
                     }
                 }
-                if let Some(details) = self.workflows.annotation_details.get(&id).cloned() {
+                let mut show_boxes = self.media_review.show_annotation_boxes;
+                if let Some(data) = training {
+                    training::section(ui, data, &mut show_boxes);
+                }
+                if let Some(details) = details {
                     if !details.text_regions.is_empty() || !details.special_elements.is_empty() {
                         ui.add_space(10.0);
                         egui::Frame::none()
@@ -1058,6 +1082,7 @@ impl BdmApp {
                             });
                     }
                 }
+                self.media_review.show_annotation_boxes = show_boxes;
                 if tab != 0 && !self.demo && !self.is_capture() {
                     ui.add_space(10.0);
                     egui::Frame::none()
@@ -1582,11 +1607,7 @@ fn raw_tag_groups(
 
 fn annotation_boxes(
     details: &bdm_infrastructure::ai::AnnotationDetails,
-    sha: &str,
-) -> Vec<([i64; 4], &'static str, egui::Color32)> {
-    if details.image_sha256.as_deref() != Some(sha) {
-        return Vec::new();
-    }
+) -> Vec<([i64; 4], &str, egui::Color32)> {
     let mut boxes = Vec::new();
     for region in details.text_regions.iter().filter(|r| r.is_valid()) {
         let watermark = region.kind == "watermark";
@@ -1614,6 +1635,15 @@ fn annotation_boxes(
                 AMBER
             },
         ));
+    }
+    if let Some(bundle) = &details.training {
+        for subject in training::subjects(bundle) {
+            boxes.push((
+                subject.bbox_1000_xyxy,
+                subject.instance_id.as_str(),
+                HOVER_LINE,
+            ));
+        }
     }
     boxes
 }
@@ -1645,12 +1675,127 @@ mod tests {
             }],
             ..Default::default()
         };
-        let boxes = annotation_boxes(&details, "current-sha");
+        let mut app = sample_with_source();
+        app.ingest.stored.get_mut(&3).unwrap().sha256 = "current-sha".into();
+        app.workflows.annotation_details.insert(3, details);
+        let boxes = annotation_boxes(app.current_review_details(3).unwrap());
         assert_eq!(boxes.len(), 2);
         assert_eq!(boxes[0].1, "水印");
         assert_eq!(boxes[1].1, "贴纸");
         assert_ne!(boxes[0].2, boxes[1].2);
-        assert!(annotation_boxes(&details, "new-crop-sha").is_empty());
+        app.ingest.stored.get_mut(&3).unwrap().sha256 = "new-crop-sha".into();
+        assert!(app.current_review_details(3).is_none());
+    }
+
+    #[test]
+    fn final_training_panel_and_overlay_bind_variants_and_hide_edited_pixels() {
+        use bdm_infrastructure::ai::{AnnotationDetails, SubjectInstance, TrainingAnnotation};
+        let mut app = sample_with_source();
+        app.demo = false;
+        app.media_review.tab = 2;
+        app.media_review.show_annotation_boxes = true;
+        app.workflows.artifacts.clear();
+        app.ingest.stored.get_mut(&3).unwrap().sha256 = "final-sha".into();
+        let subject = |id: &str, outfit: &str, bbox| SubjectInstance {
+            instance_id: id.into(),
+            character_tag: Some("alex".into()),
+            variant_tag: Some(outfit.into()),
+            bbox_1000_xyxy: bbox,
+            tags: vec!["hat".into()],
+            caption: format!("Visible {outfit}"),
+        };
+        app.workflows.annotation_details.insert(
+            3,
+            AnnotationDetails {
+                image_sha256: Some("final-sha".into()),
+                training: Some(TrainingAnnotation {
+                    short_caption: Some("Two versions".into()),
+                    long_caption: Some("Two versions of a character wearing hats.".into()),
+                    instances: vec![
+                        subject("left", "jacket", [0, 100, 490, 900]),
+                        subject("right", "coat", [510, 100, 1000, 900]),
+                        subject("invalid", "gloves", [10, 10, 1001, 80]),
+                    ],
+                }),
+                ..Default::default()
+            },
+        );
+        let media = app
+            .library
+            .media
+            .iter()
+            .find(|m| m.id == 3)
+            .unwrap()
+            .clone();
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let render = |app: &mut BdmApp| {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(370.0, 1150.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.review_info(ui, &media, 1100.0);
+                        app.paint_annotation_boxes(
+                            ui.painter(),
+                            Rect::from_min_size(egui::pos2(10.0, 10.0), vec2(300.0, 300.0)),
+                            3,
+                        );
+                    });
+                },
+            );
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|shape| {
+                    if let egui::Shape::Text(t) = shape.shape {
+                        Some(t.galley.text().to_owned())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let visible = render(&mut app);
+        // The label appears once in the legend and once in the painter.
+        for id in ["left", "right"] {
+            assert_eq!(
+                visible.iter().filter(|s| s.as_str() == id).count(),
+                2,
+                "{visible:?}"
+            );
+        }
+        for s in [
+            "Two versions",
+            "Two versions of a character wearing hats.",
+            "变体：jacket",
+            "变体：coat",
+            "[510, 100, 1000, 900]",
+            "Visible coat",
+        ] {
+            assert!(visible.iter().any(|label| label == s), "{visible:?}");
+        }
+        assert!(!visible
+            .iter()
+            .any(|s| s == "invalid" || s.contains("gloves")));
+        assert!(app.workflows.artifacts.is_empty());
+        app.image_editor.visible = true;
+        app.image_editor.show_preview = true;
+        app.image_editor.texture = Some(ctx.load_texture(
+            "changed-pixels",
+            egui::ColorImage::example(),
+            Default::default(),
+        ));
+        assert!(!render(&mut app)
+            .iter()
+            .any(|s| s == "left" || s == "Two versions"));
+        app.image_editor.visible = false;
+        app.ingest.stored.get_mut(&3).unwrap().sha256 = "replaced-sha".into();
+        assert!(!render(&mut app)
+            .iter()
+            .any(|s| s == "left" || s == "Two versions"));
     }
 
     fn sample() -> BdmApp {
@@ -2278,8 +2423,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn original_tag_groups_use_source_categories_without_losing_tokens_or_copy_text() {
+    fn sample_with_source() -> BdmApp {
         let post = bdm_domain::ingest::SourcePost {
             provider: bdm_domain::sources::SourceProvider::Danbooru,
             id: 3,
@@ -2305,7 +2449,7 @@ mod tests {
                 artist_scope: Default::default(),
                 character_override: Default::default(),
                 id: 3,
-                post: post.clone(),
+                post,
                 path: Default::default(),
                 thumbnail: Default::default(),
                 sha256: String::new(),
@@ -2317,6 +2461,13 @@ mod tests {
                 edit: None,
             },
         );
+        app
+    }
+
+    #[test]
+    fn original_tag_groups_use_source_categories_without_losing_tokens_or_copy_text() {
+        let mut app = sample_with_source();
+        let post = app.ingest.stored[&3].post.clone();
         let media = app.library.media.iter().find(|m| m.id == 3).unwrap();
         assert_eq!(app.review_text(media, 0), post.tag_string);
         let groups = raw_tag_groups(&post.tag_string, Some(&post), &app.workflows.rules);

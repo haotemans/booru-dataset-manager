@@ -133,7 +133,9 @@ Full curation routes preliminary crop candidates through a preview before a fina
 
 Point the desktop and BDM MCP/CLI at the same catalog and library. The desktop
 keeps a read-only SQLite observer and checks committed changes about once per
-second, including native edits without audit events. Reads and rolled-back
+second, including native edits without audit events. An unchanged SQLite
+`data_version` skips the rejection join; a change still triggers a catalog reload,
+not a per-row patch. Reads and rolled-back
 transactions do not generate refreshes. Downloads and workflows no longer block
 these polls. While an image editor is open, refresh waits until it closes to
 preserve unsaved input; pending committed changes are then loaded automatically.
@@ -143,6 +145,40 @@ reads native changes without restarting MCP. Image-hash, annotation-revision and
 lease checks continue to reject stale writes. This synchronization applies to
 one shared local catalog; separate catalogs on other machines still require the
 explicit ModelScope transfer/catalog synchronization operations.
+
+### Resumable local invalidations (v1)
+
+Use CLI `changes`, typed MCP `bdm_changes`, or `bdm_agent` operation `changes` for
+one read-only page. CLI `watch` streams those same pages as JSON Lines. The
+optional input file contains e.g. `{"after":42,"limit":64}` (exclusive event ID,
+default 0; page size 1–256, default 64). Existing v7 catalogs without the feed
+need one authorized initialization via the desktop or `init --allow-writes`.
+
+```text
+bdm changes --catalog ABS_DB --project-root ABS_DIR --library-root ABS_DIR
+bdm watch --catalog ABS_DB --project-root ABS_DIR --library-root ABS_DIR --input cursor.json
+```
+
+Each page has `head`, `next_cursor`, `snapshot_required`, and `events` in ascending
+`id` order. Each event gives a `topic`, `entity_id`, and `operation`, not an
+authoritative object or a command to apply. Re-query relevant media, source,
+membership, annotation, quality, review, collection, tag rules, download or job
+state (including handoff/work). Coalesce repeated invalidations as needed.
+Deduplicate by event ID per catalog; save `next_cursor` **only after** processing
+the page, and use it as `after` on reconnect. If behind `head`, read again.
+
+The feed retains 8,192–8,255 recent invalidations once full. A missing range
+or cursor ahead of the feed sets `snapshot_required`; watch prints this page
+and exits with code 2. On first sync or a gap, take the returned `head` **before**
+reloading full state, then resume from that head. Repeat if the window rolled
+over during reload. Always restart and rebuild on catalog replacement, restore
+or switch, even at the same path: event IDs alone cannot identify a catalog.
+
+Watch emits an initial page even when empty, drains backlog immediately, then
+checks a connection-local revision every 500 ms and sends a page at least every
+30 seconds while idle. It finishes each read transaction before writing stdout.
+Slow readers may fall outside the replay window but cannot hold up the writer.
+This is local observation, not a remote listener or an exhaustive audit log.
 
 ## Lease, failure and recovery rules
 
@@ -254,3 +290,41 @@ A running curation job has one active turn: `agent` by default or `human`. The w
 The first desktop slice can claim and actually view initial or post-crop review images, then explicitly approve unchanged pixels for annotation when no further crop or retained-element boxes are needed. The same assessment validator applies (including the configured illustration threshold). Returning the task to the Agent resumes from annotation, with a fresh inspection on the new lease, not a second initial review. Desktop crop/annotation controls outside this handoff screen do not yet count as queue steps. Upgrade desktop and MCP together before testing on one catalog.
 
 For an isolated Linux smoke test, set `BDM_SAFEBOORU_TEST_IMAGE` to an absolute path to one static General-rated PNG/JPEG with short side at least 800, then run the ignored `safebooru_linux_curation_handoff` test. The test imports the file into a disposable catalog and writes a synthetic caption; it does not call a model or contact backup services. It does not establish live BDM provider ingestion or human GUI input.
+
+## BDM Next：外部视觉宿主、租约上限与计量
+
+在 `job_plan` / `job_submit` 的 `curate` 或 `annotate` 请求中可以加入以下字段（示例型号并不表示运行环境实际具有这些模型）：
+
+```json
+{
+  "vision_agent": {
+    "preferred_model": "Hydrogen",
+    "models": {"caption": "host:caption"},
+    "fallback_model": "Luna",
+    "automatic_fallback": true,
+    "available_models": ["Luna", "host:caption"],
+    "prompt_versions": {"caption": "v2"},
+    "max_in_flight": 2
+  }
+}
+```
+
+- 该配置进入计划摘要和持久化任务选项。显式传入 `vision_agent: {}` 默认每任务最多同时持有 2 张 Agent 图片租约（范围 1–16）；跨 CLI/MCP 客户端在原领取事务内执行，批量领取可能少于请求值。不传该配置保留 v3 的领取限制。它不是全进程图片解码或网络并发限制。精细分析首选 `work_next`，一次只交付一张图；批量领取也要逐张查看。
+- 完整当前图的 `work_view`、`work_next`、`work_apply_view` 返回 `vision_context`。从 `policy.instructions` 读取稳定 UTF-8 前缀（SHA-256 见 `vision_agent.prefix_sha256`），动态参数、元数据、图像和任务在后。不同图片应隔离内容，不能用缓存判断跳过实际检查。每个任务的 `analysis_seed` 包含协议、策略、阶段、对应 Prompt 版本、图片 ID、当前 SHA、裁剪信息和必要的标注修订等。宿主仍须自行验证其他输入、模型版本及缓存能力。没有自动复用旧结论。
+- 模型以宿主实际 ID 配置。默认优先 Hydrogen；`available_models` 只能填写宿主已确认的可用 ID（最多 32 个），未提供时状态为 `unverified`。只有显式允许且候选模型确实在声明列表中才建议自动回退。不可用时为 `unavailable`。宿主仍要复核实际可用性和许可。各项均为路由提示，不代表已执行、不增加处理范围、不会发起上传、也不改变 Google 的逐图授权。
+- `models` 与 `prompt_versions` 可按 `screening`、`aesthetic`、`watermark`、`crop`、`tags`、`caption`、`bbox`、`review` 配置。预留的 `variation` 不创建双图任务。仅填非敏感标识符，禁止密钥、用户数据或 Prompt 正文。
+- 确有宿主计量时，可在 `work_assess`、`work_annotate`、`work_apply` 的业务 payload 内加入例如 `"host_usage":{"task":"caption","model_version":"v1","input_tokens":1000,"cached_input_tokens":512,"elapsed_ms":900}`。任务类型必须符合当前阶段与请求目标，`model` 是实际执行型号，版本与输入 token 数必填。无数据省略，不支持缓存统计时省略 `cached_input_tokens`，不可用展示预览命中数代替。复合操作填在对应子 payload 内，同一次推理仅报告一次。实际模型及版本进入成功回执的 `analysis_key`。回执不会自动触发重试、收费或缓存写回。
+- `job_status` 指定 `include_usage:true` 才聚合此任务的成功写入回执，重放与复合父回执不重复计入。命中率为 `cached_input_tokens > 0` 的报告数除以报告缓存计量的数量；没有分母时为 `null`，不代表全量计费审计或已验证的模型执行。测试：`cargo test --locked -p bdm-infrastructure --lib agent::vision::`，使用本地合成图和合成计量，不调用模型。
+
+复现领取查询基准：`cargo test --locked -p bdm-infrastructure --lib agent::vision::tests::benchmark_claim_selector -- --ignored --nocapture`。它在临时内存 SQLite 中创建 100 个合成任务、100 万条工作记录（99 万条已完成，末批首张已有租约），比较基准提交与当前实现对同一个下一条记录的选择。各运行 9 次、输出中位纳秒，分别检查有无 job_id 两种情况。只度量 SQL 选取，不代表图片处理、整次领取、真实图库或 Windows 资源消耗。指定 job_id 时必须为正整数，错误类型不再扩大为整队列领取。
+
+### stdio MCP overload
+
+Each stdio server allows two ordinary blocking calls and reserves two separate
+slots for lease heartbeat, release and job control. The limit is shared by
+server clones and covers image reply encoding. A full lane returns
+`error.code = "server_busy"` and `retryable = true` before opening a catalog or
+starting the request. Apply backoff and normally use the original request ID
+for retried idempotent mutations. Disconnecting a caller does not release its
+slot before the underlying blocking call finishes. These limits do not replace
+persistent job leases and do not cap separate CLI, GUI, or daemon processes.

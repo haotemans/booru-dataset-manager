@@ -430,12 +430,10 @@ pub(crate) struct Center {
 
 impl Center {
     fn start(app: &BdmApp, ctx: &egui::Context, mode: usize) -> Self {
-        let filtered;
         let media = if app.gallery {
-            filtered = app.filtered_media();
-            &filtered
+            app.filtered_media()
         } else {
-            &app.library.media
+            app.library.media.iter().collect()
         };
         let mut center = Self {
             total: media.len(),

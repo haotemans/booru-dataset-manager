@@ -3,7 +3,7 @@ use bdm_ports::IngestError;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Seek, Write},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -76,14 +76,7 @@ pub fn run(
     repo.save_workflow(job)?;
     let result: Result<(), IngestError> = (|| {
         guard::directory(destination)?;
-        let all = repo.list_media()?;
-        let mut plan = report::Plan::build(
-            job,
-            destination,
-            &all,
-            &repo.list_artifacts()?,
-            &repo.tag_rules()?,
-        )?;
+        let mut plan = report::Plan::build(job, destination, repo)?;
         if !job.export_fingerprint.is_empty() {
             if job.export_fingerprint != plan.fingerprint()? {
                 return Err(IngestError::StorageDetails(
@@ -104,21 +97,19 @@ pub fn run(
                 break;
             }
             let id = job.ids[job.cursor];
-            let Some(media) = all.iter().find(|m| m.id == id) else {
+            let Some(report::Input {
+                media,
+                text,
+                annotation_sha256,
+            }) = plan.input(repo, job, job.cursor)?
+            else {
                 job.cursor += 1;
                 continue;
             };
-            let Some(content) = plan.content.get(&id) else {
-                job.cursor += 1;
-                continue;
-            };
+            let content = text.as_str();
             let base = format!("media_{id}");
             let directory = destination.join(&base);
             let image_name = format!("{base}.{}", media.current_extension());
-            let original = storage(fs::read(&media.path))?;
-            if format!("{:x}", Sha256::digest(&original)) != media.sha256 {
-                return Err(IngestError::Integrity);
-            }
             // The current input and a preserved manual TXT may differ. Bind
             // both so that a stale request cannot validate a resumed pair.
             let requested_text_sha256 = (!content.trim().is_empty())
@@ -137,10 +128,18 @@ pub fn run(
                     "text_kind":job.mode,
                     "text_sha256":requested_text_sha256,
                     "requested_text_sha256":requested_text_sha256,
+                    "requested_annotation_sha256":annotation_sha256,
                     "layout":"flat"
                 });
                 if job.export_layout == "multi-resolution" {
-                    let image = storage(image::load_from_memory(&original))?;
+                    let original = crate::ingest::read_capped_bytes(&media.path)?;
+                    if format!("{:x}", Sha256::digest(&original)) != media.sha256 {
+                        return Err(IngestError::Integrity);
+                    }
+                    // Share the static decoder's limits. Large originals remain
+                    // exportable at native size without a full decode.
+                    let (_, image) = crate::ingest::decode_static_image(&original, None, 1)?;
+                    drop(original);
                     let mut exported = false;
                     for resolution in bdm_domain::training::RESOLUTIONS {
                         let Ok(plan) =
@@ -168,7 +167,7 @@ pub fn run(
                             &variant_root,
                             &base,
                             &variant_name,
-                            &bytes,
+                            std::io::Cursor::new(&bytes),
                             content,
                             &variant,
                         )?;
@@ -186,7 +185,7 @@ pub fn run(
                         destination,
                         &base,
                         &image_name,
-                        &original,
+                        storage(fs::File::open(&media.path))?,
                         content,
                         &manifest,
                     )?;
@@ -197,14 +196,14 @@ pub fn run(
                 report(job);
                 continue;
             }
-            let manifest = serde_json::json!({"schema":"bdm-export-v1","media_id":id,"image":image_name,"sha256":media.sha256,"source":media.post,"current_dimensions":media.dimensions(),"edit":media.edit,"collections":media.collections,"review":"keep","text_kind":job.mode,"text_sha256":requested_text_sha256,"requested_text_sha256":requested_text_sha256});
+            let manifest = serde_json::json!({"schema":"bdm-export-v1","media_id":id,"image":image_name,"sha256":media.sha256,"source":media.post,"current_dimensions":media.dimensions(),"edit":media.edit,"collections":media.collections,"review":"keep","text_kind":job.mode,"text_sha256":requested_text_sha256,"requested_text_sha256":requested_text_sha256,"requested_annotation_sha256":annotation_sha256});
             guard::directory(&directory)?;
             storage(fs::create_dir_all(&directory))?;
             write_managed_pair(
                 &directory,
                 &base,
                 &image_name,
-                &original,
+                storage(fs::File::open(&media.path))?,
                 content,
                 &manifest,
                 &directory.join("manifest.json"),
@@ -215,8 +214,7 @@ pub fn run(
             report(job);
         }
         if job.cursor == job.ids.len() {
-            plan.verify_checkpoint(destination, job)?;
-            annotations::write_index(repo, job, destination)?;
+            annotations::write_index(repo, job, destination, &mut plan)?;
             if job.export_layout == "flat" && !job.accepted.is_empty() {
                 write_training_config(destination, 1024, false)?;
             } else if job.export_layout == "multi-resolution" {
@@ -233,7 +231,8 @@ pub fn run(
         Ok(())
     })();
     if let Err(error) = &result {
-        job.state = if matches!(error, IngestError::StorageDetails(reason) if reason == WAIT_SPACE)
+        job.state = if matches!(error, IngestError::DiskFull)
+            || matches!(error, IngestError::StorageDetails(reason) if reason == WAIT_SPACE)
         {
             "paused"
         } else {
@@ -333,21 +332,29 @@ fn training_variant(
     image: &image::DynamicImage,
     plan: &bdm_domain::training::TrainingCrop,
 ) -> Result<Vec<u8>, IngestError> {
-    let resized = if [image.width(), image.height()] == plan.resized {
-        image.clone()
+    let resized;
+    let current = if [image.width(), image.height()] == plan.resized {
+        image
     } else {
-        image.resize_exact(
+        resized = image.resize_exact(
             plan.resized[0],
             plan.resized[1],
             image::imageops::FilterType::Lanczos3,
-        )
+        );
+        &resized
     };
-    let output = resized.crop_imm(
-        plan.offset[0],
-        plan.offset[1],
-        plan.output[0],
-        plan.output[1],
-    );
+    let cropped;
+    let output = if plan.resized == plan.output && plan.offset == [0, 0] {
+        current
+    } else {
+        cropped = current.crop_imm(
+            plan.offset[0],
+            plan.offset[1],
+            plan.output[0],
+            plan.output[1],
+        );
+        &cropped
+    };
     let mut bytes = std::io::Cursor::new(Vec::new());
     storage(output.write_to(&mut bytes, image::ImageFormat::Png))?;
     Ok(bytes.into_inner())
@@ -369,7 +376,7 @@ fn write_flat_pair(
     root: &Path,
     base: &str,
     image_name: &str,
-    image_bytes: &[u8],
+    image_reader: impl Read + Seek,
     content: &str,
     manifest: &serde_json::Value,
 ) -> Result<(), IngestError> {
@@ -380,7 +387,7 @@ fn write_flat_pair(
         root,
         base,
         image_name,
-        image_bytes,
+        image_reader,
         content,
         manifest,
         &manifest_dir.join(format!("{base}.json")),
@@ -524,15 +531,17 @@ fn write_managed_pair(
     root: &Path,
     base: &str,
     image_name: &str,
-    image_bytes: &[u8],
+    mut image_reader: impl Read + Seek,
     content: &str,
     manifest: &serde_json::Value,
     manifest_path: &Path,
 ) -> Result<(), IngestError> {
     guard::pair(root, base, manifest_path)?;
     let expected_image_sha = manifest["sha256"].as_str().ok_or(IngestError::Integrity)?;
+    let mut digest = Sha256::new();
+    let image_len = storage(std::io::copy(&mut image_reader, &mut digest))?;
     if !valid_image_name(base, image_name)
-        || format!("{:x}", Sha256::digest(image_bytes)) != expected_image_sha
+        || format!("{:x}", digest.finalize()) != expected_image_sha
     {
         return Err(IngestError::Integrity);
     }
@@ -626,15 +635,24 @@ fn write_managed_pair(
         &metadata_dir,
         &[
             if write_text { content.len() as u64 } else { 0 },
-            if write_image {
-                image_bytes.len() as u64
-            } else {
-                0
-            },
+            if write_image { image_len } else { 0 },
             receipt.as_ref().map_or(0, |bytes| bytes.len() as u64),
             intent_bytes.as_ref().map_or(0, |bytes| bytes.len() as u64),
         ],
     ))?;
+    // Stream native images and recheck the staged copy before creating any
+    // visible TXT or update intent. A source changed mid-copy cannot publish.
+    let mut staged_image = None;
+    if write_image {
+        storage(image_reader.rewind())?;
+        let mut temp = storage(tempfile::NamedTempFile::new_in(root))?;
+        let copied = storage(std::io::copy(&mut image_reader.take(image_len), &mut temp))?;
+        storage(temp.as_file().sync_all())?;
+        if copied != image_len || file_sha(temp.path())? != expected_image_sha {
+            return Err(IngestError::Integrity);
+        }
+        staged_image = Some(temp);
+    }
     if write_text {
         let mut temp = storage(tempfile::NamedTempFile::new_in(root))?;
         storage(temp.write_all(content.as_bytes()))?;
@@ -646,10 +664,7 @@ fn write_managed_pair(
         budget(lease.check(root))?;
         atomic_write(&intent, &bytes)?;
     }
-    if write_image {
-        let mut temp = storage(tempfile::NamedTempFile::new_in(root))?;
-        storage(temp.write_all(image_bytes))?;
-        storage(temp.as_file().sync_all())?;
+    if let Some(temp) = staged_image {
         budget(lease.check(root))?;
         if existing_sha.is_some() {
             if file_sha(&image_path)?.as_str()

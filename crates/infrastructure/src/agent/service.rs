@@ -128,11 +128,14 @@ impl AgentService {
         ServiceReply::success(
             json!({"protocol":"bdm-agent-v3","instructions":POLICY,"writes_enabled":self.settings.writes,
         "google_screening":{"approval":"trusted_host_one_shot","scope":"catalog_library_media_sha256_sources_pipeline","cache_only_by_default":true},
-        "capabilities":["finish_next","pipeline","quality_scan","aesthetic_scan","rich_text_regions","visual_regions","review_reasons","dataset_jsonl","crop_first_assessment","bucket_planning","jobs","work_leases","sql_paging","preset_crop_proposal","retained_element_boxes","tag_coverage_guard","typed_work_tools","display_preview_cache","compound_work","idempotent_claims","bidirectional_curation_handoff"],
+        "vision_agent":super::vision::policy(),
+        "mcp_admission":{"work":super::admission::WORK_LIMIT,"control":super::admission::CONTROL_LIMIT,"scope":"per_stdio_server","overload_code":"server_busy","rejected_requests_started":false},
+        "capabilities":["vision_routing","host_usage","training_instances_v1","ab_crop_candidates","finish_next","pipeline","quality_scan","aesthetic_scan","rich_text_regions","visual_regions","review_reasons","dataset_jsonl","crop_first_assessment","bucket_planning","jobs","work_leases","sql_paging","preset_crop_proposal","retained_element_boxes","tag_coverage_guard","typed_work_tools","display_preview_cache","compound_work","idempotent_claims","bidirectional_curation_handoff"],
         "compound_tools":{"next":"bdm_work_next","apply_view":"bdm_work_apply_view","finish":"bdm_work_finish","inspection":"Inspect actual returned pixels before subsequent decisions; no crop-preview bypass","write_semantics":"Ordered recoverable phases, not atomic rollback; read assessment/annotation results independently"},
         "typed_tools":{"pipeline":"bdm_pipeline","quality_scan":"bdm_quality_scan","aesthetic_scan":"bdm_aesthetic_scan","jobs":"bdm_job","downloads":"bdm_download","claim":"bdm_work_claim","view":"bdm_work_view","preview":"bdm_work_preview","apply":"bdm_work_apply","assess":"bdm_work_assess","annotate":"bdm_work_annotate","lease":"bdm_work_control","legacy":"bdm_agent"},
         "display_preview":{"new_work_tools_default":"1024-edge JPEG quality 90","legacy_default":"1024-edge PNG","max_edge_range":[256,2048],"memory_cache_max_bytes":33554432,"memory_cache_max_entries":32,"native_training_pixels_unchanged":true,"repeat_full_view":"Send known_preview_token only if this client retains the inspected preview; first view of a lease and changed current SHA always return pixels"},
         "crop_ratios":bdm_domain::training::RATIOS.iter().map(|r|r.0).collect::<Vec<_>>(),
+        "catalog_changes":{"version":1,"operation":"changes","tool":"bdm_changes","cli_stream":"watch","max_page_size":256,"snapshot_on_gap":true},
         "image_retention":{"original":1,"current":1,"thumbnail":1},"next":{"action":"resolve_scope_then_submit_or_inspect"}}),
         )
     }
@@ -188,6 +191,7 @@ impl AgentService {
             || matches!(
                 operation,
                 "quality_scan"
+                    | "changes"
                     | "collections"
                     | "list"
                     | "view"
@@ -305,6 +309,7 @@ impl AgentService {
                     repo.repair_character_outputs(&ids, apply)?,
                 ))
             }
+            "changes" => super::changes::read(&repo, args!(super::changes::ChangesArgs)),
             "collections" => tools::collections(&mut repo, settings, args!(ListArgs)),
             "list" => tools::list(&mut repo, settings, args!(ListArgs)),
             "view" => tools::view(&mut repo, settings, args!(ViewArgs)),

@@ -1079,7 +1079,9 @@ pub fn model_ready(root: &Path, model: &str) -> bool {
     runtime(root).is_file() && model_directory(root).join(format!("{model}.pt")).is_file()
 }
 pub fn hash(path: &Path) -> Result<String, IngestError> {
-    Ok(format!("{:x}", Sha256::digest(storage(fs::read(path))?)))
+    let mut sha = Sha256::new();
+    storage(std::io::copy(&mut storage(fs::File::open(path))?, &mut sha))?;
+    Ok(format!("{:x}", sha.finalize()))
 }
 
 fn run(mut command: Command, cancel: &AtomicBool) -> Result<(), IngestError> {

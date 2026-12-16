@@ -3,7 +3,6 @@ use super::{collection_scope, params::*, state, Settings};
 use crate::{ai, catalog::SqliteCatalog, editing, ingest::storage};
 use bdm_domain::{editing::CropRect, ingest::StoredMedia};
 use bdm_ports::{IngestError, SourceCredentialStore};
-use image::GenericImageView;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::Digest;
@@ -146,7 +145,12 @@ fn original(m: &StoredMedia, settings: &Settings) -> Result<PathBuf, IngestError
         m.path.clone()
     };
     let path = checked_path(&path, settings)?;
-    if format!("{:x}", md5::Md5::digest(storage(fs::read(&path))?)) != m.post.md5 {
+    let mut md5 = md5::Md5::new();
+    storage(std::io::copy(
+        &mut storage(fs::File::open(&path))?,
+        &mut md5,
+    ))?;
+    if format!("{:x}", md5.finalize()) != m.post.md5 {
         return Err(fail("A complete verified original is unavailable; the current edit is not being presented as an original."));
     }
     Ok(path)
@@ -368,26 +372,17 @@ pub(super) fn list(
     args: ListArgs,
 ) -> Result<ServiceReply, IngestError> {
     let limit = args.limit.unwrap_or(12).clamp(1, 24);
-    let ids: Vec<i64> = if args.collection_id.is_some() || args.collection.is_some() {
+    let collection = if args.collection_id.is_some() || args.collection.is_some() {
         match collection_scope::resolve(repo, args.collection_id, args.collection.as_deref())? {
-            Some((id, _)) => collection_scope::members(repo, id, args.after_id, limit)?,
-            None => Vec::new(),
+            Some((id, _)) => Some(id),
+            None => return Ok(page(Vec::new(), "images")),
         }
     } else {
-        let mut q = storage(
-            repo.connection
-                .prepare("SELECT id FROM media WHERE id>?1 ORDER BY id LIMIT ?2"),
-        )?;
-        storage(
-            q.query_map(params![args.after_id, limit], |r| r.get(0))
-                .and_then(|r| r.collect()),
-        )?
+        None
     };
     let mut rows = Vec::new();
-    for id in ids {
-        let Some(m) = repo.media_by_id(id)? else {
-            continue;
-        };
+    for m in repo.media_page(collection, args.after_id, limit)? {
+        let id = m.id;
         let existing = artifacts(repo, id)?;
         rows.push(json!({"id":m.id,"sha256":m.sha256,"dimensions":m.dimensions(),"keep":m.keep,"artist":m.post.tag_string_artist,"in_configured_library":checked_path(&m.path,settings).is_ok(),"caption_complete":existing.iter().any(|a|a.kind=="caption"&&a.state=="complete"&&!a.content.is_empty()),"tags_generated":existing.iter().any(|a|a.kind=="tags"&&a.is_generated_output()),"tags_complete":existing.iter().any(|a|a.kind=="tags"&&a.state=="complete"&&a.is_generated_output()),"agent_review":review_summary(repo,&m)?}));
     }
@@ -422,15 +417,20 @@ pub(super) fn view(
         m.sha256.clone()
     };
     let source = json!(["view", m.id, source_sha, args.original, args.bbox_1000_xyxy]).to_string();
-    let prepared = super::preview::prepare(settings, &source, &args.preview, || {
-        let mut image = storage(image::open(&path))?;
-        if let Some(bbox) = args.bbox_1000_xyxy {
-            let r = rect(bbox, image.dimensions())?;
-            image = image.crop_imm(r.x, r.y, r.width, r.height);
-        }
-        Ok((image, Value::Null))
-    })?;
+    let dims = if args.original {
+        (m.post.image_width, m.post.image_height)
+    } else {
+        m.dimensions()
+    };
+    let selection = args
+        .bbox_1000_xyxy
+        .map(|bbox| rect(bbox, dims))
+        .transpose()?
+        .unwrap_or_else(|| crate::ingest::large_png::full(dims));
+    let prepared =
+        super::preview::prepare_view(settings, &source, &args.preview, &path, dims, selection)?;
     let mut data = info(repo, &m)?;
+    data["view_transform"] = prepared.facts().clone();
     data["view"] = json!(if args.original {
         "complete_original"
     } else {
@@ -456,8 +456,18 @@ pub(super) fn view(
         vocabulary["reduction_guard"] = json!({"minimum_removed":5,"removed_percent":30,"comparison":"canonical baseline set; additions cannot offset removals","semantic_redundancy_verified":false});
         vocabulary["retention_rule"] = json!("Remove redundant/synonymous concepts and broader concepts fully covered by retained specific tags, while preserving distinct visible detail. baseline_tags is a comparison set, NOT a mandatory keep list. Removing >=5 ordinary terms AND >=30% of that set blocks the entire save for review; reasons/overwrite cannot bypass this anomaly check. Small deletions are allowed but still require visual correctness. Never blindly copy contradicted terms. Edited images do not inherit stale source-image requirements.");
         data["tag_vocabulary"] = vocabulary;
+        let mut details = details;
+        if details.training.is_some() {
+            data["annotation_revision"] = json!(super::jobs::annotation_revision(repo, &m)?);
+            if details.image_sha256.as_ref() != Some(&m.sha256) {
+                // Never offer outdated subjects as evidence for the current pixels.
+                details.training = None;
+                data["training_requires_refresh"] = json!(true);
+            }
+        }
         data["annotation_details"] = storage(serde_json::to_value(details))?;
         data["capabilities"] = json!([
+            "training_instances_v1",
             "rich_text_regions",
             "visual_regions",
             "review_reasons",
@@ -641,21 +651,28 @@ pub(super) fn annotate(
     let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
     let m = media(repo, settings, args.media_id, Some(&args.expected_sha256))?;
     seen(settings, &m.sha256)?;
-    if args.require_final_assessment {
+    let training_requested = args.training.is_some();
+    let require_final = args.require_final_assessment || training_requested;
+    if require_final {
         let review = repo.agent_review_value(m.id)?;
         let eligible = review.as_ref().is_some_and(|r| {
             r["image_sha256"] == m.sha256
                 && r["decision"] == "keep"
                 && r["report"]["stage"].as_str().unwrap_or("final") == "final"
+                && (!training_requested
+                    || (m.keep
+                        && r["report"]["stage"] == "final"
+                        && r["report"]["retained_elements"].is_array()))
         });
         if !eligible {
             return Err(guidance_error("final_assessment_required", "Full curation must assess and pass the actual final image before writing its training annotation.",
-                json!({"tool":"bdm_assess","args":{"media_id":m.id,"expected_sha256":m.sha256,"stage":"final"},"hint":"Resolve any pending crop first. Standalone annotation may omit require_final_assessment."})));
+                json!({"tool":"bdm_assess","args":{"media_id":m.id,"expected_sha256":m.sha256,"stage":"final"},"hint":"Resolve any pending crop first. Dense training additionally requires an explicit final keep and retained_elements inventory."})));
         }
     }
     let regions_only = args.caption.is_none()
         && args.tags.is_none()
-        && (args.text_regions.is_some()
+        && (training_requested
+            || args.text_regions.is_some()
             || args.visual_regions.is_some()
             || args.special_elements.is_some());
     if args.caption.is_none()
@@ -776,9 +793,13 @@ pub(super) fn annotate(
     // Omitted structured fields preserve prior metadata; explicit [] clears it.
     let mut details = annotation_details(repo, m.id)?;
     let previous_details = details.clone();
-    let details_requested = args.text_regions.is_some()
+    let details_requested = training_requested
+        || args.text_regions.is_some()
         || args.special_elements.is_some()
         || args.visual_regions.is_some();
+    let stale_training = details.training.is_some()
+        && details.image_sha256.as_ref() != Some(&m.sha256)
+        && !training_requested;
     if details
         .image_sha256
         .as_ref()
@@ -788,7 +809,35 @@ pub(super) fn annotate(
             || (!details.special_elements.is_empty() && args.special_elements.is_none()))
     {
         return Err(guidance_error("stale_annotation_details", "Regions refer to an older crop. Inspect the current image and explicitly replace or clear old region fields.",
-            json!({"tool":"bdm_view_image","args":{"media_id":m.id,"original":false},"hint":"Recheck text_regions, visual_regions and special_elements for the new pixels."})));
+            json!({"tool":"bdm_view_image","args":{"media_id":m.id,"original":false},"hint":"Recheck text_regions, visual_regions, special_elements and training for the new pixels."})));
+    }
+    if let Some(training) = args.training {
+        if !details.review_reasons.is_empty() || args.review_reasons.is_some() {
+            return Err(guidance_error(
+                "human_review_required",
+                "Resolve review concerns separately before saving dense training annotations.",
+                json!({"action":"leave_for_human_review"}),
+            ));
+        }
+        // Leased work already fences the complete annotation revision in media().
+        let replacing = details.training.is_some();
+        if (replacing && !args.overwrite)
+            || (settings.permit.is_none()
+                && (replacing || args.expected_annotation_revision.is_some())
+                && args.expected_annotation_revision.as_ref()
+                    != Some(&super::jobs::annotation_revision(repo, &m)?))
+        {
+            return Err(guidance_error(
+                "annotation_conflict",
+                "Training replacement requires explicit overwrite and a fresh annotation revision.",
+                json!({"tool":"bdm_view_image","args":{"media_id":m.id,"original":false}}),
+            ));
+        }
+        if let Err(reason) = training.validate(&m, &rules) {
+            return Err(guidance_error("invalid_training", "Invalid training bundle. Check final-image boxes, distinct instance IDs, locally verified names, variants and visual tags.",
+                json!({"tool":"bdm_save_annotation","field":"training","reason":reason})));
+        }
+        details.training = Some(training);
     }
     if let Some(regions) = args.text_regions {
         if regions.len() > 64 || regions.iter().any(|r| !r.is_valid()) {
@@ -831,7 +880,7 @@ pub(super) fn annotate(
             json!({"action":"correct_request","fields":["review_reasons"]}),
         ));
     }
-    if args.require_final_assessment {
+    if require_final {
         let review = repo.agent_review_value(m.id)?.ok_or(IngestError::Storage)?;
         let mut required: Vec<RetainedElement> =
             serde_json::from_value(review["report"]["retained_elements"].clone())
@@ -876,7 +925,9 @@ pub(super) fn annotate(
         repo.write_artifact_locked(&m, kind, &content, &source, "complete", true)?;
         saved.push(kind);
     }
-    if (!saved.is_empty() || regions_only) && details_requested {
+    let persist_regions =
+        (!saved.is_empty() || regions_only || training_requested) && details_requested;
+    if persist_regions {
         details.schema_version = "agent-regions-v1".into();
         details.image_sha256 = Some(m.sha256.clone());
         details.user_hint = Some(args.reason.clone());
@@ -914,9 +965,26 @@ pub(super) fn annotate(
             sha2::Sha256::digest(tags.content.as_bytes())
         ));
     }
-    let details_saved = ((!saved.is_empty() || regions_only) && details_requested)
-        || args.review_reasons.is_some()
-        || tags_saved;
+    // Real crops invalidate media_quality at edit time. A stale imported bundle
+    // must neither block independent legacy text saves nor inherit a new SHA.
+    let invalidate =
+        stale_training && (!saved.is_empty() || persist_regions || args.review_reasons.is_some());
+    if invalidate {
+        let old = annotation_details(repo, m.id)?;
+        repo.audit(
+            "agent_training_invalidated",
+            &json!({"id":m.id,"image_sha256":old.image_sha256,
+            "training":old.training,"current_sha256":m.sha256})
+            .to_string(),
+        )?;
+        details.training = None;
+        if !persist_regions && details.aesthetics.is_none() {
+            // The stale region guard above excludes any nonempty, omitted boxes.
+            details.image_sha256 = None;
+        }
+    }
+    let details_saved =
+        persist_regions || args.review_reasons.is_some() || tags_saved || invalidate;
     if details_saved {
         repo.save_annotation_details(m.id, &details)?;
     }
@@ -941,7 +1009,7 @@ pub(super) fn annotate(
         }
     } else if saved.is_empty() && args.review_reasons.is_some() {
         "review_saved"
-    } else if saved.is_empty() {
+    } else if saved.is_empty() && !training_requested {
         "preserved"
     } else {
         "saved"
@@ -967,6 +1035,19 @@ pub(super) fn annotate(
         "character_hierarchy":character_hierarchy_json(&char_check),
         "verification":{"sidecars_match":verified,"semantic_approval":false},
         "annotation_details":{"status":if details_saved {"saved"} else {"preserved"},"image_sha256":details.image_sha256,"text_region_count":details.text_regions.len(),"visual_region_count":details.visual_regions.len(),"special_elements":details.special_elements,"review_reasons":details.review_reasons},"next":next});
+    if invalidate {
+        response["annotation_details"]["training"] =
+            json!({"status":"invalidated","requires_visual_review":true});
+    } else if let Some(training) = &details.training {
+        response["annotation_details"]["training"] = json!({
+            "status": if training_requested {"saved"} else {"preserved"},
+            "instance_count":training.instances.len(),
+            "short_caption":training.short_caption.is_some(),
+            "long_caption":training.long_caption.is_some(),
+            "local_validation":if training_requested {"passed"} else {"not_run"},
+            "requires_visual_review":true
+        });
+    }
     if !rejected.is_empty() {
         response["tag_vocabulary"] = tag_vocabulary(&m, &rules);
     }
@@ -1114,137 +1195,8 @@ pub(super) fn assess(
     ))
 }
 
-pub(super) fn scan(
-    repo: &mut SqliteCatalog,
-    settings: &Settings,
-    args: ScanArgs,
-) -> Result<ServiceReply, IngestError> {
-    writes(settings)?;
-    let ids = args.media_ids.into_iter().collect::<BTreeSet<_>>();
-    if ids.len() < 2
-        || ids.len() > 64
-        || args
-            .similarity
-            .is_some_and(|s| !s.is_finite() || !(0.85..=1.0).contains(&s))
-    {
-        return Err(IngestError::InvalidMedia);
-    }
-    for id in &ids {
-        media(repo, settings, *id, None)?;
-    }
-    // Analysis runs outside the media mutation lock. visual::run revalidates
-    // and commits under a short lock for each analyzed image.
-    let mut job = repo.new_workflow("agent-dedup", ids.iter().copied().collect())?;
-    job.dismissed = true;
-    job.review_similarity = Some(args.similarity.unwrap_or(0.95));
-    crate::visual::run(
-        repo,
-        &mut job,
-        &settings.project_root.join("models/dinov3"),
-        &AtomicBool::new(false),
-        |_| {},
-    )?;
-    let candidates = repo
-        .list_candidates()?
-        .into_iter()
-        .filter(|p| p.state == "pending" && ids.contains(&p.first) && ids.contains(&p.second))
-        .collect::<Vec<_>>();
-    repo.audit(
-        "agent_duplicate_scan",
-        &json!({"job":job.id,"ids":ids,"state":job.state}).to_string(),
-    )?;
-    let count = candidates.len();
-    Ok(result(
-        json!({"state":job.state,"error":job.error,"candidate_count":count,"candidates":candidates.into_iter().take(24).collect::<Vec<_>>(),"more_pending":count>24,"files_deleted":0,
-            "next":{"action":"inspect_pairs_or_report_scan_error","tool":"bdm_view_image","hint":"On analysis failure report it; do not claim dedup complete. Otherwise view both candidates, resolve, then rescan only if more pending pairs remain."}}),
-    ))
-}
-
-pub(super) fn pair(
-    repo: &mut SqliteCatalog,
-    settings: &Settings,
-    args: PairArgs,
-) -> Result<ServiceReply, IngestError> {
-    writes(settings)?;
-    provenance(&args.reason, &args.model)?;
-    if args.first_id == args.second_id
-        || args
-            .survivor_id
-            .is_some_and(|id| id != args.first_id && id != args.second_id)
-    {
-        return Err(IngestError::InvalidMedia);
-    }
-    let lock = repo.media_lock.clone();
-    let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
-    let first = media(
-        repo,
-        settings,
-        args.first_id,
-        Some(&args.expected_sha256[0]),
-    )?;
-    let second = media(
-        repo,
-        settings,
-        args.second_id,
-        Some(&args.expected_sha256[1]),
-    )?;
-    seen(settings, &first.sha256)?;
-    seen(settings, &second.sha256)?;
-    let report = json!({"first_id":first.id,"second_id":second.id,"survivor_id":args.survivor_id,"reason":args.reason,"model":args.model});
-    if let Some(id) = args.survivor_id {
-        let (keep, reject) = if first.id == id {
-            (&first, &second)
-        } else {
-            (&second, &first)
-        };
-        state::save_review(
-            repo,
-            reject.id,
-            &reject.sha256,
-            "reject",
-            &report,
-            Some((keep.id, &keep.sha256)),
-        )?;
-        state::save_review(repo, keep.id, &keep.sha256, "keep", &report, None)?;
-        storage(
-            repo.connection
-                .execute("UPDATE media SET keep=1 WHERE id=?1", [keep.id]),
-        )?;
-    } else {
-        let mut candidate = repo
-            .list_candidates()?
-            .into_iter()
-            .find(|p| p.first == first.id.min(second.id) && p.second == first.id.max(second.id))
-            .unwrap_or(bdm_domain::dedup::DuplicateCandidate {
-                first: first.id.min(second.id),
-                second: first.id.max(second.id),
-                phash_distance: None,
-                cosine: None,
-                model_version: None,
-                state: "pending".into(),
-            });
-        candidate.state = "rejected".into();
-        repo.save_candidate(&candidate)?;
-        for m in [&first, &second] {
-            state::save_review(repo, m.id, &m.sha256, "keep", &report, None)?;
-        }
-    }
-    // Suppress automatic deletion by the ordinary dedup worker while the AI's
-    // chosen removal is still awaiting final deletion review.
-    let candidate = bdm_domain::dedup::DuplicateCandidate {
-        first: first.id.min(second.id),
-        second: first.id.max(second.id),
-        phash_distance: None,
-        cosine: None,
-        model_version: None,
-        state: "rejected".into(),
-    };
-    repo.save_candidate(&candidate)?;
-    repo.audit("agent_duplicate_decision", &report.to_string())?;
-    Ok(result(
-        json!({"decision":report,"files_deleted":0,"next":{"action":"continue_requested_workflow","hint":"Resolve the next returned pair; rescan if more_pending was true. Final deletion stays in the UI review queue."}}),
-    ))
-}
+mod duplicates;
+pub(super) use duplicates::{pair, scan};
 
 mod deletion;
 pub use deletion::DeletionReview;
@@ -1473,8 +1425,12 @@ pub(super) fn import_local(
         collection_scope::import_target(repo, args.collection_id, args.collection.as_deref())?;
 
     let checked = if planning {
-        let plan =
-            repo.preview_local_files(&settings.library_root, &validated_paths, minimum_short_side)?;
+        let plan = repo.preview_local_files_with_policy(
+            &settings.library_root,
+            &validated_paths,
+            minimum_short_side,
+            flatten_transparency,
+        )?;
         let payload = storage(serde_json::to_vec(&(
             "local-import-v1",
             &settings.library_root,

@@ -78,8 +78,16 @@ pub(super) fn require_current(db: &Connection) -> Result<(), CatalogError> {
     verify(db, &PLAN)
 }
 
-pub(super) fn apply(tx: &Transaction<'_>) -> Result<(), CatalogError> {
-    apply_plan(tx, &PLAN)
+/// The independent change feed preserves v7 interoperability. New catalogs
+/// have no prior data, and v1–v6 upgrades already take a rollback snapshot.
+pub(super) fn apply(tx: &Transaction<'_>) -> Result<bool, CatalogError> {
+    let before = version(tx)?;
+    apply_plan(tx, &PLAN)?;
+    let install = !super::changes::installed(tx)?;
+    if install && before == SCHEMA_VERSION {
+        snapshot(tx, &PLAN, "pre-events-v1")?;
+    }
+    Ok(install)
 }
 
 fn apply_plan(tx: &Transaction<'_>, plan: &[Migration]) -> Result<(), CatalogError> {
@@ -99,7 +107,7 @@ fn apply_plan(tx: &Transaction<'_>, plan: &[Migration]) -> Result<(), CatalogErr
     } else {
         verify(tx, applied)?;
         if current < plan.len() {
-            snapshot(tx, applied)?;
+            snapshot(tx, applied, &format!("pre-v{current}"))?;
         }
     }
     for (index, step) in plan.iter().enumerate().skip(current) {
@@ -124,7 +132,7 @@ fn apply_plan(tx: &Transaction<'_>, plan: &[Migration]) -> Result<(), CatalogErr
 // BEGIN IMMEDIATE blocks other writers from advancing the source between the
 // snapshot and the migration. Backup must read from a *separate* connection:
 // sqlite3_backup_step cannot use a source holding its own write transaction.
-fn snapshot(tx: &Transaction<'_>, applied: &[Migration]) -> Result<(), CatalogError> {
+fn snapshot(tx: &Transaction<'_>, applied: &[Migration], label: &str) -> Result<(), CatalogError> {
     let path = Path::new(tx.path().ok_or(CatalogError::Storage)?);
     let parent = path.parent().ok_or(CatalogError::Storage)?;
     let tmp = tempfile::NamedTempFile::new_in(parent).map_err(|_| CatalogError::Storage)?;
@@ -150,7 +158,7 @@ fn snapshot(tx: &Transaction<'_>, applied: &[Migration]) -> Result<(), CatalogEr
     tmp.as_file()
         .sync_all()
         .map_err(|_| CatalogError::Storage)?;
-    let destination = path.with_extension(format!("pre-v{}.sqlite3", applied.len()));
+    let destination = path.with_extension(format!("{label}.sqlite3"));
     publish(tmp, &destination).map_err(|_| CatalogError::Storage)?;
     #[cfg(unix)]
     fs::File::open(parent)

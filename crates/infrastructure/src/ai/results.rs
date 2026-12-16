@@ -210,7 +210,22 @@ impl Guard {
             staged.push(file);
             versions.push(tx.last_insert_rowid());
         }
-        if let Some(details) = output.details {
+        if let Some(mut details) = output.details {
+            // A joint model (including a cache replay) owns its own outputs, never
+            // the Agent's separate per-person/final-image training bundle. Read
+            // the live value inside the guarded transaction, not the cached copy.
+            let existing: Option<String> = storage(
+                tx.query_row(
+                    "SELECT provenance FROM media_quality WHERE media_id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional(),
+            )?;
+            details.training = existing
+                .and_then(|raw| serde_json::from_str::<AnnotationDetails>(&raw).ok())
+                .filter(|saved| saved.image_sha256.as_ref() == Some(&current.sha256))
+                .and_then(|saved| saved.training);
             let [caption, tags] = versions.as_slice() else {
                 return Err(IngestError::InvalidMedia);
             };
@@ -325,6 +340,45 @@ mod tests {
         assert!(!completed(&f.repo, &m, "job:").unwrap());
         assert!(cached(&f.repo, &m, "joint", "A").unwrap().is_none());
         assert!(job.accepted.is_empty());
+    }
+
+    #[test]
+    fn training_bundle_survives_joint_writes_without_replaying_old_bindings() {
+        let (mut f, m, mut job) = setup();
+        let mut guard = Guard::default();
+        for (i, short) in ["First description.", "Corrected description."]
+            .iter()
+            .enumerate()
+        {
+            let training = TrainingAnnotation {
+                short_caption: Some(short.to_string()),
+                ..Default::default()
+            };
+            let details = AnnotationDetails {
+                image_sha256: Some(m.sha256.clone()),
+                training: Some(training.clone()),
+                schema_version: "agent-regions-v1".into(),
+                ..Default::default()
+            };
+            f.repo.save_annotation_details(m.id, &details).unwrap();
+            if i == 1 {
+                job = f.repo.new_workflow("optimize", vec![m.id]).unwrap();
+            }
+            assert!(guard.prepare(&f.repo, &mut job, &m).unwrap());
+            let output = if i == 0 {
+                joint(&m, "Blue.", &[])
+            } else {
+                cached(&f.repo, &m, "joint", "A").unwrap().unwrap()
+            };
+            guard
+                .commit(&f.repo, &mut job, &m, output, "one:cache=A")
+                .unwrap();
+            assert_eq!(
+                f.repo.list_annotation_details().unwrap()[&m.id].training,
+                Some(training)
+            );
+            assert!(completed(&f.repo, &m, "one:").unwrap());
+        }
     }
 
     #[test]

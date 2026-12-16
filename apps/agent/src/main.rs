@@ -7,9 +7,11 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, io::Read, path::PathBuf};
 
 mod dataset_split;
+mod watch;
 
 const HELP: &str = "bdm <operation> --catalog ABS_DB --project-root ABS_DIR --library-root ABS_DIR [--input FILE|-] [--output IMAGE] [--allow-writes]
 Schema discovery (no database required): bdm schema [operation]
+Read-only: changes (one page), watch (JSONL stream); same --input {\"after\":0,\"limit\":64}.
 Offline dataset partition (no database required): bdm dataset-split --input FILE|-
 Operations: policy, describe, doctor, status, collections, dataset, list, view, bucket_plan,
 artist (identity queries), artist_edit (manual identity changes; CLI only),
@@ -102,7 +104,10 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         println!("{}", json!({"initialized":true}));
         return Ok(true);
     }
-    let service = AgentService::open(&catalog, &project, &library, writes)?;
+    // Feed reads never upgrade the catalog or create auxiliary tables, even
+    // when the caller passes a shared set of write-enabled CLI flags.
+    let feed = matches!(operation.as_str(), "changes" | "watch");
+    let service = AgentService::open(&catalog, &project, &library, writes && !feed)?;
     if operation == "daemon-serve" {
         jobs::serve_daemon(service)?;
         return Ok(true);
@@ -118,7 +123,9 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                 .take(4 * 1024 * 1024 + 1)
                 .read_to_string(&mut body)?;
         } else {
-            body = std::fs::read_to_string(file)?;
+            std::fs::File::open(file)?
+                .take(4 * 1024 * 1024 + 1)
+                .read_to_string(&mut body)?;
         }
         if body.len() > 4 * 1024 * 1024 {
             return Err("Input exceeds 4 MiB".into());
@@ -129,6 +136,9 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     };
     if !input.is_object() {
         return Err("Input must be a JSON object".into());
+    }
+    if operation == "watch" {
+        return watch::run(&catalog, &service, input);
     }
     if matches!(
         operation.as_str(),

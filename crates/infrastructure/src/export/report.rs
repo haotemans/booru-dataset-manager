@@ -1,9 +1,9 @@
 use super::*;
-use crate::workflows::TextArtifact;
 use bdm_domain::{ingest::StoredMedia, tags::TagRules};
+use rusqlite::OptionalExtension;
 use serde::Serialize;
 use serde_json::Value;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::path::PathBuf;
 
 pub struct Preview {
     pub summary: String,
@@ -20,6 +20,8 @@ struct Entry {
     text_sha256: Option<String>,
     requested_sha256: Option<String>,
     source_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    annotation_sha256: Option<String>,
     needs_review: bool,
     type_conflict: bool,
 }
@@ -66,13 +68,25 @@ impl Entry {
         };
         let matches = prior["media_id"] == self.media_id
             && prior["text_sha256"].as_str() == Some(hash.as_str());
+        let source = if self.resolution.is_some() {
+            prior["source_sha256"].as_str()
+        } else {
+            prior["sha256"].as_str()
+        };
+        if matches
+            && matches!(prior["text_kind"].as_str(), Some("tags" | "caption"))
+            && source != self.source_sha256.as_deref()
+            && self.requested_sha256.as_ref() != Some(&hash)
+        {
+            // The old machine-generated text is known to describe different
+            // pixels. Do not silently pair it with a replacement crop.
+            return Err(IngestError::StorageDetails(format!(
+                "图片 {} 已修改，原导出文本未随之更新。请复核文本或另选导出目录。",
+                self.media_id
+            )));
+        }
         if done {
             let name = prior["image"].as_str().ok_or(IngestError::Integrity)?;
-            let source = if self.resolution.is_some() {
-                prior["source_sha256"].as_str()
-            } else {
-                prior["sha256"].as_str()
-            };
             if !matches
                 || prior["schema"] != "bdm-export-v1"
                 || !valid_image_name(&base, name)
@@ -80,6 +94,9 @@ impl Entry {
                 || prior
                     .get("requested_text_sha256")
                     .is_some_and(|expected| expected.as_str() != self.requested_sha256.as_deref())
+                || prior
+                    .get("requested_annotation_sha256")
+                    .is_some_and(|expected| expected.as_str() != self.annotation_sha256.as_deref())
                 || file_sha(&directory.join(name))?
                     != prior["sha256"].as_str().ok_or(IngestError::Integrity)?
             {
@@ -105,63 +122,101 @@ impl Entry {
     }
 }
 
+/// The plan holds hashes and decisions for the requested outputs, never a
+/// gallery-wide copy of the original metadata, captions or decoded images.
 pub(super) struct Plan {
     rows: Vec<Entry>,
-    pub(super) content: BTreeMap<i64, String>,
+    tiers: usize,
+    rules: TagRules,
+}
+
+pub(super) struct Input {
+    pub(super) media: StoredMedia,
+    pub(super) text: String,
+    pub(super) annotation_sha256: Option<String>,
+}
+
+fn check_managed_roots(repo: &SqliteCatalog, root: &Path) -> Result<(), IngestError> {
+    // Every registered original directory matters, even for a single selected
+    // item. Only stream paths: loading full metadata and associations here
+    // defeats bounded-memory selection from a large library.
+    let mut query = storage(
+        repo.connection
+            .prepare("SELECT json_extract(metadata,'$.path') FROM media"),
+    )?;
+    for row in storage(query.query_map([], |row| row.get::<_, String>(0)))? {
+        let path = PathBuf::from(storage(row)?);
+        if let Some(directory) = path.parent() {
+            let managed = directory
+                .parent()
+                .filter(|p| p.file_name().is_some_and(|name| name == "originals"))
+                .unwrap_or(directory);
+            if root.starts_with(managed) {
+                return Err(IngestError::StorageDetails(
+                    "导出目录位于原图库内。请为训练副本选择独立目录。".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn requested_text(
+    repo: &SqliteCatalog,
+    m: &StoredMedia,
+    mode: &str,
+    rules: &TagRules,
+) -> Result<(String, bool), IngestError> {
+    let mut query = storage(repo.connection.prepare_cached(
+        "SELECT content,state FROM text_artifacts WHERE media_id=?1 AND kind=?2 AND is_current=1",
+    ))?;
+    let row = storage(
+        query
+            .query_row(rusqlite::params![m.id, mode], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .optional(),
+    )?;
+    let Some((content, state)) = row else {
+        return Ok((String::new(), false));
+    };
+    if state != "complete" || content.trim().is_empty() {
+        return Ok((String::new(), state != "complete"));
+    }
+    let text = if mode == "tags" {
+        bdm_domain::tags::filter_media_tags(&content, true, m, rules)
+    } else {
+        bdm_domain::tags::filter_media_caption(&content, m, rules)
+    };
+    Ok((text, false))
+}
+
+pub(super) fn text_hash(text: &str) -> Option<String> {
+    (!text.trim().is_empty()).then(|| format!("{:x}", Sha256::digest(text.as_bytes())))
 }
 
 impl Plan {
     pub(super) fn build(
         job: &WorkflowJob,
         root: &Path,
-        all: &[StoredMedia],
-        artifacts: &[TextArtifact],
-        rules: &TagRules,
+        repo: &SqliteCatalog,
     ) -> Result<Self, IngestError> {
-        // Training configs include every image in their folder, not just
-        // the new pairs. Do not let a managed directory become a training root.
-        for item in all {
-            if let Some(directory) = item.path.parent() {
-                let managed = directory
-                    .parent()
-                    .filter(|p| p.file_name().is_some_and(|name| name == "originals"))
-                    .unwrap_or(directory);
-                if root.starts_with(managed) {
-                    return Err(IngestError::StorageDetails(
-                        "导出目录位于原图库内。请为训练副本选择独立目录。".into(),
-                    ));
-                }
-            }
-        }
-        let media: BTreeMap<_, _> = all.iter().map(|m| (m.id, m)).collect();
-        let texts: BTreeMap<_, _> = artifacts
-            .iter()
-            .filter(|a| a.kind == job.mode)
-            .map(|a| (a.media_id, a))
-            .collect();
+        check_managed_roots(repo, root)?;
+        let rules = repo.tag_rules()?;
         let mut rows = Vec::new();
-        let mut content = BTreeMap::new();
         let sizes = if job.export_layout == "multi-resolution" {
             bdm_domain::training::RESOLUTIONS.map(Some).to_vec()
         } else {
             vec![None]
         };
         for &id in &job.ids {
-            let item = media.get(&id).copied();
-            let artifact = texts.get(&id).copied();
-            let text = match (item, artifact) {
-                (Some(m), Some(a)) if a.state == "complete" && !a.content.trim().is_empty() => {
-                    if job.mode == "tags" {
-                        bdm_domain::tags::filter_media_tags(&a.content, true, m, rules)
-                    } else {
-                        bdm_domain::tags::filter_media_caption(&a.content, m, rules)
-                    }
-                }
-                _ => String::new(),
+            let item = repo.media_by_id(id)?;
+            let (text, pending) = match &item {
+                Some(m) if m.keep => requested_text(repo, m, &job.mode, &rules)?,
+                _ => (String::new(), false),
             };
-            let digest =
-                (!text.trim().is_empty()).then(|| format!("{:x}", Sha256::digest(text.as_bytes())));
-            let mut eligible = false;
+            let digest = text_hash(&text);
+            let first = rows.len();
             for &size in &sizes {
                 let mut row = Entry {
                     media_id: id,
@@ -171,11 +226,12 @@ impl Plan {
                     text_kind: String::new(),
                     text_sha256: None,
                     requested_sha256: digest.clone(),
-                    source_sha256: item.map(|m| m.sha256.clone()),
+                    annotation_sha256: None,
+                    source_sha256: item.as_ref().map(|m| m.sha256.clone()),
                     needs_review: false,
                     type_conflict: false,
                 };
-                if let Some(m) = item {
+                if let Some(m) = &item {
                     let (w, h) = m.dimensions();
                     if !m.keep {
                         row.reason = "未通过审核";
@@ -183,9 +239,12 @@ impl Plan {
                         row.reason = "尺寸不符合档位";
                     } else {
                         row.inspect(root, job, false)?;
-                        if row.action == "skipped"
-                            && artifact.is_some_and(|a| a.state != "complete")
-                        {
+                        if pending && row.action == "preserved" && !row.type_conflict {
+                            return Err(IngestError::StorageDetails(format!(
+                                "图片 {id} 的文本尚待复核，不能通过旧 TXT 恢复导出。"
+                            )));
+                        }
+                        if row.action == "skipped" && pending {
                             row.reason = "文本待复核";
                             row.needs_review = true;
                         }
@@ -193,14 +252,68 @@ impl Plan {
                 } else {
                     row.reason = "图片记录不存在";
                 }
-                eligible |= row.action != "skipped";
                 rows.push(row);
             }
-            if eligible {
-                content.insert(id, text);
+            if rows[first..].iter().any(|row| row.action != "skipped") {
+                let details = annotations::checked_details(
+                    repo,
+                    item.as_ref().ok_or(IngestError::Integrity)?,
+                    &rules,
+                )?;
+                let digest = annotations::digest(details.as_ref())?;
+                for row in &mut rows[first..] {
+                    row.annotation_sha256.clone_from(&digest);
+                }
             }
         }
-        Ok(Self { rows, content })
+        Ok(Self {
+            rows,
+            tiers: sizes.len(),
+            rules,
+        })
+    }
+
+    /// Fetch only the selected item, pinning it to the previewed inputs.
+    /// Refresh ownership and human approval before any writes for this slot.
+    pub(super) fn input(
+        &self,
+        repo: &SqliteCatalog,
+        job: &WorkflowJob,
+        slot: usize,
+    ) -> Result<Option<Input>, IngestError> {
+        let first = slot.checked_mul(self.tiers).ok_or(IngestError::Integrity)?;
+        let rows = self
+            .rows
+            .get(first..first + self.tiers)
+            .ok_or(IngestError::Integrity)?;
+        if rows.iter().all(|row| row.action == "skipped") {
+            return Ok(None);
+        }
+        let row = &rows[0];
+        let media = repo
+            .media_by_id(row.media_id)?
+            .ok_or(IngestError::Integrity)?;
+        let (content, pending) = requested_text(repo, &media, &job.mode, &self.rules)?;
+        if (pending
+            && rows
+                .iter()
+                .any(|row| row.action != "skipped" && !row.type_conflict))
+            || !media.keep
+            || row.source_sha256.as_ref() != Some(&media.sha256)
+            || row.requested_sha256 != text_hash(&content)
+        {
+            return Err(IngestError::Integrity);
+        }
+        let details = annotations::checked_details(repo, &media, &self.rules)?;
+        let annotation_sha256 = annotations::digest(details.as_ref())?;
+        if row.annotation_sha256 != annotation_sha256 {
+            return Err(IngestError::Integrity);
+        }
+        Ok(Some(Input {
+            media,
+            text: content,
+            annotation_sha256,
+        }))
     }
 
     /// Validate previously accepted rows before continuing a paused job, and
@@ -211,10 +324,12 @@ impl Plan {
         job: &WorkflowJob,
     ) -> Result<(), IngestError> {
         let completed = job.ids.get(..job.cursor).ok_or(IngestError::Integrity)?;
-        let expected = completed
-            .iter()
-            .copied()
-            .filter(|id| self.content.contains_key(id))
+        let expected = self
+            .rows
+            .chunks_exact(self.tiers)
+            .take(completed.len())
+            .filter(|rows| rows.iter().any(|row| row.action != "skipped"))
+            .map(|rows| rows[0].media_id)
             .collect::<std::collections::BTreeSet<_>>();
         if expected != job.accepted {
             return Err(IngestError::Integrity);
@@ -255,18 +370,36 @@ impl Plan {
     }
 
     pub(super) fn fingerprint(&self) -> Result<String, IngestError> {
-        let bytes = storage(serde_json::to_vec(&self.rows))?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        let mut hash = Sha256::new();
+        storage(serde_json::to_writer(&mut hash, &self.rows))?;
+        Ok(format!("{:x}", hash.finalize()))
     }
 
     pub(super) fn finish(self, root: &Path, job: &mut WorkflowJob) -> Result<(), IngestError> {
         let summary = self.summary();
-        let data = serde_json::json!({
-            "schema":"bdm-export-report-v1", "job_id":job.id, "requested_kind":job.mode,
-            "layout":job.export_layout, "summary":summary, "items":self.rows
-        });
+        #[derive(Serialize)]
+        struct Report<'a> {
+            schema: &'static str,
+            job_id: i64,
+            requested_kind: &'a str,
+            layout: &'a str,
+            summary: &'a str,
+            items: &'a [Entry],
+        }
+        let data = Report {
+            schema: "bdm-export-report-v1",
+            job_id: job.id,
+            requested_kind: &job.mode,
+            layout: &job.export_layout,
+            summary: &summary,
+            items: &self.rows,
+        };
         let mut temp = storage(tempfile::NamedTempFile::new_in(root))?;
-        storage(serde_json::to_writer_pretty(&mut temp, &data))?;
+        {
+            let mut writer = std::io::BufWriter::new(&mut temp);
+            storage(serde_json::to_writer_pretty(&mut writer, &data))?;
+            storage(writer.flush())?;
+        }
         storage(temp.as_file().sync_all())?;
         let mut path = root.join(format!("bdm-export-{}.json", job.id));
         let mut suffix = 1;
@@ -286,13 +419,7 @@ pub fn preview(repo: &SqliteCatalog, job: &WorkflowJob) -> Result<Preview, Inges
         return Err(IngestError::StorageDetails("请填写有效的导出目录。".into()));
     }
     validate_layout(job, root)?;
-    let plan = Plan::build(
-        job,
-        root,
-        &repo.list_media()?,
-        &repo.list_artifacts()?,
-        &repo.tag_rules()?,
-    )?;
+    let plan = Plan::build(job, root, repo)?;
     Ok(Preview {
         summary: plan.summary(),
         fingerprint: plan.fingerprint()?,
