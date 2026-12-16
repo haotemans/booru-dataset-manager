@@ -651,6 +651,7 @@ impl BdmApp {
                 }
             });
             ui.add_space(8.0);
+            let field_width = ui.available_width().min(360.0);
             let batch_site = settings.saved_site;
             let repository_ready = settings.batch_repository_ready();
             ui.collapsing("批次迁移", |ui| {
