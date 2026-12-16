@@ -388,7 +388,8 @@ impl BdmApp {
             ui.add_space(8.0);
             let settings = &mut self.modelscope;
             let fields_enabled = available
-                && settings.batch.pending.is_none() && settings.pending.is_none()
+                && settings.batch.pending.is_none()
+                && settings.pending.is_none()
                 && !settings.shared.busy()
                 && !settings.confirming_upload;
             let blocker = settings.connection_blocker();
@@ -507,7 +508,10 @@ impl BdmApp {
         card().show(ui, |ui| {
             ui.set_width(ui.available_width().min(840.0));
             let settings = &mut self.modelscope;
-            let enabled = available && settings.pending.is_none() && !settings.shared.busy();
+            let enabled = available
+                && settings.batch.pending.is_none()
+                && settings.pending.is_none()
+                && !settings.shared.busy();
             if !capture && (!enabled || !idle) {
                 settings.confirming_upload = false;
             }

@@ -155,6 +155,7 @@ impl TaskState {
 
     pub fn job_transition(self, action: &JobAction) -> Option<&'static str> {
         match (self, action) {
+            (Self::Running, JobAction::HandoffHuman | JobAction::HandoffAgent) => Some("running"),
             (Self::Running | Self::Paused, JobAction::Pause) => Some("paused"),
             (Self::Running | Self::Paused, JobAction::Cancel) => Some("cancelled"),
             (Self::Paused, JobAction::Resume) | (Self::Failed, JobAction::Retry) => Some("running"),
