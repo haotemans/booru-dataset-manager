@@ -2,6 +2,8 @@ use crate::{app::BdmApp, model::*, theme::*, widgets::*};
 use eframe::egui::{self, vec2, RichText, Sense, Stroke};
 use std::collections::BTreeSet;
 
+pub(crate) mod datasets;
+
 fn collection_search_key(value: &str) -> String {
     value
         .split(|ch: char| ch == '_' || ch.is_whitespace())
@@ -53,6 +55,7 @@ impl BdmApp {
             });
         });
         ui.add_space(12.0);
+        self.training_sets(ui);
         let query = collection_search_key(&self.query);
         let collections: Vec<_> = self
             .library
@@ -493,6 +496,7 @@ impl BdmApp {
             });
         });
         ui.add_space(12.0);
+        self.training_sets(ui);
         let media = self.filtered_media();
         ui.horizontal_wrapped(|ui| {
             ui.label(

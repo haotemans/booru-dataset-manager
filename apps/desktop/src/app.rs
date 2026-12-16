@@ -26,6 +26,7 @@ pub struct BdmApp {
     pub selected: BTreeSet<usize>,
     pub collection_delete_mode: bool,
     pub selected_media: BTreeSet<usize>,
+    pub(crate) dataset_panel: Option<crate::gallery::datasets::Panel>,
     pub pending_deletion: BTreeSet<usize>,
     pub review_order: Vec<usize>,
     pub media_review: crate::media_review::ReviewState,
@@ -130,6 +131,7 @@ impl BdmApp {
             selected: BTreeSet::new(),
             collection_delete_mode: false,
             selected_media: BTreeSet::new(),
+            dataset_panel: None,
             pending_deletion: BTreeSet::new(),
             review_order: Vec::new(),
             media_review: crate::media_review::ReviewState::default(),
@@ -188,6 +190,7 @@ impl BdmApp {
         }
         self.board = None;
         self.quality = None;
+        self.dataset_panel = None;
         self.prefs.page = page;
         self.gallery = false;
         self.context = None;

@@ -113,6 +113,10 @@ fn main() -> eframe::Result<()> {
         .position(|arg| arg == "--capture")
         .and_then(|i| args.get(i + 1));
     let capture = capture_path.is_some();
+    if args.iter().any(|s| s == "--capture-datasets") && (!cfg!(debug_assertions) || !capture) {
+        eprintln!("Dataset screenshots require a debug build with --capture <fresh directory>.");
+        std::process::exit(2);
+    }
     let log_directory = capture_path
         .map(|path| std::path::Path::new(path).join("logs"))
         .unwrap_or_else(|| paths::data_directory().join("logs"));
@@ -148,7 +152,15 @@ fn main() -> eframe::Result<()> {
                 .with_min_inner_size([1050.0, 720.0]),
             ..Default::default()
         },
-        Box::new(|cc| Ok(Box::new(app::BdmApp::new(cc)))),
+        Box::new(|cc| {
+            #[cfg(debug_assertions)]
+            if let Some(dir) =
+                capture_path.filter(|_| args.iter().any(|s| s == "--capture-datasets"))
+            {
+                return gallery::datasets::capture::launch(cc, dir.into());
+            }
+            Ok(Box::new(app::BdmApp::new(cc)))
+        }),
     );
     match &result {
         Ok(()) => diagnostics::event("shutdown result=ok"),
