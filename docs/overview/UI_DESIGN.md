@@ -188,6 +188,8 @@ Tag 查询错误区固定在弹窗宽度内换行。Cloudflare 网站验证、40
 2026-10-23: Settings cards use vector category icons and short labels, with detailed original/edit/download semantics in hover text. Image loading uses a thumbnail-to-original pictogram beside the persistent switch. Download and reset/save actions use accessible icon buttons; task counters use icons plus numeric values with hover names. Artist cards discovered from local provenance show their true local image count and “本地发现” until a remote total is known; artwork remains unobstructed by status text. References: `images/image-view-settings.png` and `images/discovered-artists.png`.
 
 
-图片下载、去重、API 优化和导出的进度／继续／暂停／结果卡片统一在总览仪表盘展示。画师、角色列表及各自图库不重复显示全局任务卡片；启动按钮保留，继续使用当前选中的收藏或图片作为处理范围。发起任务后提示在总览查看进度，历史任务仍在运行日志中。
+图片下载、去重、API 优化和导出的进度、操作和结果统一在总览仪表盘展示。画师、角色列表及各自图库不重复显示全局任务卡片；启动按钮保留，继续使用当前选中的收藏或图片作为处理范围。发起任务后提示在总览查看进度，历史任务仍在运行日志中。
 
-总览任务样式统一（2026-10-26）：图片下载与数据处理卡片占满同一内容宽度，共用任务行组件。任务图标和名称在左，状态徽标与继续／暂停按钮采用固定列宽；说明、带文字的计数及可换行错误信息放在下一层。名称 13 px、说明与计数 12 px、操作高 28 px、状态颜色及分隔间距统一；移除文本覆盖在胶囊进度条内的展示。API 优化继续展示真实成功数及待重试数。`--capture-task-status` 使用隔离示例任务生成总览截图，不读写用户任务。
+总览任务样式统一（2026-10-26）：图片下载与数据处理卡片占满同一内容宽度，共用任务行组件。任务图标和名称在左，状态徽标与任务操作按钮采用固定列宽；说明、带文字的计数及可换行错误信息放在下一层。名称 13 px、说明与计数 12 px、操作高 28 px、状态颜色及分隔间距统一；移除文本覆盖在胶囊进度条内的展示。API 优化继续展示真实成功数及待重试数。`--capture-task-status` 使用隔离示例任务生成总览截图，不读写用户任务。
+
+桌面本批下载共用一个取消信号，因此“取消本批”只在下载区标题旁展示一次，首条进度到达前也可用。点按后显示“取消中”，不再接受重复取消。工作线程退出后，已取消、失败或待重试的条目可手动重试；尚未启动的排队项需手动启动，中断项可继续。已入库的图片保留。Agent 托管下载仍按任务独立暂停和继续。未知状态不提供重试或继续操作。左侧导航的选中底色和焦点描边独立，当前页获焦时也能看见蓝色轮廓。

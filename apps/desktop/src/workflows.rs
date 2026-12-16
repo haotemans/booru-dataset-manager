@@ -1646,7 +1646,6 @@ impl BdmApp {
                 } else {
                     ""
                 };
-                let (state, color) = task_state(&job.state);
                 let error = job.error.as_ref().map(|error| {
                     if job.kind == "optimize" {
                         format!("最近失败：{error}")
@@ -1678,8 +1677,7 @@ impl BdmApp {
                         kind,
                         title,
                         subtitle,
-                        state,
-                        color,
+                        state: &job.state,
                         action,
                         enabled: !self.demo && !self.is_capture(),
                         error: error.as_deref(),
@@ -1765,8 +1763,7 @@ impl BdmApp {
                             "后台处理"
                         },
                         subtitle: "",
-                        state: "进行中",
-                        color: ACCENT,
+                        state: "running",
                         action: Some("暂停"),
                         enabled: !self.demo && !self.is_capture(),
                         error: None,
@@ -1888,23 +1885,13 @@ impl BdmApp {
                                     "去重"
                                 } else if job.kind == "export" {
                                     "导出"
+                                } else if job.kind == "agent-curation" {
+                                    "Agent 数据处理"
                                 } else {
                                     "文本优化"
                                 };
                                 ui.label(format!("#{} {kind}", job.id));
-                                badge(
-                                    ui,
-                                    if job.state == "completed" {
-                                        "完成"
-                                    } else {
-                                        "未完成"
-                                    },
-                                    if job.state == "completed" {
-                                        ACCENT
-                                    } else {
-                                        MUTED
-                                    },
-                                );
+                                task_badge(ui, &job.state);
                                 if job.kind == "optimize" {
                                     ui.label(format!(
                                         "{} · 成功 {} / {} · 待重试 {}",
