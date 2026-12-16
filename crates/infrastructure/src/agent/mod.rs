@@ -132,6 +132,7 @@ impl AgentServer {
 fn operation_tool(operation: &str) -> &'static str {
     match operation {
         "pipeline" => "bdm_pipeline",
+        "artist" => "bdm_artist",
         "quality_scan" => "bdm_quality_scan",
         "aesthetic_scan" => "bdm_aesthetic_scan",
         "work_next" => "bdm_work_next",
@@ -259,6 +260,17 @@ impl AgentServer {
     async fn bdm_work_view(&self, Parameters(args): Parameters<WorkViewArgs>) -> CallToolResult {
         self.execute_operation("work_view".into(), json!(args))
             .await
+    }
+
+    #[tool(
+        description = "Read manually registered artist identities and local collection memberships. Account IDs are strings, not post numbers. Names do not imply identity; membership does not grant reuse rights.",
+        annotations(read_only_hint = true)
+    )]
+    async fn bdm_artist(
+        &self,
+        Parameters(query): Parameters<crate::artists::Query>,
+    ) -> CallToolResult {
+        self.execute_operation("artist".into(), json!(query)).await
     }
 
     #[tool(

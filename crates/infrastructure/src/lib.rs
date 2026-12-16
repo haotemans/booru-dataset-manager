@@ -3,6 +3,7 @@
 pub mod aesthetic_screen;
 pub mod agent;
 pub mod ai;
+pub mod artists;
 pub mod catalog;
 mod coordination;
 pub mod credentials;
