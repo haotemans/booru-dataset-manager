@@ -120,6 +120,58 @@ pub fn phash(path: &Path) -> Result<u64, IngestError> {
 #[derive(Serialize, Deserialize)]
 enum InterruptedDeletion {
     ReviewRequiredV1(StoredMedia),
+    StagedV2(StoredMedia, String),
+}
+
+// Only a recorded, same-volume staging directory may be restored. Never
+// replace an entry that appeared at the original path after a crash.
+fn deletion_stage(media: &StoredMedia, nonce: &str) -> Result<std::path::PathBuf, IngestError> {
+    let dir = media.path.parent().ok_or(IngestError::Integrity)?;
+    let root = dir.parent().ok_or(IngestError::Integrity)?;
+    if nonce.len() != 32
+        || !nonce.bytes().all(|v| v.is_ascii_hexdigit())
+        || dir.file_name().and_then(|v| v.to_str()) != Some(&media.post.md5)
+        || root.file_name().and_then(|v| v.to_str()) != Some("originals")
+        || !storage(fs::symlink_metadata(root))?.is_dir()
+    {
+        return Err(IngestError::Integrity);
+    }
+    Ok(root.join(format!(".bdm-delete-{nonce}")))
+}
+
+fn restore_stage(media: &StoredMedia, nonce: &str) -> Result<(), IngestError> {
+    let stage = deletion_stage(media, nonce)?;
+    if !storage(stage.try_exists())? {
+        return Ok(());
+    }
+    if !storage(fs::symlink_metadata(&stage))?.is_dir() {
+        return Err(IngestError::Integrity);
+    }
+    let mut staged = media.clone();
+    staged.path = stage.join(media.path.file_name().ok_or(IngestError::Integrity)?);
+    if !matches_working_file(&staged) {
+        return Err(IngestError::Integrity);
+    }
+    crate::ingest::publication::promote(&stage, media.path.parent().ok_or(IngestError::Integrity)?)
+}
+
+fn verify_delete_text(db: &rusqlite::Connection, media: &StoredMedia) -> Result<(), IngestError> {
+    for (kind, ext) in [("tags", "tags.txt"), ("caption", "txt")] {
+        let saved: Option<String> = storage(
+            db.query_row(
+                "SELECT content FROM text_artifacts WHERE media_id=?1 AND kind=?2 AND is_current=1",
+                params![media.id, kind],
+                |r| r.get(0),
+            )
+            .optional(),
+        )?;
+        if storage(fs::read(media.path.with_extension(ext)))?
+            != saved.unwrap_or_default().as_bytes()
+        {
+            return Err(IngestError::Integrity);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn matches_working_file(media: &StoredMedia) -> bool {
@@ -978,6 +1030,7 @@ impl SqliteCatalog {
         }
         for item in &all {
             delete_targets(item)?;
+            verify_delete_text(&self.connection, item)?;
         }
         if retained
             .as_ref()
@@ -989,26 +1042,32 @@ impl SqliteCatalog {
             self.connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
         )?;
+        let mut stages = Vec::new();
         for item in &all {
+            let nonce: String =
+                storage(tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0)))?;
+            stages.push(deletion_stage(item, &nonce)?);
             storage(tx.execute(
                 "INSERT INTO deletion_journal VALUES(?1,?2)",
                 params![
                     item.id,
-                    storage(serde_json::to_string(
-                        &InterruptedDeletion::ReviewRequiredV1(item.clone())
-                    ))?
+                    storage(serde_json::to_string(&InterruptedDeletion::StagedV2(
+                        item.clone(),
+                        nonce
+                    )))?
                 ],
             ))?;
         }
         storage(tx.commit())?;
         // Only process this invocation's explicit scope. Never drain other rows.
-        for item in all {
-            let files = delete_targets(&item)?;
+        for (item, stage) in all.into_iter().zip(stages) {
             let directory = item.path.parent().ok_or(IngestError::Integrity)?;
             let tx = storage(
                 self.connection
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
             )?;
+            let files = delete_targets(&item)?;
+            verify_delete_text(&tx, &item)?;
             if let Some(keep) = survivor {
                 storage(tx.execute("INSERT OR IGNORE INTO collection_media SELECT collection_id,?2 FROM collection_media WHERE media_id=?1",params![item.id,keep]))?;
                 storage(tx.execute(
@@ -1044,11 +1103,19 @@ impl SqliteCatalog {
             }
             storage(tx.execute("DELETE FROM media WHERE id=?1", [item.id]))?;
             storage(tx.execute("DELETE FROM deletion_journal WHERE media_id=?1", [item.id]))?;
-            for file in files {
-                storage(fs::remove_file(file))?;
+            // A deferred constraint can still abort COMMIT. Keep the whole
+            // directory intact until success and restore it on rollback.
+            crate::ingest::publication::promote(directory, &stage)?;
+            if let Err(error) = tx.commit() {
+                crate::ingest::publication::promote(&stage, directory)?;
+                return storage(Err(error));
             }
-            storage(fs::remove_dir(directory))?;
-            storage(tx.commit())?;
+            for file in files {
+                storage(fs::remove_file(
+                    stage.join(file.file_name().ok_or(IngestError::Integrity)?),
+                ))?;
+            }
+            storage(fs::remove_dir(stage))?;
         }
         Ok(())
     }
@@ -1071,6 +1138,27 @@ impl SqliteCatalog {
                 [id],
                 |r| r.get(0),
             ))?;
+            if let Ok(InterruptedDeletion::StagedV2(held, nonce)) = serde_json::from_str(&json) {
+                let raw: String =
+                    storage(
+                        tx.query_row("SELECT metadata FROM media WHERE id=?1", [id], |r| r.get(0)),
+                    )?;
+                let current: StoredMedia = storage(serde_json::from_str(&raw))?;
+                if held.id != id || held.path != current.path || held.sha256 != current.sha256 {
+                    return Err(IngestError::Integrity);
+                }
+                restore_stage(&held, &nonce)?;
+                storage(tx.execute(
+                    "UPDATE deletion_journal SET metadata=?2 WHERE media_id=?1",
+                    params![
+                        id,
+                        storage(serde_json::to_string(
+                            &InterruptedDeletion::ReviewRequiredV1(held)
+                        ))?
+                    ],
+                ))?;
+                continue;
+            }
             if let Ok(InterruptedDeletion::ReviewRequiredV1(held)) = serde_json::from_str(&json) {
                 if held.id != id {
                     return Err(IngestError::Integrity);
@@ -1131,7 +1219,10 @@ impl SqliteCatalog {
             .optional(),
         )?;
         let InterruptedDeletion::ReviewRequiredV1(media) =
-            storage(serde_json::from_str(&json.ok_or(IngestError::Integrity)?))?;
+            storage(serde_json::from_str(&json.ok_or(IngestError::Integrity)?))?
+        else {
+            return Err(IngestError::Integrity);
+        };
         if media.id != id
             || media.path != current.path
             || media.sha256 != current.sha256

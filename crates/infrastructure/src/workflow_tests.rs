@@ -3333,7 +3333,87 @@ mod held_deletion_safety {
     use image::ImageEncoder;
     use md5::{Digest, Md5};
     use rusqlite::params;
+    use std::collections::BTreeSet;
     use std::{fs, sync::atomic::AtomicBool};
+    #[test]
+    fn manual_pair_must_not_drop_newer_sidecar() {
+        let (mut f, a, b) = pair();
+        let candidate = bdm_domain::dedup::DuplicateCandidate {
+            first: a.id,
+            second: b.id,
+            phash_distance: Some(0),
+            cosine: Some(1.0),
+            model_version: Some("fixture".into()),
+            state: "pending".into(),
+        };
+        f.repo.save_candidate(&candidate).unwrap();
+        let hashes = [a.sha256.clone(), b.sha256.clone()];
+        let caption = b.path.with_extension("txt");
+        fs::write(&caption, b"only copy of human edit").unwrap();
+        let result = f.repo.resolve_candidate(&candidate, &hashes, Some(a.id));
+        assert!(
+            result.is_err()
+                && fs::read(&caption).is_ok_and(|c| c == b"only copy of human edit")
+                && b.path.is_file(),
+            "rejected={}, caption_exists={}, image_exists={}",
+            result.is_err(),
+            caption.exists(),
+            b.path.exists()
+        );
+    }
+
+    #[test]
+    fn interrupted_staging_restores_only_to_a_vacant_directory_and_keeps_review_hold() {
+        let (mut f, a, _) = pair();
+        let nonce = "d".repeat(32);
+        let dir = a.path.parent().unwrap();
+        let stage = dir.with_file_name(format!(".bdm-delete-{nonce}"));
+        let original = fs::read(&a.path).unwrap();
+        let intent = serde_json::json!({"StagedV2":[a,nonce]});
+        f.repo
+            .connection
+            .execute(
+                "INSERT INTO deletion_journal VALUES(?1,?2)",
+                params![a.id, intent.to_string()],
+            )
+            .unwrap();
+        fs::rename(dir, &stage).unwrap();
+        fs::create_dir(dir).unwrap();
+        fs::write(&a.path, b"replacement").unwrap();
+        assert!(f.repo.recover_deletions().is_err());
+        assert_eq!(fs::read(&a.path).unwrap(), b"replacement");
+        fs::remove_file(&a.path).unwrap();
+        fs::remove_dir(dir).unwrap();
+        f.repo.recover_deletions().unwrap();
+        f.repo.recover_deletions().unwrap();
+        assert_eq!(fs::read(&a.path).unwrap(), original);
+        assert_eq!(f.repo.held_deletion_ids().unwrap(), vec![a.id]);
+        assert!(!stage.exists());
+    }
+
+    #[test]
+    fn late_commit_failure_must_not_orphan_media() {
+        let (mut f, a, _b) = pair();
+        // 隔离测试库：仅模拟一个在 COMMIT 阶段才生效的引用约束。
+        f.repo.connection.execute_batch("CREATE TABLE qa58_ref(media_id INTEGER REFERENCES media(id) DEFERRABLE INITIALLY DEFERRED)").unwrap();
+        f.repo
+            .connection
+            .execute("INSERT INTO qa58_ref VALUES(?1)", [a.id])
+            .unwrap();
+        let original = fs::read(&a.path).unwrap();
+        let result = f
+            .repo
+            .delete_media(&BTreeSet::from([a.id]), None, "synthetic QA");
+        assert!(result.is_err());
+        assert!(f.repo.media_by_id(a.id).unwrap().is_some());
+        f.repo.recover_deletions().unwrap();
+        let held = f.repo.held_deletion_ids().unwrap();
+        assert!(
+            fs::read(&a.path).is_ok_and(|bytes| bytes == original),
+            "database rolled back, held={held:?}, original_exists={}",
+            a.path.exists()
+        );
+    }
     fn pair() -> (Fixture, StoredMedia, StoredMedia) {
         let mut f = fixture();
         let dir = f.directory.path().join("library");

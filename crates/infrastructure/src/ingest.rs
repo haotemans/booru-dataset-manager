@@ -1,4 +1,4 @@
-mod publication;
+pub(crate) mod publication;
 
 use crate::catalog::SqliteCatalog;
 use bdm_domain::ingest::{valid_minimum_short_side, IngestJob, SourcePost, StoredMedia};
