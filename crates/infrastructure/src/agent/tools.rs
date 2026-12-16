@@ -1,8 +1,8 @@
 use super::service::ServiceReply;
-use super::{params::*, state, Settings};
+use super::{collection_scope, params::*, state, Settings};
 use crate::{ai, catalog::SqliteCatalog, editing, ingest::storage};
 use bdm_domain::{editing::CropRect, ingest::StoredMedia};
-use bdm_ports::{CollectionRepository, IngestError};
+use bdm_ports::IngestError;
 use image::GenericImageView;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -20,7 +20,7 @@ fn fail(message: &str) -> IngestError {
 pub(super) fn result(value: Value) -> ServiceReply {
     ServiceReply::success(value)
 }
-fn guidance_error(code: &str, message: &str, next: Value) -> IngestError {
+pub(super) fn guidance_error(code: &str, message: &str, next: Value) -> IngestError {
     fail(&json!({"status":"error","code":code,"message":message,"next":next}).to_string())
 }
 pub(super) fn error_result(error: IngestError) -> ServiceReply {
@@ -279,7 +279,7 @@ fn page(mut rows: Vec<Value>, field: &str) -> ServiceReply {
     rows.truncate(count);
     let next = rows.last().and_then(|r| r["id"].as_i64());
     let action = if field == "collections" {
-        json!({"tool":"bdm_list_media","hint":"Use the selected collection tag; no need to list collections again."})
+        json!({"tool":"bdm_list_media","hint":"Use the selected collection_id; check provider and kind for same-name collections."})
     } else if rows.is_empty() {
         json!({"action":"scope_complete","hint":"No more images after this cursor. Report actual results."})
     } else {
@@ -317,12 +317,36 @@ pub(super) fn collections(
     _: &Settings,
     args: ListArgs,
 ) -> Result<ServiceReply, IngestError> {
+    let (after, through) = if let Some(id) = args.collection_id {
+        collection_scope::resolve(repo, Some(id), args.collection.as_deref())?;
+        (args.after_id.max(id - 1), id)
+    } else {
+        (args.after_id, i64::MAX)
+    };
     let needle = args.collection.unwrap_or_default().to_lowercase();
-    let mut query=storage(repo.connection.prepare("SELECT c.id,c.tag,c.category,c.provider,(SELECT count(*) FROM collection_media cm WHERE cm.collection_id=c.id) FROM collections c WHERE c.id>?1 AND instr(lower(c.tag),?2)>0 ORDER BY c.id LIMIT ?3"))?;
-    let rows=storage(query.query_map(params![args.after_id,needle,args.limit.unwrap_or(32).clamp(1,64)],|r| {
-        let category:i64=r.get(2)?;
-        Ok(json!({"id":r.get::<_,i64>(0)?,"tag":r.get::<_,String>(1)?,"kind":match category{0=>"query",1=>"artist",4=>"character",_=>"unknown"},"provider":r.get::<_,String>(3)?,"images":r.get::<_,i64>(4)?}))
-    }).and_then(|rows|rows.collect::<rusqlite::Result<Vec<_>>>()))?;
+    let limit = args.limit.unwrap_or(32).clamp(1, 64);
+    let mut query = storage(repo.connection.prepare(
+        "SELECT c.id, c.tag, c.category, c.provider,
+            (SELECT count(*) FROM collection_media cm WHERE cm.collection_id=c.id)
+         FROM collections c WHERE c.id>?1 AND c.id<=?2 AND instr(lower(c.tag),?3)>0
+         ORDER BY c.id LIMIT ?4",
+    ))?;
+    let rows = storage(
+        query
+            .query_map(params![after, through, needle, limit], |row| {
+                let kind = match row.get::<_, i64>(2)? {
+                    0 => "query",
+                    1 => "artist",
+                    4 => "character",
+                    _ => "unknown",
+                };
+                Ok(json!({
+                    "id":row.get::<_,i64>(0)?, "tag":row.get::<_,String>(1)?, "kind":kind,
+                    "provider":row.get::<_,String>(3)?, "images":row.get::<_,i64>(4)?,
+                }))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>()),
+    )?;
     Ok(page(rows, "collections"))
 }
 pub(super) fn list(
@@ -331,12 +355,11 @@ pub(super) fn list(
     args: ListArgs,
 ) -> Result<ServiceReply, IngestError> {
     let limit = args.limit.unwrap_or(12).clamp(1, 24);
-    let ids: Vec<i64> = if let Some(tag) = args.collection {
-        let mut q=storage(repo.connection.prepare("SELECT DISTINCT cm.media_id FROM collections c JOIN collection_media cm ON cm.collection_id=c.id WHERE c.tag=?1 AND cm.media_id>?2 ORDER BY cm.media_id LIMIT ?3"))?;
-        storage(
-            q.query_map(params![tag, args.after_id, limit], |r| r.get(0))
-                .and_then(|r| r.collect()),
-        )?
+    let ids: Vec<i64> = if args.collection_id.is_some() || args.collection.is_some() {
+        match collection_scope::resolve(repo, args.collection_id, args.collection.as_deref())? {
+            Some((id, _)) => collection_scope::members(repo, id, args.after_id, limit)?,
+            None => Vec::new(),
+        }
     } else {
         let mut q = storage(
             repo.connection
@@ -1475,60 +1498,6 @@ fn validate_local_import_paths(
     Ok(validated)
 }
 
-fn resolve_target_collection(
-    repo: &mut SqliteCatalog,
-    collection_id: Option<i64>,
-    collection: Option<String>,
-) -> Result<(i64, String, bool), IngestError> {
-    if let Some(id) = collection_id {
-        if id <= 0 {
-            return Err(guidance_error(
-                "invalid_arguments",
-                "collection_id must be a positive integer.",
-                json!({"action":"correct_request","fields":["collection_id"]}),
-            ));
-        }
-        let tag: Option<String> = storage(
-            repo.connection
-                .query_row("SELECT tag FROM collections WHERE id=?1", [id], |r| {
-                    r.get(0)
-                })
-                .optional(),
-        )?;
-        let Some(tag) = tag else {
-            return Err(guidance_error(
-                "collection_not_found",
-                "No collection found with this collection_id.",
-                json!({"tool":"bdm_collections"}),
-            ));
-        };
-        return Ok((id, tag, false));
-    }
-    let raw_tag = collection.unwrap_or_default();
-    let trimmed = raw_tag.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
-        return Err(guidance_error(
-            "invalid_arguments",
-            "collection must be a nonempty tag string.",
-            json!({"action":"correct_request","fields":["collection"]}),
-        ));
-    }
-    let existing: Option<(i64, String)> = storage(
-        repo.connection
-            .query_row(
-                "SELECT id, tag FROM collections WHERE tag=?1 ORDER BY id LIMIT 1",
-                [trimmed],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional(),
-    )?;
-    if let Some((id, tag)) = existing {
-        return Ok((id, tag, false));
-    }
-    let added = repo.add_query(trimmed)?;
-    Ok((added.record.id, added.record.name, added.created))
-}
-
 pub(super) fn import_local(
     repo: &mut SqliteCatalog,
     settings: &Settings,
@@ -1589,7 +1558,7 @@ pub(super) fn import_local(
     }
     let validated_paths = validate_local_import_paths(&args.paths, &settings.library_root)?;
     let (collection_id, collection_tag, collection_created) =
-        resolve_target_collection(repo, args.collection_id, args.collection)?;
+        collection_scope::import_target(repo, args.collection_id, args.collection.as_deref())?;
 
     let mut items = Vec::with_capacity(validated_paths.len());
     let mut imported_ids = Vec::new();

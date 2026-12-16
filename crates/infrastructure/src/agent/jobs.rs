@@ -164,6 +164,7 @@ pub fn plan(repo: &SqliteCatalog, input: &Value) -> Result<Value, IngestError> {
                 "illustration_minimum",
                 "media_ids",
                 "collection",
+                "collection_id",
                 "outputs",
                 "overwrite",
                 "destination",
@@ -193,23 +194,38 @@ pub fn plan(repo: &SqliteCatalog, input: &Value) -> Result<Value, IngestError> {
             ));
         }
     }
-    let mut ids: BTreeSet<i64> = input["media_ids"]
-        .as_array()
-        .map(|a| a.iter().filter_map(Value::as_i64).collect())
-        .unwrap_or_default();
-    if input["media_ids"]
-        .as_array()
-        .is_some_and(|a| a.len() != ids.len() || ids.iter().any(|n| *n <= 0))
-    {
-        return Err(error("invalid_scope", "Use distinct positive IDs"));
-    }
-    if let Some(tag) = input["collection"].as_str() {
-        if !ids.is_empty() {
-            return Err(error("invalid_scope", "Use media_ids OR collection"));
+    let (ids, collection_id) = if let Some(media_ids) = input.get("media_ids") {
+        if input.get("collection_id").is_some() || input.get("collection").is_some() {
+            return Err(error(
+                "invalid_scope",
+                "Choose media_ids, collection_id or collection",
+            ));
         }
-        let mut q=storage(repo.connection.prepare("SELECT DISTINCT cm.media_id FROM collections c JOIN collection_media cm ON cm.collection_id=c.id WHERE c.tag=?1 ORDER BY cm.media_id LIMIT 10001"))?;
-        ids = storage(q.query_map([tag], |r| r.get(0)).and_then(|r| r.collect()))?;
-    }
+        let media_ids = media_ids
+            .as_array()
+            .ok_or_else(|| error("invalid_scope", "Use distinct positive IDs"))?;
+        let ids: BTreeSet<i64> = media_ids.iter().filter_map(Value::as_i64).collect();
+        if media_ids.len() != ids.len() || ids.iter().any(|n| *n <= 0) {
+            return Err(error("invalid_scope", "Use distinct positive IDs"));
+        }
+        (ids, None)
+    } else {
+        let id = input
+            .get("collection_id")
+            .map(|_| number(input, "collection_id"))
+            .transpose()?;
+        let tag = input
+            .get("collection")
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| error("invalid_arguments", "collection"))
+            })
+            .transpose()?;
+        let (id, _) = super::collection_scope::resolve(repo, id, tag)?
+            .ok_or_else(|| error("invalid_scope", "Unknown collection"))?;
+        let members = super::collection_scope::members(repo, id, 0, 10001)?;
+        (members.into_iter().collect(), Some(id))
+    };
     if ids.is_empty() || ids.len() > 10000 {
         return Err(error("invalid_scope", "Select 1..10000 existing media IDs"));
     }
@@ -250,6 +266,11 @@ pub fn plan(repo: &SqliteCatalog, input: &Value) -> Result<Value, IngestError> {
         ));
     }
     let mut result = json!({"mode":mode,"items":items,"outputs":outputs,"overwrite":input["overwrite"].as_bool().unwrap_or(false),"destination":input["destination"],"text_kind":input["text_kind"],"export_layout":layout,"scope_count":ids.len(),"effects":if mode=="bucket"{"read_geometry_only"}else if mode=="export"{"managed_export"}else{"selected_annotations_and_review; crop only after explicit Agent preview/apply"}});
+    // Bind preview approval to the actual collection even if two scopes currently
+    // contain exactly the same media.
+    if let Some(id) = collection_id {
+        result["collection_id"] = json!(id);
+    }
     if let Some(minimum) = input.get("illustration_minimum") {
         result["illustration_minimum"] = minimum.clone();
     }

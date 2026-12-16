@@ -1437,6 +1437,7 @@ fn collection_and_image_pages_are_bounded_and_can_be_traversed_without_dropped_i
                     limit: Some(1),
                     after_id: after,
                     collection: None,
+                    collection_id: None,
                 },
             )
             .unwrap(),

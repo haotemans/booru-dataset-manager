@@ -227,11 +227,13 @@ macro_rules! job_plan_args {
             /// Curate only. Enable the illustration preset and require this aesthetic minimum (0..10).
             #[serde(skip_serializing_if="Option::is_none")]
             pub illustration_minimum: Option<f64>,
-            /// Supply 1..10000 distinct IDs OR an exact collection tag, never both.
+            /// Choose one scope: 1..10000 distinct media IDs, collection_id or a unique exact collection tag.
             #[serde(skip_serializing_if="Option::is_none")]
             pub media_ids: Option<Vec<i64>>,
             #[serde(skip_serializing_if="Option::is_none")]
             pub collection: Option<String>,
+            #[serde(skip_serializing_if="Option::is_none")]
+            pub collection_id: Option<i64>,
             #[serde(skip_serializing_if="Option::is_none")]
             pub outputs: Option<Vec<OutputKind>>,
             #[serde(default)]

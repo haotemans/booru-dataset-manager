@@ -76,13 +76,20 @@ Example `job_plan` / `job_submit` input:
 {
   "request_id": "curate-my-collection-001",
   "mode": "curate",
-  "collection": "EXACT_LOCAL_COLLECTION_TAG",
+  "collection_id": 123,
   "outputs": ["caption", "tags", "regions"],
   "overwrite": false
 }
 ```
 
-Use `media_ids` **or** `collection`, never both. A submission snapshots 1–10,000 IDs, image hashes and annotation revisions. Modes are `curate`, `annotate`, `bucket`, `export`; each remains independently usable. `job_plan` has no effects and returns `plan_sha256` plus at most 16 preview items by default (`include_items:true` explicitly requests the full snapshot). Optionally pass it as `expected_plan_sha256` on submit to detect changes between preview and submission. Submission retries use the same request ID and the exact original input; a changed input requires a new request ID. Replays retain the original scope, including after the job itself edits images or text.
+**集合范围（BDM-01）**：先用 `collections`（MCP `bdm_collections`）按名称子串查找，核对返回的 `provider`、`kind` 和 `id`。上例中的 123 要替换为该图库中的实际 ID。`list`、`job_plan`、`job_submit`、`import_local` 共用同一查询规则：
+
+- 首选 `collection_id`（正整数），不存在时返回 `collection_not_found`，绝不退回全库。
+- 旧参数 `collection` 仍支持唯一的精确名称。多个图源或类别重名时返回 `ambiguous_collection`，不合并范围、不选择第一项。找不到名称时，列表为空，任务拒绝，仅导入可以新建查询集合。规范化后与已有集合冲突时，改用 ID。
+- `job_plan` 的 `plan_sha256` 包含解析后的集合 ID，两个集合即便成员相同也不能交叉复用预览。升级前尚未提交的按名称预览请重新生成。已提交的相同请求仍按原回执重放。
+- 仅指现有图库集合，不是跨图库标识，也不是新增的训练数据集 ID；不修改数据库结构。桌面任务看板读取同一个任务快照，不按名称再次扩展范围。
+
+Use exactly one of `media_ids`, `collection_id` or `collection`. A submission snapshots 1–10,000 IDs, image hashes and annotation revisions. Modes are `curate`, `annotate`, `bucket`, `export`; each remains independently usable. `job_plan` has no effects and returns `plan_sha256` plus at most 16 preview items by default (`include_items:true` explicitly requests the full snapshot). Optionally pass it as `expected_plan_sha256` on submit to detect changes between preview and submission. Submission retries use the same request ID and the exact original input; a changed input requires a new request ID. Replays retain the original scope, including after the job itself edits images or text.
 
 1. Submit once. A running daemon performs local preflight; otherwise call `jobs_tick`. Already-complete requested outputs are skipped in normal annotation continuation. Original image files are verified before work is offered.
 2. `work_claim` with `{"owner":"actual-client-name","job_id":123,"limit":4}` returns up to 16 independent work items. Each includes `work_id`, `lease_token`, `generation`, `expected_sha256`, `stage` and expiration. Treat tokens as local credentials, not captions or logs.

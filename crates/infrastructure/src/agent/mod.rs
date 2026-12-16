@@ -1,4 +1,5 @@
 //! Local stdio MCP adapter. The client supplies the vision/reasoning model.
+mod collection_scope;
 mod composite;
 mod control_params;
 pub(crate) mod downloads;
@@ -218,7 +219,7 @@ impl AgentServer {
             .await
     }
     #[tool(
-        description = "Plan, submit, inspect or control durable jobs. Each operation has its exact typed input in this schema. Read policy; plan/submit use media_ids OR an exact collection. Resume requested outputs only by default. jobs_tick processes queued work including explicitly authorized screening."
+        description = "Plan, submit, inspect or control durable jobs. Each operation has its exact typed input in this schema. Read policy; plan/submit use media_ids, collection_id or a unique exact collection tag, never combined. Resume requested outputs only by default. jobs_tick processes queued work including explicitly authorized screening."
     )]
     async fn bdm_job(&self, Parameters(args): Parameters<JobRequest>) -> CallToolResult {
         let request = json!(args);
@@ -377,7 +378,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Page artist/character/query collections and image counts. Optional collection is a name substring; continue with next_after_id.",
+        description = "Page artist/character/query collections and image counts. Filter by collection (name substring) or collection_id; continue with next_after_id.",
         annotations(read_only_hint = true)
     )]
     async fn bdm_collections(&self, Parameters(args): Parameters<ListArgs>) -> CallToolResult {
@@ -388,7 +389,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Page through images by collection tag. Returns IDs, current hashes, dimensions, annotation and agent review states.",
+        description = "Page through images by collection_id or unique exact collection tag. Returns IDs, current hashes, dimensions, annotation and agent review states.",
         annotations(read_only_hint = true)
     )]
     async fn bdm_list_media(&self, Parameters(args): Parameters<ListArgs>) -> CallToolResult {

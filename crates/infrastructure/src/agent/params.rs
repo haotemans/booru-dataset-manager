@@ -14,9 +14,18 @@ pub struct OperationArgs {
 #[derive(Clone, Default, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ListArgs {
+    /// Exact local ID. Omit for an unfiltered list; null is not a valid ID.
+    #[serde(default, deserialize_with = "list_collection_id")]
+    #[schemars(with = "i64", range(min = 1))]
+    pub collection_id: Option<i64>,
     pub collection: Option<String>,
     pub after_id: i64,
     pub limit: Option<usize>,
+}
+
+// Option's default deserializer would turn an explicit null into "list everything".
+fn list_collection_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    i64::deserialize(d).map(Some)
 }
 
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
