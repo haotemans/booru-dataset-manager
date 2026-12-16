@@ -20,6 +20,9 @@ mod tests;
 #[cfg(test)]
 mod transport_tests;
 
+// Link-only preflights have no access to the download queue.
+mod x_preflight;
+
 use crate::catalog::SqliteCatalog;
 use bdm_ports::IngestError;
 use control_params::*;
@@ -154,6 +157,7 @@ fn operation_tool(operation: &str) -> &'static str {
         "download_submit"
         | "download_query_submit"
         | "download_pixiv_submit"
+        | "download_x_preflight"
         | "download_status"
         | "download_control" => "bdm_download",
         "delete_rejected" => "bdm_delete_rejected",
@@ -234,7 +238,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Submit/control source downloads; inspect progress by download_id. Use download_query_submit to create/reuse a Booru tag query collection (e.g. \"kay_(arknights)\"), download_submit for an existing collection_id, or download_pixiv_submit with the numeric artist user_id and optional max_works. Safebooru is the General-only Danbooru entrance. The daemon/jobs_tick runs queued transfers."
+        description = "Submit/control source downloads; inspect progress by download_id. Use download_query_submit to create/reuse a Booru tag query collection (e.g. \"kay_(arknights)\"), download_submit for an existing collection_id, or download_pixiv_submit with the numeric artist user_id and optional max_works. download_x_preflight only checks X post links offline and never queues a transfer. Safebooru is the General-only Danbooru entrance. The daemon/jobs_tick runs queued transfers."
     )]
     async fn bdm_download(&self, Parameters(args): Parameters<DownloadRequest>) -> CallToolResult {
         let request = json!(args);

@@ -173,11 +173,13 @@ impl AgentService {
                     | "job_plan"
                     | "policy"
                     | "download_status"
+                    | "download_x_preflight"
                     | "describe"
             );
         let mut repo = self.connection(read_only)?;
         let settings = &self.settings;
         match operation {
+            "download_x_preflight" => Ok(super::x_preflight::preview(input)),
             "pipeline" => {
                 super::pipeline::dispatch(self, &mut repo, args!(super::control_params::Pipeline))
             }

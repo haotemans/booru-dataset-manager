@@ -97,6 +97,74 @@ impl Drop for ChildGuard {
     }
 }
 
+fn x_links() -> serde_json::Value {
+    serde_json::json!({
+        "links": [
+            "https://x.com/Artist/status/18446744073709551615/photo/2?s=secret",
+            "https://twitter.com/old_name/status/18446744073709551615/photo/1",
+            "https://x.com/i/web/status/5"
+        ],
+        "post_read_budget_microusd": 9999
+    })
+}
+
+fn check_x_preview(body: &serde_json::Value) {
+    assert_eq!(
+        body["post_ids"],
+        serde_json::json!(["18446744073709551615", "5"])
+    );
+    assert_eq!(body["references"][0]["photo_hint"], 2);
+    assert_eq!(body["references"][1]["photo_hint"], 1);
+    assert_eq!(body["post_read_estimate_microusd"], 10_000);
+    assert_eq!(body["budget"], "estimate_exceeds_limit");
+    assert_eq!(body["access"], "BLOCKED");
+    assert!(body.get("download_id").is_none());
+    assert!(!body.to_string().contains("secret"));
+}
+
+#[test]
+fn x_preflight_cli_is_readonly_even_with_write_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("library")).unwrap();
+    assert!(command(root, "init", true).status.success());
+    let input = root.join("links.json");
+    for writes in [false, true] {
+        for invalid in [false, true] {
+            let mut links = x_links();
+            if invalid {
+                links["allow_download"] = true.into();
+                links["token"] = "secret".into();
+            }
+            std::fs::write(&input, links.to_string()).unwrap();
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_bdm"));
+            cmd.arg("download_x_preflight")
+                .arg("--catalog")
+                .arg(root.join("catalog.sqlite3"))
+                .arg("--project-root")
+                .arg(root)
+                .arg("--library-root")
+                .arg(root.join("library"))
+                .arg("--input")
+                .arg(&input);
+            if writes {
+                cmd.arg("--allow-writes");
+            }
+            let result = cmd.output().unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+            if invalid {
+                assert_eq!(result.status.code(), Some(2));
+                assert_eq!(body["code"], "invalid_arguments");
+                assert!(!body.to_string().contains("secret"));
+            } else {
+                assert!(result.status.success(), "{body}");
+                check_x_preview(&body);
+            }
+        }
+    }
+    assert_eq!(std::fs::read_dir(root.join("library")).unwrap().count(), 0);
+}
+
 #[test]
 fn stdio_mcp_uses_the_same_headless_core_and_exposes_durable_tools() {
     use std::{
@@ -139,6 +207,7 @@ fn stdio_mcp_uses_the_same_headless_core_and_exposes_durable_tools() {
         serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bdm_policy","arguments":{}}}),
         serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bdm_job","arguments":{"operation":"job_plan","input":{"mode":"bucket","media_ids":[]}}}}),
         serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"bdm_work_annotate","arguments":{"work_id":1,"lease_token":"invalid-test-lease","generation":1,"expected_sha256":"invalid-test-sha","request_id":"invalid-test-request","payload":{"caption":"Do not save","overwrite":true,"reason":"test","model":"test"}}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"bdm_download","arguments":{"operation":"download_x_preflight","input":x_links()}}}),
     ] {
         writeln!(stdin, "{message}").unwrap();
         stdin.flush().unwrap();
@@ -147,6 +216,7 @@ fn stdio_mcp_uses_the_same_headless_core_and_exposes_durable_tools() {
     let mut policy = false;
     let mut typed_job = false;
     let mut invalid_payload_rejected = false;
+    let mut x_preview = false;
     for _ in 0..8 {
         let line = rx
             .recv_timeout(Duration::from_secs(5))
@@ -196,11 +266,18 @@ fn stdio_mcp_uses_the_same_headless_core_and_exposes_durable_tools() {
             invalid_payload_rejected =
                 response.get("error").is_some() || response["result"]["isError"] == true;
         }
-        if listed && policy && typed_job && invalid_payload_rejected {
+        if response["id"] == 6 {
+            let body =
+                serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            check_x_preview(&body);
+            x_preview = true;
+        }
+        if listed && policy && typed_job && invalid_payload_rejected && x_preview {
             break;
         }
     }
-    assert!(listed && policy && typed_job && invalid_payload_rejected);
+    assert!(listed && policy && typed_job && invalid_payload_rejected && x_preview);
     drop(stdin);
     drop(child);
     reader.join().unwrap();
