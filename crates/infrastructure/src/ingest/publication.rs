@@ -71,8 +71,7 @@ fn promote(from: &Path, to: &Path) -> Result<(), IngestError> {
     }
     #[cfg(windows)]
     {
-        // Windows does not allow replacing a directory with another directory.
-        storage(fs::rename(from, to))
+        storage(bdm_windows_fs::rename_directory_noreplace(from, to))
     }
     #[cfg(not(any(
         windows,

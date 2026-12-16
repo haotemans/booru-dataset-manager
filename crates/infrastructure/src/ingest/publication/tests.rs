@@ -357,3 +357,39 @@ fn legacy_unmodified_import_without_source_sha_recovers_by_source_md5_and_workin
         f.provider.bytes
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_publication_supports_verbatim_unicode_paths_and_rejects_embedded_nul() {
+    use std::{
+        ffi::OsString,
+        os::windows::ffi::{OsStrExt, OsStringExt},
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut parent = tmp.path().to_owned();
+    while parent.as_os_str().encode_wide().count() < 300 {
+        parent.push("较长的同卷图库目录-0123456789");
+    }
+    fs::create_dir_all(&parent).unwrap();
+    let staging = parent.join("暂存");
+    let final_dir = parent.join("已发布");
+    fs::create_dir(&staging).unwrap();
+    fs::write(staging.join("原图.png"), b"fixture").unwrap();
+
+    let nul_leaf = OsString::from_wide(&[b'x' as u16, 0, b'y' as u16]);
+    let malformed = parent.join(nul_leaf);
+    let error = bdm_windows_fs::rename_directory_noreplace(&staging, &malformed).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(!parent.join("x").exists());
+    assert_eq!(fs::read(staging.join("原图.png")).unwrap(), b"fixture");
+
+    let verbatim_parent = parent.canonicalize().unwrap();
+    promote(
+        &verbatim_parent.join("暂存"),
+        &verbatim_parent.join("已发布"),
+    )
+    .unwrap();
+    assert!(!staging.exists());
+    assert_eq!(fs::read(final_dir.join("原图.png")).unwrap(), b"fixture");
+}

@@ -6,7 +6,7 @@
 
 1. 在图库根目录下使用随机的 `.import-*` 暂存目录。解码和尺寸检查沿用原规则；将工作图、必要的未扁平化源图、预览、原始标签、空 Tags 与 Caption 分别刷盘。空占位文本不是用户提示词。
 2. 获取已有跨进程媒体锁。在 SQLite 的 `import_journal` 中提交 `PublishV1` 记录，包含原 `StoredMedia`、暂存目录的单个文件名和预览 SHA-256。复用 v7 表，不改迁移或现有媒体 JSON。暂存目录由日志接管，后续失败不递归删除。
-3. 在 `BEGIN IMMEDIATE` 中按完整日志原文和 MD5 条件领取记录。若已被替换，停止。将整个目录同卷改名至 `originals/<md5>`，不得覆盖既有目录。Linux / Android / Apple 平台通过已锁定的 rustix 1.1.5（MIT 或 Apache-2.0 等许可）使用排他改名；Windows 走系统目录改名。拒绝不提供该能力的平台或文件系统，不退回会覆盖目标的 POSIX rename。
+3. 在 `BEGIN IMMEDIATE` 中按完整日志原文和 MD5 条件领取记录。若已被替换，停止。将整个目录同卷改名至 `originals/<md5>`，不得覆盖既有目录。Linux / Android / Apple 平台通过已锁定的 rustix 1.1.5（MIT 或 Apache-2.0 等许可）使用排他改名；Windows 在独立的安全接口适配 crate 内直接调用 [MoveFileExW](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-movefileexw)，标志为 0，不开启覆盖、跨卷复制或重启后执行；不会使用能替换空目录的普通 rename。调用前拒绝包含 NUL 的路径，解析父目录以支持 Unicode 与长路径，不解析目标叶名。拒绝不提供排他改名能力的平台或文件系统，不退回到可覆盖的改名。排他改名只约束目标，不能锁定外部程序对源目录、父目录和挂载的替换，仍须做目录与摘要复核。
 4. 注册前逐文件流式复核摘要，拒绝意外内容、目录链接、Windows 重解析点及 Unix 多硬链接文件。Unix 还同步目录项。媒体、来源、集合、分析任务与日志消费在同一事务提交；失败则保留原有日志。后续沿用独立的 `recover_import_tags` 补全标签。
 5. `recover_imports_report()` 在相同锁下检查日志。仅暂存目录存在时，校验后继续发布；仅正式目录存在时，校验后继续登记。两者均存在、均缺失或检测到内容不匹配时不覆盖、不清理，`held` 计数增加，其他可安全处理的记录继续执行。SQL / IO 错误仍返回错误。旧入口 `recover_imports()` 遇到有待核查记录时返回完整性错误，不能据此宣称导入成功。未完成日志继续阻止整库搬迁或完整备份。
 
