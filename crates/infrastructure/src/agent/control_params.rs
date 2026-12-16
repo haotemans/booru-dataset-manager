@@ -3,6 +3,7 @@ use super::{
     params::{AnnotationPayload, AssessmentPayload},
     preview::PreviewOptions,
 };
+use crate::datasets::TextKind;
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 
@@ -205,12 +206,6 @@ pub enum OutputKind {
     Caption,
     Tags,
     Regions,
-}
-#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum TextKind {
-    Caption,
-    Tags,
 }
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
