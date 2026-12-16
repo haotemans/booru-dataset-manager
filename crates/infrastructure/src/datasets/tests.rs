@@ -319,3 +319,5 @@ fn bounded_change_feed_requires_refresh_after_eviction_and_rejects_partial_exten
         Err(incompatible())
     );
 }
+
+mod member_text;

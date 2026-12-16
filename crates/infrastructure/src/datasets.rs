@@ -1,5 +1,8 @@
 //! Virtual training sets reference existing media, not download collections.
 //! All updates, invalidation events and membership changes commit together.
+mod text;
+pub use text::{TextKind, TextOverride};
+
 use crate::{catalog::SqliteCatalog, ingest::storage};
 use bdm_domain::ingest::StoredMedia;
 use bdm_ports::IngestError;
@@ -96,6 +99,21 @@ pub enum Command {
         after_media_id: i64,
         expected_revision: Option<i64>,
     },
+    /// Resolve a member field against the current catalog text without writing a TXT.
+    MemberText {
+        dataset_id: i64,
+        media_id: i64,
+        kind: TextKind,
+    },
+    /// Replace only this member field. Echo both revisions from member_text.
+    SetMemberText {
+        dataset_id: i64,
+        media_id: i64,
+        kind: TextKind,
+        expected_revision: i64,
+        expected_text_revision: String,
+        text: TextOverride,
+    },
     /// Bounded invalidation feed. A gap requires a fresh list and member pages.
     Changes {
         after_seq: i64,
@@ -143,7 +161,7 @@ impl Command {
     pub fn read_only(&self) -> bool {
         matches!(
             self,
-            Self::List { .. } | Self::Get { .. } | Self::Changes { .. }
+            Self::List { .. } | Self::Get { .. } | Self::Changes { .. } | Self::MemberText { .. }
         )
     }
 }
@@ -183,7 +201,7 @@ fn initialized(db: &Connection, write: bool) -> Result<bool> {
     if present == OBJECTS.len() {
         return Ok(true);
     }
-    if present != 0 {
+    if present != 0 || text::installed(db)? {
         return Err(incompatible());
     }
     if write {
@@ -233,7 +251,7 @@ fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "member_count":row.get::<_,i64>(6)?}),
     )
 }
-fn query(db: &Connection, cmd: Command, exists: bool) -> Result<Value> {
+fn query(db: &Connection, root: &Path, cmd: Command, exists: bool) -> Result<Value> {
     let seq = if exists { head(db)? } else { 0 };
     match cmd {
         Command::List { after_id } if after_id >= 0 => {
@@ -271,6 +289,17 @@ fn query(db: &Connection, cmd: Command, exists: bool) -> Result<Value> {
             let next = (ids.len() > 128).then(|| ids[127]);
             ids.truncate(128);
             Ok(json!({"dataset":data,"media_ids":ids,"seq":seq,"next_after_media_id":next}))
+        }
+        Command::MemberText {
+            dataset_id,
+            media_id,
+            kind,
+        } => {
+            if !exists {
+                return Err(err("dataset_not_found", "Virtual dataset not found."));
+            }
+            let revision = check(db, dataset_id, None)?;
+            text::Member::new(dataset_id, media_id, kind, revision).read(db, root, seq)
         }
         Command::Changes { after_seq } if after_seq >= 0 => {
             let first: i64 = if exists {
@@ -348,6 +377,29 @@ fn create(db: &Connection, meta: Metadata) -> Result<i64> {
     Ok(db.last_insert_rowid())
 }
 
+fn available_media(db: &Connection, root: &Path, media_id: i64) -> Result<StoredMedia> {
+    let row: Option<String> = storage(
+        db.query_row(
+            "SELECT metadata FROM media WHERE id=?1
+             AND NOT EXISTS(SELECT 1 FROM deletion_journal WHERE media_id=?1)",
+            [media_id],
+            |r| r.get(0),
+        )
+        .optional(),
+    )?;
+    let item: StoredMedia =
+        storage(serde_json::from_str(&row.ok_or_else(|| {
+            err("media_unavailable", "Media not found or pending deletion.")
+        })?))?;
+    if !item.path.is_file() || !item.path.canonicalize().is_ok_and(|p| p.starts_with(root)) {
+        return Err(err(
+            "media_unavailable",
+            "Member must be in the configured library.",
+        ));
+    }
+    Ok(item)
+}
+
 fn patch_members(
     db: &Connection,
     root: &Path,
@@ -372,32 +424,18 @@ fn patch_members(
     };
     let mut changed = 0;
     for media_id in add {
-        let row: Option<String> = storage(
-            db.query_row(
-                "SELECT metadata FROM media WHERE id=?1
-             AND NOT EXISTS(SELECT 1 FROM deletion_journal WHERE media_id=?1)",
-                [media_id],
-                |r| r.get(0),
-            )
-            .optional(),
-        )?;
-        let item: StoredMedia =
-            storage(serde_json::from_str(&row.ok_or_else(|| {
-                err("media_unavailable", "Media not found or pending deletion.")
-            })?))?;
-        if !item.path.is_file() || !item.path.canonicalize().is_ok_and(|p| p.starts_with(&root)) {
-            return Err(err(
-                "media_unavailable",
-                "Member must be in the configured library.",
-            ));
-        }
+        available_media(db, &root, media_id)?;
         changed += storage(db.execute(
             "INSERT INTO virtual_dataset_members(dataset_id,media_id) VALUES(?1,?2)
              ON CONFLICT(dataset_id,media_id) DO NOTHING",
             params![id, media_id],
         ))?;
     }
+    let check_text = !remove.is_empty() && text::installed(db)?;
     for media_id in remove {
+        if check_text {
+            text::ensure_reset(db, id, Some(media_id))?;
+        }
         changed += storage(db.execute(
             "DELETE FROM virtual_dataset_members WHERE dataset_id=?1 AND media_id=?2",
             params![id, media_id],
@@ -414,6 +452,11 @@ fn mutate(db: &Connection, root: &Path, cmd: Command) -> Result<Value> {
     let (id, revision) = match &cmd {
         Create { .. } => (0, 0),
         Update {
+            dataset_id,
+            expected_revision,
+            ..
+        }
+        | SetMemberText {
             dataset_id,
             expected_revision,
             ..
@@ -466,7 +509,14 @@ fn mutate(db: &Connection, root: &Path, cmd: Command) -> Result<Value> {
             ))?;
             return notify(db, new_id, 1, "copy", count);
         }
+        SetMemberText {media_id, kind, expected_text_revision, text, ..} => {
+            let member = text::Member::new(id, media_id, kind, revision);
+            ("set_member_text", member.write(db, root, &expected_text_revision, text)?)
+        }
         Delete { .. } => {
+            if text::installed(db)? {
+                text::ensure_reset(db, id, None)?;
+            }
             let count:usize = storage(db.query_row(
                 "SELECT count(*) FROM virtual_dataset_members WHERE dataset_id=?1",
                 [id], |r|r.get(0),
@@ -535,7 +585,7 @@ impl SqliteCatalog {
         let response = if write {
             mutate(&tx, library_root, command)?
         } else {
-            query(&tx, command, exists)?
+            query(&tx, library_root, command, exists)?
         };
         storage(tx.commit())?;
         Ok(response)

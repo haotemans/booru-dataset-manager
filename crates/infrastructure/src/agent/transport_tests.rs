@@ -343,4 +343,28 @@ fn virtual_dataset_mcp_mutations_and_readonly_share_service_state() {
     );
     assert_eq!(state["media_ids"], json!([media.id]));
     assert_eq!(state["seq"], update["seq"]);
+    let read = json!({"action":"member_text","dataset_id":id,"media_id":media.id,"kind":"caption"});
+    let (before, _) = metadata(runtime.block_on(reader.bdm_agent(request(read.clone()))));
+    let write = json!({"action":"set_member_text","dataset_id":id,"media_id":media.id,
+        "kind":"caption", "expected_revision":before["revision"],
+        "expected_text_revision":before["text_revision"],"text":{"mode":"custom","content":"单图说明"}});
+    let denied = runtime.block_on(reader.bdm_agent(request(write.clone())));
+    assert_eq!(serde_json::to_value(denied).unwrap()["isError"], true);
+    let (result, _) = metadata(runtime.block_on(writer.bdm_agent(request(write))));
+    assert_eq!(result["revision"], 3);
+    let (after, _) = metadata(runtime.block_on(reader.bdm_agent(request(read))));
+    assert_eq!(after["effective_text"], "单图说明");
+    let (_service, _, _) = start_work(&f, media.id, "annotate");
+    let busy = runtime.block_on(writer.bdm_agent(request(json!({
+        "action":"set_member_text","dataset_id":id,"media_id":media.id,
+        "kind":"caption", "expected_revision":3, "expected_text_revision":after["text_revision"],
+        "text":{"mode":"blank"}
+    }))));
+    let failure = serde_json::to_value(busy).unwrap();
+    assert_eq!(failure["isError"], true);
+    assert_eq!(
+        serde_json::from_str::<Value>(failure["content"][0]["text"].as_str().unwrap()).unwrap()
+            ["code"],
+        "media_leased"
+    );
 }
