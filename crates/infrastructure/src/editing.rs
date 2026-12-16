@@ -857,6 +857,100 @@ mod tests {
     }
 
     #[test]
+    fn occupied_repair_slots_abort_without_touching_original_or_prior_files() {
+        let mut f = imported();
+        let media = f.repo.list_media().unwrap().remove(0);
+        let directory = media.path.parent().unwrap();
+        let thumb = fs::read(&media.thumbnail).unwrap();
+        let preview = synthetic(&media);
+        let sibling = f.directory.path().join("unrelated.txt");
+        let prior = b"unrelated text, not an edit";
+        fs::write(&sibling, prior).unwrap();
+        let slots = [
+            ".repair-output",
+            ".repair-thumbnail",
+            ".repair-mask",
+            ".repair-journal.json",
+        ];
+        for name in slots {
+            let occupied = directory.join(name);
+            fs::hard_link(&sibling, &occupied).unwrap();
+            let result = f.repo.commit_repair(media.id, &preview);
+            assert!(
+                matches!(result, Err(IngestError::StorageDetails(ref msg)) if msg.contains("未覆盖"))
+            );
+            assert_eq!(fs::read(&sibling).unwrap(), prior);
+            assert_eq!(fs::read(&occupied).unwrap(), prior);
+            assert_eq!(hash(&media.path).unwrap(), media.sha256);
+            assert_eq!(fs::read(&media.thumbnail).unwrap(), thumb);
+            assert_eq!(f.repo.list_media().unwrap(), vec![media.clone()]);
+            for other in slots.into_iter().filter(|slot| *slot != name) {
+                assert!(!directory.join(other).try_exists().unwrap());
+            }
+            fs::remove_file(occupied).unwrap();
+        }
+        let edited = f.repo.commit_repair(media.id, &preview).unwrap();
+        assert_ne!(edited.sha256, media.sha256);
+        assert_eq!(hash(&edited.path).unwrap(), edited.sha256);
+        assert_eq!(fs::read(&sibling).unwrap(), prior);
+        for name in slots {
+            assert!(!directory.join(name).try_exists().unwrap());
+        }
+    }
+
+    #[test]
+    fn failed_audit_releases_only_uncommitted_parts_and_the_edit_can_retry() {
+        let mut f = imported();
+        let media = f.repo.list_media().unwrap().remove(0);
+        let preview = synthetic(&media);
+        let directory = media.path.parent().unwrap();
+        f.repo
+            .connection
+            .execute_batch(
+                "CREATE TRIGGER fail_pending BEFORE INSERT ON audit_log
+             WHEN NEW.action='inpainting_commit_pending'
+             BEGIN SELECT RAISE(ABORT,'synthetic audit failure'); END;",
+            )
+            .unwrap();
+        assert!(f.repo.commit_repair(media.id, &preview).is_err());
+        assert_eq!(hash(&media.path).unwrap(), media.sha256);
+        assert_eq!(f.repo.list_media().unwrap(), vec![media.clone()]);
+        for name in [
+            ".repair-output",
+            ".repair-thumbnail",
+            ".repair-mask",
+            ".repair-journal.json",
+        ] {
+            assert!(!directory.join(name).try_exists().unwrap());
+        }
+        f.repo
+            .connection
+            .execute_batch("DROP TRIGGER fail_pending;")
+            .unwrap();
+        let saved = f.repo.commit_repair(media.id, &preview).unwrap();
+        assert_eq!(hash(&saved.path).unwrap(), saved.sha256);
+        let restore = directory.join(".restore-output");
+        let restore_thumb = directory.join(".restore-thumbnail");
+        fs::write(&restore, b"prior").unwrap();
+        fs::write(&restore_thumb, b"prior thumb").unwrap();
+        let restored = f.repo.restore_downloaded_original(media.id).unwrap();
+        assert_eq!(hash(&restored.path).unwrap(), media.sha256);
+        assert_eq!(fs::read(restore).unwrap(), b"prior");
+        assert_eq!(fs::read(restore_thumb).unwrap(), b"prior thumb");
+    }
+
+    #[test]
+    fn failure_cleanup_does_not_remove_changed_uncommitted_parts() {
+        let root = tempfile::tempdir().unwrap();
+        let slot = root.path().join(".repair-mask");
+        let mut staging = RepairStaging::default();
+        staging.add(&slot, b"first").unwrap();
+        fs::write(&slot, b"later").unwrap();
+        drop(staging);
+        assert_eq!(fs::read(&slot).unwrap(), b"later");
+    }
+
+    #[test]
     fn confirmed_edit_recovers_after_file_replacement_before_catalog_commit() {
         let mut f = imported();
         let media = f.repo.list_media().unwrap().remove(0);
@@ -1263,10 +1357,79 @@ struct Journal {
     parent: Option<StoredMedia>,
 }
 
-fn staged(path: &Path, bytes: &[u8]) -> Result<(), IngestError> {
-    let mut file = storage(fs::File::create(path))?;
+fn stage_in(directory: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, IngestError> {
+    let mut file = storage(tempfile::NamedTempFile::new_in(directory))?;
     storage(file.write_all(bytes))?;
-    storage(file.sync_all())
+    storage(file.as_file().sync_all())?;
+    Ok(file)
+}
+
+// Metadata and reports may be updated, but never truncate through an existing
+// link. Publish a fresh, fully written file in the destination directory.
+fn staged(path: &Path, bytes: &[u8]) -> Result<(), IngestError> {
+    persist_atomic(path.parent().ok_or(IngestError::InvalidMedia)?, path, bytes)
+}
+
+fn pending_edit() -> IngestError {
+    IngestError::StorageDetails(
+        "编辑暂存文件或恢复日志已存在，未覆盖。请先重启恢复；若仍提示冲突，请保留原文件并检查媒体目录。".into(),
+    )
+}
+
+// Keep the legacy journal filenames, but never take ownership of an existing
+// entry. Even a dangling link must block publication. A separate preflight
+// check is not enough: another process can save between the check and rename.
+fn publish_new(path: &Path, bytes: &[u8]) -> Result<(), IngestError> {
+    let file = stage_in(path.parent().ok_or(IngestError::InvalidMedia)?, bytes)?;
+    match file.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => Err(pending_edit()),
+        Err(err) => storage(Err(err.error)),
+    }
+}
+
+// Until the intent lands, only this call's newly published parts may be
+// cleaned up. A changed file is evidence for manual recovery, not our scratch.
+#[derive(Default)]
+struct RepairStaging<'a>(Vec<(PathBuf, &'a [u8])>);
+
+impl<'a> RepairStaging<'a> {
+    fn add(&mut self, target: &Path, bytes: &'a [u8]) -> Result<(), IngestError> {
+        publish_new(target, bytes)?;
+        self.0.push((target.to_owned(), bytes));
+        Ok(())
+    }
+
+    fn publish(mut self, intent: &Path, bytes: &[u8]) -> Result<(), IngestError> {
+        publish_new(intent, bytes)?;
+        self.0.clear(); // The durable journal now owns recovery.
+        Ok(())
+    }
+}
+
+impl Drop for RepairStaging<'_> {
+    fn drop(&mut self) {
+        use std::io::Read;
+        let mut buffer = [0; 8192];
+        for (path, bytes) in self.0.iter().rev() {
+            if !fs::symlink_metadata(path)
+                .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+            {
+                continue;
+            }
+            let Ok(mut file) = fs::File::open(path) else {
+                continue;
+            };
+            let same = bytes.chunks(buffer.len()).all(|chunk| {
+                let part = &mut buffer[..chunk.len()];
+                file.read_exact(part).is_ok() && part == chunk
+            }) && matches!(file.read(&mut buffer[..1]), Ok(0));
+            drop(file);
+            if same {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
 }
 
 fn preserve_source(
@@ -1731,6 +1894,12 @@ impl SqliteCatalog {
             return Err(IngestError::Integrity);
         }
         let directory = media.path.parent().ok_or(IngestError::Storage)?.to_owned();
+        let intent = directory.join(".repair-journal.json");
+        match fs::symlink_metadata(&intent) {
+            Ok(_) => return Err(pending_edit()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return storage(Err(err)),
+        }
         let image = storage(image::open(&preview.image))?;
         if let Some(crop) = preview.crop {
             let expected = if let Some(plan) = &preview.training {
@@ -1769,16 +1938,22 @@ impl SqliteCatalog {
         } else {
             directory.join(".repair-mask")
         };
-        staged(&pending, &bytes)?;
         let mut thumb_bytes = std::io::Cursor::new(Vec::new());
         storage(
             image
                 .thumbnail(320, 320)
                 .write_to(&mut thumb_bytes, ImageFormat::Png),
         )?;
-        staged(&thumbnail, thumb_bytes.get_ref())?;
-        if preview.crop.is_none() {
-            staged(&mask, &storage(fs::read(&preview.mask))?)?;
+        let mask_bytes = preview
+            .crop
+            .is_none()
+            .then(|| storage(fs::read(&preview.mask)))
+            .transpose()?;
+        let mut staging = RepairStaging::default();
+        staging.add(&pending, &bytes)?;
+        staging.add(&thumbnail, thumb_bytes.get_ref())?;
+        if let Some(ref data) = mask_bytes {
+            staging.add(&mask, data)?;
         }
         let source_sha256 = media
             .edit
@@ -1831,16 +2006,6 @@ impl SqliteCatalog {
         };
         // Cancellation is safe before durable intent. Once published, finish the journaled edit.
         if cancel.load(Ordering::Relaxed) {
-            for path in [
-                &journal.image,
-                &journal.thumbnail,
-                &journal.mask,
-                &journal.source,
-            ] {
-                if !path.as_os_str().is_empty() {
-                    storage(fs::remove_file(path))?;
-                }
-            }
             return Err(IngestError::StorageDetails("任务已取消。".into()));
         }
         // Persist intent before changing the current file; restart completes a confirmed edit.
@@ -1852,11 +2017,7 @@ impl SqliteCatalog {
             },
             &storage(serde_json::to_string(&journal))?,
         )?;
-        let intent = directory.join(".repair-journal.json");
-        let mut file = storage(tempfile::NamedTempFile::new_in(&directory))?;
-        storage(file.write_all(storage(serde_json::to_string(&journal))?.as_bytes()))?;
-        storage(file.as_file().sync_all())?;
-        storage(file.persist(&intent).map_err(|error| error.error))?;
+        staging.publish(&intent, &storage(serde_json::to_vec(&journal))?)?;
         self.finish_repair(&journal)?;
         Ok(journal.media)
     }
@@ -2087,14 +2248,11 @@ impl SqliteCatalog {
             None
         };
         let thumbnail = restored.thumbnail(320, 320);
-        let pending = directory.join(".restore-output");
-        let pending_thumbnail = directory.join(".restore-thumbnail");
-        staged(&pending, &bytes)?;
+        // Restore has no durable journal referencing a fixed staging name.
+        let pending = stage_in(&directory, &bytes)?;
         let mut thumb = std::io::Cursor::new(Vec::new());
         storage(thumbnail.write_to(&mut thumb, ImageFormat::Png))?;
-        staged(&pending_thumbnail, thumb.get_ref())?;
-        let pending_bytes = storage(fs::read(&pending))?;
-        let pending_thumbnail_bytes = storage(fs::read(&pending_thumbnail))?;
+        let pending_thumbnail = stage_in(&directory, thumb.get_ref())?;
         let restored_path = parent
             .as_ref()
             .map_or_else(|| media.path.clone(), |parent| parent.path.clone());
@@ -2107,24 +2265,12 @@ impl SqliteCatalog {
         {
             return Err(IngestError::Integrity);
         }
+        storage(pending.persist(&restored_path).map_err(|e| e.error))?;
         storage(
-            tempfile::NamedTempFile::new_in(&directory).and_then(|mut file| {
-                file.write_all(&pending_bytes)?;
-                file.as_file().sync_all()?;
-                file.persist(&restored_path).map_err(|e| e.error)?;
-                Ok(())
-            }),
+            pending_thumbnail
+                .persist(&media.thumbnail)
+                .map_err(|e| e.error),
         )?;
-        storage(
-            tempfile::NamedTempFile::new_in(&directory).and_then(|mut file| {
-                file.write_all(&pending_thumbnail_bytes)?;
-                file.as_file().sync_all()?;
-                file.persist(&media.thumbnail).map_err(|e| e.error)?;
-                Ok(())
-            }),
-        )?;
-        storage(fs::remove_file(&pending))?;
-        storage(fs::remove_file(&pending_thumbnail))?;
         if source == undo {
             storage(fs::remove_file(&source))?;
         }
@@ -2376,13 +2522,11 @@ fn persist_atomic(directory: &Path, target: &Path, bytes: &[u8]) -> Result<(), I
         return Err(IngestError::InvalidMedia);
     }
     storage(
-        tempfile::NamedTempFile::new_in(directory).and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.as_file().sync_all()?;
-            file.persist(target).map_err(|e| e.error)?;
-            Ok(())
-        }),
-    )
+        stage_in(directory, bytes)?
+            .persist(target)
+            .map_err(|e| e.error),
+    )?;
+    Ok(())
 }
 
 fn remove_preserved_originals(
