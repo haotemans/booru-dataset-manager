@@ -3,6 +3,7 @@ use bdm_infrastructure::{
     agent::{
         jobs,
         monitor::{self, Batch, Item, Snapshot},
+        AgentService,
     },
     catalog::SqliteCatalog,
 };
@@ -12,6 +13,12 @@ use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
     time::{Duration, Instant},
 };
+
+const PAGE_SIZE: usize = 24;
+
+fn board_columns(width: f32) -> usize {
+    (width / 166.0).floor().clamp(1.0, 12.0) as usize
+}
 
 #[derive(Default)]
 pub(crate) struct Board {
@@ -24,6 +31,161 @@ pub(crate) struct Board {
     filter: usize,
     reason: Option<String>,
     page: usize,
+    manual: Option<ManualReview>,
+    manual_status: Option<String>,
+}
+
+struct ManualReview {
+    job_id: i64,
+    service: AgentService,
+    lease: serde_json::Value,
+    image: egui::TextureHandle,
+    score: String,
+    minimum: Option<f64>,
+    google_score: Option<f64>,
+    style: String,
+    verified: bool,
+}
+
+impl Drop for ManualReview {
+    fn drop(&mut self) {
+        let _ = self.service.execute("work_release", self.lease.clone());
+    }
+}
+
+fn reply_error(reply: &bdm_infrastructure::agent::ServiceReply) -> String {
+    reply.metadata["message"]
+        .as_str()
+        .or_else(|| reply.metadata["error"].as_str())
+        .unwrap_or("未能提交，请刷新当前任务。")
+        .to_owned()
+}
+
+fn open_manual(app: &BdmApp, ctx: &egui::Context, job_id: i64) -> Result<ManualReview, String> {
+    let path = app.catalog.path.as_deref().ok_or("未打开图库")?;
+    let service = AgentService::open(
+        path,
+        &crate::paths::project_root(),
+        &PathBuf::from(&app.prefs.root),
+        true,
+    )
+    .map_err(|error| error.to_string())?;
+    let claimed = service.claim_human(job_id);
+    if claimed.is_error {
+        return Err(reply_error(&claimed));
+    }
+    let lease = claimed.metadata["items"]
+        .get(0)
+        .cloned()
+        .ok_or("没有可领取的初审或裁后复查；可以交回 Agent 继续裁剪或标注。")?;
+    let prepared = (|| {
+        let view = service.execute("work_view", lease.clone());
+        if view.is_error {
+            return Err(reply_error(&view));
+        }
+        let bytes = view.image.ok_or("无法读取待确认图像")?;
+        let image = image::load_from_memory_with_format(&bytes.bytes, image::ImageFormat::Png)
+            .map_err(|_| "无法解码待确认图像")?
+            .to_rgba8();
+        let color = egui::ColorImage::from_rgba_unmultiplied(
+            [image.width() as usize, image.height() as usize],
+            image.as_raw(),
+        );
+        Ok::<_, String>((
+            ctx.load_texture("BDM 人工初审", color, egui::TextureOptions::LINEAR),
+            view.metadata["illustration_filter"]["minimum"].as_f64(),
+            view.metadata["illustration_filter"]["screened_score"].as_f64(),
+        ))
+    })();
+    let (image, minimum, google_score) = match prepared {
+        Ok(data) => data,
+        Err(error) => {
+            let _ = service.execute("work_release", lease);
+            return Err(error);
+        }
+    };
+    Ok(ManualReview {
+        job_id,
+        service,
+        lease,
+        image,
+        score: String::new(),
+        minimum,
+        google_score,
+        style: String::new(),
+        verified: false,
+    })
+}
+
+impl ManualReview {
+    fn submit(&self) -> Result<(), String> {
+        let aesthetic = if self.minimum.is_some() {
+            let value = self
+                .score
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|score| (self.minimum.unwrap_or(0.0)..=10.0).contains(score))
+                .ok_or("请填写达到本批阈值的人工美学分；未达到时不要通过。")?;
+            Some(value)
+        } else {
+            None
+        };
+        let mut input = self.lease.clone();
+        input["request_id"] = serde_json::json!(format!(
+            "desktop-handoff-{}-{}",
+            input["work_id"], input["generation"]
+        ));
+        input["payload"] = serde_json::json!({
+            "decision":"keep","reason":"用户确认当前画面无需再裁剪且无需要标框的字样或装饰",
+            "model":"human","style":self.style.trim(),"aesthetic":aesthetic,"retained_elements":[]
+        });
+        if aesthetic.is_some() {
+            input["payload"]["screening"] = serde_json::json!("pass");
+        }
+        if self.lease["stage"] == "final" {
+            input["payload"]["crop_outcome"] = serde_json::json!("applied");
+        }
+        let reply = self.service.execute("work_assess", input);
+        if reply.is_error || reply.metadata["next_stage"] != "annotation" {
+            return Err(reply_error(&reply));
+        }
+        Ok(())
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
+        let stage = if self.lease["stage"] == "final" {
+            "裁后复查"
+        } else {
+            "初审"
+        };
+        ui.label(format!("我在{stage} · 图 #{}", self.lease["media_id"]));
+        let size = self.image.size_vec2();
+        let scale = (ui.available_width() / size.x).min(420.0 / size.y).min(1.0);
+        ui.image((self.image.id(), size * scale));
+        if let Some(score) = self.google_score {
+            ui.label(format!("Google 预筛参考：{score:.1} / 10"));
+        }
+        if let Some(minimum) = self.minimum {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.score)
+                    .hint_text(format!("人工美学分（至少 {minimum:.1}）")),
+            );
+        }
+        ui.add(egui::TextEdit::singleline(&mut self.style).hint_text("画面风格（可选）"));
+        ui.checkbox(
+            &mut self.verified,
+            "符合本批要求，无需裁剪，也没有要标框的元素",
+        );
+        ui.horizontal(|ui| {
+            (
+                ui.add_enabled(self.verified, egui::Button::new("保存审核 · 转入待标注"))
+                    .clicked(),
+                ui.button("归还，不保存").clicked(),
+            )
+        })
+        .inner
+    }
 }
 
 fn label(stage: &str) -> &str {
@@ -66,6 +228,16 @@ fn name(batch: &Batch) -> String {
     }
 }
 
+// A pipeline key is its download ID. Standalone jobs share the "curate"
+// phase in the monitor, but their label is the actual operation.
+fn curation_job(batch: &Batch) -> Option<i64> {
+    if batch.key > 0 || batch.label == "curate" {
+        batch.job
+    } else {
+        None
+    }
+}
+
 fn reason_key(item: &Item) -> &str {
     if item.changed {
         "changed"
@@ -101,6 +273,8 @@ impl Board {
                     if self.data.selected != data.selected {
                         self.page = 0;
                         self.reason = None;
+                        self.manual_status = None;
+                        self.control_error = None;
                     }
                     self.data = data;
                     self.error = None;
@@ -182,6 +356,7 @@ impl BdmApp {
                 selected: Some(28),
                 items,
                 daemon: true,
+                human_turn: false,
             },
             ..Default::default()
         });
@@ -211,9 +386,10 @@ impl BdmApp {
             close = icon_button(ui, "back", "返回", false).clicked();
             ui.heading("Agent 工作台");
             if board.data.daemon {
-                ui.colored_label(ACCENT, "• 守护进程在线");
+                ui.colored_label(ACCENT, "●").on_hover_text("守护进程在线");
             } else if live {
-                ui.colored_label(MUTED, "未检测到守护进程");
+                ui.colored_label(MUTED, "○")
+                    .on_hover_text("未检测到守护进程");
             }
             refresh = icon_button(ui, "refresh", "刷新任务", false).clicked();
         });
@@ -228,7 +404,38 @@ impl BdmApp {
         }
         ui.add_space(6.0);
         let mut action = None;
+        let mut manual_open = None;
         let mut selection = board.pinned;
+        if let Some(status) = &board.manual_status {
+            ui.colored_label(ACCENT, status);
+        }
+        if let Some(manual) = &mut board.manual {
+            let selected_job = board
+                .data
+                .batches
+                .iter()
+                .find(|batch| Some(batch.key) == board.data.selected)
+                .and_then(|batch| batch.job);
+            if selected_job != Some(manual.job_id) || !board.data.human_turn {
+                board.manual = None;
+            } else {
+                let (save, release) = manual.ui(ui);
+                if save {
+                    match manual.submit() {
+                        Ok(()) => {
+                            board.manual_status = Some("审核已保存 · 待标注".into());
+                            board.control_error = None;
+                            board.manual = None;
+                            refresh = true;
+                        }
+                        Err(error) => board.control_error = Some(error),
+                    }
+                } else if release {
+                    board.manual = None;
+                    refresh = true;
+                }
+            }
+        }
         if let Some(batch) = board
             .data
             .batches
@@ -244,7 +451,7 @@ impl BdmApp {
             panel().show(ui,|ui|{
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui|{
-                    egui::ComboBox::from_id_salt("agent_runs").width(280.0)
+                    egui::ComboBox::from_id_salt("agent_runs").width(190.0)
                         .selected_text(name(batch)).show_ui(ui,|ui|{
                             ui.selectable_value(&mut selection,None,"自动跟随进行中的任务");
                             for b in &board.data.batches{
@@ -252,10 +459,36 @@ impl BdmApp {
                             }
                         });
                     task_badge(ui, &batch.state);
-                    if let Some(job)=batch.job{ui.colored_label(MUTED, format!("任务 #{job}"));}
-                    if ui.button("复制接手指令").on_hover_text("粘贴给 Agent，接着当前进度处理").clicked(){
+                    if batch.budget > 0 {
+                        ui.colored_label(MUTED, format!("Google 余 {}", batch.budget.saturating_sub(batch.uploads)))
+                            .on_hover_text(format!("已预留 {} / {} 次 · 缓存命中 {cached} 张", batch.uploads, batch.budget));
+                    }
+                    if let Some(job) = curation_job(batch) {
+                        if ui.button(format!("任务 #{job}")).on_hover_text("复制审图任务 ID，用于批次导出").clicked() {
+                            ui.ctx().copy_text(job.to_string());
+                        }
+                    }
+                    if ui.button("复制接手").on_hover_text("复制接手指令，粘贴给 Agent 接着当前进度处理").clicked(){
                         let scope=if batch.key>0{format!("download_id={}",batch.key)}else{format!("job_id={}",-batch.key)};
                         ui.ctx().copy_text(format!("接手 BDM {scope}，先查状态，沿用原任务和预算继续。不要重复下载或重试未确认的付费请求，遇到暂停或待复核项先告诉我。"));
+                    }
+                    if live && board.error.is_none() && batch.phase == "curate" && batch.state == "running" {
+                        if let Some(job) = curation_job(batch) {
+                            if board.data.human_turn {
+                                ui.colored_label(ACCENT, "当前：我");
+                                if ui.button("交给 Agent").clicked() {
+                                    action = Some((Some(job), batch.key, "handoff_agent"));
+                                }
+                                if ui.add_enabled(board.manual.is_none(), egui::Button::new("领取下一张")).clicked() {
+                                    manual_open = Some(job);
+                                }
+                            } else {
+                                ui.colored_label(MUTED, "当前：Agent");
+                                if ui.button("我来继续").clicked() {
+                                    action = Some((Some(job), batch.key, "handoff_human"));
+                                }
+                            }
+                        }
                     }
                     let control=match (batch.phase.as_str(),batch.state.as_str()){
                         ("curate"|"download","running"|"queued")=>Some(("pause","暂停")),
@@ -268,40 +501,34 @@ impl BdmApp {
                         }
                     }
                 });
-                ui.add_space(4.0);
                 if !items.is_empty(){
                     let total=items.len();
-                    let (title,n)=if batch.phase=="screen" {("筛选",checked)}else{("已处理",done+review)};
+                    let n=if batch.phase=="screen" {checked}else{done+review};
+                    let title=if batch.phase=="screen" {"筛选进度"}else{"已处理（含待复核）"};
+                    let mut details=format!("{title} · {n}/{total}");
+                    if batch.key>0 {
+                        details.push_str(&format!("\n来源检查 {} 张 · 入库 {} 张",batch.examined,batch.imported));
+                        if batch.budget==0 {
+                            details.push_str("\n未启用 Google 上传");
+                        }
+                    }
+                    if let Some(minimum)=batch.minimum {
+                        details.push_str(&format!("\n美学线 {minimum:.1}/10"));
+                    }
                     ui.horizontal(|ui|{
-                        ui.colored_label(INK,format!("{title}  {n} / {total}"))
-                            .on_hover_text("已处理包含待复核图片");
+                        ui.colored_label(INK,format!("{n}/{total}")).on_hover_text(details.as_str());
                         let ratio=n as f32/total as f32;
-                        let width=(ui.available_width()-66.0).max(40.0);
-                        ui.add(egui::ProgressBar::new(ratio).desired_width(width).desired_height(7.0).fill(ACCENT));
-                        ui.colored_label(ACCENT,format!("{:.0}%",ratio*100.0));
+                        let width=ui.available_width().max(1.0);
+                        ui.add(egui::ProgressBar::new(ratio).desired_width(width).desired_height(5.0).fill(ACCENT))
+                            .on_hover_text(details.as_str());
                     });
                 }
-                ui.horizontal_wrapped(|ui|{
-                    if batch.key>0{
-                        ui.colored_label(MUTED, format!("来源检查 {} 张 · 入库 {} 张",batch.examined,batch.imported));
-                        ui.separator();
-                        if batch.budget>0{
-                            ui.colored_label(MUTED, format!("Google 已预留 {} / {} · 剩余 {} 次",batch.uploads,batch.budget,batch.budget.saturating_sub(batch.uploads)));
-                        }else{ui.colored_label(MUTED, "由 Agent 评估 · 未启用 Google 上传");}
-                        ui.separator();
-                        ui.colored_label(MUTED, format!("命中缓存 {cached} 张"));
-                    }
-                    if let Some(minimum)=batch.minimum{ui.colored_label(MUTED, format!("美学线 {minimum:.1} / 10"));}
-                });
                 if let Some(message)=&batch.problem{ui.colored_label(DANGER,message);}
                 if batch.state=="failed" && batch.unconfirmed.is_some(){
                     ui.colored_label(AMBER,"有未确认的 Google 请求，重试前请先核实计费。");
                 }
-                if batch.live() && active==0 && batch.job.is_some() {
-                    hint(ui,"暂无图片被领取。可让 Agent 继续当前任务。");
-                }
             });
-            ui.add_space(10.0);
+            ui.add_space(6.0);
             let counts = [items.len(), active, review, done];
             let mut reasons = std::collections::BTreeMap::new();
             for item in items.iter().filter(|item| item.review()) {
@@ -313,9 +540,7 @@ impl BdmApp {
                 board.page = 0;
             }
             ui.horizontal_wrapped(|ui| {
-                for (i, title) in ["全部图片", "正在处理", "待复核", "已完成"]
-                    .iter()
-                    .enumerate()
+                for (i, title) in ["全部", "处理中", "待复核", "完成"].iter().enumerate()
                 {
                     let text = format!("{title}  {}", counts[i]);
                     if ui.selectable_value(&mut board.filter, i, text).changed() {
@@ -323,13 +548,40 @@ impl BdmApp {
                         board.reason = None;
                     }
                 }
+                if board.filter == 2 && !reasons.is_empty() {
+                    let selected = board.reason.as_deref().map_or("原因", label);
+                    egui::ComboBox::from_id_salt("review_reason")
+                        .width(96.0)
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(&mut board.reason, None, "所有原因")
+                                .changed()
+                            {
+                                board.page = 0;
+                            }
+                            for (key, count) in &reasons {
+                                let title = format!("{} {count}", label(key));
+                                if ui
+                                    .selectable_value(
+                                        &mut board.reason,
+                                        Some(key.to_string()),
+                                        title,
+                                    )
+                                    .changed()
+                                {
+                                    board.page = 0;
+                                }
+                            }
+                        });
+                }
                 let n = board
                     .reason
                     .as_deref()
                     .and_then(|key| reasons.get(key))
                     .copied()
                     .unwrap_or(counts[board.filter]);
-                let pages = n.div_ceil(12).max(1);
+                let pages = n.div_ceil(PAGE_SIZE).max(1);
                 board.page = board.page.min(pages - 1);
                 if pages > 1 {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -343,25 +595,6 @@ impl BdmApp {
                     });
                 }
             });
-            if board.filter == 2 && !reasons.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .selectable_value(&mut board.reason, None, "所有原因")
-                        .changed()
-                    {
-                        board.page = 0;
-                    }
-                    for (key, count) in &reasons {
-                        let title = format!("{}  {count}", label(key));
-                        if ui
-                            .selectable_value(&mut board.reason, Some(key.to_string()), title)
-                            .changed()
-                        {
-                            board.page = 0;
-                        }
-                    }
-                });
-            }
             let mut rows: Vec<_> = items
                 .iter()
                 .filter(|item| matches_filter(item, board.filter))
@@ -373,7 +606,7 @@ impl BdmApp {
                 })
                 .collect();
             rows.sort_by_key(|i| (!i.active, !i.review()));
-            ui.add_space(10.0);
+            ui.add_space(6.0);
             if rows.is_empty() {
                 hint(
                     ui,
@@ -384,11 +617,10 @@ impl BdmApp {
                     },
                 );
             }
-            let limit = if board.filter == 2 { 4.0 } else { 6.0 };
-            let columns = (ui.available_width() / 208.0).floor().clamp(1.0, limit) as usize;
+            let columns = board_columns(ui.available_width());
             let mut open = None;
             for chunk in rows
-                .chunks(12)
+                .chunks(PAGE_SIZE)
                 .nth(board.page)
                 .unwrap_or_default()
                 .chunks(columns)
@@ -403,7 +635,7 @@ impl BdmApp {
                             INK
                         };
                         let frame = egui::Frame::none()
-                            .inner_margin(7.0)
+                            .inner_margin(5.0)
                             .rounding(10.0)
                             .fill(if item.active {
                                 SOFT
@@ -423,7 +655,7 @@ impl BdmApp {
                                 && (item.review() || item.stage == "completed")
                                 && self.ingest.stored.contains_key(&item.id);
                             let (rect, response) = ui.allocate_exact_size(
-                                vec2(w, (w * 0.86).clamp(118.0, 260.0)),
+                                vec2(w, (w * 0.72).clamp(76.0, 150.0)),
                                 if can_open {
                                     Sense::click()
                                 } else {
@@ -431,25 +663,27 @@ impl BdmApp {
                                 },
                             );
                             self.paint_media(ui, rect, item.id);
+                            let status = label(reason_key(item));
+                            let mut detail = format!("#{} · {status}", item.id);
+                            if item.cached {
+                                detail.push_str(" · 缓存命中");
+                            }
                             if can_open && response.clicked() {
                                 open = Some(item.id);
                             }
-                            ui.horizontal_wrapped(|ui| {
-                                let status = label(reason_key(item));
-                                ui.colored_label(color, format!("• {status}"));
-                                ui.colored_label(MUTED, format!("#{}", item.id));
+                            response.on_hover_text(detail.as_str());
+                            ui.horizontal(|ui| {
+                                ui.colored_label(color, status)
+                                    .on_hover_text(detail.as_str());
                                 if let Some(score) = item.score {
                                     ui.colored_label(INK, format!("{score:.1}"))
                                         .on_hover_text("美学评分 / 10");
-                                }
-                                if item.cached {
-                                    ui.colored_label(MUTED, "缓存");
                                 }
                             });
                         });
                     }
                 });
-                ui.add_space(10.0);
+                ui.add_space(6.0);
             }
             if let Some(id) = open {
                 let order = rows
@@ -477,6 +711,16 @@ impl BdmApp {
                 }
             });
         }
+        if let Some(job) = manual_open {
+            match open_manual(self, ui.ctx(), job) {
+                Ok(manual) => {
+                    board.manual = Some(manual);
+                    board.manual_status = None;
+                    board.control_error = None;
+                }
+                Err(error) => board.control_error = Some(error),
+            }
+        }
         if let Some((job, id, verb)) = action {
             let result = (|| {
                 let path = self.catalog.path.as_deref().ok_or("未打开图库")?;
@@ -487,9 +731,20 @@ impl BdmApp {
                 } else {
                     jobs::control_download(&mut repo, id, verb)
                 }
-                .map_err(|_| "操作失败，请刷新并检查任务状态")?;
+                .map_err(|_| {
+                    if verb.starts_with("handoff_") {
+                        "暂不能交接。请等当前写入完成后刷新重试。"
+                    } else {
+                        "操作失败，请刷新并检查任务状态"
+                    }
+                })?;
                 Ok::<_, &str>(())
             })();
+            if result.is_ok() && verb.starts_with("handoff_") {
+                board.manual = None;
+                board.manual_status = None;
+                board.data.human_turn = verb == "handoff_human";
+            }
             board.control_error = result.err().map(String::from);
             refresh = true;
         }
@@ -509,6 +764,34 @@ impl BdmApp {
 mod tests {
     use super::*;
     use crate::model::{Page, Preferences};
+
+    #[test]
+    fn handoff_and_export_use_curation_job_not_download_id() {
+        let mut batch = Batch {
+            key: 28,
+            label: "blue_archive".into(),
+            phase: "curate".into(),
+            ..Default::default()
+        };
+        assert_eq!(curation_job(&batch), None);
+        batch.job = Some(36);
+        assert_eq!(curation_job(&batch), Some(36));
+        batch.key = -36;
+        batch.label = "curate".into();
+        assert_eq!(curation_job(&batch), Some(36));
+        for mode in ["annotate", "bucket", "export"] {
+            batch.label = mode.into();
+            assert_eq!(curation_job(&batch), None);
+        }
+    }
+
+    #[test]
+    fn board_density_follows_viewport_width() {
+        assert_eq!(board_columns(160.0), 1);
+        assert_eq!(board_columns(640.0), 3);
+        assert_eq!(board_columns(1328.0), 8);
+        assert_eq!(board_columns(3840.0), 12);
+    }
 
     #[test]
     fn agent_board_renders_live_review_and_completed_items() {
@@ -552,7 +835,7 @@ mod tests {
             matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == "进行中")
         }));
         let body = egui::TextStyle::Body.resolve(&ctx.style());
-        for sample in ["• 视觉初审", "#1", "8.7", "67%", "复制接手指令"] {
+        for sample in ["视觉初审", "8.7", "2/3", "复制接手"] {
             let text = output.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(t) if t.galley.text() == sample => Some(t),
                 _ => None,

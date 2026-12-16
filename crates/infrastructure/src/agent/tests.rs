@@ -147,6 +147,101 @@ fn artist_attribution_changes_fence_previously_planned_annotations() {
 }
 
 #[test]
+fn human_and_agent_handoff_continues_same_job_without_repeating_assessment() {
+    let (f, _, m) = fixture();
+    check_handoff(&f, m.id);
+}
+
+#[test]
+#[ignore = "requires one explicitly staged General Safebooru test image"]
+fn safebooru_linux_curation_handoff() {
+    let path = std::env::var("BDM_SAFEBOORU_TEST_IMAGE").expect("staged test image");
+    let (f, _, _) = fixture();
+    let s = service(&f, true);
+    let imported = ok(
+        &s,
+        "import_local",
+        json!({"paths":[path],"collection_id":f.collection,"reason":"Isolated Linux handoff smoke","model":"test","minimum_short_side":800}),
+    );
+    let id = imported["items"][0]["id"]
+        .as_i64()
+        .expect("test image imported");
+    check_handoff(&f, id);
+    println!("Safebooru smoke: local import, human review, Agent continuation and caption readback passed");
+}
+
+fn check_handoff(f: &crate::workflow_tests::Fixture, media_id: i64) {
+    let (s, old, job) = start_work(f, media_id, "curate");
+    ok(
+        &s,
+        "job_control",
+        json!({"job_id":job,"action":"handoff_human"}),
+    );
+    assert_eq!(
+        ok(&s, "job_status", json!({"job_id":job}))["handoff"],
+        "human"
+    );
+    assert_eq!(
+        s.execute("work_view", leased_input(&old, "stale-agent", json!({})))
+            .metadata["code"],
+        "lease_lost"
+    );
+    assert_eq!(
+        ok(&s, "work_claim", json!({"job_id":job,"owner":"agent"}))["items"],
+        json!([])
+    );
+    let manual = s.claim_human(job);
+    assert!(!manual.is_error, "{}", manual.metadata);
+    let item = manual.metadata["items"][0].clone();
+    assert_eq!(item["work_id"], old["work_id"]);
+    let report = json!({"decision":"keep","reason":"Human inspected this image","model":"human","style":"illustration","retained_elements":[]});
+    assert_eq!(
+        s.execute(
+            "work_assess",
+            leased_input(&item, "not-viewed", report.clone())
+        )
+        .metadata["code"],
+        "inspection_required"
+    );
+    ok(
+        &s,
+        "work_view",
+        leased_input(&item, "human-view", json!({})),
+    );
+    assert_eq!(
+        ok(&s, "work_assess", leased_input(&item, "human-keep", report))["next_stage"],
+        "annotation"
+    );
+    ok(
+        &s,
+        "job_control",
+        json!({"job_id":job,"action":"handoff_agent"}),
+    );
+    assert_eq!(s.claim_human(job).metadata["items"], json!([]));
+    let next = ok(&s, "work_claim", json!({"job_id":job,"owner":"agent"}))["items"][0].clone();
+    assert_eq!(next["stage"], "annotation");
+    assert_eq!(next["work_id"], old["work_id"]);
+    assert_eq!(next["expected_sha256"], old["expected_sha256"]);
+    ok(
+        &s,
+        "work_view",
+        leased_input(&next, "agent-view", json!({})),
+    );
+    assert_eq!(
+        ok(
+            &s,
+            "work_annotate",
+            leased_input(
+                &next,
+                "agent-caption",
+                json!({"caption":"A picture imported for a local curation workflow test.","reason":"Synthetic annotation to verify the save path","model":"test"})
+            )
+        )["next_stage"],
+        "completed"
+    );
+}
+
+#[test]
 fn pause_fences_old_lease_and_cancel_cannot_be_revived() {
     let (f, _, m) = fixture();
     let (s, item, job) = start_work(&f, m.id, "annotate");

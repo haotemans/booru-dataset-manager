@@ -207,7 +207,8 @@ mod tests {
 
     fn toggle_original_setting(ctx: &egui::Context, app: &mut BdmApp) {
         let frame = |app: &mut BdmApp, events| {
-            ctx.run(
+            app.ingest.original_setting_button = None;
+            let _ = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -218,27 +219,26 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        egui::ScrollArea::vertical()
-                            .vertical_scroll_offset(300.0)
-                            .show(ui, |ui| app.settings_page(ui));
+                        egui::ScrollArea::vertical().show(ui, |ui| app.settings_page(ui));
                     });
                 },
-            )
+            );
         };
-        for _ in 0..3 {
-            frame(app, Vec::new());
-        }
-        let output = frame(app, Vec::new());
-        let pos = output
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(t) if t.galley.text() == "审核时自动加载原图" => {
-                    Some(t.pos + vec2(20.0, 8.0))
-                }
-                _ => None,
+        // Center the actual checkbox after layout. Wait for scrolling and hit testing
+        // to settle before sending a real click, independent of fonts and card height.
+        frame(app, Vec::new());
+        app.ingest.reveal_original_setting = true;
+        frame(app, Vec::new());
+        let mut last = None;
+        let pos = (0..90)
+            .find_map(|_| {
+                frame(app, Vec::new());
+                let current = app.ingest.original_setting_button;
+                let stable = current == last;
+                last = current;
+                current.filter(|_| stable).map(|rect| rect.center())
             })
-            .expect("original image preference should be visible after scrolling");
+            .expect("original image preference should be visible and enabled after scrolling");
         for pressed in [true, false] {
             frame(
                 app,
@@ -452,6 +452,10 @@ fn download_action(managed: bool, local_active: bool, state: &str) -> Option<&'s
 
 #[derive(Default)]
 pub struct IngestSettings {
+    #[cfg(test)]
+    pub(crate) reveal_original_setting: bool,
+    #[cfg(test)]
+    pub(crate) original_setting_button: Option<egui::Rect>,
     pub source_providers: BTreeMap<usize, BTreeSet<bdm_domain::sources::SourceProvider>>,
     pub jobs: Vec<IngestJob>,
     pub stored: BTreeMap<usize, StoredMedia>,

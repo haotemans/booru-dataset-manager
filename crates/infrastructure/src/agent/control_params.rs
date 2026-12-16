@@ -278,6 +278,8 @@ pub enum JobAction {
     Resume,
     Retry,
     Cancel,
+    HandoffHuman,
+    HandoffAgent,
 }
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]

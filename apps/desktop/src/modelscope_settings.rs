@@ -4,7 +4,7 @@ use crate::{
 use bdm_config::{ModelScopeConfig, ModelScopeSite};
 use bdm_infrastructure::{
     credentials::NativeCredentialStore,
-    modelscope::{self, Transfer, TransferResult},
+    modelscope::{self, BatchTransfer, BatchTransferResult, Transfer, TransferResult},
 };
 use bdm_ports::{SourceCredentialStore, SourceCredentials};
 use eframe::egui::{self, RichText};
@@ -29,9 +29,113 @@ pub struct ModelScopeSettings {
     status: Option<String>,
     pending: Option<Receiver<Result<TransferResult, String>>>,
     unconfirmed_backup: Option<String>,
+    batch: BatchSettings,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum BatchMode {
+    #[default]
+    Export,
+    Import,
+    RepoBackup,
+    RepoImport,
+}
+
+#[derive(Default)]
+struct BatchSettings {
+    mode: BatchMode,
+    job: String,
+    source: String,
+    destination: String,
+    pending: Option<Receiver<Result<BatchTransferResult, String>>>,
+    status: Option<String>,
+    error: Option<String>,
+    received: Option<PathBuf>,
+    batch_id: Option<String>,
+}
+
+impl BatchSettings {
+    fn clear_result(&mut self) {
+        self.status = None;
+        self.error = None;
+        self.received = None;
+        self.batch_id = None;
+    }
+
+    fn request(&self, library: &Path) -> Result<BatchTransfer, String> {
+        fn absolute(text: &str) -> Result<PathBuf, String> {
+            let path = PathBuf::from(text.trim());
+            if !path.is_absolute() {
+                return Err("请填写完整路径。".into());
+            }
+            Ok(path)
+        }
+        match self.mode {
+            BatchMode::Export => {
+                let job = self
+                    .job
+                    .trim()
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|id| *id > 0)
+                    .ok_or("请输入 Agent 工作台的任务 ID。")?;
+                Ok(BatchTransfer::Export {
+                    data: paths::data_directory(),
+                    library: library.to_path_buf(),
+                    job,
+                    destination: absolute(&self.destination)?,
+                })
+            }
+            BatchMode::Import => Ok(BatchTransfer::Import {
+                bundle: absolute(&self.source)?,
+                destination: absolute(&self.destination)?,
+            }),
+            BatchMode::RepoBackup => Ok(BatchTransfer::RepoBackup {
+                bundle: absolute(&self.source)?,
+            }),
+            BatchMode::RepoImport => {
+                let selection = self.source.trim();
+                if selection.is_empty() {
+                    return Err("请输入备份 ID 或 batch.json 的完整路径。".into());
+                }
+                Ok(BatchTransfer::RepoImport {
+                    selection: selection.into(),
+                    destination: absolute(&self.destination)?,
+                })
+            }
+        }
+    }
+
+    fn start(
+        &mut self,
+        ctx: &egui::Context,
+        site: ModelScopeSite,
+        transfer: BatchTransfer,
+    ) -> Result<(), String> {
+        let root = paths::project_root();
+        let (sender, receiver) = mpsc::channel();
+        let repaint = ctx.clone();
+        std::thread::Builder::new()
+            .name("bdm-batch-transfer".into())
+            .spawn(move || {
+                let _ = sender.send(modelscope::transfer_batch(&root, site, transfer));
+                repaint.request_repaint();
+            })
+            .map_err(|_| "无法启动批次迁移。".to_owned())?;
+        self.status = Some("正在校验批次…".into());
+        self.pending = Some(receiver);
+        Ok(())
+    }
 }
 
 impl ModelScopeSettings {
+    fn batch_repository_ready(&self) -> bool {
+        self.token_saved
+            && self.dataset.trim() == self.saved_dataset
+            && self.site == self.saved_site
+            && self.token.is_empty()
+    }
+
     pub fn load(&mut self, root: &Path) {
         let result = (|| -> Result<(), String> {
             if let Some(config) = modelscope::load_config(root).map_err(|e| e.to_string())? {
@@ -184,6 +288,31 @@ impl BdmApp {
         }
         let idle = self.catalog_transfer_idle();
         let settings = &mut self.modelscope;
+        if let Some(receiver) = &settings.batch.pending {
+            if ctx.input(|input| input.viewport().close_requested()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            let result = match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => Some(Err("批次迁移中断。".into())),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                let batch = &mut settings.batch;
+                batch.pending = None;
+                batch.status = None;
+                match result {
+                    Ok(result) => {
+                        if matches!(batch.mode, BatchMode::Import | BatchMode::RepoImport) {
+                            batch.received = result.destination;
+                        }
+                        batch.batch_id = Some(result.batch_id);
+                        batch.status = Some("批次已校验。".into());
+                    }
+                    Err(error) => batch.error = Some(error),
+                }
+            }
+        }
         let Some(receiver) = &settings.pending else {
             return;
         };
@@ -259,7 +388,7 @@ impl BdmApp {
             ui.add_space(8.0);
             let settings = &mut self.modelscope;
             let fields_enabled = available
-                && settings.pending.is_none()
+                && settings.batch.pending.is_none() && settings.pending.is_none()
                 && !settings.shared.busy()
                 && !settings.confirming_upload;
             let blocker = settings.connection_blocker();
@@ -517,6 +646,104 @@ impl BdmApp {
                     }
                 }
             });
+            ui.add_space(8.0);
+            let batch_site = settings.saved_site;
+            let repository_ready = settings.batch_repository_ready();
+            ui.collapsing("批次迁移", |ui| {
+                let batch = &mut settings.batch;
+                ui.add_enabled_ui(fields_enabled && idle, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (mode, text) in [
+                            (BatchMode::Export, "导出"),
+                            (BatchMode::Import, "从 JSON／目录导入"),
+                            (BatchMode::RepoBackup, "仓库备份"),
+                            (BatchMode::RepoImport, "从仓库恢复"),
+                        ] {
+                            if ui.selectable_value(&mut batch.mode, mode, text).changed() {
+                                batch.clear_result();
+                            }
+                        }
+                    });
+                    let input = if batch.mode == BatchMode::Export {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut batch.job)
+                                .hint_text("审图任务 ID（工作台点击任务编号复制）")
+                                .desired_width(field_width),
+                        )
+                    } else {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut batch.source)
+                                .hint_text(if batch.mode == BatchMode::RepoImport {
+                                    "备份 ID 或 batch.json 完整路径"
+                                } else {
+                                    "batch.json 或批次目录的完整路径"
+                                })
+                                .desired_width(field_width),
+                        )
+                    };
+                    if input.changed() {
+                        batch.clear_result();
+                    }
+                    if batch.mode != BatchMode::RepoBackup {
+                        let destination = ui.add(
+                            egui::TextEdit::singleline(&mut batch.destination)
+                                .hint_text("目标新目录的完整路径")
+                                .desired_width(field_width),
+                        );
+                        if destination.changed() {
+                            batch.clear_result();
+                        }
+                    }
+                    let remote =
+                        matches!(batch.mode, BatchMode::RepoBackup | BatchMode::RepoImport);
+                    let action = match batch.mode {
+                        BatchMode::Export => "导出批次",
+                        BatchMode::Import => "校验并导入",
+                        BatchMode::RepoBackup => "上传到已保存的私有仓库",
+                        BatchMode::RepoImport => "从已保存的仓库导入",
+                    };
+                    if ui
+                        .add_enabled(!remote || repository_ready, egui::Button::new(action))
+                        .on_disabled_hover_text("先保存魔搭站点、数据集和令牌。")
+                        .clicked()
+                    {
+                        batch.clear_result();
+                        if let Err(error) = batch
+                            .request(Path::new(&self.prefs.root))
+                            .and_then(|transfer| batch.start(ui.ctx(), batch_site, transfer))
+                        {
+                            batch.error = Some(error);
+                        }
+                    }
+                });
+                if let Some(status) = &batch.status {
+                    ui.horizontal_wrapped(|ui| {
+                        if batch.pending.is_some() {
+                            ui.spinner();
+                        }
+                        ui.label(status);
+                        if let Some(id) = &batch.batch_id {
+                            if ui.button("复制批次 ID").clicked() {
+                                ui.ctx().copy_text(id.clone());
+                            }
+                        }
+                    });
+                }
+                if let Some(error) = &batch.error {
+                    ui.colored_label(crate::theme::DANGER, error);
+                }
+                if let Some(directory) = &batch.received {
+                    if ui
+                        .add_enabled(fields_enabled && idle, egui::Button::new("打开恢复的批次"))
+                        .clicked()
+                    {
+                        match paths::request_catalog_restart(Some(directory.clone())) {
+                            Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                            Err(error) => batch.error = Some(error.into()),
+                        }
+                    }
+                }
+            });
             if let Some(status) = settings.shared.sync_status() {
                 ui.horizontal_wrapped(|ui| {
                     if settings.shared.busy() {
@@ -575,5 +802,42 @@ mod tests {
         settings.token.clear();
         settings.token_saved = false;
         assert!(settings.saved_config().is_err());
+    }
+    #[test]
+    fn clearing_batch_result_drops_old_restart_and_clipboard_targets() {
+        let mut batch = BatchSettings {
+            received: Some(PathBuf::from("previous-catalog")),
+            batch_id: Some("previous-id".into()),
+            status: Some("verified".into()),
+            error: Some("failed to open".into()),
+            ..Default::default()
+        };
+        batch.clear_result();
+        assert!(batch.received.is_none());
+        assert!(batch.batch_id.is_none());
+        assert!(batch.status.is_none());
+        assert!(batch.error.is_none());
+    }
+
+    #[test]
+    fn remote_batch_requires_saved_site_dataset_and_token() {
+        let mut settings = ModelScopeSettings {
+            dataset: "test/gallery".into(),
+            saved_dataset: "test/gallery".into(),
+            token_saved: true,
+            ..Default::default()
+        };
+        assert!(settings.batch_repository_ready());
+        settings.site = ModelScopeSite::International;
+        assert!(!settings.batch_repository_ready());
+        settings.saved_site = settings.site;
+        settings.token = "unsaved".into();
+        assert!(!settings.batch_repository_ready());
+        settings.token.clear();
+        settings.dataset = "test/other".into();
+        assert!(!settings.batch_repository_ready());
+        settings.dataset = settings.saved_dataset.clone();
+        settings.token_saved = false;
+        assert!(!settings.batch_repository_ready());
     }
 }

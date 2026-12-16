@@ -127,10 +127,15 @@ fn status(repo: &SqliteCatalog, id: i64, after: Option<i64>) -> Result<Value, In
             })
             .and_then(|rows| rows.collect()),
         )?;
+        let human = jobs::human_turn(&repo.connection, job)?;
+        value["handoff"] = json!(if human { "human" } else { "agent" });
         value["job_state"] = json!(state);
         value["work_counts"] = Value::Object(counts);
         if state == "running" && value["work_counts"]["local"].is_number() {
             value["next"] = json!({"operation":"pipeline","action":"advance","download_id":id});
+        } else if state == "running" && human {
+            // Local preflight can still run, but only the desktop may claim human work.
+            value["waiting_for"] = json!("human");
         } else if state == "running" {
             value["next"] =
                 json!({"operation":"work_next","job_id":job,"required":["owner","request_id"]});
@@ -406,7 +411,7 @@ fn screen(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::tests::{fixture, ok, service};
+    use crate::agent::tests::{fixture, leased_input, ok, service, start_work};
 
     #[test]
     fn cache_only_rechecks_threshold_and_never_reuses_changed_pixels() {
@@ -535,6 +540,67 @@ mod tests {
         );
         assert!(result.is_error);
         assert_eq!(result.metadata["error_kind"], "permission_denied");
+    }
+
+    #[test]
+    fn pipeline_waits_for_human_then_resumes_same_item_at_annotation() {
+        let (f, _, m) = fixture();
+        let (s, old, job) = start_work(&f, m.id, "curate");
+        let run = ok(
+            &s,
+            "pipeline",
+            json!({"action":"submit","query":"sky","request_id":"handoff-run"}),
+        );
+        let id = run["download_id"].as_i64().unwrap();
+        let db = &f.repo.connection;
+        db.execute(
+            "UPDATE agent_downloads SET state='completed' WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE agent_pipelines SET stage='curate',job_id=?2 WHERE download_id=?1",
+            params![id, job],
+        )
+        .unwrap();
+        let status = || ok(&s, "pipeline", json!({"action":"status","download_id":id}));
+        ok(
+            &s,
+            "job_control",
+            json!({"job_id":job,"action":"handoff_human"}),
+        );
+        let waiting = status();
+        assert_eq!(waiting["handoff"], "human");
+        assert_eq!(waiting["waiting_for"], "human");
+        assert!(waiting.get("next").is_none());
+        let claim = |request: &str| {
+            ok(
+                &s,
+                "work_next",
+                json!({"owner":"agent","job_id":job,"request_id":request}),
+            )
+        };
+        assert_eq!(claim("waiting")["items"], json!([]));
+        let manual = s.claim_human(job);
+        assert!(!manual.is_error, "{}", manual.metadata);
+        let item = &manual.metadata["items"][0];
+        assert_eq!(item["work_id"], old["work_id"]);
+        ok(&s, "work_view", leased_input(item, "view", json!({})));
+        let report = json!({"decision":"keep","reason":"Human inspected this image","model":"human","style":"illustration","retained_elements":[]});
+        ok(&s, "work_assess", leased_input(item, "keep", report));
+        assert_eq!(status()["work_counts"]["annotation"], 1);
+        ok(
+            &s,
+            "job_control",
+            json!({"job_id":job,"action":"handoff_agent"}),
+        );
+        let resumed = status();
+        assert_eq!(resumed["handoff"], "agent");
+        assert!(resumed.get("waiting_for").is_none());
+        assert_eq!(resumed["next"]["tool"], "bdm_work_next");
+        let next = claim("resumed");
+        assert_eq!(next["work"]["work_id"], old["work_id"]);
+        assert_eq!(next["claim"]["items"][0]["stage"], "annotation");
     }
 
     #[test]
