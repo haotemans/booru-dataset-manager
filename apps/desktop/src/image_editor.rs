@@ -1645,6 +1645,11 @@ mod tests {
     #[ignore = "opt-in large-image crop timing; synthetic catalog only"]
     fn large_jpeg_crop_save_reports_worker_and_ui_poll_time() {
         let (_directory, mut app, media) = imported_image((3442, 2160), "jpg");
+        let jpeg = std::fs::read(&media.path).unwrap();
+        assert_eq!(
+            image::guess_format(&jpeg).unwrap(),
+            image::ImageFormat::Jpeg
+        );
         let ctx = egui::Context::default();
         app.image_editor.cropping = true;
         app.prefs.confirm_image_edits = false;
@@ -1654,36 +1659,81 @@ mod tests {
         ));
         let started = std::time::Instant::now();
         app.editor_start(&ctx, media.id as usize, false);
-        let mut slowest_poll = std::time::Duration::ZERO;
-        let mut polls = 0;
+        let mut polls = Vec::new();
         while app.image_editor.active() {
             let frame = std::time::Instant::now();
             app.editor_poll(&ctx);
-            slowest_poll = slowest_poll.max(frame.elapsed());
-            polls += 1;
+            polls.push(frame.elapsed());
             assert!(started.elapsed() < std::time::Duration::from_secs(60));
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        eprintln!(
-            "3442x2160 JPEG -> 3000x1800: total={:?}, slowest UI poll={:?}, polls={polls}",
-            started.elapsed(),
-            slowest_poll
-        );
+        let elapsed = started.elapsed();
         assert!(
             app.image_editor.error.is_empty(),
             "{}",
             app.image_editor.error
         );
-        assert_eq!(
-            app.ingest.stored[&(media.id as usize)].dimensions(),
-            (3000, 1800)
-        );
         assert!(app.image_editor.texture.is_none());
+        assert!(elapsed < std::time::Duration::from_secs(60));
+        assert!(!polls.is_empty());
+        assert!(polls
+            .iter()
+            .all(|t| *t < std::time::Duration::from_millis(100)));
+
+        // Native crop keeps the requested rectangle in the edit record; the
+        // working PNG is centered on the largest contained 32-pixel grid.
+        let current = &app.ingest.stored[&(media.id as usize)];
+        assert_eq!(current.dimensions(), (2976, 1792));
+        let edit = current.edit.as_ref().unwrap();
         assert_eq!(
-            image::guess_format(&std::fs::read(&media.path).unwrap()).unwrap(),
-            image::ImageFormat::Jpeg
+            edit.crop.unwrap(),
+            bdm_domain::editing::CropRect {
+                x: 100,
+                y: 100,
+                width: 3000,
+                height: 1800,
+            }
         );
-        assert!(slowest_poll < std::time::Duration::from_millis(100));
+        let plan = edit.training.as_ref().unwrap();
+        assert!(plan.native);
+        assert_eq!(plan.resized, [3000, 1800]);
+        assert_eq!(plan.output, [2976, 1792]);
+        assert_eq!(plan.offset, [12, 4]);
+        let archive = edit.source_archive.as_ref().unwrap();
+        assert!(archive.downloaded_original);
+        assert_eq!(archive.sha256, media.sha256);
+        assert!(std::fs::read(&archive.path).unwrap() == jpeg);
+
+        let repo =
+            bdm_infrastructure::catalog::SqliteCatalog::open(app.catalog.path.as_ref().unwrap())
+                .unwrap();
+        let stored = repo.list_media().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].id, media.id);
+        assert_eq!(stored[0].path, current.path);
+        assert_eq!(stored[0].edit, current.edit);
+        assert_eq!(stored[0].dimensions(), (2976, 1792));
+        assert_eq!(current.path.extension().unwrap(), "png");
+        let png = std::fs::read(&current.path).unwrap();
+        assert_eq!(image::guess_format(&png).unwrap(), image::ImageFormat::Png);
+        let expected = image::load_from_memory(&jpeg)
+            .unwrap()
+            .crop_imm(112, 104, 2976, 1792);
+        let actual = image::load_from_memory(&png).unwrap();
+        assert!(
+            actual.to_rgba8() == expected.to_rgba8(),
+            "native crop changed pixels"
+        );
+        eprintln!(
+            "BDM_BENCH {}",
+            serde_json::json!({
+                "path":"BdmApp.editor_start+editor_poll",
+                "input":"3442x2160 JPEG", "selection":"3000x1800", "output":"2976x1792 PNG",
+                "source_sha256":media.sha256, "total_ns":elapsed.as_nanos(),
+                "ui_poll":crate::desktop_bench::summary(&polls),
+                "raw_ns":polls.iter().map(|t| t.as_nanos()).collect::<Vec<_>>()
+            })
+        );
     }
 
     #[test]
