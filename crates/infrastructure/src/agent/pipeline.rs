@@ -255,7 +255,7 @@ fn advance(
     if let Err(err) = result {
         let message = match err {
             IngestError::Feedback {
-                code: "pipeline_error",
+                code: "pipeline_error" | "permission_denied",
                 message,
                 ..
             } => Some(message.to_owned()),
@@ -517,6 +517,24 @@ mod tests {
         let blocked = scan.check(&s, &f.repo, m.id, None).unwrap();
         assert_eq!(blocked["reason"], "upload_limit");
         assert!(scan.client.is_none());
+        db.execute(
+            "UPDATE agent_pipelines SET uploads=0 WHERE download_id=?1",
+            [id],
+        )
+        .unwrap();
+        let denied = scan.check(&s, &f.repo, m.id, None).unwrap_err();
+        assert_eq!(
+            super::super::contract::public_error(&denied)["code"],
+            "permission_denied"
+        );
+        assert!(scan.client.is_none());
+        assert_eq!(db.query_row("SELECT uploads+(SELECT count(*) FROM agent_upload_intent WHERE run=?1) FROM agent_pipelines WHERE download_id=?1",[id],|r|r.get::<_,i64>(0)).unwrap(),0);
+        let result = s.execute(
+            "aesthetic_scan",
+            json!({"media_ids":[m.id],"allow_google_upload":true}),
+        );
+        assert!(result.is_error);
+        assert_eq!(result.metadata["error_kind"], "permission_denied");
     }
 
     #[test]

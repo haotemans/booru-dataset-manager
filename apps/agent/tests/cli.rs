@@ -283,3 +283,16 @@ fn daemon_ownership_is_exclusive_and_stop_drains_cleanly() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[test]
+fn cli_preserves_legacy_failure_exit_and_does_not_echo_unknown_flags() {
+    let output = Command::new(env!("CARGO_BIN_EXE_bdm"))
+        .args(["policy", "--unknown=private-value"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("private-value"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("private-value"));
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["error"]["code"], "cli_error");
+}

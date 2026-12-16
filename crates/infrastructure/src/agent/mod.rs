@@ -9,6 +9,7 @@ mod params;
 mod pipeline;
 mod preview;
 pub mod service;
+pub mod source_use;
 mod state;
 mod tools;
 pub use service::{AgentService, ServiceReply};
@@ -179,7 +180,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Check 1..20 IDs with local gates and reusable Gemini scores. Cache only by default. Set allow_google_upload=true only with authorization to send these originals to Google, which may charge. No annotation or deletion."
+        description = "Check 1..20 IDs with local gates and reusable Gemini scores. Cache only by default. allow_google_upload requests screening, not permission. Each new upload requires a trusted single-use host approval; Google may charge. No annotation or deletion."
     )]
     async fn bdm_aesthetic_scan(
         &self,

@@ -1,6 +1,6 @@
 # Headless CLI and durable Agent work (v3)
 
-The CLI `bdm.exe`, desktop MCP adapter and desktop task controls use the same local operations and persisted jobs. Vision/reasoning stays with the external Agent. Hosted annotation remains client-owned. The daemon can send images for Gemini screening only in explicitly authorized, budgeted pipelines. Existing desktop download and export use cases are reused.
+The CLI `bdm.exe`, desktop MCP adapter and desktop task controls use the same local operations and persisted jobs. Vision/reasoning stays with the external Agent. Hosted annotation remains client-owned. Google 美学筛选必须逐图取得可信宿主的一次性授权；默认 CLI/MCP 守护进程仅可做本地检查及查询缓存。 Existing desktop download and export use cases are reused.
 
 This implementation uses SQLite transactions plus a catalog-specific OS daemon lock as its local control plane. It does **not** implement the RFC's named-pipe/UDS RPC transport, distributed workers or a general resource scheduler. The old standalone MCP tools remain compatible.
 
@@ -177,11 +177,11 @@ Use these typed MCP tools with direct arguments. The service operations are `pip
 | bdm_pipeline | `{"action":"status","download_id":42}` | Counts only. Include after_id=0 for 24 screening rows, then use next_after_id. |
 | bdm_pipeline | `{"action":"advance","download_id":42}` | Without a daemon, advance only this download or its curation preflight. Long download and dedup steps may outlast an MCP client timeout. Check status before retrying. |
 | bdm_quality_scan | `{"media_ids":[7,9]}` | 1–64 local images, integrity, existing duplicate and rejection flags, short side, contrast and exact exclusion tags. No DINO run here. |
-| bdm_aesthetic_scan | `{"media_ids":[7,9],"illustration_minimum":7}` | 1–20 images, local gates then cached results. Set allow_google_upload=true only for approved images. |
+| bdm_aesthetic_scan | `{"media_ids":[7,9],"illustration_minimum":7}` | 1–20 images, local gates then cached results. allow_google_upload=true 只是意向，不授予外发权限。 |
 
 Pipeline preparation selects new imported records bound to the download, provider, post and collection, up to 10000. It excludes earlier collection members and linked duplicates. For multiple imports it runs non-deleting agent-dedup over the new batch. Missing model or incomplete scans block preparation. Only passing IDs enter a protected curate job. The default score threshold is 7, default short side 800. No automatic crop, annotation overwrite, deletion or export. Job completion can include deferred results.
 
-By default the Agent screens actual pixels during triage. Only to authorize paid Google screening of eligible originals, supply both allow_google_upload=true and max_uploads (1–10000) on pipeline submission. The executing process needs GEMINI_API_KEY. The budget reserves attempts before transmission and includes failed attempts. Over-budget cache misses are held. Cached decisions use the image SHA and model/rubric revision, independent of the score threshold. The desktop session cache remains separate. Use action=retry only after resolving a preparation failure. Download control and job control remain separate. Check the supplied screened_score on work_next, inspect pixels, and submit normal screening/assessment fields. Do not charge for the same score twice.
+By default the Agent screens actual pixels during triage. 流水线申请外发仍需同时声明 allow_google_upload=true 与 max_uploads (1–10000)，但本身不构成授权。 The executing process needs GEMINI_API_KEY. The budget reserves attempts before transmission and includes failed attempts. Over-budget cache misses are held. Cached decisions use the image SHA and model/rubric revision, independent of the score threshold. The desktop session cache remains separate. Use action=retry only after resolving a preparation failure. Download control and job control remain separate. Check the supplied screened_score on work_next, inspect pixels, and submit normal screening/assessment fields. Do not charge for the same score twice.
 
 ### Continuous review and retry boundaries
 
@@ -192,3 +192,27 @@ When policy advertises `finish_next`, a client continuing the same job can put `
 - `error` preserves the earlier save. Inspect next_item for lease or view errors. The composite never persists pixels in the write receipt.
 
 A screening tick handles up to 64 local decisions or cache hits, yielding after a network attempt. Pipeline status includes held and remaining counts, max_uploads, uploads_remaining and unconfirmed_upload. Before a Google call the service records an intent and reserves the attempt together. A matching cached result resolves an interruption. If the result is unknown, inspect billing before explicitly retrying the failed stage. Retry acknowledges the outstanding intent and does not replenish the budget. Standalone scans are separate from pipeline budgets.
+
+
+## BDM-04：v3 增量契约和兼容边界
+
+### 同一任务的三个入口
+
+已有 `bdm-agent-v3` 协议、操作名、退出码、`code`、`state`、`counts`、`items` 和分页字段不变。新增字段可忽略；严格拒绝未知输出字段的客户端应先升级解析器。下面以已有合成任务 17 为例，实际 ID 取提交回执：
+
+- 桌面任务板使用 `monitor::read(path, Some(-17))` 读取独立任务；暂停和恢复调用 `jobs::control_id`，下载走 `jobs::control_download`。无需人工直接写表。
+- CLI：`bdm job_status --catalog ABS_DB --project-root ABS_PROJECT --library-root ABS_LIBRARY --input -`，标准输入 `{"job_id":17}`。失败仍退出 2；命令行参数错误沿用嵌套 `error.code=cli_error`。
+- MCP：工具 `bdm_job`，参数 `{"operation":"job_status","input":{"job_id":17}}`，首个文本内容为同一服务 JSON。任务控制将 operation 改为 `job_control`，input 增加 `"action":"pause"`；需要可写服务。
+
+`job_status` 页和聚合计数来自同一 SQLite 读快照。新增 `progress` 含 `job_id,state,processed,total`，即使分页也统计整个任务；processed 包括成功、复核、延后、失败、待恢复和取消，**不等于成功数**。提交和控制与 `agent_job_event` 同事务；旧提交回放只返回原 ID 时请查状态。桌面按持久化修订号重新读，不承诺实时网络订阅。
+
+运行或暂停的任务可暂停、取消；仅暂停态可恢复。仅失败态可重试且不能包含结果不明的写入；取消不会改写已完成或待核验工作。下载暂停按队列/运行态进入 paused/pausing，原有 paused、failed、deferred 的 resume/retry 保留。未知未来状态不接受控制动作。
+
+服务错误保留原 v3 `code`；新增 `error_kind` 用于区分 `disk_full`、`database_busy`、`authentication`、`permission_denied`、`network`、`timeout`、`rate_limited`、`conflict` 等。仅在实际适配器保留错误类型时细分，普通存储错误不能据此推断空间耗尽。未经验证的诊断文本不解析为操作指令，不回显无效路径、未知参数或原始反序列化输入。历史错误和第三方框架日志不由此自动清理。
+
+### 受管来源和外发
+
+1. `AgentService::google_screen_scope` 仅供本地宿主读取确切图库、受管目录、媒体 ID、当前 SHA-256、流水线 ID（或独立任务）及所有来源的 provider/post_id。无可核对主来源、未知来源或超过 256 个来源时拒绝，保留本地浏览能力。
+2. 宿主必须核对每个来源的用途限制、目标 Google 美学筛选及费用，取得用户批准后才能调用 `with_google_screen_approval` 绑定单图和进程内单调时钟的有效期。它不是 CLI 参数或 MCP 工具。**当前 CLI/MCP 无可信签发界面**，仅传布尔值或密钥不会启动新上传。需要审批准入的工作流等待宿主接线。
+3. 每次缓存未命中、且在预算内，重新核对范围；许可供所有服务克隆合计使用一次，失败也不自动重放。无许可时，在读密钥、占用预算、创建上传意图和发出请求之前拒绝；本地筛选、缓存命中仍可用。旧批准不能推广到云备份、训练、再分发、其他图源、图片或其他服务。
+4. 这里不替代完整 L4 策略、来源授权证明、桌面其他独立外发路径或历史魔搭备份复核。未作真实收费请求。验证：`cargo test --locked -p bdm-infrastructure --lib agent::`、`cargo test --locked -p bdm-agent --test cli`。使用临时库与合成图，不连接生产图库。

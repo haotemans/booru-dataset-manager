@@ -40,6 +40,7 @@ impl ServiceReply {
 #[derive(Clone)]
 pub struct AgentService {
     pub(super) catalog: PathBuf,
+    pub(super) google_approval: Option<super::source_use::OneShot>,
     pub(super) settings: Arc<Settings>,
 }
 impl AgentService {
@@ -90,6 +91,7 @@ impl AgentService {
         }
         Ok(Self {
             catalog: catalog.canonicalize()?,
+            google_approval: None,
             settings: Arc::new(Settings {
                 project_root: project_root.canonicalize()?,
                 library_root: library_root.canonicalize()?,
@@ -108,6 +110,7 @@ impl AgentService {
     pub fn policy(&self) -> ServiceReply {
         ServiceReply::success(
             json!({"protocol":"bdm-agent-v3","instructions":POLICY,"writes_enabled":self.settings.writes,
+        "google_screening":{"approval":"trusted_host_one_shot","scope":"catalog_library_media_sha256_sources_pipeline","cache_only_by_default":true},
         "capabilities":["finish_next","pipeline","quality_scan","aesthetic_scan","rich_text_regions","visual_regions","review_reasons","dataset_jsonl","crop_first_assessment","bucket_planning","jobs","work_leases","sql_paging","preset_crop_proposal","retained_element_boxes","tag_coverage_guard","typed_work_tools","display_preview_cache","compound_work","idempotent_claims"],
         "compound_tools":{"next":"bdm_work_next","apply_view":"bdm_work_apply_view","finish":"bdm_work_finish","inspection":"Inspect actual returned pixels before subsequent decisions; no crop-preview bypass","write_semantics":"Ordered recoverable phases, not atomic rollback; read assessment/annotation results independently"},
         "typed_tools":{"pipeline":"bdm_pipeline","quality_scan":"bdm_quality_scan","aesthetic_scan":"bdm_aesthetic_scan","jobs":"bdm_job","downloads":"bdm_download","claim":"bdm_work_claim","view":"bdm_work_view","preview":"bdm_work_preview","apply":"bdm_work_apply","assess":"bdm_work_assess","annotate":"bdm_work_annotate","lease":"bdm_work_control","legacy":"bdm_agent"},
