@@ -7,6 +7,8 @@ mod api_profiles;
 mod app;
 mod catalog;
 mod collections;
+#[cfg(test)]
+mod desktop_bench;
 mod diagnostics;
 mod dialogs;
 mod gallery;
