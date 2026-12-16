@@ -9,10 +9,10 @@ use std::{
 };
 
 pub(crate) const MAX_EDGE: u32 = 32_768;
-const MAX_PIXELS: u64 = 320_000_000;
+pub(super) const MAX_PIXELS: u64 = 320_000_000;
 pub(crate) const FULL_DECODE_BUDGET: u64 = 256 * 1024 * 1024;
 const METADATA_BUDGET: usize = 16 * 1024 * 1024;
-static LARGE_PREVIEW: Mutex<()> = Mutex::new(());
+pub(super) static LARGE_PREVIEW: Mutex<()> = Mutex::new(());
 
 pub(crate) fn oversized((w, h): (u32, u32), decoded_bytes: u64) -> bool {
     w.max(h) > 16_384 || decoded_bytes > FULL_DECODE_BUDGET

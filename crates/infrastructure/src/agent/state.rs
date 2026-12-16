@@ -20,6 +20,15 @@ pub struct CatalogObserver {
 }
 
 impl CatalogObserver {
+    /// A data_version or event sequence alone cannot distinguish two catalogs
+    /// at the same path. Reuse the subscription identity (stat only on Unix).
+    /// Unsupported volumes still require explicit reopen after replacement.
+    pub fn file_identity(path: &Path) -> Option<(u64, u64, std::time::SystemTime)> {
+        super::downloads::subscription::file_id(path)
+            .ok()
+            .filter(|id| id.1 != 0)
+    }
+
     pub fn open(path: &Path) -> Result<Self, IngestError> {
         let connection = storage(Connection::open_with_flags(
             path,
@@ -92,6 +101,9 @@ impl SqliteCatalog {
         let tx = storage(self.connection.transaction())?;
         for id in ids {
             super::recycle::require_active(&tx, *id)?;
+            if Self::record_curation_override(&tx, *id, "defer")? {
+                continue;
+            }
             storage(tx.execute("UPDATE agent_reviews SET decision='defer',survivor_id=NULL,survivor_sha256=NULL WHERE media_id=?1",[id]))?;
         }
         storage(tx.execute(

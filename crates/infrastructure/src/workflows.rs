@@ -296,11 +296,16 @@ impl SqliteCatalog {
             self.connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
         )?;
-        storage(tx.execute(
-            "INSERT INTO audit_log(action,metadata) VALUES('tag_rules',?1)",
+        let changed = storage(tx.execute(
+            "UPDATE tag_rules SET metadata=?1 WHERE id=1 AND metadata IS NOT ?1",
             [&json],
         ))?;
-        storage(tx.execute("UPDATE tag_rules SET metadata=?1 WHERE id=1", [&json]))?;
+        if changed != 0 {
+            storage(tx.execute(
+                "INSERT INTO audit_log(action,metadata) VALUES('tag_rules',?1)",
+                [&json],
+            ))?;
+        }
         storage(tx.commit())
     }
     pub fn recover_workflows(&mut self) -> Result<(), IngestError> {
@@ -334,8 +339,24 @@ impl SqliteCatalog {
         )
     }
     pub fn review_artifact(&mut self, id: i64, kind: &str) -> Result<(), IngestError> {
-        storage(self.connection.execute("UPDATE text_artifacts SET reviewed=1,state='complete' WHERE media_id=?1 AND kind=?2 AND is_current=1",params![id,kind]))?;
-        self.audit("review_text", &format!("media={id} kind={kind}"))
+        let tx = storage(
+            self.connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
+        )?;
+        crate::agent::recycle::require_active(&tx, id)?;
+        let changed = storage(tx.execute(
+            "UPDATE text_artifacts SET reviewed=1,state='complete'
+             WHERE media_id=?1 AND kind=?2 AND is_current=1
+               AND (reviewed IS NOT 1 OR state IS NOT 'complete')",
+            params![id, kind],
+        ))?;
+        if changed != 0 {
+            storage(tx.execute(
+                "INSERT INTO audit_log(action,metadata) VALUES('review_text',?1)",
+                [format!("media={id} kind={kind}")],
+            ))?;
+        }
+        storage(tx.commit())
     }
     pub fn write_artifact(
         &mut self,
@@ -365,14 +386,15 @@ impl SqliteCatalog {
     }
 
     pub fn save_annotation_details(
-        &mut self,
+        &self,
         media_id: i64,
         details: &crate::ai::AnnotationDetails,
     ) -> Result<(), IngestError> {
         let json = storage(serde_json::to_string(details))?;
         storage(self.connection.execute(
             "INSERT INTO media_quality(media_id,aesthetic,watermark_free,provenance) VALUES(?1,NULL,NULL,?2)
-             ON CONFLICT(media_id) DO UPDATE SET provenance=excluded.provenance",
+             ON CONFLICT(media_id) DO UPDATE SET provenance=excluded.provenance
+             WHERE media_quality.provenance IS NOT excluded.provenance",
             params![media_id, json],
         ))?;
         Ok(())
@@ -392,16 +414,8 @@ impl SqliteCatalog {
         )?;
         let mut out = std::collections::BTreeMap::new();
         for (media_id, provenance) in rows {
-            if let Ok(details) = serde_json::from_str::<crate::ai::AnnotationDetails>(&provenance) {
-                if !details.text_regions.is_empty()
-                    || !details.visual_regions.is_empty()
-                    || !details.review_reasons.is_empty()
-                    || !details.special_elements.is_empty()
-                    || details.user_hint.is_some()
-                    || !details.schema_version.is_empty()
-                {
-                    out.insert(media_id, details);
-                }
+            if let Some(details) = crate::catalog::projection::annotation_details(&provenance) {
+                out.insert(media_id, details);
             }
         }
         Ok(out)

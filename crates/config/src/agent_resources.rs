@@ -6,6 +6,7 @@ use std::env;
 const MODE: &str = "BDM_AGENT_RESOURCE_PROFILE";
 const WORK: &str = "BDM_AGENT_WORK_SLOTS";
 const PREVIEW_CACHE: &str = "BDM_AGENT_PREVIEW_CACHE_MIB";
+const PREVIEW_DISK: &str = "BDM_AGENT_PREVIEW_DISK_MIB";
 const MIB: usize = 1024 * 1024;
 
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize)]
@@ -32,6 +33,7 @@ pub struct AgentResources {
     mode: AgentResourceMode,
     work_slots: usize,
     preview_cache_mib: usize,
+    preview_disk_mib: usize,
     overridden: bool,
 }
 
@@ -43,6 +45,7 @@ impl Default for AgentResources {
             mode,
             work_slots,
             preview_cache_mib,
+            preview_disk_mib: 0,
             overridden: false,
         }
     }
@@ -56,6 +59,8 @@ pub enum AgentResourceError {
     WorkSlots,
     #[error("BDM_AGENT_PREVIEW_CACHE_MIB must be an integer in 0..=64")]
     PreviewCache,
+    #[error("BDM_AGENT_PREVIEW_DISK_MIB must be an integer in 0..=2048")]
+    PreviewDisk,
 }
 
 impl AgentResources {
@@ -94,8 +99,28 @@ impl AgentResources {
             mode,
             work_slots,
             preview_cache_mib,
+            preview_disk_mib: 0,
             overridden,
         })
+    }
+
+    /// Independent opt-in for retaining local display bytes across restarts.
+    pub fn with_preview_disk(mut self, mib: &str) -> Result<Self, AgentResourceError> {
+        self.preview_disk_mib = mib
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n <= 2048 && mib.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or(AgentResourceError::PreviewDisk)?;
+        self.overridden = true;
+        Ok(self)
+    }
+
+    pub const fn preview_disk_max_bytes(self, writes: bool) -> usize {
+        if writes && self.preview_cache_mib > 0 {
+            self.preview_disk_mib * MIB
+        } else {
+            0
+        }
     }
 
     pub fn from_environment() -> Result<Self, AgentResourceError> {
@@ -107,11 +132,15 @@ impl AgentResources {
                 Err(env::VarError::NotUnicode(_)) => Err(invalid),
             }
         }
-        Self::parse(
+        let resources = Self::parse(
             read(MODE, Error::Profile)?.as_deref(),
             read(WORK, Error::WorkSlots)?.as_deref(),
             read(PREVIEW_CACHE, Error::PreviewCache)?.as_deref(),
-        )
+        )?;
+        match read(PREVIEW_DISK, Error::PreviewDisk)? {
+            Some(mib) => resources.with_preview_disk(&mib),
+            None => Ok(resources),
+        }
     }
 
     pub const fn mode(self) -> AgentResourceMode {
@@ -154,6 +183,28 @@ mod tests {
         assert!(config.overridden());
     }
 
+    #[test]
+    fn persistent_previews_require_both_operator_and_write_permission() {
+        let resources = AgentResources::default();
+        assert_eq!(resources.preview_disk_max_bytes(true), 0);
+        let enabled = resources.with_preview_disk("2048").unwrap();
+        assert_eq!(enabled.preview_disk_max_bytes(false), 0);
+        assert_eq!(enabled.preview_disk_max_bytes(true), 2048 * MIB);
+        assert_eq!(
+            AgentResources::parse(None, None, Some("0"))
+                .unwrap()
+                .with_preview_disk("256")
+                .unwrap()
+                .preview_disk_max_bytes(true),
+            0
+        );
+        for input in ["-1", "2049", "", "secret", "+4", " 4"] {
+            assert_eq!(
+                resources.with_preview_disk(input),
+                Err(AgentResourceError::PreviewDisk)
+            );
+        }
+    }
     #[test]
     fn malformed_and_out_of_range_values_fail_without_echoing_input() {
         for invalid in ["", "0", "5", "300", " 2", "2.0", "+2", "secret"] {

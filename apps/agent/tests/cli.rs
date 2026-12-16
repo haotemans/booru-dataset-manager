@@ -224,6 +224,12 @@ fn stdio_mcp_uses_the_same_headless_core_and_exposes_durable_tools() {
         let response: serde_json::Value = serde_json::from_str(&line).unwrap();
         if response["id"] == 2 {
             let tools = response["result"]["tools"].as_array().unwrap();
+            let annotation = tools
+                .iter()
+                .find(|t| t["name"] == "bdm_work_annotate")
+                .unwrap();
+            let schema = annotation["inputSchema"].to_string();
+            assert!(schema.contains("expression_sheet") && schema.contains("cropped_out"));
             listed = [
                 "bdm_agent",
                 "bdm_job",
@@ -306,6 +312,8 @@ fn schema_discovery_needs_no_catalog_and_has_complete_lease_payload() {
     assert!(
         text.contains("text_regions")
             && text.contains("visual_regions")
+            && text.contains("expression_sheet")
+            && text.contains("cropped_out")
             && text.contains("caption")
     );
     assert_eq!(
@@ -494,9 +502,41 @@ fn mcp_stdio_profiles_change_real_preview_cache_and_reject_invalid_configuration
             .arg(&library)
             .env("BDM_AGENT_RESOURCE_PROFILE", mode)
             .env_remove("BDM_AGENT_WORK_SLOTS")
-            .env_remove("BDM_AGENT_PREVIEW_CACHE_MIB");
+            .env_remove("BDM_AGENT_PREVIEW_CACHE_MIB")
+            .env_remove("BDM_AGENT_PREVIEW_DISK_MIB");
         cmd
     };
+    let request = root.join("view.json");
+    std::fs::write(&request, json!({"media_id":media}).to_string()).unwrap();
+    let view = |name: &str, write: bool| {
+        let mut cmd = configured_command("view", "balanced");
+        if write {
+            cmd.arg("--allow-writes");
+        }
+        let result = cmd
+            .env("BDM_AGENT_PREVIEW_DISK_MIB", "8")
+            .arg("--input")
+            .arg(&request)
+            .arg("--output")
+            .arg(root.join(name))
+            .output()
+            .unwrap();
+        let response: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert!(result.status.success(), "{response}");
+        response["display_preview"].clone()
+    };
+    assert_eq!(view("readonly.png", false)["cache_tier"], "render");
+    assert!(!root.join(".bdm-preview-v1").exists());
+    let cold = view("cold.png", true);
+    let warm = view("restart.png", true);
+    assert_eq!(cold["cache_tier"], "render");
+    assert_eq!(warm["cache_tier"], "disk");
+    assert_eq!(warm["cache_stats"]["renders"], 0);
+    assert_eq!(cold["token"], warm["token"]);
+    assert_eq!(
+        std::fs::read(root.join("cold.png")).unwrap(),
+        std::fs::read(root.join("restart.png")).unwrap()
+    );
     let invalid = configured_command("mcp-serve", "invalid-secret-value")
         .stdin(Stdio::null())
         .output()
@@ -509,9 +549,16 @@ fn mcp_stdio_profiles_change_real_preview_cache_and_reject_invalid_configuration
         .contains("BDM_AGENT_RESOURCE_PROFILE"));
     assert!(!error.to_string().contains("invalid-secret-value"));
 
-    for (mode, custom, slots, cache_mib) in [("eco", false, 1, 16), ("performance", true, 4, 0)] {
+    for (mode, custom, slots, cache_mib) in [
+        ("eco", false, 1, 16),
+        ("performance", true, 4, 0),
+        ("balanced", true, 2, 32),
+    ] {
         let mut cmd = configured_command("mcp-serve", mode);
-        if custom {
+        if mode == "balanced" {
+            cmd.arg("--allow-writes")
+                .env("BDM_AGENT_PREVIEW_DISK_MIB", "8");
+        } else if custom {
             cmd.env("BDM_AGENT_WORK_SLOTS", "4")
                 .env("BDM_AGENT_PREVIEW_CACHE_MIB", "0");
         }
@@ -581,8 +628,14 @@ fn mcp_stdio_profiles_change_real_preview_cache_and_reject_invalid_configuration
                 serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
             assert_eq!(
                 image_metadata["display_preview"]["cache_hit"],
-                id == 4 && cache_mib > 0
+                mode == "balanced" || (id == 4 && cache_mib > 0)
             );
+            if mode == "balanced" {
+                assert_eq!(
+                    image_metadata["display_preview"]["cache_tier"],
+                    if id == 3 { "disk" } else { "memory" }
+                );
+            }
         }
         drop(stdin);
         drop(child);

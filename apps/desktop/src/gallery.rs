@@ -412,6 +412,33 @@ impl BdmApp {
     // The page owns only the displayed cards so that callbacks may mutate the
     // library. Selection still refers to the entire filtered scope, not the page.
     fn gallery_window(&self) -> (usize, usize, usize, Vec<Media>) {
+        // The catalog projection keeps media in ascending row-ID order. A
+        // normal unfiltered page needs only its visible slice, not a million
+        // references allocated, filtered and sorted on each repaint.
+        if self.context.is_none()
+            && self.query.trim().is_empty()
+            && self.review_filter == 0
+            && self.source_filter == 0
+            && !self.minimum_only
+            && self.sort <= 1
+        {
+            let total = self.library.media.len();
+            let size = self.prefs.page_size.max(1);
+            let page = self.page_number.min(total.div_ceil(size).saturating_sub(1));
+            let offset = page * size;
+            let page_len = size.min(total - offset);
+            let visible = if self.sort == 1 {
+                self.library.media[offset..offset + page_len].to_vec()
+            } else {
+                let end = total - offset;
+                self.library.media[end - page_len..end]
+                    .iter()
+                    .rev()
+                    .cloned()
+                    .collect()
+            };
+            return (total, total, page, visible);
+        }
         let (scope_count, media) = self.filtered_media_with_scope();
         let total = media.len();
         let pages = total.div_ceil(self.prefs.page_size).max(1);
@@ -996,6 +1023,67 @@ mod tests {
         assert!(app.selected_media.contains(&media.id));
         assert!(app.dialog.is_none());
     }
+    #[test]
+    fn unfiltered_id_window_matches_reference_without_materializing_the_scope() {
+        let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
+        app.prefs.page_size = 5;
+        for ascending in [false, true] {
+            app.sort = usize::from(ascending);
+            for requested in [0, 1, 4, usize::MAX] {
+                app.page_number = requested;
+                let (count, total, page, visible) = app.gallery_window();
+                let reference = app.filtered_media();
+                assert_eq!((count, total, page), (24, 24, requested.min(4)));
+                assert!(visible
+                    .iter()
+                    .eq(reference.into_iter().skip(page * 5).take(5)));
+            }
+        }
+        app.library.media.clear();
+        let (count, total, page, visible) = app.gallery_window();
+        assert_eq!((count, total, page), (0, 0, 0));
+        assert!(visible.is_empty());
+    }
+
+    #[test]
+    #[ignore = "paired default-list window rendering cost with 1M synthetic summaries"]
+    fn million_summary_gallery_window() {
+        let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
+        let template = app.library.media.pop().unwrap();
+        app.library.media = (1..=1_000_000)
+            .map(|id| Media {
+                id,
+                tags: Vec::new(),
+                ..template.clone()
+            })
+            .collect();
+        app.prefs.page_size = 60;
+        app.page_number = 12_345;
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        for _ in 0..7 {
+            let start = std::time::Instant::now();
+            let visible: Vec<_> = app
+                .filtered_media()
+                .into_iter()
+                .skip(app.page_number * app.prefs.page_size)
+                .take(app.prefs.page_size)
+                .cloned()
+                .collect();
+            old.push(start.elapsed().as_micros());
+            let start = std::time::Instant::now();
+            let (_, _, _, fast) = app.gallery_window();
+            new.push(start.elapsed().as_micros());
+            assert_eq!(fast, visible);
+        }
+        old.sort_unstable();
+        new.sort_unstable();
+        println!(
+            "1M synthetic summaries / 60 cards: full_sort_median_us={} sliced_median_us={}",
+            old[3], new[3]
+        );
+    }
+
     #[test]
     fn gallery_borrows_filtered_tags_and_owns_only_the_visible_page() {
         let mut app = BdmApp::from_preferences(Preferences::default(), true, None);

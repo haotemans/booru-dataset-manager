@@ -66,65 +66,73 @@ impl SqliteCatalog {
     /// client must take a full state snapshot before adopting next_cursor.
     /// The window and page are from one read transaction, never a write lock.
     pub fn changes_since(&self, after: i64, limit: usize) -> Result<CatalogChanges, IngestError> {
-        if after < 0 || !(1..=256).contains(&limit) {
-            return Err(IngestError::Feedback {
-                code: "invalid_arguments",
-                message: "Use a nonnegative cursor and a change page size from 1 to 256.",
-                next: None,
-            });
-        }
         let tx = storage(self.connection.unchecked_transaction())?;
-        if !installed(&tx)? {
-            return Err(IngestError::Feedback {
-                code: "catalog_events_unavailable",
-                message:
-                    "Initialize the v7 change feed using the desktop or a write-authorized init.",
-                next: None,
-            });
-        }
-        // Two index-edge seeks; a combined MIN/MAX aggregate would scan the feed.
-        let (first, head): (i64, i64) = storage(tx.query_row(
-            "SELECT coalesce((SELECT min(id) FROM bdm_catalog_evt_v1),1),
-                    coalesce((SELECT max(id) FROM bdm_catalog_evt_v1),0)",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        ))?;
-        let mut page = CatalogChanges {
-            head,
-            next_cursor: head,
-            snapshot_required: after > head || after < first.saturating_sub(1),
-            events: Vec::new(),
-        };
-        if !page.snapshot_required && after < head {
-            let mut query = storage(tx.prepare(
-                "SELECT id,topic,entity_id,operation FROM bdm_catalog_evt_v1
-                 WHERE id>?1 ORDER BY id LIMIT ?2",
-            ))?;
-            let rows = storage(query.query_map(params![after, limit], |row| {
-                Ok(CatalogChange {
-                    id: row.get(0)?,
-                    topic: row.get(1)?,
-                    entity_id: row.get(2)?,
-                    operation: row.get(3)?,
-                })
-            }))?;
-            page.next_cursor = after;
-            for row in rows {
-                let change = storage(row)?;
-                if page.next_cursor.checked_add(1) != Some(change.id) {
-                    // A hole is not a successful catch-up.
-                    page.events.clear();
-                    page.snapshot_required = true;
-                    page.next_cursor = head;
-                    break;
-                }
-                page.next_cursor = change.id;
-                page.events.push(change);
-            }
-        }
+        let page = read_page(&tx, after, limit)?;
         storage(tx.commit())?;
         Ok(page)
     }
+}
+
+pub(super) fn read_page(
+    tx: &Connection,
+    after: i64,
+    limit: usize,
+) -> Result<CatalogChanges, IngestError> {
+    if after < 0 || !(1..=256).contains(&limit) {
+        return Err(IngestError::Feedback {
+            code: "invalid_arguments",
+            message: "Use a nonnegative cursor and a change page size from 1 to 256.",
+            next: None,
+        });
+    }
+    if !installed(tx)? {
+        return Err(IngestError::Feedback {
+            code: "catalog_events_unavailable",
+            message: "Initialize the v7 change feed using the desktop or a write-authorized init.",
+            next: None,
+        });
+    }
+    // Two index-edge seeks; a combined MIN/MAX aggregate would scan the feed.
+    let (first, head): (i64, i64) = storage(tx.query_row(
+        "SELECT coalesce((SELECT min(id) FROM bdm_catalog_evt_v1),1),
+                    coalesce((SELECT max(id) FROM bdm_catalog_evt_v1),0)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ))?;
+    let mut page = CatalogChanges {
+        head,
+        next_cursor: head,
+        snapshot_required: after > head || after < first.saturating_sub(1),
+        events: Vec::new(),
+    };
+    if !page.snapshot_required && after < head {
+        let mut query = storage(tx.prepare(
+            "SELECT id,topic,entity_id,operation FROM bdm_catalog_evt_v1
+                 WHERE id>?1 ORDER BY id LIMIT ?2",
+        ))?;
+        let rows = storage(query.query_map(params![after, limit], |row| {
+            Ok(CatalogChange {
+                id: row.get(0)?,
+                topic: row.get(1)?,
+                entity_id: row.get(2)?,
+                operation: row.get(3)?,
+            })
+        }))?;
+        page.next_cursor = after;
+        for row in rows {
+            let change = storage(row)?;
+            if page.next_cursor.checked_add(1) != Some(change.id) {
+                // A hole is not a successful catch-up.
+                page.events.clear();
+                page.snapshot_required = true;
+                page.next_cursor = head;
+                break;
+            }
+            page.next_cursor = change.id;
+            page.events.push(change);
+        }
+    }
+    Ok(page)
 }
 
 #[cfg(test)]

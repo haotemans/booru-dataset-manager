@@ -1422,6 +1422,7 @@ fn crop_args(m: &bdm_domain::ingest::StoredMedia, apply: bool) -> CropArgs {
 }
 fn assessment(m: &bdm_domain::ingest::StoredMedia, decision: Decision) -> AssessArgs {
     AssessArgs {
+        curation: None,
         media_id: m.id,
         expected_sha256: m.sha256.clone(),
         aesthetic: Some(8.0),
@@ -1740,6 +1741,7 @@ fn collection_and_image_pages_are_bounded_and_can_be_traversed_without_dropped_i
                 &mut f.repo,
                 &settings,
                 ListArgs {
+                    curation_queue: None,
                     limit: Some(1),
                     after_id: after,
                     collection: None,
@@ -2848,6 +2850,7 @@ fn agent_character_review_blocks_ambiguous_keep_until_overridden_and_supports_de
         &mut f.repo,
         &settings,
         AssessArgs {
+            curation: None,
             media_id: m.id,
             expected_sha256: m.sha256.clone(),
             stage: AssessmentStage::Final,
@@ -2892,6 +2895,7 @@ fn agent_character_review_blocks_ambiguous_keep_until_overridden_and_supports_de
             &mut f.repo,
             &settings,
             AssessArgs {
+                curation: None,
                 media_id: m.id,
                 expected_sha256: m.sha256.clone(),
                 stage: AssessmentStage::Final,
@@ -2914,4 +2918,5 @@ fn agent_character_review_blocks_ambiguous_keep_until_overridden_and_supports_de
     assert_eq!(approved["decision"], "keep");
 }
 
+mod curation;
 mod training;

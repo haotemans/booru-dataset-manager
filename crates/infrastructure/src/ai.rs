@@ -21,8 +21,8 @@ mod results;
 #[cfg(test)]
 mod tests;
 pub use protocol::{
-    AestheticRating, AestheticReview, AnnotationDetails, SubjectInstance, TextRegion,
-    TrainingAnnotation, VisualRegion,
+    AestheticRating, AestheticReview, AnnotationDetails, CropExclusions, CroppedSubject,
+    ExpressionCell, SubjectInstance, TextRegion, TrainingAnnotation, VisualRegion,
 };
 use protocol::{BatchResponse, ItemResult};
 

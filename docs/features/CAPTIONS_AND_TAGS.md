@@ -96,3 +96,71 @@ together in `annotation_details.training`, keyed by the enclosing
 the raw sidecar or create additional TXT files. A passed local check does not
 verify visual accuracy, confidence, caption completeness, identity placement,
 or all cross-caption contradictions. Inspect the actual pixels.
+
+### Removing a fully cropped-out source identity (additive V2)
+
+When a first native crop excludes an entire named subject, retaining its
+source name in a new training prefix would be misleading. In the **same**
+`annotate` / `work_annotate` payload supply complete final `tags`, `caption`,
+and `training` (including all remaining visible instances). A leased plan
+must therefore authorize caption, tags and regions. Example training field
+when the right half is kept and the left-hand guest was entirely removed:
+
+```json
+{
+  "short_caption": "One figure wears blue.",
+  "instances": [
+    {"instance_id":"right","character_tag":"hero","variant_tag":"hero_blue","bbox_1000_xyxy":[50,25,980,900],"tags":["blue coat"],"caption":"A blue coat."}
+  ],
+  "cropped_out": {
+    "parent_sha256":"<SHA-256 of the inspected pre-crop image>",
+    "subjects":[{"source_tag":"guest","parent_bbox_1000_xyxy":[100,25,500,980]}]
+  }
+}
+```
+
+The SHA is also returned in the current full view's `current_edit` for a
+first crop. Exclusion boxes are **parent** coordinates; visible instance
+boxes still refer to the **final** image. Use the effective specific source
+tag, never an alias, approximate match or presumed hidden identity. Submit
+only a complete inventory. Partial intersections, ambiguous or protected
+identities, nested crops, resized crops, stale hashes, inconsistent counts,
+missing texts, rejected tags and manual/confirmed text block the projection.
+Do not drop uncertain subjects: defer for review instead. A successful save
+commits the bound text pair and annotation in one catalog transaction;
+the original tags, hierarchy and image stay unchanged. Later unrelated text
+changes block export until the projected texts and bindings are reconciled.
+Geometry checks do not prove the model located or identified people correctly.
+
+### Expression sheets (V2)
+
+Add an `expression_sheet` array to the final-image training bundle. Give the
+whole sheet a short and/or long caption. A cell refers to exactly one entry
+in `instances`; that entry supplies its visible box, optional verified
+character/variant, visual tags and factual regional caption. For example:
+
+```json
+{
+  "short_caption":"Two depictions face forward with different expressions.",
+  "instances":[
+    {"instance_id":"a","bbox_1000_xyxy":[0,0,500,1000],"caption":"The face at left smiles."},
+    {"instance_id":"b","bbox_1000_xyxy":[500,0,1000,1000],"caption":"The face at right frowns."}
+  ],
+  "expression_sheet":[
+    {"instance_id":"a","expression":"smiling","action":"Facing forward."},
+    {"instance_id":"b","expression":"frowning"}
+  ]
+}
+```
+
+Use 2–64 cells and cover **all** instances once. Expressions (256 bytes)
+and optional actions (512 bytes) follow the same anonymous prose rules.
+The save receipt and `annotations.jsonl` include `expression_layout`.
+The server groups overlapping horizontal and vertical projections of the
+**submitted** boxes. Only a full rectangular occupancy yields grid sizes
+and row-major IDs. Irregular/overlapping layouts retain the submitted
+boxes without invented grid positions. `same_character` compares bound base
+identities, not appearance or count, and is null if any identity is unknown.
+The export keeps the whole image; no automatic pixel detection, emotion
+classification or single-cell slicing is implied. Check the actual picture
+before using any inferred grid for further processing.

@@ -1173,7 +1173,7 @@ pub fn crop_preview(
     let selected = if let Some(image) = streamed {
         image
     } else {
-        let decoded = storage(image::open(&media.path))?;
+        let decoded = crate::ingest::open_bounded(&media.path)?;
         if decoded.dimensions() != media.dimensions() {
             return Err(IngestError::InvalidMedia);
         }
@@ -1284,7 +1284,7 @@ pub fn preview(
     if parent_sha256 != media.sha256 {
         return Err(IngestError::Integrity);
     }
-    let decoded = storage(image::open(&media.path))?;
+    let decoded = crate::ingest::open_bounded(&media.path)?;
     let (width, height) = decoded.dimensions();
     let mask_image = mask::rasterize(width, height, &regions, cancel)?;
     if !mask_image.pixels().any(|p| p[0] > 0) {
@@ -2255,11 +2255,12 @@ impl SqliteCatalog {
         // On large downloads only the thumbnail may be reduced. The archive
         // hash and original bytes, not a preview, govern the restored file.
         let dims = (media.post.image_width, media.post.image_height);
-        let reduced = if archive.downloaded_original
-            && source == archive.path
-            && media.post.file_ext == "png"
-        {
-            crate::ingest::large_png::import_preview(&bytes, dims, 1, false)?
+        let reduced = if archive.downloaded_original && source == archive.path {
+            match media.post.file_ext.as_str() {
+                "png" => crate::ingest::large_png::import_preview(&bytes, dims, 1, false)?,
+                "jpg" | "jpeg" => crate::ingest::large_jpeg::import_preview(&bytes, dims, 1)?,
+                _ => None,
+            }
         } else {
             None
         };
@@ -2425,7 +2426,7 @@ impl SqliteCatalog {
         if media.edit.is_none() && !downloaded.is_file() {
             return Err(IngestError::InvalidMedia);
         }
-        let image = storage(image::open(&media.path))?;
+        let image = crate::ingest::open_bounded(&media.path)?;
         let mut thumb_bytes = std::io::Cursor::new(Vec::new());
         storage(
             image

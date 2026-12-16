@@ -507,7 +507,7 @@ impl BdmApp {
             && !self.image_editor.active()
             && !self.image_editor.visible
         {
-            if let Err(error) = self.reload_media() {
+            if let Err(error) = self.refresh_single_media(id) {
                 self.clear_review_original();
                 self.ingest.detail_requested = Some(id);
                 self.ingest.detail_error = Some((id, format!("无法刷新图片路径：{error}")));
@@ -536,50 +536,26 @@ impl BdmApp {
         if self.demo || self.is_capture() {
             return Ok(());
         }
+        self.check_catalog_identity()?;
         let path = self.catalog.path.clone().ok_or("本地数据库未打开。")?;
+        let identity = bdm_infrastructure::agent::CatalogObserver::file_identity(&path);
         let repo = bdm_infrastructure::catalog::SqliteCatalog::connect_existing(&path, true)
             .map_err(|e| e.to_string())?;
-        let stored = repo.list_media().map_err(|e| e.to_string())?;
+        // Capture the replay floor *before* taking the initial projection.
+        // Never reuse a cursor without the corresponding in-memory state.
+        let cursor = repo.desktop_cursor().map_err(|e| e.to_string())?;
+        let rejected = bdm_infrastructure::agent::snapshot(&path)
+            .map_err(|e| e.to_string())?
+            .rejected;
+        let recycled = repo.recycled_media_ids().map_err(|e| e.to_string())?;
+        let mut stored = repo.list_media().map_err(|e| e.to_string())?;
+        stored.retain(|item| !recycled.contains(&(item.id as usize)));
         let records = bdm_ports::CollectionRepository::list(&repo).map_err(|e| e.to_string())?;
         self.refresh_collection_records(records)
             .map_err(|e| e.to_string())?;
-        self.ingest.missing_originals = stored.iter().filter(|m| !m.path.is_file()).count();
         self.ingest.jobs = repo.list_jobs().map_err(|e| e.to_string())?;
         self.ingest.source_providers = repo.media_source_providers().map_err(|e| e.to_string())?;
-        self.library.media = stored
-            .iter()
-            .map(|item| {
-                let artist = self
-                    .library
-                    .artists
-                    .iter()
-                    .find(|c| item.collections.contains(&(c.id as i64)))
-                    .map(|c| c.id);
-                let character = self
-                    .library
-                    .characters
-                    .iter()
-                    .find(|c| item.collections.contains(&(c.id as i64)))
-                    .map(|c| c.id);
-                Media {
-                    id: item.id as usize,
-                    artist,
-                    character,
-                    tags: item
-                        .post
-                        .tag_string
-                        .split_whitespace()
-                        .map(str::to_owned)
-                        .collect(),
-                    keep: item.keep,
-                    optimized: false,
-                    caption: false,
-                    width: item.dimensions().0 as usize,
-                    height: item.dimensions().1 as usize,
-                    rating: 1,
-                }
-            })
-            .collect();
+        self.library.media = stored.iter().map(|item| self.media_row(item)).collect();
         let stored: BTreeMap<usize, StoredMedia> =
             stored.into_iter().map(|m| (m.id as usize, m)).collect();
         if self.ingest.stored != stored {
@@ -598,6 +574,7 @@ impl BdmApp {
                 .map(|(id, _)| *id)
                 .collect();
             for id in invalid {
+                self.pending_deletion.remove(&id);
                 self.invalidate_review_texture(id);
             }
             self.tags.invalidate();
@@ -613,6 +590,18 @@ impl BdmApp {
             self.dialog = None;
         }
         self.reload_workflow_data()?;
+        for id in recycled {
+            self.ingest.source_providers.remove(&id);
+            self.workflows.artifacts.remove(&(id, "tags".into()));
+            self.workflows.artifacts.remove(&(id, "caption".into()));
+            self.workflows.annotation_details.remove(&id);
+        }
+        if identity != bdm_infrastructure::agent::CatalogObserver::file_identity(&path) {
+            self.reset_catalog_projection();
+            self.catalog.error = Some(bdm_ports::CatalogError::Storage);
+            return Err("加载时图库文件已替换，请重新打开。".into());
+        }
+        self.publish_snapshot(path, identity, cursor, rejected);
         Ok(())
     }
 
@@ -785,6 +774,12 @@ impl BdmApp {
             .as_ref()
             .filter(|(current, _)| *current == id)
             .map(|(_, texture)| texture.clone())
+    }
+
+    pub(crate) fn cancel_ingestion(&self) {
+        if let Some(cancel) = &self.ingest.cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn ingest_active(&self) -> bool {
@@ -993,7 +988,7 @@ impl BdmApp {
         if refresh {
             self.ingest.refresh_pending = false;
             self.ingest.last_refresh = Some(now);
-            if let Err(error) = self.reload_media() {
+            if let Err(error) = self.sync_catalog(ctx) {
                 self.ingest.error = Some(error);
             }
         }
@@ -1032,19 +1027,29 @@ impl BdmApp {
     }
 
     pub fn ingestion_status(&mut self, ui: &mut egui::Ui) {
-        if self.ingest.missing_originals > 0 {
+        let (checking, interrupted) = self.original_check_status();
+        if !self.ingest.stored.is_empty() {
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(
-                    DANGER,
-                    format!(
-                        "{} 张原图文件暂时找不到，元数据仍已保留。",
-                        self.ingest.missing_originals
-                    ),
-                );
-                if ui.small_button("重新检查").clicked() {
-                    if let Err(error) = self.reload_media() {
-                        self.ingest.error = Some(error);
-                    }
+                if self.ingest.missing_originals > 0 {
+                    ui.colored_label(
+                        DANGER,
+                        format!(
+                            "{} 张原图文件暂时找不到，元数据仍已保留。",
+                            self.ingest.missing_originals
+                        ),
+                    );
+                }
+                if interrupted {
+                    ui.colored_label(DANGER, "文件检查未完成，请重新检查。");
+                }
+                if checking {
+                    ui.small("正在后台检查原图…");
+                } else if ui
+                    .small_button("检查原图文件")
+                    .on_hover_text("仅检查路径，不重新加载图库或删除文件。")
+                    .clicked()
+                {
+                    self.check_originals();
                 }
             });
         }

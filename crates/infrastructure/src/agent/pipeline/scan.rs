@@ -3,7 +3,7 @@ use crate::aesthetic_screen::{
     preferences::{local_reason, tag_hits, ALL},
     Client, Decision, ScreenError, MODEL,
 };
-use crate::ingest::{large_png, read_capped_bytes};
+use crate::ingest::{large_jpeg, large_png, read_capped_bytes};
 use bdm_domain::ingest::StoredMedia;
 use std::collections::BTreeSet;
 
@@ -47,13 +47,15 @@ fn reason(
     if w.min(h) < side {
         return Ok(Some("short_side"));
     }
-    // Use the same checked row decoder as import for potentially oversized
-    // PNGs. A failed stream must never fall back to an unbounded full decode.
-    let reduced = if m.current_extension() == "png"
+    // Same checked reduced decoders as import. No full decode on failure.
+    let reduced = if matches!(m.current_extension(), "png" | "jpg" | "jpeg")
         && (w.max(h) > 16_384 || u64::from(w) * u64::from(h) > large_png::FULL_DECODE_BUDGET / 8)
     {
-        let Ok(reduced) = read_capped_bytes(&m.path)
-            .and_then(|bytes| large_png::import_preview(&bytes, (w, h), side, false))
+        let Ok(reduced) =
+            read_capped_bytes(&m.path).and_then(|bytes| match m.current_extension() {
+                "png" => large_png::import_preview(&bytes, (w, h), side, false),
+                _ => large_jpeg::import_preview(&bytes, (w, h), side),
+            })
         else {
             return Ok(Some("decode_failed"));
         };
@@ -69,7 +71,7 @@ fn reason(
         }
         thumbnail
     } else {
-        let Ok(image) = image::open(&m.path) else {
+        let Ok(image) = crate::ingest::open_bounded(&m.path) else {
             return Ok(Some("decode_failed"));
         };
         if (image.width(), image.height()) != (w, h) {

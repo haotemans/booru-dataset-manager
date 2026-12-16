@@ -1,4 +1,6 @@
 //! Bounded, display-only encoded previews. No library files are written here.
+//! The optional disk tier never persists a native crop or an inspection receipt.
+mod disk;
 use super::{
     service::{ServiceImage, ServiceReply},
     Settings,
@@ -12,6 +14,11 @@ use sha2::{Digest, Sha256};
 use std::{collections::VecDeque, sync::Arc};
 
 pub(super) const MAX_ENTRIES: usize = 32;
+pub(super) const DISK_ENTRIES: usize = 256;
+const ENCODER_VERSION: u32 = 1;
+const JPEG_QUALITY: u8 = 90;
+const SLOTS: usize = 32;
+static FLIGHTS: [std::sync::Mutex<()>; SLOTS] = [const { std::sync::Mutex::new(()) }; SLOTS];
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -35,7 +42,11 @@ pub struct PreviewOptions {
 }
 
 #[cfg(test)]
+mod large_jpeg_tests;
+#[cfg(test)]
 mod large_png_tests;
+#[cfg(test)]
+mod persistent_tests;
 
 #[cfg(test)]
 mod tests {
@@ -112,19 +123,35 @@ struct Cached {
     token: String,
     facts: Value,
 }
+#[derive(Clone, Copy, Default, Serialize)]
+struct Stats {
+    memory_hits: u64,
+    disk_hits: u64,
+    renders: u64,
+    disk_writes: u64,
+    disk_skipped: u64,
+}
+
 pub(super) struct Cache {
+    disk_bytes: usize,
+    stats: Stats,
     max_bytes: usize,
     entries: VecDeque<(String, Cached)>,
     bytes: usize,
 }
 impl Default for Cache {
     fn default() -> Self {
-        Self::new(bdm_config::AgentResources::default().preview_cache_max_bytes())
+        Self::new(
+            bdm_config::AgentResources::default().preview_cache_max_bytes(),
+            0,
+        )
     }
 }
 impl Cache {
-    pub(super) fn new(max_bytes: usize) -> Self {
+    pub(super) fn new(max_bytes: usize, disk_bytes: usize) -> Self {
         Self {
+            disk_bytes,
+            stats: Stats::default(),
             max_bytes,
             entries: VecDeque::new(),
             bytes: 0,
@@ -162,7 +189,8 @@ impl Cache {
 
 pub(super) struct Prepared {
     value: Cached,
-    hit: bool,
+    tier: &'static str,
+    stats: Stats,
 }
 impl Prepared {
     pub fn facts(&self) -> &Value {
@@ -177,7 +205,7 @@ impl Prepared {
         let same = allow_reuse && options.known_preview_token.as_deref() == Some(&self.value.token);
         metadata["native_view_dimensions"] = json!(self.value.native);
         metadata["display_dimensions"] = json!(self.value.display);
-        metadata["display_preview"] = json!({"mime_type":self.value.image.mime_type,"max_edge":options.max_edge,"byte_length":self.value.image.bytes.len(),"sha256":self.value.sha256,"token":self.value.token,"cache_hit":self.hit,"not_modified":same,"stored_pixels_unchanged":true});
+        metadata["display_preview"] = json!({"mime_type":self.value.image.mime_type,"max_edge":options.max_edge,"byte_length":self.value.image.bytes.len(),"sha256":self.value.sha256,"token":self.value.token,"cache_hit":self.tier!="render","cache_tier":self.tier,"cache_stats":self.stats,"not_modified":same,"stored_pixels_unchanged":true});
         if same {
             metadata["display_preview"]["hint"]=json!("Reuse this exact previously inspected preview; omit known_preview_token to request pixels again if no longer available.");
         }
@@ -203,15 +231,20 @@ pub(super) fn prepare_view(
     source: &str,
     options: &PreviewOptions,
     path: &std::path::Path,
+    source_sha: &str,
     dims: (u32, u32),
     selection: bdm_domain::editing::CropRect,
 ) -> Result<Prepared, IngestError> {
-    use crate::ingest::{large_png, storage};
+    use crate::ingest::{large_jpeg, large_png, read_capped_bytes, storage};
     use image::{ImageDecoder, ImageReader};
     use std::io::Seek;
 
+    if !selection.valid(dims) {
+        return Err(IngestError::Integrity);
+    }
     let native = (selection.width, selection.height);
-    prepare_sized(settings, source, options, Some(native), || {
+    let source = json!([source, dims, selection]).to_string();
+    prepare_sized(settings, &source, options, Some(native), || {
         let mut file = std::io::BufReader::new(storage(std::fs::File::open(path))?);
         let mut reader = storage(ImageReader::new(&mut file).with_guessed_format())?;
         let format = reader.format().ok_or(IngestError::InvalidMedia)?;
@@ -231,42 +264,67 @@ pub(super) fn prepare_view(
         if decoder.dimensions() != dims || !selection.valid(dims) {
             return Err(IngestError::Integrity);
         }
+        let full_decode_bytes = decoder.total_bytes();
+        let reduced = large_png::oversized(dims, full_decode_bytes);
+        if reduced
+            && !(format == ImageFormat::Png || (format == ImageFormat::Jpeg && native == dims))
+        {
+            return Err(super::contract::feedback("preview_decode_limit",
+                "Over-budget images require a static non-interlaced PNG or whole-view sequential JPEG. No reduced WebP, JPEG tiles or native JPEG crops.", None));
+        }
         let orientation = decoder
             .orientation()
             .map_err(|_| IngestError::InvalidMedia)?
             .to_exif();
-        let full_decode_bytes = decoder.total_bytes();
-        let streamed = large_png::oversized(dims, full_decode_bytes);
-        let display = if streamed {
-            if format != ImageFormat::Png {
-                return Err(super::contract::feedback(
-                    "preview_decode_limit",
-                    "Full decoder exceeds the viewing budget. Only static non-interlaced PNG supports row streaming.",
-                    None,
-                ));
-            }
+        let (display, method) = if reduced {
             drop(decoder);
-            storage(file.rewind())?;
-            large_png::render(file, dims, selection, u32::from(options.max_edge), false)?
+            let edge = u32::from(options.max_edge);
+            if format == ImageFormat::Jpeg {
+                let bytes = read_capped_bytes(path)?;
+                (large_jpeg::render(&bytes, dims, edge)?, "jpeg_scaled_idct")
+            } else {
+                storage(file.rewind())?;
+                (
+                    large_png::render(file, dims, selection, edge, false)?,
+                    "png_rows",
+                )
+            }
         } else {
             let image =
                 DynamicImage::from_decoder(decoder).map_err(|_| IngestError::InvalidMedia)?;
-            if native == dims {
-                image
-            } else {
-                image.crop_imm(selection.x, selection.y, selection.width, selection.height)
-            }
+            (
+                if native == dims {
+                    image
+                } else {
+                    image.crop_imm(selection.x, selection.y, selection.width, selection.height)
+                },
+                "full",
+            )
         };
+        // A long render can overlap an external edit. Never bind the newly
+        // rendered pixels to an old source digest in either cache.
+        if crate::editing::hash(path)? != source_sha {
+            return Err(IngestError::Integrity);
+        }
         Ok((
             display,
             json!({
                 "source_dimensions":dims, "native_selection":selection,
                 "exif_orientation":orientation,"orientation_applied":false,
                 "full_decode_bytes":full_decode_bytes,
-                "decoder":if streamed {"png_rows"} else {"full"}
+                "decoder":method
             }),
         ))
     })
+}
+
+fn identity(key: &str, bytes: &[u8]) -> (String, String) {
+    let sha256 = format!("{:x}", Sha256::digest(bytes));
+    let token = format!(
+        "{:x}",
+        Sha256::digest(json!([key, sha256]).to_string().as_bytes())
+    );
+    (sha256, token)
 }
 
 fn prepare_sized(
@@ -280,18 +338,54 @@ fn prepare_sized(
     let key = format!(
         "{:x}",
         Sha256::digest(
-            json!([source, options.max_edge, options.format])
-                .to_string()
-                .as_bytes()
+            json!([
+                ENCODER_VERSION,
+                source,
+                options.max_edge,
+                options.format,
+                JPEG_QUALITY
+            ])
+            .to_string()
+            .as_bytes()
         )
     );
-    if let Some(value) = settings
-        .preview_cache
-        .lock()
-        .map_err(|_| IngestError::Storage)?
-        .get(&key)
+    let slot = usize::from(u8::from_str_radix(&key[..2], 16).expect("SHA hex")) % SLOTS;
+    let _flight = FLIGHTS[slot].lock().map_err(|_| IngestError::Storage)?;
+    let cache = || {
+        settings
+            .preview_cache
+            .lock()
+            .map_err(|_| IngestError::Storage)
+    };
+    let disk_bytes = {
+        let mut cache = cache()?;
+        if let Some(value) = cache.get(&key) {
+            cache.stats.memory_hits += 1;
+            return Ok(Prepared {
+                value,
+                tier: "memory",
+                stats: cache.stats,
+            });
+        }
+        cache.disk_bytes
+    };
+    // Only ordinary/tile views have a native_override. Never reconstruct
+    // native crop previews or their SHA evidence from persistent data.
+    let disk = native_override.and_then(|native| {
+        disk::Flight::begin(settings, disk_bytes, slot).map(|flight| (flight, native))
+    });
+    if let Some(value) = disk
+        .as_ref()
+        .and_then(|(flight, native)| flight.read(&key, options, *native))
     {
-        return Ok(Prepared { value, hit: true });
+        let mut cache = cache()?;
+        cache.insert(key, value.clone());
+        cache.stats.disk_hits += 1;
+        return Ok(Prepared {
+            value,
+            tier: "disk",
+            stats: cache.stats,
+        });
     }
     let (image, facts) = load()?;
     let native = native_override.unwrap_or_else(|| image.dimensions());
@@ -320,18 +414,14 @@ fn prepare_sized(
                     [0, 1, 2].map(|i| ((u16::from(p[i]) * a + 255 * (255 - a) + 127) / 255) as u8),
                 )
             });
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buffer, 90)
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buffer, JPEG_QUALITY)
                 .encode_image(&rgb)
                 .map_err(|_| IngestError::InvalidMedia)?;
             "image/jpeg"
         }
     };
     let bytes = buffer.into_inner();
-    let sha256 = format!("{:x}", Sha256::digest(&bytes));
-    let token = format!(
-        "{:x}",
-        Sha256::digest(json!([key, sha256]).to_string().as_bytes())
-    );
+    let (sha256, token) = identity(&key, &bytes);
     let value = Cached {
         image: ServiceImage {
             bytes: Arc::from(bytes),
@@ -343,10 +433,22 @@ fn prepare_sized(
         token,
         facts,
     };
-    settings
-        .preview_cache
-        .lock()
-        .map_err(|_| IngestError::Storage)?
-        .insert(key, value.clone());
-    Ok(Prepared { value, hit: false })
+    let saved = disk
+        .as_ref()
+        .is_some_and(|(flight, _)| flight.write(&key, &value).is_ok());
+    let mut cache = cache()?;
+    cache.stats.renders += 1;
+    if disk_bytes > 0 && native_override.is_some() {
+        if saved {
+            cache.stats.disk_writes += 1;
+        } else {
+            cache.stats.disk_skipped += 1;
+        }
+    }
+    cache.insert(key, value.clone());
+    Ok(Prepared {
+        value,
+        tier: "render",
+        stats: cache.stats,
+    })
 }

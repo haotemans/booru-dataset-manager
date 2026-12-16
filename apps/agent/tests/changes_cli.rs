@@ -87,7 +87,11 @@ impl Client {
     }
 
     fn mcp(root: &Path) -> Self {
-        let mut client = Self::open(command(root, "mcp-serve"));
+        Self::connect(command(root, "mcp-serve"))
+    }
+
+    fn connect(cmd: Command) -> Self {
+        let mut client = Self::open(cmd);
         client.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize",
             "params":{"protocolVersion":"2024-11-05","capabilities":{},
             "clientInfo":{"name":"change-feed-test","version":"1"}}}));
@@ -222,4 +226,82 @@ fn invalid_or_lost_cursor_cannot_silently_skip_changes() {
     let limit = &body["input_schema"]["properties"]["limit"];
     assert_eq!(limit["maximum"].as_f64(), Some(256.0));
     assert_eq!(limit["default"], 64);
+}
+
+#[test]
+fn curation_from_cli_lease_to_typed_mcp_and_read_only_cli_queue() {
+    let dir = fixture();
+    let root = dir.path();
+    let png = root.join("input.png");
+    // Synthetic 800x800 monochrome PNG clears native-pixel preflight.
+    // Host observations below test only routing; no classifier is run.
+    std::fs::write(
+        &png,
+        [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 3, 32, 0, 0, 3, 32,
+            1, 0, 0, 0, 0, 243, 11, 59, 197, 0, 0, 0, 101, 73, 68, 65, 84, 120, 218, 237, 193, 49,
+            1, 0, 0, 0, 194, 160, 245, 79, 109, 6, 127, 160, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 120, 12, 59, 175, 0, 1, 118, 3, 119, 216, 0, 0, 0, 0, 73, 69, 78,
+            68, 174, 66, 96, 130,
+        ],
+    )
+    .unwrap();
+    let imported = call(
+        root,
+        "import_local",
+        json!({"paths":[png],"collection":"curation_test","minimum_short_side":1,"reason":"test fixture","model":"synthetic"}),
+        true,
+        0,
+    );
+    let id = &imported["items"][0]["id"];
+    let job = call(
+        root,
+        "job_submit",
+        json!({"mode":"curate","request_id":"test-job","media_ids":[id],"outputs":["caption"]}),
+        true,
+        0,
+    );
+    assert_eq!(
+        call(root, "jobs_tick", json!({}), true, 0)["stage"],
+        "triage"
+    );
+    let mut cmd = command(root, "mcp-serve");
+    cmd.arg("--allow-writes");
+    let mut mcp = Client::connect(cmd);
+    let mut invoke = |n: u64, name: &str, args: Value| {
+        mcp.send(json!({"jsonrpc":"2.0","id":n,"method":"tools/call","params":{"name":name,"arguments":args}}));
+        let response = mcp.read();
+        assert_eq!(response["id"], n, "{response}");
+        let result = &response["result"];
+        assert_ne!(result["isError"], true, "{response}");
+        if name == "bdm_work_next" {
+            assert_eq!(result["content"][1]["type"], "image");
+        }
+        serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let claim = invoke(
+        2,
+        "bdm_work_next",
+        json!({"owner":"synthetic-test","job_id":job["job_id"],"request_id":"claim"}),
+    );
+    let mut input = claim["work"].clone();
+    input["request_id"] = json!("assess");
+    input["payload"] = json!({"model":"synthetic","reason":"Synthetic special-use example","decision":"keep","style":"comic","retained_elements":[],
+        "curation":{"artwork_type":"expression_sheet","suitable_for":["contact_sheet"],"watermarks":[],
+            "strengths":["separate expressions"],"defects":[],"confidence":0.98,"scores":{"completion":84}}});
+    let result = invoke(3, "bdm_work_assess", input);
+    assert_eq!(result["decision"], "defer");
+    assert_eq!(result["next_stage"], "deferred");
+    assert_eq!(result["image_sha256"], imported["items"][0]["sha256"]);
+    let query = json!({"curation_queue":"special_use"});
+    let queue = call(root, "list", query.clone(), false, 0);
+    assert_eq!(queue, invoke(4, "bdm_list_media", query));
+    assert_eq!(queue["images"][0]["id"], *id);
+    assert_eq!(
+        queue["images"][0]["curation_route"]["eligible_for"],
+        json!(["contact_sheet"])
+    );
+    assert!(png.exists());
 }

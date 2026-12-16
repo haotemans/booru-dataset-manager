@@ -6,7 +6,9 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod training;
-pub use training::{SubjectInstance, TrainingAnnotation};
+pub use training::{
+    CropExclusions, CroppedSubject, ExpressionCell, SubjectInstance, TrainingAnnotation,
+};
 
 pub(super) const SCHEMA: &str = "bdm-text-v1";
 pub(super) const JOINT_SCHEMA: &str = "bdm-v4-joint-v1";
@@ -145,6 +147,9 @@ pub struct AnnotationDetails {
     /// Independent of the region hash so a tags-only save cannot rebind old boxes.
     pub tags_image_sha256: Option<String>,
     pub tags_content_sha256: Option<String>,
+    /// Nonempty only for a final crop with an explicit character projection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projected_caption_sha256: Option<String>,
 }
 
 impl TextRegion {

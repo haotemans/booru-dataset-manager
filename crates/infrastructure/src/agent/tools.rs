@@ -281,7 +281,21 @@ fn info(repo: &SqliteCatalog, m: &StoredMedia) -> Result<Value, IngestError> {
     )
 }
 fn review_summary(repo: &SqliteCatalog, m: &StoredMedia) -> Result<Value, IngestError> {
-    Ok(repo.agent_review_value(m.id)?.map(|r|json!({"decision":r["decision"],"current":r["image_sha256"]==m.sha256,"stage":r["report"]["stage"],"crop_candidate":r["report"]["crop_candidate"],"requires_final_assessment":r["report"]["stage"]=="preliminary","aesthetic":r["report"]["aesthetic"],"training_suitability":r["report"]["training_suitability"],"reason":r["report"]["reason"].as_str().unwrap_or("").chars().take(160).collect::<String>()})).unwrap_or(Value::Null))
+    let Some(review) = repo.agent_review_value(m.id)? else {
+        return Ok(Value::Null);
+    };
+    let report = &review["report"];
+    let current = review["image_sha256"] == m.sha256;
+    let mut summary = json!({"decision":review["decision"],"current":current,"stage":report["stage"],
+        "crop_candidate":report["crop_candidate"],"requires_final_assessment":report["stage"]=="preliminary",
+        "aesthetic":report["aesthetic"],"training_suitability":report["training_suitability"],
+        "reason":report["reason"].as_str().unwrap_or("").chars().take(160).collect::<String>()});
+    if current && report["curation"].is_object() {
+        summary["curation_route"] = report["curation_route"].clone();
+        summary["human_override"] = report["human_override"].clone();
+        summary["annotation_hold"] = json!(report["annotation_hold"].is_object());
+    }
+    Ok(summary)
 }
 fn page(mut rows: Vec<Value>, field: &str) -> ServiceReply {
     // Serialize each row once, counting the array brackets and commas.
@@ -335,6 +349,13 @@ pub(super) fn collections(
     _: &Settings,
     args: ListArgs,
 ) -> Result<ServiceReply, IngestError> {
+    if args.curation_queue.is_some() {
+        return Err(guidance_error(
+            "invalid_arguments",
+            "curation_queue is available on the media list only.",
+            json!({"tool":"bdm_list_media"}),
+        ));
+    }
     let (after, through) = if let Some(id) = args.collection_id {
         collection_scope::resolve(repo, Some(id), args.collection.as_deref())?;
         (args.after_id.max(id - 1), id)
@@ -382,6 +403,9 @@ pub(super) fn list(
         None
     };
     let mut rows = Vec::new();
+    if let Some(queue) = args.curation_queue {
+        return curation::page(repo, queue, collection, args.after_id, limit);
+    }
     for m in repo.media_page(collection, args.after_id, limit)? {
         let id = m.id;
         let existing = artifacts(repo, id)?;
@@ -417,7 +441,21 @@ pub(super) fn view(
     } else {
         m.sha256.clone()
     };
-    let source = json!(["view", m.id, source_sha, args.original, args.bbox_1000_xyxy]).to_string();
+    // Do not bind previews to annotations, prompts or lease IDs. They depend only on pixels,
+    // native geometry and the revision of the selected source/edit.
+    let source = json!([
+        "view",
+        m.id,
+        source_sha,
+        m.sha256,
+        m.dimensions(),
+        m.edit
+            .as_ref()
+            .map(|e| (&e.parent_sha256, e.timestamp, e.crop)),
+        args.original,
+        args.bbox_1000_xyxy
+    ])
+    .to_string();
     let dims = if args.original {
         (m.post.image_width, m.post.image_height)
     } else {
@@ -428,8 +466,15 @@ pub(super) fn view(
         .map(|bbox| rect(bbox, dims))
         .transpose()?
         .unwrap_or_else(|| crate::ingest::large_png::full(dims));
-    let prepared =
-        super::preview::prepare_view(settings, &source, &args.preview, &path, dims, selection)?;
+    let prepared = super::preview::prepare_view(
+        settings,
+        &source,
+        &args.preview,
+        &path,
+        &source_sha,
+        dims,
+        selection,
+    )?;
     let mut data = info(repo, &m)?;
     data["view_transform"] = prepared.facts().clone();
     data["view"] = json!(if args.original {
@@ -457,6 +502,13 @@ pub(super) fn view(
         vocabulary["reduction_guard"] = json!({"minimum_removed":5,"removed_percent":30,"comparison":"canonical baseline set; additions cannot offset removals","semantic_redundancy_verified":false});
         vocabulary["retention_rule"] = json!("Remove redundant/synonymous concepts and broader concepts fully covered by retained specific tags, while preserving distinct visible detail. baseline_tags is a comparison set, NOT a mandatory keep list. Removing >=5 ordinary terms AND >=30% of that set blocks the entire save for review; reasons/overwrite cannot bypass this anomaly check. Small deletions are allowed but still require visual correctness. Never blindly copy contradicted terms. Edited images do not inherit stale source-image requirements.");
         data["tag_vocabulary"] = vocabulary;
+        if let Some(e) = m
+            .edit
+            .as_ref()
+            .filter(|e| e.crop.is_some() && e.source_sha256 == e.parent_sha256)
+        {
+            data["current_edit"]["parent_sha256"] = json!(e.parent_sha256);
+        }
         let mut details = details;
         if details.training.is_some() {
             data["annotation_revision"] = json!(super::jobs::annotation_revision(repo, &m)?);
@@ -469,6 +521,8 @@ pub(super) fn view(
         data["annotation_details"] = storage(serde_json::to_value(details))?;
         data["capabilities"] = json!([
             "training_instances_v1",
+            "training_crop_exclusions_v1",
+            "expression_sheet_v1",
             "rich_text_regions",
             "visual_regions",
             "review_reasons",
@@ -641,6 +695,66 @@ pub(super) fn restore(
     Ok(result(response))
 }
 
+/// Dense bindings and the identity prefixes they determine form one catalog
+/// revision. As for joint AI writes, commit staged bytes first; interrupted
+/// sidecar promotion can then be replayed from the authoritative catalog.
+fn commit_training(
+    repo: &SqliteCatalog,
+    m: &StoredMedia,
+    revision: &str,
+    source: &str,
+    outputs: &[(&str, String)],
+    details: &mut ai::AnnotationDetails,
+) -> Result<(), IngestError> {
+    let tx = storage(rusqlite::Transaction::new_unchecked(
+        &repo.connection,
+        rusqlite::TransactionBehavior::Immediate,
+    ))?;
+    let current = repo.media_by_id(m.id)?.ok_or(IngestError::Integrity)?;
+    if &current != m || super::jobs::annotation_revision(repo, m)? != revision {
+        return Err(guidance_error(
+            "annotation_conflict",
+            "Current image or annotation changed during validation.",
+            json!({"tool":"bdm_view_image","args":{"media_id":m.id}}),
+        ));
+    }
+    super::recycle::require_active(&tx, m.id)?;
+    let rules = repo.tag_rules()?;
+    let mut staged = Vec::new();
+    details.projected_caption_sha256 = None;
+    for (kind, content) in outputs {
+        let text = if *kind == "caption" {
+            bdm_domain::tags::filter_media_caption(content, m, &rules)
+        } else {
+            bdm_domain::tags::filter_media_tags(content, true, m, &rules)
+        };
+        if text.len() > 64 * 1024 {
+            return Err(IngestError::InvalidMedia);
+        }
+        if *kind == "tags" {
+            details.tags_image_sha256 = Some(m.sha256.clone());
+            details.tags_content_sha256 =
+                Some(format!("{:x}", sha2::Sha256::digest(text.as_bytes())));
+        } else if details
+            .training
+            .as_ref()
+            .is_some_and(|t| t.cropped_out.is_some())
+        {
+            details.projected_caption_sha256 =
+                Some(format!("{:x}", sha2::Sha256::digest(text.as_bytes())));
+        }
+        staged.push(SqliteCatalog::stage_text(
+            &tx, m, kind, &text, source, "complete", false,
+        )?);
+    }
+    repo.save_annotation_details(m.id, details)?;
+    storage(tx.commit())?;
+    for (temp, path) in staged {
+        storage(temp.persist(path))?;
+    }
+    Ok(())
+}
+
 pub(super) fn annotate(
     repo: &mut SqliteCatalog,
     settings: &Settings,
@@ -652,6 +766,17 @@ pub(super) fn annotate(
     let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
     let m = media(repo, settings, args.media_id, Some(&args.expected_sha256))?;
     seen(settings, &m.sha256)?;
+    if args.review_reasons.as_ref().is_some_and(|r| !r.is_empty())
+        && repo.agent_review_value(m.id)?.is_some_and(|r| {
+            r["image_sha256"] == m.sha256 && r["report"]["human_override"].is_object()
+        })
+    {
+        return Err(guidance_error(
+            "human_review_required",
+            "A new concern cannot replace a manual review. Escalate the concern locally.",
+            json!({"action":"leave_for_human_review"}),
+        ));
+    }
     let training_requested = args.training.is_some();
     let require_final = args.require_final_assessment || training_requested;
     if require_final {
@@ -688,7 +813,26 @@ pub(super) fn annotate(
         ));
     }
     let rules = tag_rules(repo, &m)?;
-    let normalized = bdm_domain::tags::normalize_media_tags(&m, &rules);
+    let mut normalized = bdm_domain::tags::normalize_media_tags(&m, &rules);
+    let training_revision = training_requested
+        .then(|| super::jobs::annotation_revision(repo, &m))
+        .transpose()?;
+    let mut details = annotation_details(repo, m.id)?;
+    let previous_details = details.clone();
+    let was_projected = details.image_sha256.as_ref() == Some(&m.sha256)
+        && details
+            .training
+            .as_ref()
+            .is_some_and(|t| t.cropped_out.is_some());
+    let projecting = args
+        .training
+        .as_ref()
+        .is_some_and(|t| t.cropped_out.is_some());
+    if was_projected && !training_requested && (args.caption.is_some() || args.tags.is_some()) {
+        return Err(guidance_error("annotation_conflict",
+            "A final crop has excluded source identities. Update both texts with the full training bundle and fresh revision.",
+            json!({"tool":"bdm_view_image","args":{"media_id":m.id}})));
+    }
     let existing = artifacts(repo, m.id)?;
     let mut saved = Vec::new();
     let mut preserved = Vec::new();
@@ -723,6 +867,13 @@ pub(super) fn annotate(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(IngestError::StorageDetails(error.to_string())),
         };
+        if (projecting || was_projected)
+            && (manual || existing.iter().any(|a| a.kind == kind && a.reviewed))
+        {
+            return Err(guidance_error("human_review_required",
+                "Manual or reviewed text conflicts with crop identity projection. Keep the human version.",
+                json!({"action":"leave_for_human_review"})));
+        }
         if !args.overwrite && (protected || manual) {
             preserved.push(kind);
         }
@@ -742,10 +893,7 @@ pub(super) fn annotate(
                 return Err(guidance_error("invalid_caption", "Use nonempty visual prose (<=8192 bytes), without artist/character/copyright identity prefixes or control characters. Put exact visible signatures in text_regions.",
                     json!({"tool":"bdm_save_annotation","args":{"media_id":m.id,"expected_sha256":m.sha256},"hint":"Correct caption only; do not prepend identities. Server adds them."})));
             }
-            outputs.push((
-                "caption",
-                ai::format_caption(caption, &normalized, "at", "plain"),
-            ));
+            outputs.push(("caption", caption.clone()));
         }
     }
     if let Some(tags) = &args.tags {
@@ -771,8 +919,7 @@ pub(super) fn annotate(
                 }
             }
             if !accepted.is_empty() {
-                let baseline =
-                    baseline_visual_tags(&m, &rules, &existing, &annotation_details(repo, m.id)?);
+                let baseline = baseline_visual_tags(&m, &rules, &existing, &details);
                 let removed: Vec<_> = baseline
                     .iter()
                     .filter(|tag| !accepted.contains(tag))
@@ -784,16 +931,11 @@ pub(super) fn annotate(
                 }
                 // Merge only verified identities and model-verified visual tags.
                 // Source meta/protected tags must never leak back into training TXT.
-                outputs.push((
-                    "tags",
-                    ai::format_caption(&accepted.join(", "), &normalized, "at", "plain"),
-                ));
+                outputs.push(("tags", accepted.join(", ")));
             }
         }
     }
     // Omitted structured fields preserve prior metadata; explicit [] clears it.
-    let mut details = annotation_details(repo, m.id)?;
-    let previous_details = details.clone();
     let details_requested = training_requested
         || args.text_regions.is_some()
         || args.special_elements.is_some()
@@ -825,8 +967,7 @@ pub(super) fn annotate(
         if (replacing && !args.overwrite)
             || (settings.permit.is_none()
                 && (replacing || args.expected_annotation_revision.is_some())
-                && args.expected_annotation_revision.as_ref()
-                    != Some(&super::jobs::annotation_revision(repo, &m)?))
+                && args.expected_annotation_revision != training_revision)
         {
             return Err(guidance_error(
                 "annotation_conflict",
@@ -837,6 +978,40 @@ pub(super) fn annotate(
         if let Err(reason) = training.validate(&m, &rules) {
             return Err(guidance_error("invalid_training", "Invalid training bundle. Check final-image boxes, distinct instance IDs, locally verified names, variants and visual tags.",
                 json!({"tool":"bdm_save_annotation","field":"training","reason":reason})));
+        }
+        if projecting || was_projected {
+            // An identity prefix cannot safely change on one artifact alone.
+            if outputs.len() != 2 || !rejected.is_empty() {
+                return Err(guidance_error("invalid_training",
+                    "Changing projected identities requires complete accepted tags and caption in the same save.",
+                    json!({"tool":"bdm_save_annotation","field":"training","reason":"incomplete_projected_text","tag_rejections":rejection_details})));
+            }
+            let count_terms = accepted
+                .iter()
+                .map(|tag| tag.replace(' ', "_"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if bdm_domain::tags::minimum_depicted_people(&count_terms) > training.instances.len()
+                || (training.instances.len() != 1 && accepted.iter().any(|t| t == "solo"))
+            {
+                return Err(guidance_error(
+                    "invalid_training",
+                    "Final count tags contradict the visible instance inventory.",
+                    json!({"tool":"bdm_save_annotation","field":"tags","reason":"instance_count_conflict"}),
+                ));
+            }
+            if let Some(crop) = &training.cropped_out {
+                crop.project(&mut normalized);
+            } else if normalized.characters.iter().any(|tag| {
+                !training
+                    .instances
+                    .iter()
+                    .any(|i| i.variant_tag.as_ref().or(i.character_tag.as_ref()) == Some(tag))
+            }) {
+                return Err(guidance_error("invalid_training",
+                    "Restoring previously excluded identities requires visible bindings for all source identities.",
+                    json!({"tool":"bdm_save_annotation","field":"training","reason":"incomplete_crop_identity_inventory"})));
+            }
         }
         details.training = Some(training);
     }
@@ -922,12 +1097,8 @@ pub(super) fn annotate(
             return Err(guidance_error("retained_elements_bbox_required","Final inspection reported retained text/watermarks/stickers. Supply matching BBoxes on the final current image before saving; preserve composition instead of forcing removal.",json!({"tool":"bdm_save_annotation","missing":missing,"hint":"OCR in text_regions; non-text decorations in visual_regions. Omitted fields can reuse verified current-image regions."})));
         }
     }
-    for (kind, content) in outputs {
-        repo.write_artifact_locked(&m, kind, &content, &source, "complete", true)?;
-        saved.push(kind);
-    }
     let persist_regions =
-        (!saved.is_empty() || regions_only || training_requested) && details_requested;
+        (!outputs.is_empty() || regions_only || training_requested) && details_requested;
     if persist_regions {
         details.schema_version = "agent-regions-v1".into();
         details.image_sha256 = Some(m.sha256.clone());
@@ -936,26 +1107,26 @@ pub(super) fn annotate(
         // Do not report unsaved proposed regions as if they were persisted.
         details = previous_details;
     }
+    for (kind, content) in &mut outputs {
+        *content = ai::format_caption(content, &normalized, "at", "plain");
+        saved.push(*kind);
+    }
+    if let Some(revision) = training_revision {
+        commit_training(repo, &m, &revision, &source, &outputs, &mut details)?;
+    } else {
+        for (kind, content) in outputs {
+            repo.write_artifact_locked(&m, kind, &content, &source, "complete", true)?;
+        }
+    }
     if let Some(reasons) = &args.review_reasons {
         details.review_reasons = reasons.clone();
         if !reasons.is_empty() {
-            state::save_review(
-                repo,
-                m.id,
-                &m.sha256,
-                "defer",
-                &json!({"reason":reasons.join("; "),"model":args.model,"review_reasons":reasons}),
-                None,
-            )?;
-            storage(
-                repo.connection
-                    .execute("UPDATE media SET keep=0 WHERE id=?1", [m.id]),
-            )?;
+            curation::hold_for_review(repo, &m, &args.model, reasons)?;
         }
     }
     let current = artifacts(repo, m.id)?;
     let tags_saved = saved.contains(&"tags");
-    if tags_saved {
+    if tags_saved && !training_requested {
         let tags = current
             .iter()
             .find(|a| a.kind == "tags")
@@ -979,6 +1150,7 @@ pub(super) fn annotate(
             .to_string(),
         )?;
         details.training = None;
+        details.projected_caption_sha256 = None;
         if !persist_regions && details.aesthetics.is_none() {
             // The stale region guard above excludes any nonempty, omitted boxes.
             details.image_sha256 = None;
@@ -986,7 +1158,7 @@ pub(super) fn annotate(
     }
     let details_saved =
         persist_regions || args.review_reasons.is_some() || tags_saved || invalidate;
-    if details_saved {
+    if details_saved && !training_requested {
         repo.save_annotation_details(m.id, &details)?;
     }
     let mut verified = true;
@@ -1043,11 +1215,17 @@ pub(super) fn annotate(
         response["annotation_details"]["training"] = json!({
             "status": if training_requested {"saved"} else {"preserved"},
             "instance_count":training.instances.len(),
+            "cropped_out_count":training.cropped_out.as_ref().map_or(0,|c| c.subjects.len()),
             "short_caption":training.short_caption.is_some(),
             "long_caption":training.long_caption.is_some(),
             "local_validation":if training_requested {"passed"} else {"not_run"},
             "requires_visual_review":true
         });
+        if training_requested {
+            if let Some(layout) = training.expression_layout() {
+                response["annotation_details"]["training"]["expression_layout"] = layout;
+            }
+        }
     }
     if !rejected.is_empty() {
         response["tag_vocabulary"] = tag_vocabulary(&m, &rules);
@@ -1055,10 +1233,12 @@ pub(super) fn annotate(
     Ok(result(response))
 }
 
+pub(super) mod curation;
+
 pub(super) fn assess(
     repo: &mut SqliteCatalog,
     settings: &Settings,
-    args: AssessArgs,
+    mut args: AssessArgs,
 ) -> Result<ServiceReply, IngestError> {
     writes(settings)?;
     provenance(&args.reason, &args.model)?;
@@ -1090,6 +1270,10 @@ pub(super) fn assess(
             json!({"action":"correct_request","fields":["stage","crop_candidate","crop_outcome"]})));
     }
     let previous = repo.agent_review_value(m.id)?;
+    let route = curation::evaluate(&mut args)?;
+    let effective = route
+        .as_ref()
+        .map_or(args.decision, curation::Route::decision);
     let pending = previous
         .as_ref()
         .filter(|r| r["report"]["stage"] == "preliminary" && r["report"]["crop_candidate"] == true);
@@ -1134,7 +1318,7 @@ pub(super) fn assess(
             ));
         }
     }
-    if (preliminary || matches!(args.decision, Decision::Keep))
+    if (route.is_some() || preliminary || matches!(effective, Decision::Keep))
         && !annotation_details(repo, m.id)?.review_reasons.is_empty()
     {
         return Err(guidance_error(
@@ -1143,7 +1327,7 @@ pub(super) fn assess(
             json!({"action":"leave_for_human_review","hint":"Resolve the recorded concern before explicitly clearing review_reasons and approving."}),
         ));
     }
-    if !preliminary && matches!(args.decision, Decision::Keep) {
+    if !preliminary && matches!(effective, Decision::Keep) {
         let rules = tag_rules(repo, &m)?;
         let char_check = rules.evaluate_media_characters(&m);
         if !char_check.ambiguous_bases.is_empty() {
@@ -1162,13 +1346,16 @@ pub(super) fn assess(
             ));
         }
     }
-    let decision = match (preliminary, args.decision) {
+    let decision = match (preliminary, effective) {
         (true, _) => "defer",
         (false, Decision::Keep) => "keep",
         (false, Decision::Reject) => "reject",
         (false, Decision::Defer) => "defer",
     };
     let mut report = storage(serde_json::to_value(&args))?;
+    if let Some(route) = &route {
+        report["curation_route"] = json!(route);
+    }
     report["proposed_decision"] = json!(args.decision);
     report["decision"] = json!(decision);
     // Bind a recycle preview to this review, not to a later identical verdict.
@@ -1180,6 +1367,40 @@ pub(super) fn assess(
         ))?);
     }
     let transaction = storage(repo.connection.unchecked_transaction())?;
+    let prior = previous.as_ref().filter(|p| p["image_sha256"] == m.sha256);
+    // A corrected structured verdict cannot be silently replaced via the legacy
+    // endpoint. Recheck at the write boundary, not just before visual inference.
+    if route.is_some() || prior.is_some_and(|p| p["report"]["curation"].is_object()) {
+        let same_image: bool = storage(transaction.query_row(
+            "SELECT keep=?2 AND json_extract(metadata,'$.sha256')=?3 FROM media WHERE id=?1",
+            params![m.id, m.keep, m.sha256],
+            |r| r.get(0),
+        ))?;
+        if !same_image || previous != repo.agent_review_value(m.id)? {
+            return Err(guidance_error(
+                "annotation_conflict",
+                "Review changed before commit.",
+                json!({"action":"replan_after_review"}),
+            ));
+        }
+        if (m.keep && prior.is_none())
+            || prior.is_some_and(|p| {
+                let old = &p["report"];
+                old["human_override"].is_object()
+                    || old["annotation_hold"].is_object()
+                    || old["recycle"]["restored_at"].is_number()
+                    || (old["decision"].is_string() && old["decision"] != p["decision"])
+                    || (old["curation"].is_object() && route.is_none())
+                    || (decision == "reject" && old["curation_route"]["queue"] == "special_use")
+            })
+        {
+            return Err(guidance_error(
+                "human_review_required",
+                "Preserve the current human decision or structured review.",
+                json!({"action":"leave_for_human_review"}),
+            ));
+        }
+    }
     state::save_review(repo, m.id, &m.sha256, decision, &report, None)?;
     if !preliminary {
         storage(repo.connection.execute("INSERT INTO media_quality(media_id,aesthetic,watermark_free,provenance) VALUES(?1,?2,?3,'{}') ON CONFLICT(media_id) DO UPDATE SET aesthetic=excluded.aesthetic,watermark_free=excluded.watermark_free",params![m.id,args.aesthetic,args.watermark_present.map(|v|!v)]))?;
@@ -1199,9 +1420,12 @@ pub(super) fn assess(
     } else {
         json!({"action":"continue_next_image","hint":"Reject is pending human deletion review; defer awaits review. Do not generate full-curation training TXT for this image."})
     };
-    Ok(result(
-        json!({"id":m.id,"stage":args.stage,"crop_candidate":args.crop_candidate,"decision":decision,"queued_for_deletion":decision=="reject","files_deleted":0,"next":next}),
-    ))
+    let mut response = json!({"id":m.id,"image_sha256":m.sha256,"stage":args.stage,"crop_candidate":args.crop_candidate,"decision":decision,"queued_for_deletion":decision=="reject","files_deleted":0,"next":next});
+    if let Some(route) = route {
+        response["curation"] = report["curation"].clone();
+        response["curation_route"] = json!(route);
+    }
+    Ok(result(response))
 }
 
 mod duplicates;

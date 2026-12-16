@@ -9,10 +9,13 @@ use std::{collections::BTreeMap, io::Read, path::PathBuf};
 mod dataset_recipe;
 mod dataset_split;
 mod offline_snapshot;
+mod vision_run;
 mod watch;
 
 const HELP: &str = "bdm <operation> --catalog ABS_DB --project-root ABS_DIR --library-root ABS_DIR [--input FILE|-] [--output IMAGE] [--allow-writes]
 Schema discovery (no database required): bdm schema [operation]
+Local vision host pipe: vision-run ... --allow-writes --input ABS_RUN_CONFIG
+  Trusted host on stdin/stdout only; see docs/integrations/VISION_RUN.md for framing.
 Read-only: changes (one page), watch (JSONL stream); same --input {\"after\":0,\"limit\":64}.
 Catalog health: catalog_health scans SQLite metadata on request (no image reads).
 Offline dataset partition (no database required): bdm dataset-split --input FILE|-
@@ -31,14 +34,15 @@ work_next (claim+view), work_apply_view (apply+view), work_finish (final assessm
 work_heartbeat, work_release, recycle, daemon-serve, daemon_stop, mcp-serve, init.
 download_submit source: automatic|danbooru|safebooru|gelbooru. Safebooru uses safebooru.donmai.us (General only, shared Danbooru account/IDs).
 daemon-serve --enable-refresh-schedules explicitly permits eligible subscriptions on this catalog.
-Readonly by default. Inputs are JSON objects; '-' reads stdin. View image bytes
-are written only to an explicit --output path. No GUI or hosted model is started.
+Readonly by default. Inputs are JSON objects; '-' reads stdin. View output requires
+an explicit --output path. No GUI or hosted model is started.
 Preview options in view/work_view/work_preview: preview={max_edge:256..2048,format:png|jpeg};
 work operations put preview inside payload. Default PNG; JPEG display previews require .jpg/.jpeg output.
 work_next uses top-level preview; work_apply_view uses payload={crop,preview}. These two new image operations default to JPEG.
 Stored training images and native PNG crops are never recompressed by preview options.
 Local Agent resources: BDM_AGENT_RESOURCE_PROFILE=eco|balanced|performance (balanced default);
 BDM_AGENT_WORK_SLOTS=1..4 and BDM_AGENT_PREVIEW_CACHE_MIB=0..64 override the profile.
+BDM_AGENT_PREVIEW_DISK_MIB=1..2048 opts in to a local view cache with --allow-writes (default 0).
 Examples: bdm job_plan ... --input plan.json
           bdm job_submit ... --input plan.json --allow-writes
           bdm daemon-serve ... --allow-writes";
@@ -116,6 +120,13 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         }
         Ok(p)
     };
+    if operation == "vision-run"
+        && (!writes || flags.contains_key("--output") || path("--input").is_err())
+    {
+        return Err(
+            "vision-run requires --allow-writes, --input ABS_RUN_CONFIG, and no --output".into(),
+        );
+    }
     let catalog = path("--catalog")?;
     let project = path("--project-root")?;
     let library = path("--library-root")?;
@@ -163,6 +174,9 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     };
     if !input.is_object() {
         return Err("Input must be a JSON object".into());
+    }
+    if operation == "vision-run" {
+        return vision_run::run(&service, input);
     }
     if operation == "watch" {
         return watch::run(&catalog, &service, input);

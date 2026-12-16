@@ -60,6 +60,26 @@ pub(super) fn checked_details(
                 media.id
             ))
         })?;
+        if training.cropped_out.is_some() {
+            // Legacy optimizers know only the original source names. Do not
+            // silently pair their rewritten prefixes with a final crop.
+            for (kind, expected) in [
+                ("caption", details.projected_caption_sha256.as_ref()),
+                ("tags", details.tags_content_sha256.as_ref()),
+            ] {
+                let (text, pending) = report::requested_text(repo, media, kind, rules)?;
+                if pending
+                    || expected.is_none()
+                    || report::text_hash(&text).as_ref() != expected
+                    || details.tags_image_sha256.as_ref() != Some(&media.sha256)
+                {
+                    return Err(IngestError::StorageDetails(format!(
+                        "图片 {} 的裁剪角色与当前文本版本不匹配，请复核后重新保存整组训练标注。",
+                        media.id
+                    )));
+                }
+            }
+        }
     }
     if details.text_regions.is_empty()
         && details.visual_regions.is_empty()
@@ -287,7 +307,10 @@ fn stage_current(
                 "source_current_sha256":media.sha256,"source_current_dimensions":media.dimensions(),"export_transform":manifest.get("training"),
                 "source":media.post,"annotation_details":detail,"annotation_sha256":annotation_sha,"text_artifacts":texts,"exported_text_kind":manifest["text_kind"],
                 "exported_text_sha256":manifest["text_sha256"],"history":history});
-            if detail.is_some_and(|d| d.training.is_some()) {
+            if let Some(training) = detail.and_then(|d| d.training.as_ref()) {
+                if let Some(layout) = training.expression_layout() {
+                    record["expression_layout"] = layout;
+                }
                 record["training_validation"] = json!({"local_validation":"passed","semantic_approval":null,"requires_visual_review":true});
             }
             if let Some(caption) = &inline {

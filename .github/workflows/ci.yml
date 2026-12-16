@@ -38,6 +38,11 @@ jobs:
         env:
           BDM_TEST_BIN: target/debug/bdm
         run: python3 -m unittest discover -s tests -p 'test_portable_batch.py' -v
+      - name: Verify visual evaluation against a real local BDM process
+        if: runner.os == 'Linux'
+        env:
+          BDM_TEST_BIN: target/debug/bdm
+        run: python3 -m unittest discover -s tests -p 'test_visual_runtime.py' -v
       - name: Smoke-test BDM handoff with one General Safebooru image
         if: runner.os == 'Linux' && github.event.pull_request.number == 29
         run: |
@@ -140,3 +145,39 @@ jobs:
           BDM_TEST_BIN: ${{ runner.temp }}/bdm-windows-downloaded/bdm.exe
           BDM_TEST_SCRIPTS: ${{ runner.temp }}/bdm-windows-downloaded/scripts
         run: python -m unittest discover -s tests -p 'test_portable_batch.py' -v
+      - name: Attempt native GUI capture from downloaded Windows EXE
+        id: windows_gui
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $capture = Join-Path $env:RUNNER_TEMP 'bdm-windows-gui'
+          New-Item -ItemType Directory -Path $capture | Out-Null
+          $desktop = Join-Path $env:RUNNER_TEMP 'bdm-windows-downloaded/bdm-desktop.exe'
+          $arguments = '--capture "{0}" --capture-agent-board' -f $capture
+          $app = Start-Process -FilePath $desktop -ArgumentList $arguments -PassThru
+          if (-not $app.WaitForExit(60000)) {
+              Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
+              throw 'Packaged desktop did not finish native capture in 60 seconds.'
+          }
+          if ($app.ExitCode -ne 0 -or -not (Test-Path (Join-Path $capture 'capture.complete'))) {
+              throw "Windows GUI capture failed or did not complete; exit code $($app.ExitCode)."
+          }
+          if (-not (Get-ChildItem -LiteralPath $capture -Filter '*.png' -File)) {
+              throw 'Windows GUI did not produce a capture.'
+          }
+          "Synthetic GUI capture completed using the downloaded Windows executable ($env:BDM_HEAD_SHA). This is not interactive target-hardware validation." >> $env:GITHUB_STEP_SUMMARY
+      - name: Record incomplete Windows GUI capture
+        if: steps.windows_gui.outcome == 'failure'
+        shell: pwsh
+        run: |
+          "Native Windows GUI capture did not complete; this run cannot be counted as GUI acceptance. See the GUI step and diagnostic logs." >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always() && steps.windows_gui.outcome != 'skipped' && steps.windows_gui.outcome != 'cancelled'
+        with:
+          name: bdm-windows-gui-smoke
+          path: |
+            ${{ runner.temp }}/bdm-windows-gui/*.png
+            ${{ runner.temp }}/bdm-windows-gui/capture.complete
+            ${{ runner.temp }}/bdm-windows-gui/logs/*.log
+          if-no-files-found: ignore

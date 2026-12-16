@@ -68,7 +68,11 @@ If apply saved but subsequent view fails, the response remains an error with `ap
 
 Typed MCP work tools default to longest edge 1024 and JPEG quality 90. Legacy tools/CLI operations default to PNG; the two new compound CLI image operations default to JPEG. Set `preview` on standalone view/crop arguments or `payload.preview` on work view/preview: `{"max_edge":2048,"format":"png"}`. The edge range is 256–2048; small images are never upscaled. Use PNG or detail tiles for fine text. These options affect Agent viewing only: originals, native crop PNGs and training export are never resized or recompressed by preview transport.
 
-Each response reports native/display dimensions, MIME type, byte length, encoded SHA, a source-bound `display_preview.token`, cache hit and `not_modified`. An in-memory LRU holds at most 32 previews / 32 MiB, shared across leased work. Source hashes/path boundaries and fresh metadata are still checked before cache use. No cache image files or backup copies are created. Exact native crop proof (`preview_sha256`) is separate from display hash/token and verified again on apply.
+Each response reports native/display dimensions, MIME type, byte length, encoded SHA, a source-bound `display_preview.token`, cache hit and `not_modified`. An in-memory LRU holds at most 32 previews / 32 MiB, shared across leased work. Source hashes/path boundaries and fresh metadata are still checked before cache use. Disk caching is off unless explicitly configured below. Exact native crop proof (`preview_sha256`) is separate from display hash/token and verified again on apply.
+
+To opt in across CLI/MCP restarts, start with `--allow-writes` and set `BDM_AGENT_PREVIEW_DISK_MIB=256` (0–2048 MiB per project, default 0). Read-only mode or zero RAM cache disables this tier. Keep the project root private. The directory `.bdm-preview-v1` directly below that root must be separate from the managed library; it holds **unencrypted image derivatives**, including requested originals/tiles, and is not a backup. Never share it. It may outlive a source deletion; with all BDM instances stopped the operator may discard the entire dedicated cache directory. Existing non-cache directories, lack of write permission or cache errors degrade to normal rendering.
+
+The disk tier keeps up to 256 recent views by file modification time (touched on disk hits; limits applied at admission), at most 20 MiB per entry, using one staging file and bounded lock stripes. The key includes source and edit revision, SHA, native region, display format, edge, JPEG quality and encoder version. It never supplies native crop evidence. Each display response exposes `cache_tier` (`render`, `memory`, `disk`) and `cache_stats` (instance totals for renders, memory/disk hits, successful/skipped disk writes). Integrity checks still read source bytes even for hits. These counts are unrelated to model prompt caches. Only request the size needed: e.g. 384, 768, 1024, 1536, 2048 or a separate detail tile.
 
 Supply `known_preview_token` only when the client retains and has actually inspected that exact full preview. A repeat full-current view under an already-viewed lease may return `not_modified:true` without an image block. Omit the token to fetch pixels again. A new lease, changed current SHA, original/detail tile and crop preview always send an image. Cropping clears the inspection receipt; the saved current image must be delivered/seen again. Cache hits alone are never inspection evidence.
 
@@ -295,6 +299,8 @@ For an isolated Linux smoke test, set `BDM_SAFEBOORU_TEST_IMAGE` to an absolute 
 
 ## BDM Next：外部视觉宿主、租约上限与计量
 
+需要在同一个本地宿主会话连续收取单图、返回真实模型执行结果时，见 [vision-run 双向管道](integrations/VISION_RUN.md)。原有 MCP 与逐条 CLI 仍可独立使用。
+
 在 `job_plan` / `job_submit` 的 `curate` 或 `annotate` 请求中可以加入以下字段（示例型号并不表示运行环境实际具有这些模型）：
 
 ```json
@@ -315,7 +321,7 @@ For an isolated Linux smoke test, set `BDM_SAFEBOORU_TEST_IMAGE` to an absolute 
 - 完整当前图的 `work_view`、`work_next`、`work_apply_view` 返回 `vision_context`。从 `policy.instructions` 读取稳定 UTF-8 前缀（SHA-256 见 `vision_agent.prefix_sha256`），动态参数、元数据、图像和任务在后。不同图片应隔离内容，不能用缓存判断跳过实际检查。每个任务的 `analysis_seed` 包含协议、策略、阶段、对应 Prompt 版本、图片 ID、当前 SHA、裁剪信息和必要的标注修订等。宿主仍须自行验证其他输入、模型版本及缓存能力。没有自动复用旧结论。
 - 模型以宿主实际 ID 配置。默认优先 Hydrogen；`available_models` 只能填写宿主已确认的可用 ID（最多 32 个），未提供时状态为 `unverified`。只有显式允许且候选模型确实在声明列表中才建议自动回退。不可用时为 `unavailable`。宿主仍要复核实际可用性和许可。各项均为路由提示，不代表已执行、不增加处理范围、不会发起上传、也不改变 Google 的逐图授权。
 - `models` 与 `prompt_versions` 可按 `screening`、`aesthetic`、`watermark`、`crop`、`tags`、`caption`、`bbox`、`review` 配置。预留的 `variation` 不创建双图任务。仅填非敏感标识符，禁止密钥、用户数据或 Prompt 正文。
-- 确有宿主计量时，可在 `work_assess`、`work_annotate`、`work_apply` 的业务 payload 内加入例如 `"host_usage":{"task":"caption","model_version":"v1","input_tokens":1000,"cached_input_tokens":512,"elapsed_ms":900}`。任务类型必须符合当前阶段与请求目标，`model` 是实际执行型号，版本与输入 token 数必填。无数据省略，不支持缓存统计时省略 `cached_input_tokens`，不可用展示预览命中数代替。复合操作填在对应子 payload 内，同一次推理仅报告一次。实际模型及版本进入成功回执的 `analysis_key`。回执不会自动触发重试、收费或缓存写回。
+- 确有宿主计量时，可在 `work_assess`、`work_annotate`、`work_apply` 的业务 payload 内加入例如 `"host_usage":{"task":"caption","model_version":"v1","input_tokens":1000,"cached_input_tokens":512,"elapsed_ms":900}`。任务类型必须符合当前阶段与请求目标，`model` 是实际执行型号，型号和版本必填；输入、输出 token 数、耗时与费用未知则省略，不支持缓存统计时省略 `cached_input_tokens`，不可用展示预览命中数代替。复合操作填在对应子 payload 内，同一次推理仅报告一次。实际模型及版本进入成功回执的 `analysis_key`。回执不会自动触发重试、收费或缓存写回。
 - `job_status` 指定 `include_usage:true` 才聚合此任务的成功写入回执，重放与复合父回执不重复计入。命中率为 `cached_input_tokens > 0` 的报告数除以报告缓存计量的数量；没有分母时为 `null`，不代表全量计费审计或已验证的模型执行。测试：`cargo test --locked -p bdm-infrastructure --lib agent::vision::`，使用本地合成图和合成计量，不调用模型。
 
 复现领取查询基准：`cargo test --locked -p bdm-infrastructure --lib agent::vision::tests::benchmark_claim_selector -- --ignored --nocapture`。它在临时内存 SQLite 中创建 100 个合成任务、100 万条工作记录（99 万条已完成，末批首张已有租约），比较基准提交与当前实现对同一个下一条记录的选择。各运行 9 次、输出中位纳秒，分别检查有无 job_id 两种情况。只度量 SQL 选取，不代表图片处理、整次领取、真实图库或 Windows 资源消耗。指定 job_id 时必须为正整数，错误类型不再扩大为整队列领取。

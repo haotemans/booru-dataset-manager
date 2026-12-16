@@ -1250,7 +1250,7 @@ impl BdmApp {
                                 .as_deref()
                                 .ok_or_else(|| "本地数据库未打开。".to_owned())
                                 .and_then(|p| {
-                                    bdm_infrastructure::catalog::SqliteCatalog::open(p)
+                                    bdm_infrastructure::catalog::SqliteCatalog::connect_existing(p, false)
                                         .map_err(|e| e.to_string())
                                 })
                                 .and_then(|mut repo| {
@@ -1270,7 +1270,9 @@ impl BdmApp {
                                         entry.character_override.keep_bases = keep_bases;
                                         entry.character_override.drop_bases = drop_bases;
                                     }
-                                    let _ = self.reload_workflow_data();
+                                    if let Err(error) = self.refresh_single_media(id) {
+                                        self.form_error = error;
+                                    }
                                 }
                                 Err(err) => self.form_error = err,
                             }
@@ -1307,7 +1309,8 @@ impl BdmApp {
                 .as_deref()
                 .ok_or_else(|| "本地数据库未打开。".to_owned())
                 .and_then(|p| {
-                    bdm_infrastructure::catalog::SqliteCatalog::open(p).map_err(|e| e.to_string())
+                    bdm_infrastructure::catalog::SqliteCatalog::connect_existing(p, false)
+                        .map_err(|e| e.to_string())
                 })
                 .and_then(|mut repo| {
                     repo.review_artifact(id as i64, kind)
@@ -1315,8 +1318,8 @@ impl BdmApp {
                 });
             if let Err(error) = result {
                 self.form_error = error;
-            } else {
-                let _ = self.reload_workflow_data();
+            } else if let Err(error) = self.refresh_single_media(id) {
+                self.form_error = error;
             }
         }
     }
@@ -1454,7 +1457,8 @@ impl BdmApp {
                 .as_deref()
                 .ok_or_else(|| "本地数据库未打开。".to_owned())
                 .and_then(|p| {
-                    bdm_infrastructure::catalog::SqliteCatalog::open(p).map_err(|e| e.to_string())
+                    bdm_infrastructure::catalog::SqliteCatalog::connect_existing(p, false)
+                        .map_err(|e| e.to_string())
                 })
                 .and_then(|mut repo| {
                     repo.set_media_keep(id as i64, keep)
@@ -1466,8 +1470,16 @@ impl BdmApp {
             }
         }
         self.pending_deletion.remove(&id);
-        if let Some(media) = self.library.media.iter_mut().find(|m| m.id == id) {
-            media.keep = keep;
+        if let Some(stored) = self.ingest.stored.get_mut(&id) {
+            stored.keep = keep;
+        }
+        let index = if self.demo || self.is_capture() {
+            self.library.media.iter().position(|m| m.id == id)
+        } else {
+            self.library.media.binary_search_by_key(&id, |m| m.id).ok()
+        };
+        if let Some(index) = index {
+            self.library.media[index].keep = keep;
         }
         self.log("INFO", "已修改图片审核状态。");
         true
@@ -1720,6 +1732,7 @@ mod tests {
                         subject("ambiguous_a", "hat_c", [50, 10, 250, 80]),
                         subject("ambiguous_b", "hat_d", [50, 10, 250, 80]),
                     ],
+                    ..Default::default()
                 }),
                 ..Default::default()
             },

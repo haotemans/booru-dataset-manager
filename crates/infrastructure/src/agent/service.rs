@@ -137,6 +137,7 @@ impl AgentService {
                 previews: Default::default(),
                 preview_cache: Arc::new(std::sync::Mutex::new(super::preview::Cache::new(
                     resources.preview_cache_max_bytes(),
+                    resources.preview_disk_max_bytes(writes),
                 ))),
             }),
         })
@@ -172,7 +173,7 @@ impl AgentService {
         "capabilities":["vision_routing","host_usage","training_instances_v1","ab_crop_candidates","finish_next","pipeline","quality_scan","aesthetic_scan","rich_text_regions","visual_regions","review_reasons","dataset_jsonl","crop_first_assessment","bucket_planning","jobs","work_leases","sql_paging","preset_crop_proposal","retained_element_boxes","tag_coverage_guard","typed_work_tools","display_preview_cache","compound_work","idempotent_claims","bidirectional_curation_handoff"],
         "compound_tools":{"next":"bdm_work_next","apply_view":"bdm_work_apply_view","finish":"bdm_work_finish","inspection":"Inspect actual returned pixels before subsequent decisions; no crop-preview bypass","write_semantics":"Ordered recoverable phases, not atomic rollback; read assessment/annotation results independently"},
         "typed_tools":{"pipeline":"bdm_pipeline","quality_scan":"bdm_quality_scan","aesthetic_scan":"bdm_aesthetic_scan","jobs":"bdm_job","downloads":"bdm_download","claim":"bdm_work_claim","view":"bdm_work_view","preview":"bdm_work_preview","apply":"bdm_work_apply","assess":"bdm_work_assess","annotate":"bdm_work_annotate","lease":"bdm_work_control","legacy":"bdm_agent"},
-        "display_preview":{"new_work_tools_default":"1024-edge JPEG quality 90","legacy_default":"1024-edge PNG","max_edge_range":[256,2048],"memory_cache_max_bytes":self.resources.preview_cache_max_bytes(),"memory_cache_max_entries":if self.resources.preview_cache_max_bytes() == 0 {0}else{super::preview::MAX_ENTRIES},"native_training_pixels_unchanged":true,"repeat_full_view":"Send known_preview_token only if this client retains the inspected preview; first view of a lease and changed current SHA always return pixels"},
+        "display_preview":{"new_work_tools_default":"1024-edge JPEG quality 90","legacy_default":"1024-edge PNG","max_edge_range":[256,2048],"memory_cache_max_bytes":self.resources.preview_cache_max_bytes(),"disk_cache_max_bytes":self.resources.preview_disk_max_bytes(self.settings.writes),"disk_cache_max_entries":if self.resources.preview_disk_max_bytes(self.settings.writes) == 0 {0}else{super::preview::DISK_ENTRIES},"memory_cache_max_entries":if self.resources.preview_cache_max_bytes() == 0 {0}else{super::preview::MAX_ENTRIES},"native_training_pixels_unchanged":true,"repeat_full_view":"Send known_preview_token only if this client retains the inspected preview; first view of a lease and changed current SHA always return pixels"},
         "crop_ratios":bdm_domain::training::RATIOS.iter().map(|r|r.0).collect::<Vec<_>>(),
         "catalog_health":{"version":1,"operation":"catalog_health","tool":"bdm_catalog_health","scan":"full_local_metadata","visual_semantics_verified":false},
         "catalog_changes":{"version":1,"operation":"changes","tool":"bdm_changes","cli_stream":"watch","max_page_size":256,"snapshot_on_gap":true},

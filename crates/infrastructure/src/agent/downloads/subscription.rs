@@ -25,7 +25,7 @@ fn error(message: &'static str) -> IngestError {
 }
 
 #[cfg(unix)]
-fn file_id(path: &Path) -> io::Result<FileIdentity> {
+pub(in crate::agent) fn file_id(path: &Path) -> io::Result<FileIdentity> {
     use std::os::unix::fs::MetadataExt;
     // Do not open and close a raw SQLite file descriptor on Unix. Closing
     // any descriptor for the inode can release SQLite's process-wide locks.
@@ -34,7 +34,7 @@ fn file_id(path: &Path) -> io::Result<FileIdentity> {
 }
 
 #[cfg(windows)]
-fn file_id(path: &Path) -> io::Result<FileIdentity> {
+pub(in crate::agent) fn file_id(path: &Path) -> io::Result<FileIdentity> {
     let file = std::fs::File::open(path)?;
     let info = winapi_util::file::information(&file)?;
     Ok((

@@ -19,6 +19,8 @@ sha2 = "0.10"
 md-5 = "0.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 png = "0.18"
+jpeg-decoder = "0.3.2"
+rayon = "1"
 tempfile = "3"
 rmcp = { version = "=3.10.0", default-features = false, features = ["server", "transport-io", "macros"] }
 tokio = { version = "1", features = ["rt", "io-std"] }
@@ -31,3 +33,6 @@ rustix = { version = "1.1", features = ["fs"] }
 bdm-windows-fs = { path = "../windows-fs" }
 keyring = { version = "3.6", features = ["windows-native"] }
 winapi-util = "0.1.11"
+
+[dev-dependencies]
+rusqlite = { version = "0.32", features = ["trace"] }

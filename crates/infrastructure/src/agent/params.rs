@@ -23,6 +23,9 @@ pub struct ListArgs {
     pub collection: Option<String>,
     pub after_id: i64,
     pub limit: Option<usize>,
+    /// Media list only. At most 128 reviews examined per call. Follow next_after_id even on empty pages.
+    #[serde(default, deserialize_with = "supplied")]
+    pub curation_queue: Option<super::tools::curation::Queue>,
 }
 
 // Option's default deserializer would turn an explicit null into "list everything".
@@ -181,6 +184,9 @@ macro_rules! assessment_args {
     #[serde(deny_unknown_fields)]
     pub struct $name {
     $($extra)*
+    /// Optional curated screening of the inspected image; never infers scores from tags or popularity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curation: Option<super::tools::curation::Assessment>,
     /// 0..10, or null when no reliable judgement is possible.
     pub aesthetic: Option<f64>,
     pub training_suitability: Option<f64>,

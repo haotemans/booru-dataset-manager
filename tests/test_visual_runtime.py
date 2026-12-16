@@ -1,0 +1,100 @@
+"""Opt-in trusted BDM binary checks. No actual image judgments or external services."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from scripts.bdm_core_smoke import png
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+
+
+@unittest.skipUnless(os.getenv("BDM_TEST_BIN"), "set BDM_TEST_BIN to a trusted BDM agent")
+class Runtime(unittest.TestCase):
+    def setUp(self):
+        self.bdm = Path(os.environ["BDM_TEST_BIN"]).resolve(strict=True)
+        tmp = tempfile.TemporaryDirectory(prefix="bdm-eval-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+    @unittest.skipUnless(sys.platform == "linux", "daemon process sampler requires /proc")
+    def test_daemon_emits_summary_only_after_replay_and_integrity_checks(self):
+        result = subprocess.run([sys.executable, SCRIPTS / "bdm_daemon_soak.py", "--bdm", self.bdm,
+                                 "--bucket", "--seconds", "1", "--interval", "1"],
+                                cwd=self.root, capture_output=True, timeout=35)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertLessEqual(len(rows[0]["cores"]), 4)
+        self.assertLessEqual(rows[0]["process_as_limit_bytes"], 8 << 30)
+        self.assertEqual(rows[-1]["kind"], "summary")
+        self.assertEqual(rows[-1]["completed_jobs"], 1)
+        self.assertEqual(rows[-1]["bucket_effects"], 1)
+        self.assertGreaterEqual(rows[-1]["rss_hwm_kib"], max(
+            row["rss_kib"] for row in rows if row["kind"] == "sample"))
+
+    def test_assessment_and_reopened_queue_score_the_same_effective_decision(self):
+        images = self.root / "samples"
+        library = self.root / "library"
+        images.mkdir()
+        library.mkdir()
+        fixture = images / "fixture.png"
+        fixture.write_bytes(png())
+        gold = self.root / "gold.jsonl"
+        template = self.root / "template.jsonl"
+
+        def evaluate(action, labels, *flags, answers=""):
+            result = subprocess.run([sys.executable, SCRIPTS / "bdm_visual_eval.py", action,
+                                     "--images", images, "--gold", labels, *flags],
+                                    input=answers.encode(), cwd=self.root, capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+
+        def call(operation, data=None, *flags):
+            args = [self.bdm, operation, "--catalog", self.root / "catalog.sqlite3",
+                    "--project-root", self.root, "--library-root", library, "--input", "-", *flags]
+            if operation != "list":
+                args.append("--allow-writes")
+            env = {k: v for k, v in os.environ.items() if k.upper() in {"PATH", "SYSTEMROOT"}}
+            env.update({k: str(self.root) for k in ("HOME", "USERPROFILE", "TMP", "TEMP", "TMPDIR")})
+            result = subprocess.run(args, cwd=self.root, input=json.dumps(data or {}).encode(),
+                                    env=env, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, f"{operation} failed")
+            return json.loads(result.stdout)
+
+        evaluate("prepare", template, "--kind", "synthetic")
+        labels = dict(decision="defer", watermark=False, groups=["expression_sheet"],
+                      eligible_for=["contact_sheet"])
+        evaluate("label", template, "--save-as", gold, answers=json.dumps(labels) + "\n")
+        call("init")
+        imported = call("import_local", dict(paths=[str(fixture)], collection="eval",
+                                             reason="synthetic fixture", model="offline"))
+        media, = imported["items"]
+        job = call("job_submit", dict(mode="curate", outputs=["caption"], media_ids=[media["id"]],
+                                      request_id="synthetic-job"))
+        call("jobs_tick")
+        preview = self.root / "preview.jpg"
+        claim = call("work_next", dict(job_id=job["job_id"], owner="synthetic-fixture",
+                                       request_id="synthetic-next"), "--output", preview)
+        self.assertGreater(preview.stat().st_size, 0)
+        # Test data only. No model or person has assessed these pixels.
+        payload = dict(model="synthetic", reason="Synthetic restricted-use routing fixture",
+                       style="comic", decision="keep", retained_elements=[],
+                       curation=dict(artwork_type="expression_sheet", suitable_for=["contact_sheet"],
+                                     watermarks=[], strengths=["synthetic example"], defects=[],
+                                     confidence=0.95, scores={"completion": 80}))
+        assessment = call("work_assess", dict(claim["work"], request_id="test-assessment", payload=payload))
+        self.assertEqual(assessment["decision"], "defer")
+        self.assertEqual(assessment["image_sha256"], media["sha256"])
+        queue = call("list", dict(curation_queue="special_use"))
+        for observed in [assessment, queue]:
+            file = self.root / "observed.jsonl"
+            file.write_text(json.dumps(observed) + "\n", encoding="utf-8")
+            report = evaluate("score", gold, "--observations", file)
+            self.assertEqual(report["confusion"], {"defer:defer": 1})
+            self.assertEqual(report["rates"]["special_use_recall"]["rate"], 1)
+            self.assertEqual(report["review_by_image_sha256"], {})
+            self.assertFalse(report["host_execution_verified"])
+        self.assertEqual(fixture.read_bytes(), png())

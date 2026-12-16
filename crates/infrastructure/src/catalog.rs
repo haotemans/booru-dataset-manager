@@ -6,6 +6,7 @@ use std::{path::Path, time::Duration};
 mod changes;
 mod migration;
 mod page;
+pub mod projection;
 pub use changes::{CatalogChange, CatalogChanges};
 use migration::SCHEMA_VERSION;
 

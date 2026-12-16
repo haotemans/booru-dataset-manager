@@ -128,6 +128,15 @@ fn successful_host_reports_are_optional_fenced_and_count_once_across_finish_repl
         "invalid_arguments"
     );
     bad["payload"]["host_usage"]["cached_input_tokens"] = json!(0);
+    bad["payload"]["host_usage"]
+        .as_object_mut()
+        .unwrap()
+        .remove("input_tokens");
+    assert_eq!(
+        s.execute("work_assess", bad.clone()).metadata["code"],
+        "invalid_arguments"
+    );
+    bad["payload"]["host_usage"]["input_tokens"] = json!(1);
     bad["payload"]["host_usage"]["task"] = json!("tags");
     assert_eq!(
         s.execute("work_assess", bad.clone()).metadata["code"],
@@ -138,7 +147,7 @@ fn successful_host_reports_are_optional_fenced_and_count_once_across_finish_repl
        "assessment":{"decision":"keep","style":"flat illustration","reason":"fixture","model":"host-a","retained_elements":[],
             "host_usage":{"task":"screening","model_version":"v1","input_tokens":100,"cached_input_tokens":50,"elapsed_ms":100}},
        "annotation":{"caption":"A blue square with flat color.","model":"host-b","reason":"fixture",
-            "host_usage":{"task":"caption","model_version":"v5","input_tokens":200,"elapsed_ms":200}}
+            "host_usage":{"task":"caption","model_version":"v5","input_tokens":200,"elapsed_ms":200,"output_tokens":56,"cost_microusd":122}}
     }});
     let saved = ok(&s, "work_finish", write.clone());
     assert_eq!(saved["assessment"]["vision_context"]["stage"], "annotation");
@@ -161,9 +170,22 @@ fn successful_host_reports_are_optional_fenced_and_count_once_across_finish_repl
         "job_status",
         json!({"job_id":job,"include_usage":true}),
     );
+    let mut usage = status["host_usage"].clone();
+    let groups = usage
+        .as_object_mut()
+        .unwrap()
+        .remove("by_model_task")
+        .unwrap();
+    assert_eq!(groups.as_array().unwrap().len(), 2);
+    assert_eq!(groups[0]["model"], "host-a");
+    assert_eq!(groups[0]["metrics"]["cost_microusd"], Value::Null);
+    assert_eq!(groups[1]["metrics"]["cost_microusd"], 122);
+    assert_eq!(groups[1]["metrics"]["cache_hit_rate"], Value::Null);
     assert_eq!(
-        status["host_usage"],
+        usage,
         json!({"source":"successful_write_host_reports","reports":2,"input_tokens":300,
+        "input_reports":2,"output_reports":1,"output_tokens":56,
+        "cost_reports":1,"cost_microusd":122,"elapsed_reports":2,"ungrouped_reports":0,
         "cache_reports":1,"cached_input_tokens":50,"cache_hits":1,"cache_hit_rate":1.0,"average_elapsed_ms":150.0})
     );
     assert!(ok(&s, "job_status", json!({"job_id":job}))
@@ -282,4 +304,32 @@ fn benchmark_claim_selector() {
             );
         }
     }
+}
+
+#[test]
+fn joint_host_result_is_bound_to_all_requested_task_versions_but_not_unrelated_tasks() {
+    let (_, _, media) = fixture();
+    let plan = json!({"outputs":["caption","tags"]});
+    let mut profile = Profile::default();
+    let report = |profile: &Profile, covered: Value| {
+        let context = Context {
+            profile,
+            plan: &plan,
+            stage: "annotation",
+            media: &media,
+            revision: "first",
+        };
+        let mut payload = json!({"model":"test-host","host_usage":{"task":"caption","model_version":"v1","covered_tasks":covered}});
+        context
+            .take_usage(&mut payload)
+            .map(|v| v.unwrap()["analysis_key"].clone())
+    };
+    let tasks = json!(["tags", "caption"]);
+    let base = report(&profile, tasks.clone()).unwrap();
+    assert!(report(&profile, json!(["tags"])).is_err());
+    assert!(report(&profile, json!(["caption", "crop"])).is_err());
+    profile.prompt_versions.insert(Task::Crop, "unused".into());
+    assert_eq!(base, report(&profile, json!(["caption", "tags"])).unwrap());
+    profile.prompt_versions.insert(Task::Tags, "changed".into());
+    assert_ne!(base, report(&profile, tasks).unwrap());
 }

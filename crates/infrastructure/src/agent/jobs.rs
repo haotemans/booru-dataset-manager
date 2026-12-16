@@ -82,17 +82,20 @@ pub(crate) fn annotation_revision(
             Err(_) => Err(IngestError::Storage),
         }
     };
-    let regions: Option<String> = storage(
-        repo.connection
-            .query_row(
-                "SELECT provenance FROM media_quality WHERE media_id=?1",
-                [m.id],
-                |r| r.get(0),
-            )
-            .optional(),
-    )?
-    .flatten();
+    let (regions, correction): (Option<String>,Option<String>) = storage(repo.connection.query_row(
+        "SELECT (SELECT provenance FROM media_quality WHERE media_id=?1),
+                (SELECT CASE WHEN json_valid(report) THEN json_extract(report,'$.human_override') END
+                   FROM agent_reviews WHERE media_id=?1 AND image_sha256=?2)",
+        params![m.id,m.sha256], |r| Ok((r.get(0)?,r.get(1)?))))?;
     let mut revision = json!([artifacts, sidecar("txt")?, sidecar("tags.txt")?, regions]);
+    // A manual confirmation matters even if the underlying keep bit is unchanged.
+    // Preserve the exact revision shape of catalogs with no curated corrections.
+    if let Some(correction) = correction {
+        revision
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"curation_feedback":correction}));
+    }
     if !m.artist_scope.is_empty() {
         revision
             .as_array_mut()
@@ -1264,7 +1267,11 @@ fn work(
                     .and_then(Value::as_str)
                     .unwrap_or("uncertain");
                 let reason = match verdict {
-                    "pass" => match args.aesthetic {
+                    "pass" => match args.aesthetic.or_else(|| {
+                        args.curation
+                            .as_ref()
+                            .and_then(tools::curation::Assessment::aesthetic)
+                    }) {
                         Some(score) if (minimum..=10.0).contains(&score) => None,
                         Some(score) if (0.0..minimum).contains(&score) => Some("美学分不足"),
                         _ => Some("评分待复核"),
@@ -1462,6 +1469,7 @@ fn work(
                     | "final_assessment_required"
                     | "crop_pending"
                     | "inspection_required"
+                    | "invalid_curation"
                     | "invalid_assessment_stage"
                     | "crop_first_required"
                     | "crop_preview_required"

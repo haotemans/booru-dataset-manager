@@ -1,3 +1,4 @@
+pub(crate) mod large_jpeg;
 pub(crate) mod large_png;
 pub(crate) mod publication;
 
@@ -66,6 +67,18 @@ pub(crate) fn storage<T, E: std::fmt::Debug + 'static>(
     })
 }
 
+/// Full-resolution paths must not accidentally bypass the import budget
+/// when encountering a source admitted via a reduced display decoder.
+pub(crate) fn open_bounded(path: &Path) -> Result<image::DynamicImage, IngestError> {
+    let mut reader = storage(ImageReader::open(path))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(large_png::FULL_DECODE_BUDGET);
+    reader.limits(limits);
+    reader.decode().map_err(|_| IngestError::InvalidMedia)
+}
+
 pub(crate) fn decode_static_image(
     bytes: &[u8],
     expected_format: Option<image::ImageFormat>,
@@ -86,7 +99,12 @@ pub(crate) fn decode_static_image(
         image::ImageFormat::WebP => {
             let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
                 .map_err(|_| IngestError::InvalidMedia)?;
-            if decoder.has_animation() {
+            // Static WebP has no reduced decoder in the current codec. Fail
+            // closed before requesting an oversized native output buffer.
+            use image::ImageDecoder;
+            if decoder.has_animation()
+                || large_png::oversized(decoder.dimensions(), decoder.total_bytes())
+            {
                 return Err(IngestError::InvalidMedia);
             }
         }
@@ -275,10 +293,23 @@ impl SqliteCatalog {
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
         let tx = storage(self.connection.transaction())?;
         crate::agent::recycle::require_active(&tx, id)?;
-        if storage(tx.execute("UPDATE media SET keep=?2 WHERE id=?1", params![id, keep]))? != 1 {
+        if storage(tx.execute(
+            "UPDATE media SET keep=?2 WHERE id=?1 AND keep IS NOT ?2",
+            params![id, keep],
+        ))? == 0
+            && !storage(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM media WHERE id=?1)",
+                [id],
+                |r| r.get::<_, bool>(0),
+            ))?
+        {
             return Err(IngestError::Storage);
         }
-        let changed=storage(tx.execute("UPDATE agent_reviews SET decision=?2,survivor_id=NULL,survivor_sha256=NULL WHERE media_id=?1",params![id,if keep{"keep"}else{"defer"}]))?;
+        let decision = if keep { "keep" } else { "defer" };
+        if Self::record_curation_override(&tx, id, decision)? {
+            return storage(tx.commit());
+        }
+        let changed=storage(tx.execute("UPDATE agent_reviews SET decision=?2,survivor_id=NULL,survivor_sha256=NULL WHERE media_id=?1",params![id,decision]))?;
         if changed > 0 {
             storage(tx.execute(
                 "INSERT INTO audit_log(action,metadata) VALUES('agent_review_override',?1)",
@@ -907,7 +938,7 @@ pub(crate) fn read_capped_bytes(path: &Path) -> Result<Vec<u8>, IngestError> {
 fn import_dimensions(bytes: &[u8], format: image::ImageFormat) -> Result<(u32, u32), IngestError> {
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
-    let edge = if format == image::ImageFormat::Png {
+    let edge = if matches!(format, image::ImageFormat::Png | image::ImageFormat::Jpeg) {
         large_png::MAX_EDGE
     } else {
         16_384
@@ -1107,17 +1138,15 @@ impl SqliteCatalog {
         };
         let filename = format!("original.{}", post.file_ext);
         let original = staging.path().join(&filename);
-        // Stream oversized static PNGs only. A reduced image is used solely
-        // for preview.png; it must never enter the normalization or file path.
-        let reduced = if post.file_ext == "png" {
-            large_png::import_preview(
-                &bytes,
-                (post.image_width, post.image_height),
-                minimum_short_side,
-                flatten_transparency,
-            )?
-        } else {
-            None
+        // Only preview.png may come from this reduced image. The source
+        // filename/bytes/hash are never inferred from display pixels.
+        let dims = (post.image_width, post.image_height);
+        let reduced = match post.file_ext.as_str() {
+            "png" => {
+                large_png::import_preview(&bytes, dims, minimum_short_side, flatten_transparency)?
+            }
+            "jpg" | "jpeg" => large_jpeg::import_preview(&bytes, dims, minimum_short_side)?,
+            _ => None,
         };
         let streamed = reduced.is_some();
         let decoded = match reduced {

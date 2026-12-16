@@ -1,7 +1,6 @@
 //! External host scheduling hints and opt-in accounting, never inference or upload permission.
 //! Keep session/lease IDs and changing media data out of the shared policy prefix.
 use super::{contract::feedback, jobs::digest, POLICY};
-use crate::ingest::storage;
 use bdm_domain::ingest::StoredMedia;
 use bdm_ports::IngestError;
 use rmcp::schemars;
@@ -27,6 +26,7 @@ pub(super) fn policy() -> Value {
         "prefix_field": "instructions", "prefix_sha256": prefix(),
         "usage_source": "optional_host_report", "cache_support": "unknown",
         "tasks": Task::ALL,
+        "stdio_runner": "vision-run", "accounting": "host_report_not_attestation",
         "hint": "Reuse the exact instructions bytes before dynamic context. Check actual host availability and permissions. Routing is not proof of execution. Inspect each full image independently; never submit a cached decision in place of inspection."
     })
 }
@@ -214,7 +214,11 @@ impl Context<'_> {
             route["analysis_seed"] = json!(self.seed(task));
             routes.insert(task, route);
         }
-        json!({"schema":SCHEMA,"prefix_sha256":prefix(),"stage":self.stage,"routes":routes})
+        json!({"schema":SCHEMA,"prefix_sha256":prefix(),"stage":self.stage,"routes":routes,
+            "requested_outputs":self.plan["outputs"],"current_sha256":self.media.sha256,
+            "crop":self.media.edit.as_ref().map(|e| json!({"parent_sha256":e.parent_sha256,
+                "output_sha256":e.output_sha256,"rect":e.crop})),
+            "annotation_revision":self.revision})
     }
 
     /// Validate before the side-effect intent. The original envelope is already
@@ -239,11 +243,29 @@ impl Context<'_> {
             || !identifier(&usage.model_version)
             || usage
                 .cached_input_tokens
-                .is_some_and(|n| n > usage.input_tokens)
+                .is_some_and(|n| usage.input_tokens.is_none_or(|total| n > total))
         {
             return Err(invalid());
         }
-        let seed = self.seed(usage.task);
+        let seed = if let Some(covered) = &usage.covered_tasks {
+            if !covered.contains(&usage.task)
+                || covered
+                    .iter()
+                    .any(|task| !task.applies(self.stage, self.plan))
+            {
+                return Err(invalid());
+            }
+            if covered.len() > 1 {
+                digest(&json!(covered
+                    .iter()
+                    .map(|task| self.seed(*task))
+                    .collect::<Vec<_>>()))
+            } else {
+                self.seed(usage.task)
+            }
+        } else {
+            self.seed(usage.task)
+        };
         let mut record = json!(usage);
         record["model"] = json!(model);
         record["analysis_key"] = json!(digest(&json!([seed, model, usage.model_version])));
@@ -259,38 +281,23 @@ impl Context<'_> {
 pub struct HostUsage {
     pub task: Task,
     pub model_version: String,
-    pub input_tokens: u32,
+    /// For a single joint inference only. Each covered stage contributes to its key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub covered_tasks: Option<BTreeSet<Task>>,
+    /// Unknown counters are absent, not zero. A cache count requires its input count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u32>,
+    /// Host-reported USD millionths, never inferred from a model name or token count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_microusd: Option<u32>,
     pub cached_input_tokens: Option<u32>,
     pub elapsed_ms: Option<u32>,
 }
 
-/// Read only top-level successful child receipts (never a compound parent or
-/// display-cache hit). Scope by indexed job/work IDs, opt in on job_status only.
-pub(super) fn usage(db: &rusqlite::Connection, job: i64) -> Result<Value, IngestError> {
-    storage(db.query_row(
-        "WITH reports AS (
-            SELECT json_extract(r.response,'$.host_usage') AS usage
-            FROM agent_work w JOIN agent_receipts r ON r.work_id=w.id
-            WHERE w.job_id=?1 AND r.state='complete' AND json_type(r.response,'$.host_usage')='object'
-        )
-        SELECT count(*),sum(json_extract(usage,'$.input_tokens')),
-               count(json_extract(usage,'$.cached_input_tokens')),
-               sum(json_extract(usage,'$.cached_input_tokens')),
-               sum(json_extract(usage,'$.cached_input_tokens')>0),
-               avg(json_extract(usage,'$.elapsed_ms'))
-        FROM reports",
-        [job],
-        |row| {
-            let reported: i64 = row.get(2)?;
-            let hits: Option<i64> = row.get(4)?;
-            Ok(json!({"source":"successful_write_host_reports","reports":row.get::<_, i64>(0)?,
-                "input_tokens":row.get::<_, Option<i64>>(1)?,"cache_reports":reported,
-                "cached_input_tokens":row.get::<_, Option<i64>>(3)?,"cache_hits":hits,
-                "cache_hit_rate":hits.filter(|_|reported>0).map(|n| n as f64 / reported as f64),
-                "average_elapsed_ms":row.get::<_, Option<f64>>(5)?}))
-        },
-    ))
-}
+mod accounting;
+pub(super) use accounting::usage;
 
 #[cfg(test)]
 mod tests;

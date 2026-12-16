@@ -139,6 +139,20 @@ impl Guard {
             return Ok(false);
         }
         let current = revision(repo, media)?;
+        // This optimizer cannot express per-instance exclusions. Block before
+        // dispatch (including cached jobs), not just at training export.
+        if media.edit.is_some()
+            && storage(repo.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM media_quality WHERE media_id=?1
+             AND json_valid(provenance) AND json_extract(provenance,'$.image_sha256')=?2
+             AND json_type(provenance,'$.training.cropped_out')='object')",
+                params![media.id, media.sha256],
+                |r| r.get::<_, bool>(0),
+            ))?
+        {
+            self.conflicts.insert(id);
+            return Ok(false);
+        }
         let expected = job.ai_inputs.entry(id).or_insert_with(|| current.clone());
         if *expected != current
             || !crate::editing::hash(&media.path).is_ok_and(|sha| sha == media.sha256)
@@ -281,6 +295,38 @@ mod tests {
                 ..Default::default()
             }),
         }
+    }
+
+    #[test]
+    fn text_only_optimizer_does_not_reintroduce_excluded_source_identities() {
+        let (mut f, m, mut job) = setup();
+        let preview = crate::editing::native_crop_preview(
+            &m,
+            bdm_domain::editing::CropRect {
+                x: 16,
+                y: 16,
+                width: 768,
+                height: 768,
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let current = f.repo.commit_repair(m.id, &preview).unwrap();
+        let mut guard = Guard::default();
+        f.repo
+            .connection
+            .execute(
+                "INSERT INTO media_quality(media_id,provenance) VALUES(?1,?2)",
+                params![
+                    m.id,
+                    json!({"image_sha256":current.sha256,"training":{"cropped_out":{}}})
+                        .to_string()
+                ],
+            )
+            .unwrap();
+        assert!(!guard.prepare(&f.repo, &mut job, &current).unwrap());
+        assert!(guard.blocked(&m.id));
+        assert!(job.ai_inputs.is_empty());
     }
 
     #[test]
