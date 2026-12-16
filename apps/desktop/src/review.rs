@@ -1,9 +1,11 @@
+mod recycle;
 use crate::{
     app::{BdmApp, Dialog},
     theme::*,
     widgets::*,
 };
 use eframe::egui::{self, vec2, RichText, Sense};
+pub(crate) use recycle::RecyclePanel;
 
 impl BdmApp {
     pub(crate) fn remove_sample_media(&mut self, ids: &std::collections::BTreeSet<usize>) {
@@ -39,21 +41,51 @@ impl BdmApp {
         }
     }
 
-    pub fn review_neighbor(&self, id: usize, forward: bool) -> Option<usize> {
-        let ids: Vec<_> = self
+    pub(crate) fn review_media(&self, id: usize) -> Option<&crate::model::Media> {
+        let index = self
+            .library
+            .media
+            .binary_search_by_key(&id, |m| m.id)
+            .ok()?;
+        self.library.media.get(index)
+    }
+
+    pub(crate) fn review_position(&self, id: usize) -> Option<usize> {
+        let hint = self.media_review.order_hint.get();
+        if self.review_order.get(hint) == Some(&id) {
+            return Some(hint);
+        }
+        let current = self
             .review_order
             .iter()
-            .copied()
-            .filter(|id| self.library.media.iter().any(|m| m.id == *id))
-            .collect();
-        let position = ids.iter().position(|candidate| *candidate == id)?;
-        let offset = if forward { 1 } else { ids.len() - 1 };
-        Some(ids[(position + offset) % ids.len()])
+            .position(|candidate| *candidate == id)?;
+        self.media_review.order_hint.set(current);
+        Some(current)
+    }
+
+    pub fn review_neighbor(&self, id: usize, forward: bool) -> Option<usize> {
+        self.review_media(id)?;
+        let mut position = self.review_position(id)?;
+        for _ in 0..self.review_order.len() {
+            position = if forward {
+                (position + 1) % self.review_order.len()
+            } else if position == 0 {
+                self.review_order.len() - 1
+            } else {
+                position - 1
+            };
+            let candidate = self.review_order[position];
+            if self.review_media(candidate).is_some() {
+                self.media_review.order_hint.set(position);
+                return Some(candidate);
+            }
+        }
+        None
     }
 
     pub fn reject_media(&mut self, id: usize) {
         // Rejection is only a proposed scope; never change media before confirmation.
-        if self.library.media.iter().any(|m| m.id == id) {
+        if self.review_media(id).is_some() {
             self.pending_deletion.insert(id);
         }
     }
@@ -61,46 +93,24 @@ impl BdmApp {
     pub fn open_deletion_review(&mut self, return_media: Option<usize>) {
         if !self.pending_deletion.is_empty() {
             self.form_error.clear();
+            self.media_review.recycle = Default::default();
             self.dialog = Some(Dialog::Delete { return_media });
         }
     }
 
     pub fn cancel_deletion(&mut self, return_media: Option<usize>) {
-        if !self.demo {
-            if let Some(path) = self.catalog.path.as_deref() {
-                let ids = self.pending_deletion.iter().map(|id| *id as i64).collect();
-                let outcome = bdm_infrastructure::catalog::SqliteCatalog::open(path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|mut repo| {
-                        repo.clear_agent_rejections(&ids).map_err(|e| e.to_string())
-                    });
-                if let Err(error) = outcome {
-                    self.form_error = error;
-                    return;
-                }
-            }
-        }
-        self.pending_deletion.clear();
+        // Esc only discards local intentions. Do not silently override an Agent
+        // recommendation, or a new manual decision committed in another UI.
+        self.pending_deletion
+            .retain(|id| self.agent_sync.is_agent_rejection(*id));
+        // If an Agent queue remains, return to the gallery. Opening the
+        // detail again would make Escape bounce between the two modals.
         self.dialog = return_media
-            .filter(|id| self.library.media.iter().any(|m| m.id == *id))
+            .filter(|id| self.pending_deletion.is_empty() && self.review_media(*id).is_some())
             .map(Dialog::Media);
     }
 
     fn remove_pending_deletion(&mut self, id: usize) {
-        if !self.demo {
-            if let Some(path) = self.catalog.path.as_deref() {
-                let result = bdm_infrastructure::catalog::SqliteCatalog::open(path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|mut repo| {
-                        repo.clear_agent_rejections(&std::collections::BTreeSet::from([id as i64]))
-                            .map_err(|e| e.to_string())
-                    });
-                if let Err(error) = result {
-                    self.form_error = error;
-                    return;
-                }
-            }
-        }
         self.pending_deletion.remove(&id);
     }
 
@@ -108,16 +118,8 @@ impl BdmApp {
         &mut self,
         return_media: Option<usize>,
     ) -> Result<usize, &'static str> {
-        if !self.demo {
-            if self.ingest_active() || self.workflow_active() || self.image_editor.active() {
-                return Err("处理任务运行中，请稍后确认删除");
-            }
-            let path = self.catalog.path.as_deref().ok_or("本地数据库未打开")?;
-            let mut repo = bdm_infrastructure::catalog::SqliteCatalog::open(path)
-                .map_err(|_| "本地数据库未打开")?;
-            let ids = self.pending_deletion.iter().map(|id| *id as i64).collect();
-            repo.delete_review_scope(&ids)
-                .map_err(|_| "图片删除失败，请检查存储目录，重启后继续清理")?;
+        if !self.demo && !self.is_capture() {
+            return Err("真实图库请使用回收站预检。");
         }
         let removed: std::collections::BTreeSet<_> = self
             .library
@@ -162,10 +164,10 @@ impl BdmApp {
         }
         let clicked = ui
             .horizontal(|ui| {
-                let clicked = icon_button(ui, "trash", "核对待删除清单", false).clicked();
+                let clicked = icon_button(ui, "trash", "核对回收清单", false).clicked();
                 if ui
                     .link(
-                        RichText::new(format!("待删除 {}", self.pending_deletion.len()))
+                        RichText::new(format!("待回收 {}", self.pending_deletion.len()))
                             .color(DANGER),
                     )
                     .clicked()
@@ -182,7 +184,10 @@ impl BdmApp {
     }
 
     pub fn deletion_dialog(&mut self, ui: &mut egui::Ui, return_media: Option<usize>) -> bool {
-        ui.label(RichText::new("确认后立即删除，无法撤销。").color(DANGER));
+        if !self.demo && !self.is_capture() {
+            return self.hold_dialog(ui, return_media);
+        }
+        ui.label(RichText::new("示例确认后将从本次演示移除。").color(DANGER));
         if self.demo {
             ui.label(
                 RichText::new("示例记录 · 仅影响本次会话")
@@ -219,8 +224,12 @@ impl BdmApp {
                 }
             });
         ui.add_space(8.0);
-        ui.label(RichText::new("原图 · 标签 / 描述 · 专属分析数据").size(12.0).color(MUTED))
-            .on_hover_text("永久删除原图、侧车和专属记录；保留其他图片及共享模型、索引。清理失败时保留任务以便重试。");
+        ui.label(
+            RichText::new("原图 · 标签 / 描述 · 专属分析数据")
+                .size(12.0)
+                .color(MUTED),
+        )
+        .on_hover_text("示例清单仅修改演示内存，不操作图库。");
         if !self.form_error.is_empty() {
             ui.colored_label(DANGER, &self.form_error);
         }

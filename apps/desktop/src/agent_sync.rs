@@ -38,6 +38,10 @@ pub(crate) struct AgentSync {
 }
 
 impl AgentSync {
+    pub(crate) fn is_agent_rejection(&self, id: usize) -> bool {
+        self.queued.contains(&id)
+    }
+
     fn bound_to(&self, path: &Path) -> bool {
         self.cursor.as_ref().is_some_and(|(p, _)| p == path)
     }

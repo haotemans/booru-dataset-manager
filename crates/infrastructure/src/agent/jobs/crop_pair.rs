@@ -22,6 +22,12 @@ impl CropComposition {
             )
         };
         let notes: Self = serde_json::from_value(value).map_err(|_| invalid())?;
+        notes.validate_input()?;
+        Ok(notes)
+    }
+
+    pub(in crate::agent) fn validate_input(&self) -> Result<(), IngestError> {
+        let notes = self;
         if notes.protected_regions.len() > 32
             || notes.removed_regions.len() > 32
             || notes.predicted_benefits.len() > 8
@@ -39,14 +45,21 @@ impl CropComposition {
                 .chain(&notes.removed_regions)
                 .any(|&[l, t, r, b]| l >= r || t >= b || r > 1000 || b > 1000)
         {
-            return Err(invalid());
+            return Err(error(
+                "invalid_arguments",
+                "Use at most 32 normalized boxes per list and 8 brief observations per list",
+            ));
         }
-        Ok(notes)
+        Ok(())
     }
 
     /// Check continuous half-open bounds, not a rounded display thumbnail.
     /// Pixel selection is the actual result of the 32-grid bucket adjustment.
-    fn validate(&self, crop: CropRect, dims: (u32, u32)) -> Result<(), IngestError> {
+    pub(in crate::agent) fn validate(
+        &self,
+        crop: CropRect,
+        dims: (u32, u32),
+    ) -> Result<(), IngestError> {
         let left = u64::from(crop.x) * 1000;
         let top = u64::from(crop.y) * 1000;
         let right = (u64::from(crop.x) + u64::from(crop.width)) * 1000;
@@ -284,6 +297,78 @@ mod tests {
     fn proposal(ratio: &str) -> Value {
         json!({"ratio":ratio,"bbox_1000_xyxy":[0,0,1000,940],"reason":"Keep center, remove bottom strip","model":"test",
               "composition":{"protected_regions":[[100,100,900,800]],"removed_regions":[[0,960,1000,1000]],"predicted_benefits":["Trim bottom band"],"risks":["Less margin"]}})
+    }
+
+    #[test]
+    fn observed_bottom_strip_shortlists_a_wider_ratio_and_replays_exact_geometry() {
+        let (f, m, item) = portrait();
+        let s = service(&f, true);
+        let legacy = ok(&s, "bucket_plan", json!({"media_id":m.id}));
+        assert!(legacy.get("composition_plan").is_none());
+        let notes = json!({"protected_regions":[[110,100,440,780],[620,140,890,720]],"removed_regions":[[0,960,1000,1000]]});
+        let request = json!({"media_id":m.id,"expected_sha256":m.sha256,"composition":notes});
+        let plan = ok(&s, "bucket_plan", request.clone());
+        assert_eq!(legacy["choices"], plan["choices"]);
+        let geometry = &plan["composition_plan"];
+        assert_eq!(geometry["ratios_checked"], 17);
+        assert_eq!(geometry["geometry_only"], true);
+        let candidates = geometry["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2, "{geometry}");
+        assert_eq!(candidates[0]["ratio"], "4:5");
+        assert_eq!(candidates[0]["selection"]["width"], 960);
+        assert_ne!(candidates[0]["selection"], candidates[1]["selection"]);
+        assert!(
+            candidates[1]["protected_envelope_center_offset"]
+                .as_f64()
+                .unwrap()
+                < candidates[0]["protected_envelope_center_offset"]
+                    .as_f64()
+                    .unwrap()
+        );
+        for (candidate, slot) in candidates.iter().zip(["A", "B"]) {
+            let inputs = json!({"ratio":candidate["ratio"],"bbox_1000_xyxy":candidate["bbox_1000_xyxy"],"composition":notes,"model":"test","reason":"Protect both instances, avoiding observed bottom band"});
+            let preview = ok(&s, "work_preview", leased_input(&item, slot, inputs));
+            assert_eq!(preview["preview_slot"], slot);
+            assert_eq!(preview["selection"], candidate["selection"]);
+            assert!(preview["preview_sha256"]
+                .as_str()
+                .is_some_and(|s| s.len() == 64));
+        }
+        assert_eq!(crate::editing::hash(&m.path).unwrap(), m.sha256);
+        let mut stale = request.clone();
+        stale["expected_sha256"] = json!("wrong");
+        assert_eq!(
+            s.execute("bucket_plan", stale).metadata["code"],
+            "stale_image"
+        );
+        let mut invalid = request;
+        invalid["composition"]["protected_regions"] = json!([[0, 0, 500, 1002]]);
+        assert_eq!(
+            s.execute("bucket_plan", invalid).metadata["code"],
+            "invalid_arguments"
+        );
+    }
+
+    #[test]
+    fn planner_never_recommends_clipping_an_edge_subject_or_forcing_an_unneeded_crop() {
+        let (f, m, _) = portrait();
+        let s = service(&f, true);
+        for notes in [
+            json!({"protected_regions":[[0,0,1000,1000]]}),
+            json!({"protected_regions":[[110,10,900,990]],"removed_regions":[[0,960,1000,1000]]}),
+            json!({"protected_regions":[[0,0,160,880],[840,0,1000,880]],"removed_regions":[[0,0,100,100]]}),
+        ] {
+            let result = ok(
+                &s,
+                "bucket_plan",
+                json!({"media_id":m.id,"expected_sha256":m.sha256,"composition":notes}),
+            );
+            let geometry = &result["composition_plan"];
+            assert_eq!(geometry["action"], "ORIGINAL_OR_REPLAN");
+            assert_eq!(geometry["candidates"], json!([]));
+            assert_eq!(geometry["original_available"], true);
+        }
+        assert_eq!(crate::editing::hash(&m.path).unwrap(), m.sha256);
     }
 
     #[test]

@@ -131,18 +131,22 @@ Example write envelope:
 
 Empty region arrays assert an actual inspection found no such elements; do not fabricate an empty inspection. Identity formatting, variant merging and artist-first prefixes remain local. Raw source data is immutable. Regions-only jobs may save regions without touching existing training TXT. Corrections may omit fields already saved in earlier calls; completion is checked against persisted outputs, not just the latest response.
 
-Full curation routes preliminary crop candidates through a preview before a final decision. Applying a crop clears the full-image inspection receipt; the new saved PNG must be viewed again before final assessment. Final KEEP is required before full-curation annotation. Rejection enters the existing human deletion queue and never directly deletes image files.
+Full curation routes preliminary crop candidates through a preview before a final decision. Applying a crop clears the full-image inspection receipt; the new saved PNG must be viewed again before final assessment. Final KEEP is required before full-curation annotation. Rejection enters the human review queue and never directly deletes image files. Ordinary confirmed desktop rejection now uses reversible quarantine; separate legacy destructive actions are not part of this path.
 
 ## Desktop and Agent synchronization
 
-Point the desktop and BDM MCP/CLI at the same catalog and library. The desktop
-keeps a read-only SQLite observer and checks committed changes about once per
-second, including native edits without audit events. An unchanged SQLite
-`data_version` skips the rejection join; a change still triggers a catalog reload,
-not a per-row patch. Reads and rolled-back
-transactions do not generate refreshes. Downloads and workflows no longer block
-these polls. While an image editor is open, refresh waits until it closes to
-preserve unsaved input; pending committed changes are then loaded automatically.
+Point the desktop and BDM MCP/CLI at the same catalog and library. A read-only
+SQLite observer checks committed changes about once per second. A changed
+`data_version` triggers a page of up to 256 persisted invalidations, not a
+library reload. IDs are deduplicated within the page and used for indexed
+reads of only affected media, current text, collection rows or tasks. An idle
+observer skips these reads. Ordinary metadata updates never trigger a full
+file-existence sweep; original presence checks run independently and increment
+by path change. Reads and rolled-back writes do not generate invalidations.
+The desktop defers replay while an editor owns unsaved input. A lost event
+window requires a full projection; a replaced catalog file requires explicitly
+reopening it. Do not replace a live SQLite file in place. A catalog's initial
+projection still retains its media metadata in memory.
 
 Every Agent operation opens a fresh catalog connection, so its next view/list
 reads native changes without restarting MCP. Image-hash, annotation-revision and
@@ -196,6 +200,19 @@ This is local observation, not a remote listener or an exhaustive audit log.
 ## Buckets and exports
 
 `bucket_plan` accepts `media_id` and returns candidates for the existing ratios only. It chooses among 768/1024/1536/2048 using native area and checks actual `BucketManager(no_upscale=True, reso_steps=32)` geometry. It does not automatically force 1024. The Agent still chooses composition after seeing the image.
+
+With capability `composition_geometry`, after full inspection and **before** marking a crop candidate, optionally supply the observed composition to CLI `bucket_plan` or MCP `bdm_agent(operation="bucket_plan",input=...)`. Use the current view SHA, not a display token:
+
+```json
+{"media_id":123,"expected_sha256":"CURRENT_SHA256","composition":{
+  "protected_regions":[[110,100,440,780],[620,140,890,720]],
+  "removed_regions":[[0,960,1000,1000]]
+}}
+```
+
+Boxes are normalized current-image xyxy. Protect every subject, margin, prop, gesture, semantic text and intentional negative space that must survive. Describe only genuinely dispensable regions the operator may trim. All declared removals must be completely outside the final selection. The original `choices` remain unchanged. `composition_plan` checks 17 presets on a bounded set of centered and edge-trimmed windows. It can suggest no crop, a single maximum-area proposal or a second materially different proposal when the protected envelope becomes more centered. This is not an exhaustive search or visual score. Do not force centering against gaze or intended composition.
+
+Use just the suggested `ratio` and `bbox_1000_xyxy` with those same `composition` observations and your own reason/model in the existing `work_preview` payload. The query never creates preview evidence or permits applying a suggestion. Compare the actual previews against original pixels and use the existing durable apply/reinspection or `not_improved` path.
 
 Leased crop previews include the exact native-pixel selection, recommended tier and trainer resize geometry. Any extra trim needed to avoid a subsequent Kohya edge crop is shown **before** apply. Apply saves that exact selection as native-pixel PNG, preserves the complete original and never downsamples the stored image. If this trim harms the expression, keep the original and report `not_improved` after inspecting a preview. `training_resize_required=true` means the trainer will resize for that tier; no-upscale does not mean no downscale. The guarantee applies to the reported tier and no-upscale/32 settings, not every possible training configuration. Legacy crop/restore records retain their earlier geometry semantics.
 

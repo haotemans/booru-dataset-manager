@@ -121,6 +121,31 @@ fn cold_concurrent_clients_coalesce_one_render_and_rebuild_damaged_bytes() {
 }
 
 #[test]
+fn held_cache_directory_lock_does_not_block_a_fresh_view() {
+    let (f, _, m) = fixture();
+    let root = f.directory.path();
+    let request = json!({"media_id":m.id,"preview":{"format":"jpeg","max_edge":768}});
+    let expected = client(root)
+        .execute("view", request.clone())
+        .image
+        .unwrap()
+        .bytes;
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join(".bdm-preview-v1/lru.lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&held).unwrap();
+    let fresh = client(root).execute("view", request);
+    assert_eq!(fresh.metadata["display_preview"]["cache_tier"], "render");
+    assert_eq!(
+        fresh.metadata["display_preview"]["cache_stats"]["disk_skipped"],
+        1
+    );
+    assert_eq!(fresh.image.unwrap().bytes, expected);
+}
+
+#[test]
 fn persistent_cache_never_grants_crop_receipt_or_reuses_pre_crop_view() {
     let (f, _, m) = fixture();
     let root = f.directory.path();

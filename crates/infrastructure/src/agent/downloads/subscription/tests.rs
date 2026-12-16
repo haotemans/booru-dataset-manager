@@ -208,3 +208,105 @@ fn scheduled_claim_and_successor_link_roll_back_together() {
         .unwrap();
     assert!(claim(&s, &mut f.repo, &binding, due).unwrap().is_some());
 }
+
+#[test]
+fn dashboard_and_edits_share_scope_and_force_due_never_runs_a_provider() {
+    let (mut f, s, first, input) = setup();
+    let readonly = service(&f, false);
+    let page = || {
+        ok(
+            &readonly,
+            "download_subscription",
+            json!({"action":"dashboard"}),
+        )
+    };
+    let initial = page();
+    let job = &initial["downloads"][0];
+    assert_eq!(job["eligible"], true);
+    assert_eq!(job["download_id"], first);
+    assert_eq!(job["source"], "safebooru");
+    assert!(job["progress"]["examined"].as_u64().unwrap() > 0);
+    assert!(!initial.to_string().contains("failed_posts"));
+    assert!(!initial
+        .to_string()
+        .contains(&f.directory.path().display().to_string()));
+    let created = ok(&s, "download_subscription", input);
+    let board = page();
+    assert_eq!(board["subscriptions"][0], created);
+    assert_eq!(board["downloads"][0]["eligible"], false);
+    assert_eq!(board["downloads"][0]["subscribed"], true);
+    let edit = json!({"action":"reschedule","subscription_id":1,"expected_version":created["version"],"interval_seconds":3600});
+    assert!(
+        readonly
+            .execute("download_subscription", edit.clone())
+            .is_error
+    );
+    let edited = ok(&s, "download_subscription", edit.clone());
+    assert_eq!(edited["interval_seconds"], 3600);
+    assert!(s.execute("download_subscription", edit).is_error);
+    let issue = |item: &Value| json!({"subscription_id":1,"expected_version":item["version"]});
+    let attempt = json!({"action":"expedite","items":[issue(&edited),issue(&edited)]});
+    assert!(s.execute("download_subscription", attempt).is_error);
+    assert_eq!(page()["subscriptions"][0], edited); // entire selection rolled back
+    let expedite = json!({"action":"expedite","items":[issue(&edited)]});
+    assert!(
+        readonly
+            .execute("download_subscription", expedite.clone())
+            .is_error
+    );
+    let applied = ok(&s, "download_subscription", expedite.clone());
+    assert_eq!(applied["started"], false);
+    assert_eq!(applied["due"], json!([1]));
+    assert_eq!(ok(&s, "jobs_tick", json!({}))["processed"], 0);
+    assert_eq!(f.repo.list_jobs().unwrap().len(), 1);
+    let binding = Binding::open(&s).unwrap();
+    let at = super::super::now();
+    let next = claim(&s, &mut f.repo, &binding, at).unwrap().unwrap();
+    assert_eq!(next.progress.refresh.unwrap().after_post_id, 100);
+    assert!(s.execute("download_subscription", expedite).is_error);
+    complete(&mut f, next.id);
+    let final_row = &page()["subscriptions"][0];
+    assert_eq!(final_row["head_download_id"], next.id);
+    assert_eq!(final_row["next_due_unix"], at + 3600);
+    assert_eq!(final_row["head_state"], "completed");
+    let paused = control(&s, "pause");
+    assert!(
+        s.execute(
+            "download_subscription",
+            json!({"action":"expedite","items":[issue(&paused)]})
+        )
+        .is_error
+    );
+    let paused_edit = ok(
+        &s,
+        "download_subscription",
+        json!({"action":"reschedule","subscription_id":1,"expected_version":paused["version"],"interval_seconds":1800}),
+    );
+    assert_eq!(paused_edit["state"], "paused");
+    assert!(s.execute("download_subscription",json!({"action":"control","subscription_id":1,"command":"resume","expected_version":paused["version"]})).is_error);
+    assert!(claim(&s, &mut f.repo, &binding, at + 7200)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn subscription_dashboard_downloads_are_keyset_paged_and_do_not_join_pipelines() {
+    let (f, s, first, _) = setup();
+    for counter in 1..=24 {
+        ok(
+            &s,
+            "download_submit",
+            json!({"collection_id":f.collection,"source":"safebooru","request_id":format!("full-{counter}")}),
+        );
+    }
+    let page = ok(&s, "download_subscription", json!({"action":"dashboard"}));
+    assert_eq!(page["downloads"].as_array().unwrap().len(), 24);
+    assert_eq!(page["downloads"][0]["eligible"], false);
+    let page = ok(
+        &s,
+        "download_subscription",
+        json!({"action":"dashboard","before_download_id":page["next_before_download_id"]}),
+    );
+    assert_eq!(page["downloads"][0]["download_id"], first);
+    assert!(page["next_before_download_id"].is_null());
+}

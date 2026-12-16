@@ -556,8 +556,7 @@ impl BdmApp {
                 if icon_button(ui, "close", "清空选择", false).clicked() {
                     self.selected_media.clear();
                 }
-                if icon_button(ui, "trash", "删除所选图片：先核对清单", false).clicked()
-                {
+                if icon_button(ui, "trash", "移入回收站：先核对清单", false).clicked() {
                     for id in self.selected_media.clone() {
                         self.reject_media(id);
                     }
@@ -751,7 +750,7 @@ impl BdmApp {
                                         );
                                         response.on_hover_text(
                                             if self.pending_deletion.contains(&m.id) {
-                                                "待删除 · 尚未确认"
+                                                "待回收 · 尚未确认"
                                             } else if m.keep {
                                                 "已保留"
                                             } else {

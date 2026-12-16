@@ -54,9 +54,23 @@ Create a subscription from a completed eligible fixed-source run using the CLI o
 
 The JSON above is the CLI input; in MCP wrap it as `input`. Use `{"action":"list"}` (optional `after_id`) for the status, latest download, and next eligibility time. To stop future starts, send `{"action":"control","subscription_id":1,"command":"pause"}`; `resume` starts a new interval and `cancel` ends the subscription permanently without removing job history. An already claimed download may finish. Use `download_control` on the head download to pause that work itself. To run the same chain manually, cancel the subscription then refresh its completed head.
 
-Both the subscription and the actual daemon process must opt in. Start `bdm daemon-serve` with the normal absolute paths plus **`--allow-writes --enable-refresh-schedules`**. Ordinary daemon start, single-shot `jobs_tick`, MCP and desktop never start scheduled work themselves. At most 64 non-cancelled subscriptions may share one local catalog binding; intervals are 30 minutes to 30 days. Creation and resume wait one full interval. The daemon checks only on idle ticks, at most once each 15 seconds, and serially starts at most one due download per check. Missed periods do not create multiple downloads. In-flight job expiry pauses the download; a failed, deferred or interrupted head does not advance the chain. Inspect and explicitly retry that job; after it completes, resume the schedule if it is blocked. Automatic source fallback and automatic restart of failed jobs are disabled here.
+Both the subscription and the actual daemon process must opt in. Start `bdm daemon-serve` with the normal absolute paths plus **`--allow-writes --enable-refresh-schedules`**. Ordinary daemon start, single-shot `jobs_tick`, MCP and opening the desktop alone never start scheduled work. At most 64 non-cancelled subscriptions may share one local catalog binding; intervals are 30 minutes to 30 days. Creation and resume wait one full interval. The daemon checks only on idle ticks, at most once each 15 seconds, and serially starts at most one due download per check. Missed periods do not create multiple downloads. In-flight job expiry pauses the download; a failed, deferred or interrupted head does not advance the chain. Inspect and explicitly retry that job; after it completes, resume the schedule if it is blocked. Automatic source fallback and automatic restart of failed jobs are disabled here.
 
 The schedule belongs to the canonical project/catalog/library paths and the catalog's native file identity and creation time (filesystems that cannot supply these stay manual-only). Normal restart preserves it, but a copied catalog or same-path file replacement cannot activate the copied schedule. Official ModelScope backup/restore strips schedules in staged copies without changing your live catalog; the local relocation command and portable batches also strip them and reject packages containing schedule rows. Older BDM clients do not run the scheduler. Stop BDM before third-party in-place SQLite restore or replacement, and start without the enable flag to check subscriptions and re-enroll deliberately. In-place writes by external tools on the same file identity are not a supported restore mechanism or detectable by the file fence. Do not retry incremental jobs with binaries that predate incremental refresh support.
+
+### Desktop subscriptions
+
+Open **Agent 工作台 → 下载订阅** on a local live catalog. Choose a fixed source and queue the first search, or select a completed eligible search. Explicitly enable its interval to start a chain. The panel shows the latest head's counts, not a lifetime total. Edit the interval, pause future starts, or make eligible schedules due now (one or all on this page). These actions do not bypass the daemon's idle checks. A second opt-in in the panel starts a separate desktop worker running the usual writable daemon **including existing jobs** and scheduled refresh. It can outlive the GUI. The online indicator cannot prove that a separately started daemon opted into scheduling. Stopping a daemon affects the entire catalog.
+
+New `download_subscription` inputs (also via `bdm_download`):
+
+```json
+{"action":"dashboard"}
+{"action":"reschedule","subscription_id":1,"expected_version":"<version>","interval_seconds":3600}
+{"action":"expedite","items":[{"subscription_id":1,"expected_version":"<version>"}]}
+```
+
+Use each row’s returned `version` to guard edits. `control` also accepts `expected_version`. If another client changes the schedule or a new head is claimed, refresh before editing. Batch expedite checks the entire selection in one transaction. An interval edit does not resume a paused schedule.
 
 ## Independent DINOv3 analysis work
 

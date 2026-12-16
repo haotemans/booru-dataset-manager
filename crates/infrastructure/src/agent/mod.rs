@@ -6,6 +6,7 @@ mod composite;
 pub mod contract;
 mod control_params;
 pub(crate) mod downloads;
+mod edit_pair;
 mod health;
 pub mod jobs;
 pub mod monitor;
@@ -18,6 +19,7 @@ pub mod source_use;
 mod state;
 mod tools;
 mod vision;
+pub use edit_pair::isolated_edit_output;
 pub use service::{AgentService, ServiceReply};
 pub use state::{snapshot, AgentSnapshot, CatalogObserver};
 pub use tools::DeletionReview;
@@ -218,6 +220,7 @@ fn operation_tool(operation: &str) -> &'static str {
         | "download_x_preflight"
         | "download_status"
         | "download_control" => "bdm_download",
+        "edit_pair" => "bdm_edit_pair",
         "recycle" => "bdm_recycle",
         "delete_rejected" => "bdm_delete_rejected",
         "delete_media" => "bdm_delete_media",
@@ -404,6 +407,7 @@ impl AgentServer {
             args.operation.as_str(),
             "describe"
                 | "dataset"
+                | "edit_pair"
                 | "recycle"
                 | "pipeline"
                 | "quality_scan"
@@ -584,6 +588,17 @@ impl AgentServer {
             tools::pair(repo, settings, args)
         })
         .await
+    }
+
+    #[tool(
+        description = "Inspect one related ordered edit pair (left source, middle target, right absolute RGB difference). Inspect the real preview before describing changes. Only explicitly requested exports with host-reviewed semantics, unchanged evidence, eligible images and --allow-writes can publish a fresh package. Never modifies either image."
+    )]
+    async fn bdm_edit_pair(
+        &self,
+        Parameters(args): Parameters<edit_pair::Command>,
+    ) -> CallToolResult {
+        self.execute_operation("edit_pair".into(), json!(args))
+            .await
     }
 
     #[tool(

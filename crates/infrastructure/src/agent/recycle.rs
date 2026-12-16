@@ -1,5 +1,6 @@
 //! Logical quarantine. No file moves, no purging, no new path supplied by callers.
 //! An ordinary final reject is still just a review proposal until explicitly staged.
+mod desktop;
 mod guard;
 use super::{contract::feedback, jobs, AgentService, ServiceReply};
 use crate::{catalog::SqliteCatalog, ingest::storage, workflows};
@@ -153,22 +154,57 @@ fn check_scope(db: &Connection, ids: &[i64], stage: bool) -> Result<()> {
     Ok(())
 }
 
-fn inspect(repo: &SqliteCatalog, root: &Path, id: i64, stage: bool) -> Result<(Value, String)> {
+fn inspect(
+    repo: &SqliteCatalog,
+    root: &Path,
+    id: i64,
+    stage: bool,
+    desktop_sha: Option<&str>,
+) -> Result<(Value, String)> {
     let db = &repo.connection;
     let decision = if stage { "reject" } else { "recycled" };
-    let (sha, raw): (String, String) = storage(
+    let media = repo.media_by_id(id)?.ok_or_else(conflict)?;
+    if desktop_sha.is_some_and(|s| s != media.sha256)
+        || storage(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deletion_journal WHERE media_id=?1)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        ))?
+    {
+        return Err(conflict());
+    }
+    let record: Option<(String, String, String, bool)> = storage(
         db.query_row(
-            "SELECT image_sha256,report FROM agent_reviews
-         WHERE media_id=?1 AND decision=?2 AND survivor_id IS NULL AND survivor_sha256 IS NULL
-           AND NOT EXISTS(SELECT 1 FROM deletion_journal WHERE media_id=?1)",
-            params![id, decision],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            "SELECT image_sha256,report,decision,survivor_id IS NOT NULL OR survivor_sha256 IS NOT NULL
+             FROM agent_reviews WHERE media_id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional(),
-    )?
-    .ok_or_else(conflict)?;
-    let report: Value = storage(serde_json::from_str(&raw))?;
-    let media = repo.media_by_id(id)?.ok_or_else(conflict)?;
+    )?;
+    let (sha, report) = match record {
+        Some((sha, raw, current, false)) => {
+            let mut report: Value = storage(serde_json::from_str(&raw))?;
+            if current != decision {
+                // The human may reconsider their own earlier restoration. Never
+                // relabel an Agent defer, special-use or identity conflict.
+                if !stage
+                    || desktop_sha.is_none()
+                    || current != "defer"
+                    || !desktop::restored(&report)
+                {
+                    return Err(conflict());
+                }
+                report["decision"] = json!("reject");
+            }
+            (sha, report)
+        }
+        None if stage && desktop_sha.is_some() => (
+            media.sha256.clone(),
+            desktop::human_rejection(id, &media.sha256),
+        ),
+        _ => return Err(conflict()),
+    };
     if media.keep
         || report["media_id"] != id
         || report["stage"] != "final"
@@ -176,7 +212,9 @@ fn inspect(repo: &SqliteCatalog, root: &Path, id: i64, stage: bool) -> Result<(V
         || report["proposed_decision"] != "reject"
         || report["expected_sha256"] != sha
         || report["crop_candidate"] != false
-        || !report["model"].is_string()
+        || !(report["model"].is_string()
+            || ((!stage || desktop_sha.is_some()) && desktop::human_report(&report)))
+        || (stage && report["human_override"].is_object())
         || !report["reason"].is_string()
         || (!stage
             && !report["recycle"]["batch_id"]
@@ -229,6 +267,14 @@ fn inspect(repo: &SqliteCatalog, root: &Path, id: i64, stage: bool) -> Result<(V
 }
 
 pub(super) fn dispatch(service: &AgentService, command: Command) -> Result<ServiceReply> {
+    run(service, command, None)
+}
+
+fn run(
+    service: &AgentService,
+    command: Command,
+    desktop: Option<&[(i64, String)]>,
+) -> Result<ServiceReply> {
     let (media_ids, batch, actor, policy, expected) = match command {
         Command::List {
             after_id,
@@ -306,8 +352,15 @@ pub(super) fn dispatch(service: &AgentService, command: Command) -> Result<Servi
     check_scope(&tx, &ids, stage)?;
     let mut evidence = Vec::new();
     let mut rows = Vec::new();
-    for id in &ids {
-        let (report, revision) = inspect(&repo, &service.settings.library_root, *id, stage)?;
+    for (index, id) in ids.iter().enumerate() {
+        let desktop_sha = desktop.map(|items| items[index].1.as_str());
+        let (report, revision) = inspect(
+            &repo,
+            &service.settings.library_root,
+            *id,
+            stage,
+            desktop_sha,
+        )?;
         evidence.push(revision);
         rows.push((*id, report));
     }
@@ -351,6 +404,12 @@ pub(super) fn dispatch(service: &AgentService, command: Command) -> Result<Servi
                 report["decision"] = json!("defer");
                 report["recycle"]["restored_by"] = json!(actor);
                 report["recycle"]["restored_at"] = json!(now);
+            }
+            if stage && desktop.is_some() && desktop::human_report(report) {
+                // No intermediate "reject" is visible or actionable to other clients.
+                let sha = report["expected_sha256"].as_str().ok_or_else(conflict)?;
+                super::state::save_review(&repo, *id, sha, "recycled", report, None)?;
+                continue;
             }
             if storage(tx.execute(
                 "UPDATE agent_reviews SET decision=?2,report=?3 WHERE media_id=?1 AND decision=?4",

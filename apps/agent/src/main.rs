@@ -9,6 +9,7 @@ use std::{collections::BTreeMap, io::Read, path::PathBuf};
 mod dataset_recipe;
 mod dataset_split;
 mod offline_snapshot;
+mod remote;
 mod vision_run;
 mod watch;
 
@@ -16,6 +17,9 @@ const HELP: &str = "bdm <operation> --catalog ABS_DB --project-root ABS_DIR --li
 Schema discovery (no database required): bdm schema [operation]
 Local vision host pipe: vision-run ... --allow-writes --input ABS_RUN_CONFIG
   Trusted host on stdin/stdout only; see docs/integrations/VISION_RUN.md for framing.
+Read-only remote: remote-read --host bdm-ALIAS --input FILE|- [--output ABS_JPEG]
+  Fixed SSH subsystem only. One-shot remote-read-serve is never started automatically.
+  See docs/integrations/REMOTE_READ.md for server roots, offline piping and cursor recovery.
 Read-only: changes (one page), watch (JSONL stream); same --input {\"after\":0,\"limit\":64}.
 Catalog health: catalog_health scans SQLite metadata on request (no image reads).
 Offline dataset partition (no database required): bdm dataset-split --input FILE|-
@@ -23,6 +27,7 @@ Offline training recipe (no database required): bdm dataset-recipe --recipe FILE
 Offline snapshot (existing disjoint absolute directories required):
   bdm snapshot-create --approved-export ABS_DIR --store ABS_DIR
   bdm snapshot-verify --store ABS_DIR --snapshot SHA256
+Review a related edit pair: edit_pair (inspect: --output ABS_PNG; export: --allow-writes)
 Operations: policy, describe, doctor, status, collections, dataset, list, view, bucket_plan,
 artist (identity queries), artist_edit (manual identity changes; CLI only),
 character_repair (media_ids, apply=false by default; existing verified rules only),
@@ -55,6 +60,10 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     };
     if matches!(operation.as_str(), "--help" | "-h" | "help") {
         println!("{HELP}");
+        return Ok(true);
+    }
+    if matches!(operation.as_str(), "remote-read" | "remote-read-serve") {
+        remote::run(&operation, args)?;
         return Ok(true);
     }
     if operation == "dataset-recipe" {
@@ -181,10 +190,13 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     if operation == "watch" {
         return watch::run(&catalog, &service, input);
     }
-    if matches!(
-        operation.as_str(),
-        "view" | "work_view" | "work_preview" | "work_next" | "work_apply_view"
-    ) {
+    let edit_preview = operation == "edit_pair" && input["action"] == "inspect";
+    if edit_preview
+        || matches!(
+            operation.as_str(),
+            "view" | "work_view" | "work_preview" | "work_next" | "work_apply_view"
+        )
+    {
         let output=flags.get("--output").ok_or("Image operations require --output ABS_PNG; inspect that image before submitting decisions")?;
         let p = PathBuf::from(output);
         if !p.is_absolute() || p.exists() {
@@ -195,7 +207,17 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         } else {
             &input["payload"]["preview"]
         };
-        let jpeg = if preview.is_null() {
+        let jpeg = if edit_preview {
+            if !bdm_infrastructure::agent::isolated_edit_output(
+                &library,
+                p.parent().ok_or("Missing output directory")?,
+            ) {
+                return Err(
+                    "Use an existing isolated preview directory outside the library".into(),
+                );
+            }
+            false
+        } else if preview.is_null() {
             matches!(operation.as_str(), "work_next" | "work_apply_view")
         } else {
             preview["format"] == "jpeg"

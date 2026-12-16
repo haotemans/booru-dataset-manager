@@ -157,7 +157,7 @@ fn problem(reason: &'static str) -> IngestError {
     IngestError::StorageDetails(format!("offline snapshot: {reason}"))
 }
 
-fn directory(path: &Path) -> Result<PathBuf, IngestError> {
+pub(crate) fn directory(path: &Path) -> Result<PathBuf, IngestError> {
     guard::directory(path)?;
     let full = storage(fs::canonicalize(path))?;
     guard::directory(&full)?;
@@ -168,20 +168,20 @@ fn directory(path: &Path) -> Result<PathBuf, IngestError> {
 }
 
 #[cfg(unix)]
-fn directory_identity(path: &Path) -> io::Result<(u64, u64)> {
+pub(super) fn directory_identity(path: &Path) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let data = fs::metadata(path)?;
     Ok((data.dev(), data.ino()))
 }
 
 #[cfg(windows)]
-fn directory_identity(path: &Path) -> io::Result<(u64, u64)> {
+pub(super) fn directory_identity(path: &Path) -> io::Result<(u64, u64)> {
     let handle = winapi_util::Handle::from_path_any(path)?;
     let data = winapi_util::file::information(handle.as_file())?;
     Ok((data.volume_serial_number(), data.file_index()))
 }
 
-fn nested(path: &Path, parent: &Path) -> Result<bool, IngestError> {
+pub(crate) fn nested(path: &Path, parent: &Path) -> Result<bool, IngestError> {
     let expected = storage(directory_identity(parent))?;
     for candidate in path.ancestors().filter(|path| path.has_root()) {
         if storage(directory_identity(candidate))? == expected {
@@ -191,7 +191,7 @@ fn nested(path: &Path, parent: &Path) -> Result<bool, IngestError> {
     Ok(false)
 }
 
-fn read_file(path: &Path) -> Result<File, IngestError> {
+pub(crate) fn read_file(path: &Path) -> Result<File, IngestError> {
     guard::open(path)?.ok_or_else(|| problem("required file is missing"))
 }
 
@@ -479,6 +479,20 @@ pub fn create(approved_export: &Path, store: &Path) -> Result<SnapshotInfo, Inge
 /// Verify the manifest's own digest, the complete index/receipt, and every
 /// referenced image, TXT and media receipt, without using the source directory.
 pub fn verify(store: &Path, snapshot: ContentHash) -> Result<SnapshotInfo, IngestError> {
+    verify_bound(store, snapshot, |_, _, _, _, _| Ok(()))
+}
+
+pub(super) fn verify_bound(
+    store: &Path,
+    snapshot: ContentHash,
+    mut check: impl FnMut(
+        i64,
+        &str,
+        ContentHash,
+        ContentHash,
+        Option<ContentHash>,
+    ) -> Result<(), IngestError>,
+) -> Result<SnapshotInfo, IngestError> {
     let store = directory(store)?;
     let mut manifest = CheckedLines::new(&snapshot_path(&store, snapshot))?;
     let header = manifest
@@ -502,6 +516,13 @@ pub fn verify(store: &Path, snapshot: ContentHash) -> Result<SnapshotInfo, Inges
             .read::<ImagePair>()?
             .ok_or_else(|| problem("snapshot omits a pinned index entry"))?;
         pair.check(&row)?;
+        check(
+            row.media_id,
+            &row.image,
+            row.image_sha256,
+            row.exported_text_sha256,
+            row.annotation_sha256,
+        )?;
         let receipt = read_small(&object_path(&store, pair.receipt_sha256))?;
         if doc_digest(&receipt) != pair.receipt_sha256 {
             return Err(problem("stored media receipt digest differs"));

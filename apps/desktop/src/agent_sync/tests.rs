@@ -397,6 +397,10 @@ fn membership_and_source_updates_repair_cover_and_recycle_restore_real_bytes() {
     );
     f.tick();
     assert!(f.app.pending_deletion.contains(&id));
+    f.app.open_deletion_review(Some(id));
+    f.app.cancel_deletion(Some(id));
+    assert!(f.app.dialog.is_none());
+    assert!(f.app.pending_deletion.contains(&id));
     recycle(json!({"action":"stage","media_ids":[id],"actor":"test","policy_version":"test"}));
     f.tick();
     assert!(f.app.library.media.is_empty());
@@ -708,4 +712,112 @@ fn replacing_catalog_at_same_path_stops_replay_until_explicit_reopen() {
     assert!(app.catalog.error.is_none());
     assert_eq!(app.library.queries[0].tag, "replacement");
     assert!(app.agent_sync.cursor.is_some());
+}
+
+#[test]
+fn human_review_clicks_preflight_quarantine_and_restore_without_snapshot_or_file_deletion() {
+    fn frame(f: &mut Fixture, events: Vec<egui::Event>, label: &str) -> Option<egui::Pos2> {
+        let output = f.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1050.0, 720.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| f.app.show_dialog(ctx),
+        );
+        output.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+    }
+    fn click(f: &mut Fixture, label: &str) {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let center = loop {
+            if frame(f, vec![], label).is_some() {
+                frame(f, vec![], label);
+                if let Some(point) = frame(f, vec![], label) {
+                    break point;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Button missing: {label}; {}",
+                f.app.form_error
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        for pressed in [true, false] {
+            frame(
+                f,
+                vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                label,
+            );
+        }
+        while f.app.media_review.recycle.busy() {
+            assert!(
+                Instant::now() < deadline,
+                "Background check not completed: {label}"
+            );
+            frame(f, vec![], label);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let mut f = fixture();
+    crate::theme::setup(&f.ctx);
+    f.app.prefs.root = f._directory.path().join("library").display().to_string();
+    let id = f.media.id as usize;
+    let originals = || {
+        [
+            f.media.path.clone(),
+            f.media.path.with_extension("tags.txt"),
+            f.media.path.with_extension("txt"),
+        ]
+    };
+    let paths = originals();
+    let contents = || {
+        paths
+            .iter()
+            .map(|p| std::fs::read(p).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let before = contents();
+    f.app.reject_media(id);
+    f.app.open_deletion_review(Some(id));
+    click(&mut f, "预检本批");
+    assert_eq!(f.app.ingest.stored[&id], f.media);
+    assert!(f.repo.recycled_media_ids().unwrap().is_empty());
+    click(&mut f, "确认移入回收站 · 1 张");
+    assert!(f.app.library.media.is_empty());
+    assert!(f.app.dialog.is_none());
+    assert_eq!(f.repo.recycled_media_ids().unwrap(), BTreeSet::from([id]));
+    assert_eq!(contents(), before);
+    f.app.open_recycle(&f.ctx);
+    // The background result stays bound to its original gallery until polled.
+    assert!(f.app.media_review.recycle.busy());
+    let current = f.app.catalog.path.clone();
+    let other = f._directory.path().join("other.sqlite");
+    f.app.open_catalog(&other);
+    assert_eq!(f.app.catalog.path, current);
+    assert!(!other.exists());
+    assert!(f.app.form_error.contains("切换图库"));
+    click(&mut f, "恢复整批");
+    assert_eq!(f.repo.recycled_media_ids().unwrap(), BTreeSet::from([id]));
+    click(&mut f, "确认恢复");
+    assert!(f.repo.recycled_media_ids().unwrap().is_empty());
+    assert_eq!(f.app.ingest.stored[&id], f.media);
+    assert_eq!(f.app.agent_sync.snapshots, 1);
+    assert_eq!(contents(), before);
 }

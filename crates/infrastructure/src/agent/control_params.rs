@@ -396,10 +396,37 @@ pub enum DownloadSubscriptionArgs {
         #[serde(skip_serializing_if = "Option::is_none")]
         after_id: Option<i64>,
     },
+    /// Schedules, their head counters and one bounded page of recent downloads.
+    Dashboard {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        after_id: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        before_download_id: Option<i64>,
+    },
     Control {
         subscription_id: i64,
         command: SubscriptionAction,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expected_version: Option<String>,
     },
+    /// Change the period, without activating paused or copied schedules.
+    Reschedule {
+        subscription_id: i64,
+        expected_version: String,
+        #[schemars(range(min = 1800, max = 2592000))]
+        interval_seconds: i64,
+    },
+    /// Make the listed active schedules due; only an opted-in daemon can claim.
+    Expedite {
+        #[schemars(length(min = 1, max = 64))]
+        items: Vec<SubscriptionRevision>,
+    },
+}
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionRevision {
+    pub subscription_id: i64,
+    pub expected_version: String,
 }
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -483,6 +510,11 @@ pub struct DoctorArgs {
 #[serde(deny_unknown_fields)]
 pub struct MediaIdArgs {
     pub media_id: i64,
+    /// Current full-image digest. Required when sending composition observations.
+    pub expected_sha256: Option<String>,
+    /// Optional observed regions: protect subjects, avoid dispensable edges.
+    /// Geometry only; neither this query nor the suggested boxes authorize an edit.
+    pub composition: Option<CropComposition>,
 }
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -560,6 +592,7 @@ pub const SCHEMA_OPERATIONS: &[&str] = &[
     "assess",
     "scan",
     "pair",
+    "edit_pair",
     "recycle",
     "delete_rejected",
     "delete_media",
@@ -623,6 +656,7 @@ pub fn operation_schema(operation: &str) -> Option<serde_json::Value> {
         "assess" => schema!(AssessArgs),
         "scan" => schema!(ScanArgs),
         "pair" => schema!(PairArgs),
+        "edit_pair" => schema!(super::edit_pair::Command),
         "recycle" => schema!(super::recycle::Command),
         "delete_rejected" => schema!(DeleteRejectedArgs),
         "delete_media" => schema!(DeleteMediaArgs),

@@ -219,6 +219,7 @@ impl BdmApp {
         if self.ingest_active()
             || self.workflow_active()
             || self.image_editor.active()
+            || self.media_review.recycle.busy()
             || self.media_review.redownload.is_some()
         {
             self.form_error = "任务仍在处理中，请结束后再切换图库。".into();

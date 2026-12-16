@@ -58,6 +58,12 @@ impl BdmApp {
                     ui.horizontal(|ui| {
                         section(ui, "最近入库", "");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !self.demo
+                                && !self.is_capture()
+                                && tool_button(ui, "trash", "回收站", false).clicked()
+                            {
+                                self.open_recycle(ui.ctx());
+                            }
                             if tool_button(ui, "forward", "全部", false).clicked() {
                                 self.navigate(Page::Artist);
                                 self.gallery = true;

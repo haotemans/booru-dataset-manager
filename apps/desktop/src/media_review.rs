@@ -11,6 +11,8 @@ use std::sync::mpsc::Receiver;
 mod training;
 
 pub struct ReviewState {
+    pub(crate) recycle: crate::review::RecyclePanel,
+    pub(crate) order_hint: std::cell::Cell<usize>,
     pub tab: usize,
     pub auto_advance: bool,
     pub refine_hint: String,
@@ -29,6 +31,8 @@ pub struct ReviewState {
     #[cfg(test)]
     reject_button: Option<Rect>,
     #[cfg(test)]
+    next_button: Option<Rect>,
+    #[cfg(test)]
     canvas: Option<Rect>,
     #[cfg(test)]
     pub(crate) load_original_button: Option<Rect>,
@@ -41,6 +45,8 @@ pub struct ReviewState {
 impl Default for ReviewState {
     fn default() -> Self {
         Self {
+            recycle: Default::default(),
+            order_hint: Default::default(),
             tab: 0,
             auto_advance: true,
             refine_hint: String::new(),
@@ -58,6 +64,8 @@ impl Default for ReviewState {
             keep_button: None,
             #[cfg(test)]
             reject_button: None,
+            #[cfg(test)]
+            next_button: None,
             #[cfg(test)]
             canvas: None,
             #[cfg(test)]
@@ -210,7 +218,7 @@ impl BdmApp {
     }
 
     pub(crate) fn show_media_review(&mut self, ctx: &egui::Context, id: usize) -> bool {
-        let Some(media) = self.library.media.iter().find(|m| m.id == id).cloned() else {
+        let Some(media) = self.review_media(id).cloned() else {
             return true;
         };
         if self.media_review.canvas_id != Some(id) {
@@ -254,7 +262,7 @@ impl BdmApp {
                         badge(
                             ui,
                             if self.pending_deletion.contains(&id) {
-                                "待删除"
+                                "待回收"
                             } else if media.keep {
                                 "已通过"
                             } else {
@@ -287,7 +295,7 @@ impl BdmApp {
                                     .add(
                                         egui::Button::new(
                                             RichText::new(format!(
-                                                "待删除 {}",
+                                                "待回收 {}",
                                                 self.pending_deletion.len()
                                             ))
                                             .color(DANGER),
@@ -343,7 +351,9 @@ impl BdmApp {
                     |ui| {
                         ui.spacing_mut().item_spacing.y = 6.0;
                         ui.horizontal(|ui| {
-                            for (value, label) in [(3, "通过"), (1, "拒绝")] {
+                            for (value, label, shortcut) in
+                                [(3, "通过", "W"), (1, "拒绝", "S"), (2, "待定", "E")]
+                            {
                                 let selected = match value {
                                     1 => self.pending_deletion.contains(&id),
                                     3 => media.keep && !self.pending_deletion.contains(&id),
@@ -352,7 +362,7 @@ impl BdmApp {
                                 let button = crate::review_ui::decision(
                                     ui,
                                     label,
-                                    &value.to_string(),
+                                    shortcut,
                                     selected,
                                     value == 3,
                                     value == 1,
@@ -374,14 +384,15 @@ impl BdmApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if icon_button(ui, "forward", "下一张 · →", false).clicked()
+                                    let next = icon_button(ui, "forward", "下一张 · D / →", false);
+                                    #[cfg(test)]
                                     {
+                                        self.media_review.next_button = Some(next.rect);
+                                    }
+                                    if next.clicked() {
                                         navigation = Some(true);
                                     }
-                                    let position = self
-                                        .review_order
-                                        .iter()
-                                        .position(|candidate| *candidate == id);
+                                    let position = self.review_position(id);
                                     ui.add_sized(
                                         [84.0, 40.0],
                                         egui::Label::new(
@@ -393,7 +404,7 @@ impl BdmApp {
                                             .size(13.0),
                                         ),
                                     );
-                                    if icon_button(ui, "back", "上一张 · ←", false).clicked()
+                                    if icon_button(ui, "back", "上一张 · A / ←", false).clicked()
                                     {
                                         navigation = Some(false);
                                     }
@@ -402,35 +413,48 @@ impl BdmApp {
                         });
                     },
                 );
-                if self.media_review.redownload_notice.is_none()
+                let review_keys = self.media_review.redownload_notice.is_none()
+                    && !self.image_editor.active()
+                    && !self.image_editor.visible
+                    && !self.image_editor.cropping
+                    && self.image_editor.preview.is_none()
                     && !ctx.wants_keyboard_input()
-                    && !ctx.input(|i| i.modifiers.any())
-                {
+                    && !ctx.memory(|m| m.any_popup_open());
+                if review_keys && !ctx.input(|i| i.modifiers.any()) {
                     ctx.input_mut(|i| {
-                        for (key, value) in [
-                            (egui::Key::Num1, 1),
-                            (egui::Key::Delete, 1),
-                            (egui::Key::Num3, 3),
-                        ] {
-                            if i.consume_key(egui::Modifiers::NONE, key) {
-                                decision = Some(value);
+                        i.events.retain(|event| {
+                            let egui::Event::Key {
+                                key,
+                                pressed: true,
+                                repeat: false,
+                                modifiers,
+                                ..
+                            } = event
+                            else {
+                                return true;
+                            };
+                            if modifiers.any() {
+                                return true;
                             }
-                        }
-                        if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
-                            navigation = Some(false);
-                        }
-                        if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
-                            navigation = Some(true);
-                        }
-                        if i.consume_key(egui::Modifiers::NONE, egui::Key::Space)
-                            && !self.selected_media.remove(&id)
-                        {
-                            self.selected_media.insert(id);
-                        }
+                            use egui::Key;
+                            match key {
+                                Key::W | Key::Num3 => decision = Some(3),
+                                Key::S | Key::Num1 | Key::Delete => decision = Some(1),
+                                Key::E => decision = Some(2),
+                                Key::A | Key::ArrowLeft => navigation = Some(false),
+                                Key::D | Key::ArrowRight => navigation = Some(true),
+                                Key::Space => {
+                                    if !self.selected_media.remove(&id) {
+                                        self.selected_media.insert(id);
+                                    }
+                                }
+                                _ => return true,
+                            }
+                            false
+                        });
                     });
                 }
-                if self.media_review.redownload_notice.is_none()
-                    && !ctx.wants_keyboard_input()
+                if review_keys
                     && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A))
                 {
                     self.selected_media
@@ -1974,6 +1998,66 @@ mod tests {
     }
 
     #[test]
+    fn quick_review_preserves_scope_and_ignores_modified_repeated_and_editor_keys() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let mut app = sample();
+        app.review_order = vec![3, 99, 8, 11];
+        app.media_review.auto_advance = false;
+        frame(&ctx, &mut app, vec2(1050.0, 720.0), Vec::new());
+        key(&ctx, &mut app, egui::Key::D);
+        assert!(matches!(app.dialog, Some(Dialog::Media(8))));
+        key(&ctx, &mut app, egui::Key::A);
+        assert!(matches!(app.dialog, Some(Dialog::Media(3))));
+        // egui derives repeat from keys_down, not the event's supplied flag.
+        // Hold Ctrl+S, release Ctrl while S repeats, then release S.
+        for (pressed, modifiers) in [
+            (true, egui::Modifiers::CTRL),
+            (true, egui::Modifiers::NONE),
+            (false, egui::Modifiers::NONE),
+        ] {
+            frame(
+                &ctx,
+                &mut app,
+                vec2(1050.0, 720.0),
+                vec![egui::Event::Key {
+                    key: egui::Key::S,
+                    physical_key: Some(egui::Key::S),
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                }],
+            );
+            assert!(app.pending_deletion.is_empty());
+        }
+        app.image_editor.visible = true;
+        let kept = app.review_media(3).unwrap().keep;
+        let selected = app.selected_media.clone();
+        for shortcut in [
+            egui::Key::S,
+            egui::Key::Num1,
+            egui::Key::Delete,
+            egui::Key::Num3,
+            egui::Key::Space,
+            egui::Key::ArrowLeft,
+            egui::Key::ArrowRight,
+        ] {
+            key(&ctx, &mut app, shortcut);
+            assert!(app.pending_deletion.is_empty());
+            assert!(matches!(app.dialog, Some(Dialog::Media(3))));
+            assert_eq!(app.review_media(3).unwrap().keep, kept);
+            assert_eq!(app.selected_media, selected);
+        }
+        app.image_editor.visible = false;
+        key(&ctx, &mut app, egui::Key::S);
+        assert!(app.pending_deletion.contains(&3));
+        key(&ctx, &mut app, egui::Key::E);
+        assert!(!app.review_media(3).unwrap().keep && app.pending_deletion.is_empty());
+        key(&ctx, &mut app, egui::Key::W);
+        assert!(app.review_media(3).unwrap().keep);
+    }
+
+    #[test]
     fn pass_and_reject_buttons_keep_rejections_in_the_confirmation_queue() {
         let ctx = egui::Context::default();
         crate::theme::setup(&ctx);
@@ -2344,6 +2428,28 @@ mod tests {
             assert_eq!(app.media_review.view.pan, egui::Vec2::ZERO);
             key(&ctx, &mut app, egui::Key::ArrowRight);
             frame(&ctx, &mut app, size, Vec::new());
+            assert!(matches!(app.dialog, Some(Dialog::Media(3))));
+            assert_eq!(app.image_editor.regions.len(), 1);
+            // Only deliberate on-screen navigation can discard the active region.
+            let next = app.media_review.next_button.unwrap().center();
+            for pressed in [true, false] {
+                frame(
+                    &ctx,
+                    &mut app,
+                    size,
+                    vec![
+                        egui::Event::PointerMoved(next),
+                        egui::Event::PointerButton {
+                            pos: next,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            frame(&ctx, &mut app, size, Vec::new());
+            assert!(matches!(app.dialog, Some(Dialog::Media(2))));
             assert!(app.image_editor.regions.is_empty());
             assert!(app.open_original(2).is_err()); // Synthetic capture must never launch the OS viewer.
         }

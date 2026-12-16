@@ -95,7 +95,43 @@ Approval, quality, annotation correctness, and blob availability are assertions
 by the producer of the input manifest. The planner does not read image/annotation
 blobs, validate their semantics, enforce that a recipe version is unique, freeze
 the catalog, protect blobs against removal, or regenerate missing bytes. It
-does not yet launch the exporter or verify full dataset replay. The existing
-GUI/CLI exports are unchanged; connect a content-retaining snapshot/export
-workflow separately. Save both input files together with the plan and verify
-blob digests at any future point of use.
+does not launch an exporter or verify dataset replay on its own. Save both
+input files together with the plan and verify blob digests at any future point
+of use.
+
+## Desktop: export and freeze a selection
+
+The separate **图库 → 配方导出** workflow builds the planner input directly
+from the live catalog. Select 1–256 local, kept images (including across pages),
+choose an existing empty absolute destination outside the library, and use
+**预检配方**. Edit the name/version, seed, validation share, aesthetic floor
+and six caption weights. The optional aesthetic floor uses the current
+image’s validated aesthetic rating ×10, rounded down; zero disables the filter.
+Tag TXT must be current, complete, on disk and either human-reviewed or pinned
+to the current image and text. A missing/stale image, pending deletion or
+unresolved review blocks the selection. Specialty caption modes use validated
+training fields, not arbitrary unbound prose.
+
+The default is all train. For a validation split include complete near-duplicate
+groups. Selected rows with identical working images or original digests are
+linked, as are selected duplicate candidates. Enter other known relations
+(editing, variations, derivations) under **补充同组 ID**, for example
+`10,11,12;20,21`. Unknown relationships cannot be inferred. Review the
+resulting counts, IDs, modes, exclusions and disk estimate. **确认导出并冻结**
+confirms the reviewed selection. Preview, copying, pinning and verification
+run off the render thread. Changing the selection invalidates the preview.
+
+- `images/` is a normal flat export with native-size images, Tag sidecars,
+  provenance receipts and `annotations.jsonl`. Training directly on all TXT
+  files ignores split and sampling choices.
+- `snapshot/` is an independently verified [offline snapshot](OFFLINE_SNAPSHOT_V1.md).
+  The final `snapshot/recipe-<sha256>.json` receipt contains the recipe,
+  algorithms, snapshot ID, exclusions, per-image split and actual sampled
+  `text`. Resolve each sample's `image` relative to the **images** directory.
+  Keep the recipe receipt with the snapshot; verify its filename digest
+  separately. The offline snapshot ID covers the flat export, not the recipe.
+- Missing recipe receipt means the package was **not** confirmed. A flat
+  export workflow may have succeeded even if later pinning or verification
+  failed. Keep interrupted output for inspection, retry in a fresh destination,
+  and never use a partial package for training. This bounded path does not
+  incrementally update or resume a previously frozen package.

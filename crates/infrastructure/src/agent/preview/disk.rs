@@ -8,13 +8,18 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 const CACHE_DIR: &str = ".bdm-preview-v1";
 const MAGIC: &[u8] = b"BDM-VIEW-1\0";
 const MAX_HEADER: usize = 4096;
 const MAX_OBJECT: usize = 20 * 1024 * 1024;
+// Local cache contention is an optimization, not authority over a lease.
+// Allow a normal target-disk write to finish, and a different process time to
+// render an enormous PNG, but never wait forever on an advisory cache lock.
+const LRU_WAIT: Duration = Duration::from_millis(250);
+const SLOT_WAIT: Duration = Duration::from_secs(30);
 
 pub(super) struct Flight {
     dir: PathBuf,
@@ -40,7 +45,7 @@ fn regular(meta: &fs::Metadata) -> bool {
     meta.is_file() && !meta.file_type().is_symlink()
 }
 
-fn lock(path: &Path) -> io::Result<File> {
+fn lock(path: &Path, max_wait: Duration) -> io::Result<File> {
     match path.symlink_metadata() {
         Ok(meta) if !regular(&meta) => return Err(io::ErrorKind::InvalidData.into()),
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -52,8 +57,21 @@ fn lock(path: &Path) -> io::Result<File> {
         .create(true)
         .truncate(false)
         .open(path)?;
-    fs2::FileExt::lock_exclusive(&file)?;
-    Ok(file)
+    let start = Instant::now();
+    let busy = fs2::lock_contended_error();
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(file),
+            Err(error) if error.raw_os_error() == busy.raw_os_error() => {
+                let remaining = max_wait.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(20)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn checksum(key: &str, header: &[u8], pixels: &[u8]) -> [u8; 32] {
@@ -93,7 +111,7 @@ impl Flight {
         }
         // Only manage files inside a BDM-owned directory. A pre-existing
         // directory containing anything else is not ours to prune.
-        let guard = lock(&dir.join("lru.lock")).ok()?;
+        let guard = lock(&dir.join("lru.lock"), LRU_WAIT).ok()?;
         let marker = dir.join("owner.bdm");
         if !marker.try_exists().ok()? {
             if fs::read_dir(&dir)
@@ -112,7 +130,7 @@ impl Flight {
             return None;
         }
         drop(guard);
-        let slot = lock(&dir.join(format!("slot-{slot}.lock"))).ok()?;
+        let slot = lock(&dir.join(format!("slot-{slot}.lock")), SLOT_WAIT).ok()?;
         Some(Self {
             dir,
             budget,
@@ -126,7 +144,7 @@ impl Flight {
         options: &PreviewOptions,
         native: (u32, u32),
     ) -> Option<Cached> {
-        let _guard = lock(&self.dir.join("lru.lock")).ok()?;
+        let _guard = lock(&self.dir.join("lru.lock"), LRU_WAIT).ok()?;
         let path = self.dir.join(format!("{key}.bdmv"));
         let meta = path.symlink_metadata().ok()?;
         if !regular(&meta) || meta.len() > self.budget.min(MAX_OBJECT) as u64 {
@@ -204,7 +222,7 @@ impl Flight {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let checksum = checksum(key, &header, pixels);
-        let _guard = lock(&self.dir.join("lru.lock"))?;
+        let _guard = lock(&self.dir.join("lru.lock"), LRU_WAIT)?;
         let path = self.dir.join(format!("{key}.bdmv"));
         let mut retained = Vec::new();
         let mut needed = size;
@@ -261,5 +279,21 @@ impl Flight {
         // Never replace a pre-existing link or a concurrently created path.
         fs::hard_link(&stage, path)?;
         fs::remove_file(stage)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held_cache_lock_times_out_and_can_be_reacquired() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("lru.lock");
+        let held = lock(&path, Duration::ZERO).unwrap();
+        let result = lock(&path, Duration::from_millis(30)).unwrap_err();
+        assert_eq!(result.kind(), io::ErrorKind::TimedOut);
+        drop(held);
+        assert!(lock(&path, Duration::ZERO).is_ok());
     }
 }

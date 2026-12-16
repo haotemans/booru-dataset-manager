@@ -319,7 +319,7 @@ fn page(mut rows: Vec<Value>, field: &str) -> ServiceReply {
     };
     result(json!({(field):rows,"next_after_id":next,"next":action}))
 }
-fn rect(bbox: [u32; 4], dims: (u32, u32)) -> Result<CropRect, IngestError> {
+pub(super) fn rect(bbox: [u32; 4], dims: (u32, u32)) -> Result<CropRect, IngestError> {
     let [x1, y1, x2, y2] = bbox;
     if x1 >= x2 || y1 >= y2 || x2 > 1000 || y2 > 1000 {
         return Err(guidance_error(
@@ -549,6 +549,26 @@ pub(super) fn view(
     }
     Ok(reply)
 }
+/// Shared by the bounded composition planner, preview and actual apply.
+pub(super) fn crop_geometry(
+    mut selection: CropRect,
+    ratio: &str,
+) -> Result<(CropRect, bdm_domain::training::BucketChoice), IngestError> {
+    let choice = bdm_domain::training::best_bucket(selection.width, selection.height, ratio)
+        .map_err(|message| {
+            guidance_error(
+                "bucket_unavailable",
+                message,
+                json!({"action":"adjust_crop"}),
+            )
+        })?;
+    selection.x += choice.native_crop[0];
+    selection.y += choice.native_crop[1];
+    selection.width = choice.native_crop[2];
+    selection.height = choice.native_crop[3];
+    Ok((selection, choice))
+}
+
 pub(super) fn crop(
     repo: &mut SqliteCatalog,
     settings: &Settings,
@@ -558,26 +578,10 @@ pub(super) fn crop(
     provenance(&args.reason, &args.model)?;
     let m = media(repo, settings, args.media_id, Some(&args.expected_sha256))?;
     seen(settings, &m.sha256)?;
-    let mut selection = rect(args.bbox_1000_xyxy, m.dimensions())?;
+    let selection = rect(args.bbox_1000_xyxy, m.dimensions())?;
     let ratio=args.ratio.as_deref().filter(|ratio|bdm_domain::training::RATIOS.iter().any(|r|r.0==*ratio))
         .ok_or_else(||guidance_error("crop_ratio_required","Choose one of the existing 17 preset ratios after viewing the image; bbox is a visual proposal, not automatic whole-image alignment.",json!({"tool":"bdm_crop","action":"choose_ratio_and_propose_crop"})))?;
-    // Agent proposals use the selected preset and actual Kohya geometry. Native
-    // pixels removed by this adjustment are visible in the preview before apply.
-    let bucket = {
-        let choice = bdm_domain::training::best_bucket(selection.width, selection.height, ratio)
-            .map_err(|message| {
-                guidance_error(
-                    "bucket_unavailable",
-                    message,
-                    json!({"action":"adjust_crop"}),
-                )
-            })?;
-        selection.x += choice.native_crop[0];
-        selection.y += choice.native_crop[1];
-        selection.width = choice.native_crop[2];
-        selection.height = choice.native_crop[3];
-        Some(choice)
-    };
+    let (selection, bucket) = crop_geometry(selection, ratio)?;
     let key = (m.id, m.sha256.clone(), args.bbox_1000_xyxy);
     let receipt = settings
         .previews

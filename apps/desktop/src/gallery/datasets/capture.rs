@@ -99,6 +99,32 @@ impl Fixture {
     }
     #[cfg(debug_assertions)]
     pub(super) fn advance(&mut self, step: usize) -> Result<(), Error> {
+        if step == 6 {
+            let mut repo = SqliteCatalog::connect_existing(&self.scope.catalog, false)?;
+            let mut panel = Panel::new(self.scope.clone());
+            panel.recipe.open = true;
+            let dest = self._temp.path().join("training-set");
+            std::fs::create_dir(&dest)?;
+            panel.recipe.output = dest.display().to_string();
+            for &id in &self.ids {
+                let media = repo.media_by_id(id)?.ok_or("missing fixture image")?;
+                repo.write_artifact(&media, "tags", "gradient, colorful", "fixture", "complete")?;
+                repo.review_artifact(id, "tags")?;
+                self.app.selected_media.insert(id as usize);
+            }
+            self.app.dataset_panel = Some(panel);
+            return Ok(());
+        }
+        if (7..=8).contains(&step) {
+            let mut panel = self
+                .app
+                .dataset_panel
+                .take()
+                .ok_or("missing recipe editor")?;
+            panel.recipe.advance(&self.app, &self.scope, step)?;
+            self.app.dataset_panel = Some(panel);
+            return Ok(());
+        }
         if step == 1 {
             self.create()?;
             return Ok(());
@@ -150,13 +176,16 @@ pub(crate) fn launch(
     dir: PathBuf,
 ) -> Result<Box<dyn eframe::App>, Error> {
     use eframe::egui;
-    const FILES: [&str; 6] = [
+    const FILES: [&str; 9] = [
         "datasets-empty",
         "datasets-created",
         "datasets-members",
         "datasets-duplicate",
         "datasets-review",
         "datasets-conflict",
+        "datasets-recipe",
+        "datasets-preflight",
+        "datasets-frozen",
     ];
     if dir.join("capture.complete").exists()
         || FILES

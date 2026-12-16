@@ -11,7 +11,7 @@ use bdm_domain::ingest::StoredMedia;
 use rmcp::handler::server::wrapper::Parameters;
 use std::sync::atomic::AtomicBool;
 
-fn reject(s: &AgentService, m: &StoredMedia) {
+pub(super) fn reject(s: &AgentService, m: &StoredMedia) {
     ok(s, "view", json!({"media_id":m.id}));
     ok(
         s,
@@ -20,11 +20,11 @@ fn reject(s: &AgentService, m: &StoredMedia) {
     );
 }
 
-fn stage(ids: &[i64]) -> Value {
+pub(super) fn stage(ids: &[i64]) -> Value {
     json!({"action":"stage","media_ids":ids,"actor":"test-runner","policy_version":"fixture-v1"})
 }
 
-fn preview(s: &AgentService, mut request: Value) -> Value {
+pub(super) fn preview(s: &AgentService, mut request: Value) -> Value {
     let plan = ok(s, "recycle", request.clone());
     assert_eq!(plan["applied"], false);
     request["expected_plan_sha256"] = plan["plan_sha256"].clone();

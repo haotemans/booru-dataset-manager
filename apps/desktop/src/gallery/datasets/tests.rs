@@ -65,7 +65,7 @@ fn click(f: &mut Fixture, ctx: &egui::Context, label: &str) {
         .app
         .dataset_panel
         .as_ref()
-        .is_some_and(|p| p.busy.is_some())
+        .is_some_and(|p| p.busy.is_some() || p.recipe.busy())
     {
         assert!(Instant::now() < deadline, "dataset worker stalled");
         frame(f, ctx, vec![]);
@@ -197,4 +197,73 @@ fn native_capture_stages_use_real_queries_and_thumbnails() {
         .error
         .unwrap()
         .contains("已被修改"));
+    for step in 6..9 {
+        f.advance(step).unwrap();
+        let text = frame(&mut f, &ctx, vec![]);
+        let expected = ["预检配方", "确认导出并冻结", "已冻结并校验 3 张"][step - 6];
+        assert!(text.iter().any(|(t, _)| t.contains(expected)), "{text:?}");
+    }
+}
+
+#[test]
+fn gallery_recipe_checks_selection_and_freezes_real_gallery_exports() {
+    let ctx = egui::Context::default();
+    crate::theme::setup(&ctx);
+    let mut f = Fixture::new().unwrap();
+    let dest = f.scope.catalog.parent().unwrap().join("训练包");
+    std::fs::create_dir(&dest).unwrap();
+    let mut repo = SqliteCatalog::connect_existing(&f.scope.catalog, false).unwrap();
+    for &id in &f.ids {
+        let media = repo.media_by_id(id).unwrap().unwrap();
+        repo.write_artifact(&media, "tags", "gradient, colorful", "human", "complete")
+            .unwrap();
+        repo.review_artifact(id, "tags").unwrap();
+        f.app.selected_media.insert(id as usize);
+    }
+    click(&mut f, &ctx, "配方导出");
+    f.app.dataset_panel.as_mut().unwrap().recipe.output = dest.to_str().unwrap().into();
+    click(&mut f, &ctx, "预检配方");
+    let editor = &f.app.dataset_panel.as_ref().unwrap().recipe;
+    assert!(editor.approved.is_some(), "{:?}", editor.error);
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+    f.app.selected_media.remove(&(f.ids[2] as usize));
+    frame(&mut f, &ctx, vec![]);
+    assert!(f
+        .app
+        .dataset_panel
+        .as_ref()
+        .unwrap()
+        .recipe
+        .approved
+        .is_none());
+    click(&mut f, &ctx, "预检配方");
+    click(&mut f, &ctx, "确认导出并冻结");
+    let editor = &f.app.dataset_panel.as_ref().unwrap().recipe;
+    assert!(
+        editor
+            .notice
+            .as_ref()
+            .is_some_and(|v| v.contains("校验 2 张")),
+        "{:?}",
+        editor.error
+    );
+    let receipt = std::fs::read_dir(dest.join("snapshot"))
+        .unwrap()
+        .filter_map(|r| r.ok())
+        .find(|r| r.file_name().to_string_lossy().starts_with("recipe-"))
+        .unwrap();
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(receipt.path()).unwrap()).unwrap();
+    let samples = receipt["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 2);
+    for sample in samples {
+        let image = dest.join("images").join(sample["image"].as_str().unwrap());
+        assert_eq!(
+            sample["text"],
+            std::fs::read_to_string(image.with_extension("txt")).unwrap()
+        );
+        assert_eq!(image::image_dimensions(image).unwrap(), (240, 180));
+    }
+    assert_eq!(repo.list_workflows().unwrap()[0].state, "completed");
+    assert!(f.app.pending_deletion.is_empty());
 }
