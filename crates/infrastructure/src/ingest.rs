@@ -517,7 +517,11 @@ impl SqliteCatalog {
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
         let ids: Vec<i64> = {
             let mut query = storage(self.connection.prepare(
-                "SELECT m.id FROM media m WHERE NOT EXISTS (SELECT 1 FROM text_artifacts a WHERE a.media_id=m.id AND a.kind='tags' AND a.is_current=1)",
+                // A pending legacy delete may already have moved its text rows.
+                // Its remaining sidecars may now be the only copy of manual edits.
+                "SELECT m.id FROM media m
+                 WHERE NOT EXISTS (SELECT 1 FROM deletion_journal j WHERE j.media_id=m.id)
+                   AND NOT EXISTS (SELECT 1 FROM text_artifacts a WHERE a.media_id=m.id AND a.kind='tags' AND a.is_current=1)",
             ))?;
             storage(
                 query
