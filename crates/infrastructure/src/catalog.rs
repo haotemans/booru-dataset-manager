@@ -1,17 +1,10 @@
 use bdm_domain::catalog::{AddCollectionResult, CollectionKind, CollectionRecord, SourceTag};
 use bdm_ports::{CatalogError, CollectionRepository};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use sha2::{Digest, Sha256};
 use std::{path::Path, time::Duration};
 
-const MIGRATION: &str = include_str!("migrations/001_collections.sql");
-const MEDIA_MIGRATION: &str = include_str!("migrations/002_media.sql");
-const WORKFLOW_MIGRATION: &str = include_str!("migrations/003_workflows.sql");
-const DISCOVERY_MIGRATION: &str = include_str!("migrations/004_discovered_artists.sql");
-const QUERY_MIGRATION: &str = include_str!("migrations/005_download_queries.sql");
-const SOURCE_MIGRATION: &str = include_str!("migrations/006_source_providers.sql");
-const PIXIV_MIGRATION: &str = include_str!("migrations/007_pixiv.sql");
-const SCHEMA_VERSION: i64 = 7;
+mod migration;
+use migration::SCHEMA_VERSION;
 
 pub struct SqliteCatalog {
     pub(crate) connection: Connection,
@@ -32,12 +25,7 @@ impl SqliteCatalog {
         connection
             .busy_timeout(Duration::from_secs(3))
             .map_err(|_| CatalogError::Storage)?;
-        let version: i64 = connection
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .map_err(|_| CatalogError::Schema)?;
-        if version != SCHEMA_VERSION {
-            return Err(CatalogError::Schema);
-        }
+        migration::require_current(&connection)?;
         connection
             .pragma_update(None, "foreign_keys", true)
             .map_err(|_| CatalogError::Storage)?;
@@ -61,17 +49,6 @@ impl SqliteCatalog {
             std::fs::create_dir_all(parent).map_err(|_| CatalogError::Storage)?;
         }
         let connection = Connection::open(path).map_err(|_| CatalogError::Storage)?;
-        let version: i64 = connection
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .map_err(|_| CatalogError::Schema)?;
-        if (1..SCHEMA_VERSION).contains(&version) {
-            let backup = path.with_extension(format!("pre-v{version}.sqlite3"));
-            if !backup.exists() {
-                connection
-                    .backup(rusqlite::DatabaseName::Main, &backup, None)
-                    .map_err(|_| CatalogError::Storage)?;
-            }
-        }
         let mut catalog = Self::initialize(connection)?;
         catalog.media_lock = crate::coordination::media_lock(path);
         catalog.recover_overwrites_on_open(false)?;
@@ -86,6 +63,7 @@ impl SqliteCatalog {
         connection
             .busy_timeout(Duration::from_secs(3))
             .map_err(|_| CatalogError::Storage)?;
+        migration::preflight(&connection)?;
         connection
             // Collection table rebuilds preserve IDs and validate references before commit.
             .pragma_update(None, "foreign_keys", false)
@@ -93,185 +71,7 @@ impl SqliteCatalog {
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| CatalogError::Storage)?;
-        let version: i64 = tx
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .map_err(|_| CatalogError::Schema)?;
-        let checksum = format!(
-            "{:x}",
-            Sha256::digest(MIGRATION.replace("\r\n", "\n").as_bytes())
-        );
-        match version {
-            0 => {
-                let tables: i64 = tx.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |row| row.get(0)).map_err(|_| CatalogError::Schema)?;
-                if tables != 0 {
-                    return Err(CatalogError::Schema);
-                }
-                tx.execute_batch(MIGRATION)
-                    .map_err(|_| CatalogError::Schema)?;
-                tx.execute(
-                    "INSERT INTO schema_migrations(version, checksum) VALUES(1, ?1)",
-                    [&checksum],
-                )
-                .map_err(|_| CatalogError::Schema)?;
-            }
-            1..=SCHEMA_VERSION => {
-                let saved: String = tx
-                    .query_row(
-                        "SELECT checksum FROM schema_migrations WHERE version=1",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .map_err(|_| CatalogError::Schema)?;
-                if saved != checksum {
-                    return Err(CatalogError::Schema);
-                }
-            }
-            _ => return Err(CatalogError::Schema),
-        }
-        let media_checksum = format!(
-            "{:x}",
-            Sha256::digest(MEDIA_MIGRATION.replace("\r\n", "\n").as_bytes())
-        );
-        if version < 2 {
-            tx.execute_batch(MEDIA_MIGRATION)
-                .map_err(|_| CatalogError::Schema)?;
-            tx.execute(
-                "INSERT INTO schema_migrations(version, checksum) VALUES(2, ?1)",
-                [&media_checksum],
-            )
-            .map_err(|_| CatalogError::Schema)?;
-        } else {
-            let saved: String = tx
-                .query_row(
-                    "SELECT checksum FROM schema_migrations WHERE version=2",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|_| CatalogError::Schema)?;
-            if saved != media_checksum {
-                return Err(CatalogError::Schema);
-            }
-        }
-        let workflow_checksum = format!(
-            "{:x}",
-            Sha256::digest(WORKFLOW_MIGRATION.replace("\r\n", "\n").as_bytes())
-        );
-        if version < 3 {
-            tx.execute_batch(WORKFLOW_MIGRATION)
-                .map_err(|_| CatalogError::Schema)?;
-            tx.execute(
-                "INSERT INTO schema_migrations(version, checksum) VALUES(3, ?1)",
-                [&workflow_checksum],
-            )
-            .map_err(|_| CatalogError::Schema)?;
-        } else {
-            let saved: String = tx
-                .query_row(
-                    "SELECT checksum FROM schema_migrations WHERE version=3",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|_| CatalogError::Schema)?;
-            if saved != workflow_checksum {
-                return Err(CatalogError::Schema);
-            }
-        }
-        let discovery_checksum = format!(
-            "{:x}",
-            Sha256::digest(DISCOVERY_MIGRATION.replace("\r\n", "\n").as_bytes())
-        );
-        if version < 4 {
-            tx.execute_batch(DISCOVERY_MIGRATION)
-                .map_err(|_| CatalogError::Schema)?;
-            tx.execute(
-                "INSERT INTO schema_migrations(version, checksum) VALUES(4, ?1)",
-                [&discovery_checksum],
-            )
-            .map_err(|_| CatalogError::Schema)?;
-        } else {
-            let saved: String = tx
-                .query_row(
-                    "SELECT checksum FROM schema_migrations WHERE version=4",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|_| CatalogError::Schema)?;
-            if saved != discovery_checksum {
-                return Err(CatalogError::Schema);
-            }
-        }
-        let query_checksum = format!(
-            "{:x}",
-            Sha256::digest(QUERY_MIGRATION.replace("\r\n", "\n").as_bytes())
-        );
-        if version < 5 {
-            tx.execute_batch(QUERY_MIGRATION)
-                .map_err(|_| CatalogError::Schema)?;
-            tx.execute(
-                "INSERT INTO schema_migrations(version, checksum) VALUES(5, ?1)",
-                [&query_checksum],
-            )
-            .map_err(|_| CatalogError::Schema)?;
-        } else {
-            let saved: String = tx
-                .query_row(
-                    "SELECT checksum FROM schema_migrations WHERE version=5",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|_| CatalogError::Schema)?;
-            if saved != query_checksum {
-                return Err(CatalogError::Schema);
-            }
-        }
-        let source_checksum = format!(
-            "{:x}",
-            Sha256::digest(SOURCE_MIGRATION.replace("\r\n", "\n").as_bytes())
-        );
-        if version < 6 {
-            tx.execute_batch(SOURCE_MIGRATION)
-                .map_err(|_| CatalogError::Schema)?;
-            tx.execute(
-                "INSERT INTO schema_migrations(version,checksum) VALUES(6,?1)",
-                [&source_checksum],
-            )
-            .map_err(|_| CatalogError::Schema)?;
-        } else {
-            let saved: String = tx
-                .query_row(
-                    "SELECT checksum FROM schema_migrations WHERE version=6",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|_| CatalogError::Schema)?;
-            if saved != source_checksum {
-                return Err(CatalogError::Schema);
-            }
-        }
-        let pixiv_checksum = format!(
-            "{:x}",
-            Sha256::digest(PIXIV_MIGRATION.replace("\r\n", "\n").as_bytes())
-        );
-        if version < SCHEMA_VERSION {
-            tx.execute_batch(PIXIV_MIGRATION)
-                .map_err(|_| CatalogError::Schema)?;
-            tx.execute(
-                "INSERT INTO schema_migrations(version,checksum) VALUES(7,?1)",
-                [&pixiv_checksum],
-            )
-            .map_err(|_| CatalogError::Schema)?;
-        } else {
-            let saved: String = tx
-                .query_row(
-                    "SELECT checksum FROM schema_migrations WHERE version=7",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|_| CatalogError::Schema)?;
-            if saved != pixiv_checksum {
-                return Err(CatalogError::Schema);
-            }
-        }
+        migration::apply(&tx)?;
         // Additive agent state: no schema-version bump or database snapshot is
         // needed. Image files and immutable source metadata are untouched.
         tx.execute_batch(
@@ -500,22 +300,14 @@ impl CollectionRepository for SqliteCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn v5_provider_migration_preserves_original_identities_jobs_and_foreign_keys() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("catalog.sqlite3");
         let connection = Connection::open(&path).unwrap();
-        for (index, sql) in [
-            MIGRATION,
-            MEDIA_MIGRATION,
-            WORKFLOW_MIGRATION,
-            DISCOVERY_MIGRATION,
-            QUERY_MIGRATION,
-        ]
-        .iter()
-        .enumerate()
-        {
+        for (index, sql) in migration::SCRIPTS[..5].iter().enumerate() {
             connection.execute_batch(sql).unwrap();
             connection
                 .execute(
@@ -638,15 +430,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("catalog.sqlite3");
         let connection = Connection::open(&path).unwrap();
-        for (index, sql) in [
-            MIGRATION,
-            MEDIA_MIGRATION,
-            WORKFLOW_MIGRATION,
-            DISCOVERY_MIGRATION,
-        ]
-        .iter()
-        .enumerate()
-        {
+        for (index, sql) in migration::SCRIPTS[..4].iter().enumerate() {
             connection.execute_batch(sql).unwrap();
             connection
                 .execute(

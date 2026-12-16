@@ -380,7 +380,11 @@ impl SqliteCatalog {
             if apply {
                 let leased:bool=storage(self.connection.query_row("SELECT EXISTS(SELECT 1 FROM agent_work WHERE media_id=?1 AND lease IS NOT NULL AND expires>unixepoch())",[id],|r|r.get(0)))?;
                 if leased {
-                    return Err(IngestError::StorageDetails(serde_json::json!({"code":"media_leased","message":"Release active work before repairing its saved identities"}).to_string()));
+                    return Err(IngestError::Feedback {
+                        code: "media_leased",
+                        message: "Release active work before repairing its saved identities",
+                        next: None,
+                    });
                 }
             }
             let media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;

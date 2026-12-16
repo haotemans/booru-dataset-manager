@@ -1,6 +1,8 @@
 //! Durable local control plane. SQLite transactions fence Agent leases; the
 //! daemon prepares work. Google screening is opt-in and budgeted per pipeline.
 use super::{
+    collection_scope,
+    contract::{JobAction, JobProgress, TaskState},
     params::*,
     service::{AgentService, ServiceReply},
     tools, Settings,
@@ -37,19 +39,20 @@ pub(super) fn now() -> i64 {
         .unwrap_or_default()
         .as_secs() as i64
 }
-fn error(code: &str, message: &str) -> IngestError {
-    IngestError::StorageDetails(
-        json!({"code":code,"message":message,"next":{"action":"correct_or_resume_requested_work"}})
-            .to_string(),
+fn error(code: &'static str, message: &'static str) -> IngestError {
+    super::contract::feedback(
+        code,
+        message,
+        Some(json!({"action":"correct_or_resume_requested_work"})),
     )
 }
-fn number(v: &Value, key: &str) -> Result<i64, IngestError> {
+fn number(v: &Value, key: &'static str) -> Result<i64, IngestError> {
     v[key]
         .as_i64()
         .filter(|n| *n > 0)
         .ok_or_else(|| error("invalid_arguments", key))
 }
-fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, IngestError> {
+fn text<'a>(v: &'a Value, key: &'static str) -> Result<&'a str, IngestError> {
     v[key]
         .as_str()
         .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
@@ -164,6 +167,7 @@ pub fn plan(repo: &SqliteCatalog, input: &Value) -> Result<Value, IngestError> {
                 "illustration_minimum",
                 "media_ids",
                 "collection",
+                "collection_id",
                 "outputs",
                 "overwrite",
                 "destination",
@@ -193,23 +197,38 @@ pub fn plan(repo: &SqliteCatalog, input: &Value) -> Result<Value, IngestError> {
             ));
         }
     }
-    let mut ids: BTreeSet<i64> = input["media_ids"]
-        .as_array()
-        .map(|a| a.iter().filter_map(Value::as_i64).collect())
-        .unwrap_or_default();
-    if input["media_ids"]
-        .as_array()
-        .is_some_and(|a| a.len() != ids.len() || ids.iter().any(|n| *n <= 0))
-    {
-        return Err(error("invalid_scope", "Use distinct positive IDs"));
-    }
-    if let Some(tag) = input["collection"].as_str() {
-        if !ids.is_empty() {
-            return Err(error("invalid_scope", "Use media_ids OR collection"));
+    let (ids, collection_id) = if let Some(media_ids) = input.get("media_ids") {
+        if input.get("collection_id").is_some() || input.get("collection").is_some() {
+            return Err(error(
+                "invalid_scope",
+                "Choose media_ids, collection_id or collection",
+            ));
         }
-        let mut q=storage(repo.connection.prepare("SELECT DISTINCT cm.media_id FROM collections c JOIN collection_media cm ON cm.collection_id=c.id WHERE c.tag=?1 ORDER BY cm.media_id LIMIT 10001"))?;
-        ids = storage(q.query_map([tag], |r| r.get(0)).and_then(|r| r.collect()))?;
-    }
+        let media_ids = media_ids
+            .as_array()
+            .ok_or_else(|| error("invalid_scope", "Use distinct positive IDs"))?;
+        let ids: BTreeSet<i64> = media_ids.iter().filter_map(Value::as_i64).collect();
+        if media_ids.len() != ids.len() || ids.iter().any(|n| *n <= 0) {
+            return Err(error("invalid_scope", "Use distinct positive IDs"));
+        }
+        (ids, None)
+    } else {
+        let id = input
+            .get("collection_id")
+            .map(|_| number(input, "collection_id"))
+            .transpose()?;
+        let tag = input
+            .get("collection")
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| error("invalid_arguments", "collection"))
+            })
+            .transpose()?;
+        let (id, _) = super::collection_scope::resolve(repo, id, tag)?
+            .ok_or_else(|| error("invalid_scope", "Unknown collection"))?;
+        let members = super::collection_scope::members(repo, id, 0, 10001)?;
+        (members.into_iter().collect(), Some(id))
+    };
     if ids.is_empty() || ids.len() > 10000 {
         return Err(error("invalid_scope", "Select 1..10000 existing media IDs"));
     }
@@ -250,6 +269,11 @@ pub fn plan(repo: &SqliteCatalog, input: &Value) -> Result<Value, IngestError> {
         ));
     }
     let mut result = json!({"mode":mode,"items":items,"outputs":outputs,"overwrite":input["overwrite"].as_bool().unwrap_or(false),"destination":input["destination"],"text_kind":input["text_kind"],"export_layout":layout,"scope_count":ids.len(),"effects":if mode=="bucket"{"read_geometry_only"}else if mode=="export"{"managed_export"}else{"selected_annotations_and_review; crop only after explicit Agent preview/apply"}});
+    // Bind preview approval to the actual collection even if two scopes currently
+    // contain exactly the same media.
+    if let Some(id) = collection_id {
+        result["collection_id"] = json!(id);
+    }
     if let Some(minimum) = input.get("illustration_minimum") {
         result["illustration_minimum"] = minimum.clone();
     }
@@ -311,6 +335,12 @@ fn submit(repo: &mut SqliteCatalog, input: Value) -> Result<ServiceReply, Ingest
         }
         return Ok(ServiceReply::success(json!({"job_id":id,"replayed":true})));
     }
+    if !collection_scope::matches_snapshot(&tx, &plan, input["collection"].as_str())? {
+        return Err(error(
+            "plan_changed",
+            "Collection changed during submission; inspect a new job_plan",
+        ));
+    }
     storage(tx.execute(
         "INSERT INTO workflow_jobs(kind,metadata) VALUES('agent-curation','{}')",
         [],
@@ -349,13 +379,19 @@ fn submit(repo: &mut SqliteCatalog, input: Value) -> Result<ServiceReply, Ingest
             params![id, item["media_id"].as_i64(), item["sha256"].as_str(),item["annotation_revision"].as_str()],
         ))?;
     }
+    let progress = JobProgress {
+        job_id: id,
+        state: TaskState::Running,
+        processed: 0,
+        total: job.ids.len() as i64,
+    };
+    storage(tx.execute(
+        "INSERT INTO audit_log(action,metadata) VALUES('agent_job_event',?1)",
+        [json!({"job_id":id,"state":"submitted","progress":progress}).to_string()],
+    ))?;
     storage(tx.commit())?;
-    repo.audit(
-        "agent_job_event",
-        &json!({"job_id":id,"state":"submitted"}).to_string(),
-    )?;
     Ok(ServiceReply::success(
-        json!({"job_id":id,"plan":options,"snapshot_sha256":digest(&plan),"state":"running","next":{"operation":"work_claim","hint":"Run daemon serve or jobs tick for local preflight; then claim Agent work."}}),
+        json!({"job_id":id,"progress":progress,"plan":options,"snapshot_sha256":digest(&plan),"state":"running","next":{"operation":"work_claim","hint":"Run daemon serve or jobs tick for local preflight; then claim Agent work."}}),
     ))
 }
 
@@ -369,18 +405,21 @@ fn status_page(
     limit: u64,
     include_plan: bool,
 ) -> Result<Value, IngestError> {
-    let (state, raw): (String, String) = storage(repo.connection.query_row(
+    // State, aggregate counts and the requested page must describe one snapshot.
+    let tx = storage(repo.connection.unchecked_transaction())?;
+    let (state, raw): (String, String) = storage(tx.query_row(
         "SELECT state,CASE WHEN ?2 THEN plan ELSE options END FROM agent_jobs WHERE id=?1",
         params![id, include_plan],
         |r| Ok((r.get(0)?, r.get(1)?)),
     ))?;
     let mut plan: Value = serde_json::from_str(&raw).map_err(|_| IngestError::Storage)?;
     if !include_plan {
-        plan.as_object_mut().unwrap().remove("items");
+        plan.as_object_mut()
+            .ok_or(IngestError::Storage)?
+            .remove("items");
     }
     let mut q = storage(
-        repo.connection
-            .prepare("SELECT stage,count(*) FROM agent_work WHERE job_id=?1 GROUP BY stage"),
+        tx.prepare("SELECT stage,count(*) FROM agent_work WHERE job_id=?1 GROUP BY stage"),
     )?;
     let counts: serde_json::Map<String, Value> = storage(
         q.query_map([id], |r| {
@@ -388,7 +427,7 @@ fn status_page(
         })
         .and_then(|r| r.collect()),
     )?;
-    let mut q=storage(repo.connection.prepare("SELECT id,media_id,sha,stage,owner,expires,generation,last_error,result FROM agent_work WHERE job_id=?1 AND id>?2 ORDER BY id LIMIT ?3"))?;
+    let mut q=storage(tx.prepare("SELECT id,media_id,sha,stage,owner,expires,generation,last_error,result FROM agent_work WHERE job_id=?1 AND id>?2 ORDER BY id LIMIT ?3"))?;
     let mut items:Vec<Value>=storage(q.query_map(params![id,after,limit+1],|r|Ok(json!({"work_id":r.get::<_,i64>(0)?,"media_id":r.get::<_,i64>(1)?,"sha256":r.get::<_,String>(2)?,"stage":r.get::<_,String>(3)?,"owner":r.get::<_,Option<String>>(4)?,"expires":r.get::<_,i64>(5)?,"generation":r.get::<_,i64>(6)?,"error":r.get::<_,Option<String>>(7)?,"result":r.get::<_,Option<String>>(8)?.and_then(|s|serde_json::from_str::<Value>(&s).ok())}))).and_then(|r|r.collect()))?;
     let more = items.len() > limit as usize;
     items.truncate(limit as usize);
@@ -397,8 +436,24 @@ fn status_page(
     } else {
         None
     };
+    let mut progress = JobProgress {
+        job_id: id,
+        state: TaskState::from_stored(&state),
+        processed: 0,
+        total: 0,
+    };
+    for (stage, n) in &counts {
+        let n = n.as_i64().ok_or(IngestError::Storage)?;
+        progress.total += n;
+        if matches!(
+            stage.as_str(),
+            "completed" | "review" | "deferred" | "failed" | "recovery_required" | "cancelled"
+        ) {
+            progress.processed += n;
+        }
+    }
     Ok(
-        json!({"job_id":id,"state":state,"plan":plan,"counts":counts,"items":items,"next_after_id":next}),
+        json!({"job_id":id,"state":state,"progress":progress,"plan":plan,"counts":counts,"items":items,"next_after_id":next}),
     )
 }
 fn finish(repo: &mut SqliteCatalog, id: i64) -> Result<(), IngestError> {
@@ -406,6 +461,15 @@ fn finish(repo: &mut SqliteCatalog, id: i64) -> Result<(), IngestError> {
         repo.connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
     )?;
+    update_progress(&tx, id, None)?;
+    storage(tx.commit())
+}
+
+fn update_progress(
+    tx: &rusqlite::Transaction<'_>,
+    id: i64,
+    action: Option<&str>,
+) -> Result<JobProgress, IngestError> {
     let (current,total,finished,failed):(String,i64,i64,i64)=storage(tx.query_row("SELECT j.state,count(*),sum(w.stage IN ('completed','review','deferred','failed','recovery_required','cancelled')),sum(w.stage IN ('failed','recovery_required')) FROM agent_jobs j JOIN agent_work w ON w.job_id=j.id WHERE j.id=?1 GROUP BY j.id",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))))?;
     let terminal = total == finished;
     let stopped = matches!(current.as_str(), "paused" | "cancelled");
@@ -427,12 +491,21 @@ fn finish(repo: &mut SqliteCatalog, id: i64) -> Result<(), IngestError> {
     if terminal {
         storage(tx.execute("UPDATE workflow_jobs SET metadata=json_set(metadata,'$.accepted',json((SELECT json_group_array(media_id) FROM agent_work WHERE job_id=?1 AND stage='completed')),'$.recovery',json((SELECT json_group_array(media_id) FROM agent_work WHERE job_id=?1 AND stage IN ('failed','recovery_required')))) WHERE id=?1",[id]))?;
     }
+    let progress = JobProgress {
+        job_id: id,
+        state: TaskState::from_stored(state),
+        processed: finished,
+        total,
+    };
+    let mut event = json!({"job_id":id,"terminal":terminal,"progress":progress});
+    if let Some(action) = action {
+        event["action"] = json!(action);
+    }
     storage(tx.execute(
         "INSERT INTO audit_log(action,metadata) VALUES('agent_job_event',?1)",
-        [json!({"job_id":id,"terminal":terminal}).to_string()],
+        [event.to_string()],
     ))?;
-    storage(tx.commit())?;
-    Ok(())
+    Ok(progress)
 }
 
 pub fn control_id(repo: &mut SqliteCatalog, action: &str, id: i64) -> Result<Value, IngestError> {
@@ -465,39 +538,24 @@ pub fn control(
         [id],
         |r| r.get(0),
     ))?;
-    if (action == "resume" && current != "paused")
-        || (action == "retry" && current != "failed")
-        || (matches!(action, "pause" | "cancel")
-            && !matches!(current.as_str(), "running" | "paused"))
-    {
-        return Err(error(
-            "invalid_transition",
-            "Job state does not permit this control action",
-        ));
-    }
-    match action {
-        "pause" | "cancel" => {
-            storage(tx.execute(
-                "UPDATE agent_jobs SET state=?2 WHERE id=?1",
-                params![
-                    id,
-                    if action == "pause" {
-                        "paused"
-                    } else {
-                        "cancelled"
-                    }
-                ],
-            ))?;
-            // In-flight short commits finish safely; their later result cannot revive cancellation.
-            storage(tx.execute("UPDATE agent_work SET lease=NULL,owner=NULL,expires=0,generation=generation+1,stage=CASE WHEN ?2 THEN 'cancelled' ELSE stage END WHERE job_id=?1 AND busy=0",params![id,action=="cancel"]))?;
+    let control: JobAction = serde_json::from_value(json!(action))
+        .map_err(|_| error("invalid_action", "pause, resume, cancel or retry"))?;
+    let state = TaskState::from_stored(&current)
+        .job_transition(&control)
+        .ok_or_else(|| {
+            error(
+                "invalid_transition",
+                "Job state does not permit this control action",
+            )
+        })?;
+    match control {
+        JobAction::Pause | JobAction::Cancel => {
+            // Seal only unfinished work. Never erase existing receipts, review
+            // decisions, or unconfirmed writes while cancelling the rest.
+            storage(tx.execute("UPDATE agent_work SET lease=NULL,owner=NULL,expires=0,generation=generation+1,stage=CASE WHEN ?2 THEN 'cancelled' ELSE stage END WHERE job_id=?1 AND busy=0 AND stage IN ('local','triage','crop','final','annotation')",params![id,action=="cancel"]))?;
         }
-        "resume" => {
-            storage(tx.execute(
-                "UPDATE agent_jobs SET state='running' WHERE id=?1 AND state='paused'",
-                [id],
-            ))?;
-        }
-        "retry" => {
+        JobAction::Resume => {}
+        JobAction::Retry => {
             let ambiguous: i64 = storage(tx.query_row(
                 "SELECT count(*) FROM agent_work WHERE job_id=?1 AND stage='recovery_required'",
                 [id],
@@ -510,38 +568,39 @@ pub fn control(
                 ));
             }
             storage(tx.execute("UPDATE agent_work SET stage='local',last_error=NULL,lease=NULL,owner=NULL,viewed=NULL,preview=NULL,generation=generation+1 WHERE job_id=?1 AND stage='failed' AND busy=0",[id]))?;
-            storage(tx.execute("UPDATE agent_jobs SET state='running' WHERE id=?1", [id]))?;
         }
-        _ => return Err(error("invalid_action", "pause, resume, cancel or retry")),
     }
-    let raw: String = storage(tx.query_row(
-        "SELECT metadata FROM workflow_jobs WHERE id=?1",
-        [id],
-        |r| r.get(0),
-    ))?;
-    let mut job: WorkflowJob = serde_json::from_str(&raw).map_err(|_| IngestError::Storage)?;
-    job.state = if action == "pause" {
-        "paused"
-    } else if action == "cancel" {
-        "cancelled"
-    } else {
-        "running"
-    }
-    .into();
-    job.dismissed = action == "cancel";
     storage(tx.execute(
-        "UPDATE workflow_jobs SET metadata=?2 WHERE id=?1",
-        params![id, serde_json::to_string(&job).unwrap()],
+        "UPDATE agent_jobs SET state=?2 WHERE id=?1",
+        params![id, state],
     ))?;
+    let progress = update_progress(&tx, id, Some(action))?;
     storage(tx.commit())?;
-    repo.audit(
-        "agent_job_event",
-        &json!({"job_id":id,"action":action}).to_string(),
-    )?;
-    if action == "resume" {
-        finish(repo, id)?;
-    }
-    Ok(json!({"job_id":id,"action":action}))
+    Ok(json!({"job_id":id,"action":action,"progress":progress}))
+}
+
+const SCOPE_CHANGED: &str = "collection_scope_changed";
+fn scope_changed() -> IngestError {
+    error(
+        SCOPE_CHANGED,
+        "Collection membership changed; review the current scope and submit a new plan",
+    )
+}
+
+// A stale work item must not block other jobs for its media. Keep the
+// outcome visible and retryable, but retire its credential and preview.
+fn retire_scope(
+    tx: &rusqlite::Transaction<'_>,
+    job: i64,
+    work: i64,
+    batch: bool,
+) -> Result<usize, IngestError> {
+    storage(tx.execute(
+        "UPDATE agent_work SET stage='failed',last_error=?4,lease=NULL,owner=NULL,
+         expires=0,generation=generation+1,viewed=NULL,preview=NULL
+         WHERE job_id=?1 AND busy=0 AND (id=?2 OR (?3 AND stage='local'))",
+        params![job, work, batch, SCOPE_CHANGED],
+    ))
 }
 
 fn claim(repo: &mut SqliteCatalog, input: &Value) -> Result<ServiceReply, IngestError> {
@@ -582,6 +641,32 @@ fn claim(repo: &mut SqliteCatalog, input: &Value) -> Result<ServiceReply, Ingest
             }
             let mut value: Value =
                 serde_json::from_str(&response).map_err(|_| IngestError::Storage)?;
+            // A persisted receipt is not a new grant. Do not replay a
+            // credential after the task left its approved collection.
+            for item in value["items"].as_array().ok_or(IngestError::Storage)? {
+                let raw: String = storage(
+                    tx.query_row(
+                        "SELECT j.options FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id
+                     WHERE w.id=?1 AND w.media_id=?2 AND w.job_id=?3 AND w.lease=?4
+                       AND w.generation=?5 AND w.expires>?6 AND j.state='running'",
+                        params![
+                            number(item, "work_id")?,
+                            number(item, "media_id")?,
+                            number(item, "job_id")?,
+                            text(item, "lease_token")?,
+                            number(item, "generation")?,
+                            now()
+                        ],
+                        |r| r.get(0),
+                    )
+                    .optional(),
+                )?
+                .ok_or_else(|| error("lease_lost", "Claim receipt is no longer active"))?;
+                let options = serde_json::from_str(&raw).map_err(|_| IngestError::Storage)?;
+                if !collection_scope::still_member(&tx, &options, number(item, "media_id")?)? {
+                    return Err(scope_changed());
+                }
+            }
             value["replayed"] = json!(true);
             return Ok(ServiceReply::success(value));
         }
@@ -590,15 +675,24 @@ fn claim(repo: &mut SqliteCatalog, input: &Value) -> Result<ServiceReply, Ingest
     storage(tx.execute("UPDATE agent_work SET lease=NULL,owner=NULL,viewed=NULL,preview=NULL WHERE lease IS NOT NULL AND busy=0 AND expires<?1",[at]))?;
     let job = input["job_id"].as_i64().unwrap_or(0);
     let scope = if job == 0 { "?1=0" } else { "w.job_id=?1" };
-    let sql = format!("SELECT w.id FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id WHERE j.state='running' AND w.stage IN ('triage','crop','final','annotation') AND w.lease IS NULL AND {scope} AND NOT EXISTS(SELECT 1 FROM agent_work active WHERE active.media_id=w.media_id AND active.lease IS NOT NULL) ORDER BY w.id LIMIT ?2");
+    let sql = format!("SELECT w.id,w.job_id,w.media_id,j.options FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id WHERE j.state='running' AND w.stage IN ('triage','crop','final','annotation') AND w.lease IS NULL AND {scope} AND NOT EXISTS(SELECT 1 FROM agent_work active WHERE active.media_id=w.media_id AND active.lease IS NOT NULL) ORDER BY w.id LIMIT ?2");
     let mut q = storage(tx.prepare(&sql))?;
-    let ids: Vec<i64> = storage(
-        q.query_map(params![job, limit], |r| r.get(0))
-            .and_then(|r| r.collect()),
+    let candidates: Vec<(i64, i64, i64, String)> = storage(
+        q.query_map(params![job, limit], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .and_then(|r| r.collect()),
     )?;
     drop(q);
     let mut items = Vec::new();
-    for id in ids {
+    let mut retired = BTreeSet::new();
+    for (id, job_id, media, raw) in candidates {
+        let options = serde_json::from_str(&raw).map_err(|_| IngestError::Storage)?;
+        if !collection_scope::still_member(&tx, &options, media)? {
+            retire_scope(&tx, job_id, id, false)?;
+            retired.insert(job_id);
+            continue;
+        }
         let changed=tx.execute("UPDATE agent_work SET lease=lower(hex(randomblob(32))),owner=?2,expires=?3,generation=generation+1,viewed=NULL,preview=NULL WHERE id=?1 AND lease IS NULL",params![id,owner,at+ttl]);
         match changed {
             Ok(1) => {}
@@ -613,6 +707,9 @@ fn claim(repo: &mut SqliteCatalog, input: &Value) -> Result<ServiceReply, Ingest
         let item=storage(tx.query_row("SELECT job_id,media_id,sha,stage,lease,generation,expires FROM agent_work WHERE id=?1",[id],|r|Ok(json!({"work_id":id,"job_id":r.get::<_,i64>(0)?,"media_id":r.get::<_,i64>(1)?,"expected_sha256":r.get::<_,String>(2)?,"stage":r.get::<_,String>(3)?,"lease_token":r.get::<_,String>(4)?,"generation":r.get::<_,i64>(5)?,"expires":r.get::<_,i64>(6)?}))))?;
         items.push(item);
     }
+    for &job in &retired {
+        update_progress(&tx, job, Some(SCOPE_CHANGED))?;
+    }
     let next = if items.is_empty() {
         if input["job_id"].as_i64().is_some() {
             "job_status"
@@ -623,6 +720,16 @@ fn claim(repo: &mut SqliteCatalog, input: &Value) -> Result<ServiceReply, Ingest
         "work_view"
     };
     let mut response = json!({"items":items,"next":{"operation":next,"job_id":input["job_id"],"hint":if next=="work_view"{"Load the full current image for each leased item before deciding."}else{"No claimable work. Check preflight, completion, pause and existing leases; run jobs_tick only when local preflight is pending. Do not busy-poll. A cached empty claim needs a new request_id after readiness changes."}}});
+    if !retired.is_empty() {
+        // Keep the scan bounded to one batch. More eligible work may follow
+        // the invalidated items even if this page has no leases.
+        response["scope_changed_jobs"] = json!(retired);
+        if items.is_empty() {
+            response["next"]["hint"] = json!(
+                "Scope changed. Inspect job status and use a new request_id if more work is ready."
+            );
+        }
+    }
     if let Some(request) = request {
         response["claim_request_id"] = json!(request);
         response["replayed"] = json!(false);
@@ -642,6 +749,40 @@ fn claim(repo: &mut SqliteCatalog, input: &Value) -> Result<ServiceReply, Ingest
         finish(repo, job)?;
     }
     Ok(ServiceReply::success(response))
+}
+
+/// Check membership and retire stale leases under the same SQLite write
+/// reservation as the following state change. Never hold it while decoding.
+fn scoped_tx<'a>(
+    repo: &'a mut SqliteCatalog,
+    plan: &Value,
+    media: i64,
+    work: i64,
+    token: &str,
+    generation: i64,
+) -> Result<rusqlite::Transaction<'a>, IngestError> {
+    let tx = storage(
+        repo.connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
+    )?;
+    let job = storage(
+        tx.query_row(
+            "SELECT w.job_id FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id
+         WHERE w.id=?1 AND w.lease=?2 AND w.generation=?3 AND w.busy=0
+           AND w.media_id=?4 AND w.expires>?5 AND j.state='running'",
+            params![work, token, generation, media, now()],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional(),
+    )?
+    .ok_or_else(|| error("lease_lost", "Ownership changed during operation"))?;
+    if !collection_scope::still_member(&tx, plan, media)? {
+        retire_scope(&tx, job, work, false)?;
+        update_progress(&tx, job, Some(SCOPE_CHANGED))?;
+        storage(tx.commit())?;
+        return Err(scope_changed());
+    }
+    Ok(tx)
 }
 
 type WorkRecord = (
@@ -708,11 +849,14 @@ fn work(
             "Lease expired, fenced, busy or job paused/cancelled",
         ));
     }
+    let plan: Value = serde_json::from_str(&plan_raw).map_err(|_| IngestError::Storage)?;
     if action == "heartbeat" {
-        let changed=storage(repo.connection.execute("UPDATE agent_work SET expires=?5 WHERE id=?1 AND lease=?2 AND generation=?3 AND expires>?4 AND EXISTS(SELECT 1 FROM agent_jobs WHERE id=job_id AND state='running')",params![id,token,generation,now(),now()+600]))?;
+        let tx = scoped_tx(repo, &plan, media_id, id, token, generation)?;
+        let changed=storage(tx.execute("UPDATE agent_work SET expires=?5 WHERE id=?1 AND lease=?2 AND generation=?3 AND expires>?4 AND EXISTS(SELECT 1 FROM agent_jobs WHERE id=job_id AND state='running')",params![id,token,generation,now(),now()+600]))?;
         if changed != 1 {
             return Err(error("lease_lost", "Ownership changed before heartbeat"));
         }
+        storage(tx.commit())?;
         return Ok(ServiceReply::success(json!({"expires":at+600})));
     }
     if action == "release" {
@@ -721,6 +865,11 @@ fn work(
             return Err(error("lease_lost", "Ownership changed before release"));
         }
         return Ok(ServiceReply::success(json!({"released":true})));
+    }
+    if plan.get("collection_id").is_some() {
+        // Release a revoked lease before doing any work. The next write or
+        // pixel delivery checks again after potentially slow decoding.
+        storage(scoped_tx(repo, &plan, media_id, id, token, generation)?.commit())?;
     }
     let media = repo
         .media_by_id(media_id)?
@@ -731,7 +880,6 @@ fn work(
             "Image changed; retry only after reviewing current image",
         ));
     }
-    let plan: Value = serde_json::from_str(&plan_raw).map_err(|_| IngestError::Storage)?;
     let settings = Settings {
         project_root: service.settings.project_root.clone(),
         library_root: service.settings.library_root.clone(),
@@ -772,8 +920,9 @@ fn work(
                 "instructions": "Before crop or annotation inspect the image. Submit screening=pass, uncertain or an exclusion key, plus aesthetic (0..10). For excluded, uncertain or low scores use work_assess with decision=defer, no crop or annotation. Human animal ears, school themes, lettering and removable edge marks alone are allowed."
             });
         }
+        let tx = scoped_tx(repo, &plan, media_id, id, token, generation)?;
         if full {
-            let changed=storage(repo.connection.execute("UPDATE agent_work SET viewed=?5,expires=?6 WHERE id=?1 AND lease=?2 AND generation=?3 AND expires>?4 AND EXISTS(SELECT 1 FROM agent_jobs WHERE id=job_id AND state='running')",params![id,token,generation,now(),sha,now()+600]))?;
+            let changed=storage(tx.execute("UPDATE agent_work SET viewed=?5,expires=?6 WHERE id=?1 AND lease=?2 AND generation=?3 AND expires>?4 AND EXISTS(SELECT 1 FROM agent_jobs WHERE id=job_id AND state='running')",params![id,token,generation,now(),sha,now()+600]))?;
             if changed != 1 {
                 return Err(error(
                     "lease_lost",
@@ -781,6 +930,7 @@ fn work(
                 ));
             }
         }
+        storage(tx.commit())?;
         route(
             &mut result,
             id,
@@ -821,10 +971,12 @@ fn work(
         })?;
         let mut result = tools::crop(repo, &settings, args)?;
         payload["preview_sha256"] = result.metadata["preview_sha256"].clone();
-        let changed=storage(repo.connection.execute("UPDATE agent_work SET preview=?5,expires=?6 WHERE id=?1 AND lease=?2 AND generation=?3 AND expires>?4 AND EXISTS(SELECT 1 FROM agent_jobs WHERE id=job_id AND state='running')",params![id,token,generation,now(),payload.to_string(),now()+600]))?;
+        let tx = scoped_tx(repo, &plan, media_id, id, token, generation)?;
+        let changed=storage(tx.execute("UPDATE agent_work SET preview=?5,expires=?6 WHERE id=?1 AND lease=?2 AND generation=?3 AND expires>?4 AND EXISTS(SELECT 1 FROM agent_jobs WHERE id=job_id AND state='running')",params![id,token,generation,now(),payload.to_string(),now()+600]))?;
         if changed != 1 {
             return Err(error("lease_lost", "Ownership changed during preview"));
         }
+        storage(tx.commit())?;
         route(&mut result, id, &stage, "work_apply");
         return Ok(result);
     }
@@ -853,10 +1005,7 @@ fn work(
         ));
     }
     let request = text(&input, "request_id")?;
-    let tx = storage(
-        repo.connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
-    )?;
+    let tx = scoped_tx(repo, &plan, media_id, id, token, generation)?;
     let claimed=storage(tx.execute("UPDATE agent_work SET busy=1,expires=?4 WHERE id=?1 AND lease=?2 AND generation=?3 AND busy=0 AND expires>?5 AND EXISTS(SELECT 1 FROM agent_jobs WHERE id=agent_work.job_id AND state='running')",params![id,token,generation,at+300,at]))?;
     if claimed != 1 {
         return Err(error("lease_lost", "Ownership changed before commit"));
@@ -886,8 +1035,12 @@ fn work(
                 ));
             }
             payload["apply"] = json!(true);
-            let args: CropArgs = serde_json::from_value(payload)
-                .map_err(|e| error("invalid_arguments", &e.to_string()))?;
+            let args: CropArgs = serde_json::from_value(payload).map_err(|_| {
+                error(
+                    "invalid_arguments",
+                    "Invalid payload; check the published schema",
+                )
+            })?;
             let result = tools::crop(repo, &settings, args)?;
             let updated = repo
                 .media_by_id(media_id)?
@@ -896,8 +1049,12 @@ fn work(
         }
         "assess" => {
             let screening = payload.as_object_mut().unwrap().remove("screening");
-            let mut args: AssessArgs = serde_json::from_value(payload)
-                .map_err(|e| error("invalid_arguments", &e.to_string()))?;
+            let mut args: AssessArgs = serde_json::from_value(payload).map_err(|_| {
+                error(
+                    "invalid_arguments",
+                    "Invalid payload; check the published schema",
+                )
+            })?;
             if let Some(minimum) = plan["illustration_minimum"]
                 .as_f64()
                 .filter(|_| stage == "triage")
@@ -983,8 +1140,12 @@ fn work(
                     "Use assessment to route review in this job",
                 ));
             }
-            let mut args: AnnotationArgs = serde_json::from_value(payload)
-                .map_err(|e| error("invalid_arguments", &e.to_string()))?;
+            let mut args: AnnotationArgs = serde_json::from_value(payload).map_err(|_| {
+                error(
+                    "invalid_arguments",
+                    "Invalid payload; check the published schema",
+                )
+            })?;
             args.require_final_assessment = plan["mode"] == "curate";
             args.overwrite = plan["overwrite"].as_bool().unwrap_or(false)
                 || plan["overwrite"].as_i64() == Some(1);
@@ -1097,7 +1258,7 @@ fn work(
             if safe || conflict {
                 storage(repo.connection.execute(
                     "UPDATE agent_work SET busy=0,last_error=?2 WHERE id=?1",
-                    params![id, e.to_string()],
+                    params![id, super::contract::safe_message(&e)],
                 ))?;
                 storage(repo.connection.execute("UPDATE agent_receipts SET state='complete',response=?3 WHERE work_id=?1 AND request_id=?2",params![id,request,reply.metadata.to_string()]))?;
                 if conflict {
@@ -1114,7 +1275,7 @@ fn work(
                     ))?;
                 }
             } else {
-                storage(repo.connection.execute("UPDATE agent_work SET busy=0,stage='recovery_required',lease=NULL,owner=NULL,last_error=?2 WHERE id=?1",params![id,e.to_string()]))?;
+                storage(repo.connection.execute("UPDATE agent_work SET busy=0,stage='recovery_required',lease=NULL,owner=NULL,last_error=?2 WHERE id=?1",params![id,super::contract::safe_message(&e)]))?;
             }
             finish(repo, job_id)?;
             Err(e)
@@ -1169,6 +1330,24 @@ pub(super) fn tick_for(
             .and_then(|r| r.collect()),
         )?;
         plan["items"] = json!(items);
+    }
+    let current = if export {
+        collection_scope::matches_snapshot(&tx, &plan, None)?
+    } else {
+        collection_scope::still_member(&tx, &plan, media)?
+    };
+    if !current {
+        let processed = retire_scope(&tx, job, id, export)?;
+        update_progress(&tx, job, Some(SCOPE_CHANGED))?;
+        storage(tx.commit())?;
+        for previous in expired {
+            finish(repo, previous)?;
+        }
+        return Ok(
+            json!({"processed":processed,"job_id":job,"media_id":media,"stage":"failed","error":SCOPE_CHANGED}),
+        );
+    }
+    if export {
         storage(tx.execute("UPDATE agent_work SET stage='local_running',busy=1,expires=?2 WHERE job_id=?1 AND stage='local'",params![job,now()+300]))?;
     } else {
         storage(tx.execute("UPDATE agent_work SET stage='local_running',busy=1,expires=?2 WHERE id=?1 AND stage='local'",params![id,now()+300]))?;
@@ -1322,7 +1501,7 @@ pub(super) fn tick_for(
         Err(_) if export && cancelled.load(std::sync::atomic::Ordering::Relaxed) => {
             ("local".into(), None)
         }
-        Err(e) => ("failed".into(), Some(e.to_string())),
+        Err(e) => ("failed".into(), Some(super::contract::safe_message(&e))),
     };
     // Respect a concurrent pause/cancel. A paused local operation is replanned
     // only after an explicit resume; completed atomic effects are not replayed.
@@ -1427,7 +1606,10 @@ pub(super) fn dispatch(
             Ok(ServiceReply::success(json!({"stop_requested":true})))
         }
         op if op.starts_with("work_") => work(service, repo, &op[5..], input),
-        _ => Err(error("unknown_operation", operation)),
+        _ => Err(error(
+            "unknown_operation",
+            "Unknown operation; check the published schema",
+        )),
     }
 }
 

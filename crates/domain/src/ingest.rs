@@ -45,6 +45,10 @@ fn nullable_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<
 }
 
 impl SourcePost {
+    pub fn source_key(&self) -> Option<crate::sources::SourceItemKey> {
+        crate::sources::SourceItemKey::from_post_id(self.provider, self.id)
+    }
+
     pub fn skip_reason(&self) -> Option<&'static str> {
         self.skip_reason_with_minimum(default_minimum_short_side())
     }
@@ -101,6 +105,32 @@ pub struct StoredMedia {
 }
 
 impl StoredMedia {
+    /// The source before normalization or edits. Never infer original bytes
+    /// from a working image if an edit discarded the original archive.
+    pub fn source_digest(&self) -> Option<&str> {
+        if let Some(edit) = &self.edit {
+            let archive = edit.source_archive.as_ref()?;
+            // A preserved earlier crop is not necessarily the download.
+            if !archive.downloaded_original
+                || (!self.source_sha256.is_empty() && self.source_sha256 != archive.sha256)
+            {
+                return None;
+            }
+            return Some(&archive.sha256);
+        }
+        Some(if self.source_sha256.is_empty() {
+            &self.sha256
+        } else {
+            &self.source_sha256
+        })
+    }
+
+    /// Legacy records may lack the original byte length. Do not substitute
+    /// the current path's length, which could be a crop or normalized image.
+    pub fn source_blob_id(&self) -> Option<crate::media::BlobId> {
+        crate::media::BlobId::from_sha256_hex(self.source_digest()?, self.post.file_size)
+    }
+
     /// The working image format can differ from the immutable source post.
     pub fn current_extension(&self) -> &str {
         self.path
