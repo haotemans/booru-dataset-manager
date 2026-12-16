@@ -63,7 +63,7 @@ fn sync_dir(_directory: &Path) -> Result<(), IngestError> {
 
 // POSIX rename can replace an empty directory even if it appeared after
 // preflight. Do not fall back to that behavior on an unsupported filesystem.
-fn promote(from: &Path, to: &Path) -> Result<(), IngestError> {
+pub(crate) fn promote(from: &Path, to: &Path) -> Result<(), IngestError> {
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     {
         use rustix::fs::{renameat_with, RenameFlags, CWD};

@@ -1,5 +1,7 @@
 //! Local stdio MCP adapter. The client supplies the vision/reasoning model.
+mod collection_scope;
 mod composite;
+pub mod contract;
 mod control_params;
 pub(crate) mod downloads;
 pub mod jobs;
@@ -8,14 +10,19 @@ mod params;
 mod pipeline;
 mod preview;
 pub mod service;
+pub mod source_use;
 mod state;
 mod tools;
 pub use service::{AgentService, ServiceReply};
-pub use state::{snapshot, AgentSnapshot};
+pub use state::{snapshot, AgentSnapshot, CatalogObserver};
+pub use tools::DeletionReview;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod transport_tests;
+
+// Link-only preflights have no access to the download queue.
+mod x_preflight;
 
 use crate::catalog::SqliteCatalog;
 use bdm_ports::IngestError;
@@ -112,7 +119,7 @@ impl AgentServer {
                 if settings.writes {
                     let _ = repo.audit(
                         "agent_tool_error",
-                        &json!({"error":error.to_string()}).to_string(),
+                        &json!({"error_kind":contract::ErrorKind::classify(error)}).to_string(),
                     );
                 }
             }
@@ -132,6 +139,7 @@ impl AgentServer {
 fn operation_tool(operation: &str) -> &'static str {
     match operation {
         "pipeline" => "bdm_pipeline",
+        "artist" => "bdm_artist",
         "quality_scan" => "bdm_quality_scan",
         "aesthetic_scan" => "bdm_aesthetic_scan",
         "work_next" => "bdm_work_next",
@@ -150,6 +158,7 @@ fn operation_tool(operation: &str) -> &'static str {
         "download_submit"
         | "download_query_submit"
         | "download_pixiv_submit"
+        | "download_x_preflight"
         | "download_status"
         | "download_control" => "bdm_download",
         "delete_rejected" => "bdm_delete_rejected",
@@ -178,7 +187,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Check 1..20 IDs with local gates and reusable Gemini scores. Cache only by default. Set allow_google_upload=true only with authorization to send these originals to Google, which may charge. No annotation or deletion."
+        description = "Check 1..20 IDs with local gates and reusable Gemini scores. Cache only by default. allow_google_upload requests screening, not permission. Each new upload requires a trusted single-use host approval; Google may charge. No annotation or deletion."
     )]
     async fn bdm_aesthetic_scan(
         &self,
@@ -218,7 +227,7 @@ impl AgentServer {
             .await
     }
     #[tool(
-        description = "Plan, submit, inspect or control durable jobs. Each operation has its exact typed input in this schema. Read policy; plan/submit use media_ids OR an exact collection. Resume requested outputs only by default. jobs_tick processes queued work including explicitly authorized screening."
+        description = "Plan, submit, inspect or control durable jobs. Each operation has its exact typed input in this schema. Read policy; plan/submit use media_ids, collection_id or a unique exact collection tag, never combined. Resume requested outputs only by default. jobs_tick processes queued work including explicitly authorized screening."
     )]
     async fn bdm_job(&self, Parameters(args): Parameters<JobRequest>) -> CallToolResult {
         let request = json!(args);
@@ -230,7 +239,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Submit/control source downloads; inspect progress by download_id. Use download_query_submit to create/reuse a Booru tag query collection (e.g. \"kay_(arknights)\"), download_submit for an existing collection_id, or download_pixiv_submit with the numeric artist user_id and optional max_works. Safebooru is the General-only Danbooru entrance. The daemon/jobs_tick runs queued transfers."
+        description = "Submit/control source downloads; inspect progress by download_id. Use download_query_submit to create/reuse a Booru tag query collection (e.g. \"kay_(arknights)\"), download_submit for an existing collection_id, or download_pixiv_submit with the numeric artist user_id and optional max_works. download_x_preflight only checks X post links offline and never queues a transfer. Safebooru is the General-only Danbooru entrance. The daemon/jobs_tick runs queued transfers."
     )]
     async fn bdm_download(&self, Parameters(args): Parameters<DownloadRequest>) -> CallToolResult {
         let request = json!(args);
@@ -259,6 +268,17 @@ impl AgentServer {
     async fn bdm_work_view(&self, Parameters(args): Parameters<WorkViewArgs>) -> CallToolResult {
         self.execute_operation("work_view".into(), json!(args))
             .await
+    }
+
+    #[tool(
+        description = "Read manually registered artist identities and local collection memberships. Account IDs are strings, not post numbers. Names do not imply identity; membership does not grant reuse rights.",
+        annotations(read_only_hint = true)
+    )]
+    async fn bdm_artist(
+        &self,
+        Parameters(query): Parameters<crate::artists::Query>,
+    ) -> CallToolResult {
+        self.execute_operation("artist".into(), json!(query)).await
     }
 
     #[tool(
@@ -325,10 +345,15 @@ impl AgentServer {
         if !matches!(
             args.operation.as_str(),
             "describe"
+                | "dataset"
                 | "pipeline"
                 | "quality_scan"
                 | "aesthetic_scan"
                 | "character_repair"
+                | "character_relations_status"
+                | "character_relations_discover"
+                | "character_relations_decide"
+                | "character_override"
                 | "doctor"
                 | "download_submit"
                 | "download_query_submit"
@@ -377,7 +402,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Page artist/character/query collections and image counts. Optional collection is a name substring; continue with next_after_id.",
+        description = "Page artist/character/query collections and image counts. Filter by collection (name substring) or collection_id; continue with next_after_id.",
         annotations(read_only_hint = true)
     )]
     async fn bdm_collections(&self, Parameters(args): Parameters<ListArgs>) -> CallToolResult {
@@ -388,7 +413,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Page through images by collection tag. Returns IDs, current hashes, dimensions, annotation and agent review states.",
+        description = "Page through images by collection_id or unique exact collection tag. Returns IDs, current hashes, dimensions, annotation and agent review states.",
         annotations(read_only_hint = true)
     )]
     async fn bdm_list_media(&self, Parameters(args): Parameters<ListArgs>) -> CallToolResult {
@@ -479,29 +504,25 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Permanently delete up to 64 media items already queued with decision='reject' in agent_reviews (requires confirm=true). Preserves survivor duplicate associations and removes files from disk and catalog."
+        description = "Legacy deletion request. CLI/MCP cannot authorize permanent deletion. Keep the image queued for local human review; confirm=true is not approval."
     )]
     async fn bdm_delete_rejected(
         &self,
         Parameters(args): Parameters<DeleteRejectedArgs>,
     ) -> CallToolResult {
-        self.task(false, move |repo, settings| {
-            tools::delete_rejected(repo, settings, args)
-        })
-        .await
+        self.execute_operation("delete_rejected".into(), json!(args))
+            .await
     }
 
     #[tool(
-        description = "Directly and permanently delete 1..=64 explicit media IDs from disk and catalog without requiring prior agent_reviews reject status (requires confirm=true). Optionally verify expected_sha256 per ID and transfer associations to survivor_id."
+        description = "Legacy deletion request. CLI/MCP cannot authorize permanent deletion. Keep the image queued for local human review; confirm=true is not approval."
     )]
     async fn bdm_delete_media(
         &self,
         Parameters(args): Parameters<DeleteMediaArgs>,
     ) -> CallToolResult {
-        self.task(false, move |repo, settings| {
-            tools::delete_media(repo, settings, args)
-        })
-        .await
+        self.execute_operation("delete_media".into(), json!(args))
+            .await
     }
 
     #[tool(
@@ -518,7 +539,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Import 1..=64 local .png/.jpg/.jpeg/.webp image files from absolute paths outside library_root into a target collection (by collection_id or collection tag), deduplicating exact MD5 matches. Inspect imported images with bdm_view_image before cropping, assessing, or annotating."
+        description = "Import 1..=64 local .png/.jpg/.jpeg/.webp image files from absolute paths outside library_root into a target collection (by collection_id or collection tag), keeping source files. For existing collection_id use dry_run=true first, then pass expected_plan_sha256 to detect changed inputs. Inspect imported images with bdm_view_image before cropping, assessing, or annotating."
     )]
     async fn bdm_import_local(
         &self,

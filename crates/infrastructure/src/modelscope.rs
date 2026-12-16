@@ -9,12 +9,15 @@ use std::{
 pub enum Transfer {
     Upload { data: PathBuf, library: PathBuf },
     Receive { directory: PathBuf },
+    CheckPublication { backup_id: String },
 }
 
 #[derive(serde::Deserialize)]
 pub struct TransferResult {
     pub backup_id: String,
     pub destination: Option<PathBuf>,
+    pub status: Option<String>,
+    pub latest_id: Option<String>,
 }
 
 pub fn transfer(
@@ -34,9 +37,104 @@ pub fn transfer(
         Transfer::Receive { directory } => {
             command.arg("receive").arg(directory);
         }
+        Transfer::CheckPublication { backup_id } => {
+            command.arg("backup-status").arg(backup_id);
+        }
     }
     let output = command.output().map_err(start_error)?;
+    if !output.status.success() {
+        let unconfirmed = serde_json::from_slice::<TransferResult>(&output.stdout)
+            .ok()
+            .filter(|result| result.status.as_deref() == Some("publication_unconfirmed"));
+        if let Some(result) = unconfirmed {
+            return Ok(result);
+        }
+    }
     read_response(output)
+}
+
+pub enum BatchTransfer {
+    Export {
+        data: PathBuf,
+        library: PathBuf,
+        job: i64,
+        destination: PathBuf,
+    },
+    Import {
+        bundle: PathBuf,
+        destination: PathBuf,
+    },
+    RepoBackup {
+        bundle: PathBuf,
+    },
+    RepoImport {
+        selection: String,
+        destination: PathBuf,
+    },
+}
+
+#[derive(serde::Deserialize)]
+pub struct BatchTransferResult {
+    pub batch_id: String,
+    pub destination: Option<PathBuf>,
+}
+
+pub fn transfer_batch(
+    root: &Path,
+    site: ModelScopeSite,
+    transfer: BatchTransfer,
+) -> Result<BatchTransferResult, String> {
+    let mut command = python_command(root, site, "portable_batch.py")?;
+    command.arg("--json").stdin(Stdio::null());
+    match transfer {
+        BatchTransfer::Export {
+            data,
+            library,
+            job,
+            destination,
+        } => {
+            command
+                .arg("export")
+                .arg("--data")
+                .arg(data)
+                .arg("--job")
+                .arg(job.to_string())
+                .arg("--destination")
+                .arg(destination);
+            if library.is_absolute() {
+                command.arg("--library").arg(library);
+            }
+        }
+        BatchTransfer::Import {
+            bundle,
+            destination,
+        } => {
+            command
+                .arg("import")
+                .arg("--bundle")
+                .arg(bundle)
+                .arg("--destination")
+                .arg(destination);
+        }
+        BatchTransfer::RepoBackup { bundle } => {
+            command.arg("repo-backup").arg("--bundle").arg(bundle);
+        }
+        BatchTransfer::RepoImport {
+            selection,
+            destination,
+        } => {
+            command
+                .arg("repo-import")
+                .arg("--destination")
+                .arg(destination);
+            if Path::new(&selection).is_absolute() {
+                command.arg("--manifest").arg(selection);
+            } else {
+                command.arg("--id").arg(selection);
+            }
+        }
+    }
+    read_response(command.output().map_err(start_error)?)
 }
 
 pub fn shared_catalog<T: serde::de::DeserializeOwned>(

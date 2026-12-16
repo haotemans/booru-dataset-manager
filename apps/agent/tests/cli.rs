@@ -97,6 +97,74 @@ impl Drop for ChildGuard {
     }
 }
 
+fn x_links() -> serde_json::Value {
+    serde_json::json!({
+        "links": [
+            "https://x.com/Artist/status/18446744073709551615/photo/2?s=secret",
+            "https://twitter.com/old_name/status/18446744073709551615/photo/1",
+            "https://x.com/i/web/status/5"
+        ],
+        "post_read_budget_microusd": 9999
+    })
+}
+
+fn check_x_preview(body: &serde_json::Value) {
+    assert_eq!(
+        body["post_ids"],
+        serde_json::json!(["18446744073709551615", "5"])
+    );
+    assert_eq!(body["references"][0]["photo_hint"], 2);
+    assert_eq!(body["references"][1]["photo_hint"], 1);
+    assert_eq!(body["post_read_estimate_microusd"], 10_000);
+    assert_eq!(body["budget"], "estimate_exceeds_limit");
+    assert_eq!(body["access"], "BLOCKED");
+    assert!(body.get("download_id").is_none());
+    assert!(!body.to_string().contains("secret"));
+}
+
+#[test]
+fn x_preflight_cli_is_readonly_even_with_write_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("library")).unwrap();
+    assert!(command(root, "init", true).status.success());
+    let input = root.join("links.json");
+    for writes in [false, true] {
+        for invalid in [false, true] {
+            let mut links = x_links();
+            if invalid {
+                links["allow_download"] = true.into();
+                links["token"] = "secret".into();
+            }
+            std::fs::write(&input, links.to_string()).unwrap();
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_bdm"));
+            cmd.arg("download_x_preflight")
+                .arg("--catalog")
+                .arg(root.join("catalog.sqlite3"))
+                .arg("--project-root")
+                .arg(root)
+                .arg("--library-root")
+                .arg(root.join("library"))
+                .arg("--input")
+                .arg(&input);
+            if writes {
+                cmd.arg("--allow-writes");
+            }
+            let result = cmd.output().unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+            if invalid {
+                assert_eq!(result.status.code(), Some(2));
+                assert_eq!(body["code"], "invalid_arguments");
+                assert!(!body.to_string().contains("secret"));
+            } else {
+                assert!(result.status.success(), "{body}");
+                check_x_preview(&body);
+            }
+        }
+    }
+    assert_eq!(std::fs::read_dir(root.join("library")).unwrap().count(), 0);
+}
+
 #[test]
 fn stdio_mcp_uses_the_same_headless_core_and_exposes_durable_tools() {
     use std::{
@@ -139,6 +207,7 @@ fn stdio_mcp_uses_the_same_headless_core_and_exposes_durable_tools() {
         serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bdm_policy","arguments":{}}}),
         serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bdm_job","arguments":{"operation":"job_plan","input":{"mode":"bucket","media_ids":[]}}}}),
         serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"bdm_work_annotate","arguments":{"work_id":1,"lease_token":"invalid-test-lease","generation":1,"expected_sha256":"invalid-test-sha","request_id":"invalid-test-request","payload":{"caption":"Do not save","overwrite":true,"reason":"test","model":"test"}}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"bdm_download","arguments":{"operation":"download_x_preflight","input":x_links()}}}),
     ] {
         writeln!(stdin, "{message}").unwrap();
         stdin.flush().unwrap();
@@ -147,6 +216,7 @@ fn stdio_mcp_uses_the_same_headless_core_and_exposes_durable_tools() {
     let mut policy = false;
     let mut typed_job = false;
     let mut invalid_payload_rejected = false;
+    let mut x_preview = false;
     for _ in 0..8 {
         let line = rx
             .recv_timeout(Duration::from_secs(5))
@@ -196,11 +266,18 @@ fn stdio_mcp_uses_the_same_headless_core_and_exposes_durable_tools() {
             invalid_payload_rejected =
                 response.get("error").is_some() || response["result"]["isError"] == true;
         }
-        if listed && policy && typed_job && invalid_payload_rejected {
+        if response["id"] == 6 {
+            let body =
+                serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            check_x_preview(&body);
+            x_preview = true;
+        }
+        if listed && policy && typed_job && invalid_payload_rejected && x_preview {
             break;
         }
     }
-    assert!(listed && policy && typed_job && invalid_payload_rejected);
+    assert!(listed && policy && typed_job && invalid_payload_rejected && x_preview);
     drop(stdin);
     drop(child);
     reader.join().unwrap();
@@ -243,23 +320,19 @@ fn schema_discovery_needs_no_catalog_and_has_complete_lease_payload() {
     assert_eq!(bad.status.code(), Some(2));
 }
 
-#[test]
-fn daemon_ownership_is_exclusive_and_stop_drains_cleanly() {
+fn start_daemon(root: &Path) -> ChildGuard {
     use std::{
         process::Stdio,
         time::{Duration, Instant},
     };
-    let root = tempfile::tempdir().unwrap();
-    std::fs::create_dir(root.path().join("library")).unwrap();
-    assert!(command(root.path(), "init", true).status.success());
     let child = Command::new(env!("CARGO_BIN_EXE_bdm"))
         .arg("daemon-serve")
         .arg("--catalog")
-        .arg(root.path().join("catalog.sqlite3"))
+        .arg(root.join("catalog.sqlite3"))
         .arg("--project-root")
-        .arg(root.path())
+        .arg(root)
         .arg("--library-root")
-        .arg(root.path().join("library"))
+        .arg(root.join("library"))
         .arg("--allow-writes")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -268,18 +341,111 @@ fn daemon_ownership_is_exclusive_and_stop_drains_cleanly() {
     let mut child = ChildGuard(child);
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
-        let status = command(root.path(), "status", false);
+        let status = command(root, "status", false);
         let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-        if status["daemon"]["alive"] == true {
-            break;
+        if status["daemon"]["alive"] == true && status["daemon"]["pid"] == child.0.id() {
+            return child;
         }
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "Daemon quit before startup"
+        );
         assert!(Instant::now() < deadline, "Daemon never became ready");
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(!command(root.path(), "daemon-serve", true).status.success());
-    assert!(command(root.path(), "daemon_stop", true).status.success());
-    while child.0.try_wait().unwrap().is_none() {
+}
+
+fn wait_for_drain(child: &mut ChildGuard) {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            assert!(status.success(), "Daemon failed to exit cleanly: {status}");
+            return;
+        }
         assert!(Instant::now() < deadline, "Daemon failed to drain");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn cli_preserves_legacy_failure_exit_and_does_not_echo_unknown_flags() {
+    let output = Command::new(env!("CARGO_BIN_EXE_bdm"))
+        .args(["policy", "--unknown=private-value"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("private-value"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("private-value"));
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["error"]["code"], "cli_error");
+}
+
+#[test]
+fn daemon_ownership_is_exclusive_and_stop_drains_cleanly() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("library")).unwrap();
+    assert!(command(root.path(), "init", true).status.success());
+    let mut child = start_daemon(root.path());
+    assert!(!command(root.path(), "daemon-serve", true).status.success());
+    assert!(command(root.path(), "daemon_stop", true).status.success());
+    wait_for_drain(&mut child);
+}
+
+#[test]
+fn hard_kill_restart_and_pid_guard_are_shared_by_desktop_and_service() {
+    use bdm_infrastructure::agent::{monitor, AgentService};
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let library = root.join("library");
+    let db = root.join("catalog.sqlite3");
+    std::fs::create_dir(&library).unwrap();
+    assert!(command(root, "init", true).status.success());
+    let service = AgentService::open(&db, root, &library, true).unwrap();
+    let status = || {
+        let result = service.execute("doctor", json!({}));
+        assert!(!result.is_error);
+        result.metadata["daemon"].clone()
+    };
+    assert!(status().is_null());
+    assert!(!monitor::read(&db, None).unwrap().daemon);
+    assert!(!db.with_extension("agent-daemon.lock").exists());
+    let child = start_daemon(root);
+    let old_pid = child.0.id();
+    assert!(monitor::read(&db, None).unwrap().daemon);
+    drop(child); // kill and reap, without a final SQLite heartbeat reset
+    let stopped = status();
+    assert_eq!(stopped["pid"], old_pid);
+    assert_eq!(stopped["alive"], false);
+    assert_eq!(stopped["owner_locked"], false);
+    assert!(!monitor::read(&db, None).unwrap().daemon);
+    let idle = service.execute("daemon_stop", json!({}));
+    assert!(!idle.is_error);
+    assert_eq!(idle.metadata["stop_requested"], false);
+
+    let mut replacement = start_daemon(root);
+    let pid = replacement.0.id();
+    assert_eq!(status()["pid"], pid);
+    assert!(monitor::read(&db, None).unwrap().daemon);
+    let other = if pid == old_pid {
+        pid.saturating_add(1)
+    } else {
+        old_pid
+    };
+    for invalid in [
+        json!({"expected_pid":other}),
+        json!({"expected_pid":0}),
+        json!({"expected_pid":null}),
+        json!({"expect_pid":pid}),
+    ] {
+        assert!(service.execute("daemon_stop", invalid).is_error);
+        assert_eq!(status()["stop_requested"], false);
+    }
+    let ok = service.execute("daemon_stop", json!({"expected_pid":pid}));
+    assert!(!ok.is_error);
+    assert_eq!(ok.metadata["stop_requested"], true);
+    wait_for_drain(&mut replacement);
+    assert_eq!(status()["alive"], false);
+    assert!(!monitor::read(&db, None).unwrap().daemon);
 }

@@ -8,10 +8,12 @@ use std::{collections::BTreeMap, io::Read, path::PathBuf};
 
 const HELP: &str = "bdm <operation> --catalog ABS_DB --project-root ABS_DIR --library-root ABS_DIR [--input FILE|-] [--output IMAGE] [--allow-writes]
 Schema discovery (no database required): bdm schema [operation]
-Operations: policy, describe, doctor, status, collections, list, view, bucket_plan,
+Operations: policy, describe, doctor, status, collections, dataset, list, view, bucket_plan,
+artist (identity queries), artist_edit (manual identity changes; CLI only),
 character_repair (media_ids, apply=false by default; existing verified rules only),
 job_plan, job_submit, jobs_list, job_status, job_control, jobs_tick,
 download_submit, download_pixiv_submit, download_status, download_control,
+download_x_preflight (offline X post links only; never fetches or queues media),
 work_claim, work_view, work_preview, work_apply, work_assess, work_annotate,
 work_next (claim+view), work_apply_view (apply+view), work_finish (final assessment+annotation),
 work_heartbeat, work_release, daemon-serve, daemon_stop, mcp-serve, init.
@@ -65,7 +67,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         ]
         .contains(&key.as_str())
         {
-            return Err(format!("Unknown option: {key}").into());
+            return Err("Unknown option; use bdm --help".into());
         }
         let value = args.next().ok_or("Missing option value")?;
         if flags.insert(key, value).is_some() {

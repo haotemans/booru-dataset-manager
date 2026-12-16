@@ -12,6 +12,34 @@ pub struct AgentSnapshot {
     pub rejected: BTreeSet<usize>,
 }
 
+/// A persistent read-only connection observes commits from every other catalog
+/// connection, including native edits which do not append an audit event.
+/// SQLite data_version values are comparable only on this same connection.
+pub struct CatalogObserver {
+    connection: Connection,
+}
+
+impl CatalogObserver {
+    pub fn open(path: &Path) -> Result<Self, IngestError> {
+        let connection = storage(Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ))?;
+        storage(connection.busy_timeout(Duration::from_millis(100)))?;
+        Ok(Self { connection })
+    }
+
+    pub fn snapshot(&self) -> Result<AgentSnapshot, IngestError> {
+        // Read the version before the rows: a concurrent commit will either be
+        // included now or cause another refresh on the next poll.
+        let revision = storage(
+            self.connection
+                .pragma_query_value(None, "data_version", |r| r.get(0)),
+        )?;
+        read_snapshot(&self.connection, revision)
+    }
+}
+
 pub fn snapshot(path: &Path) -> Result<AgentSnapshot, IngestError> {
     let connection = storage(Connection::open_with_flags(
         path,
@@ -26,6 +54,10 @@ pub fn snapshot(path: &Path) -> Result<AgentSnapshot, IngestError> {
         [],
         |r| r.get(0),
     ))?;
+    read_snapshot(&connection, revision)
+}
+
+fn read_snapshot(connection: &Connection, revision: i64) -> Result<AgentSnapshot, IngestError> {
     let mut query = storage(connection.prepare("SELECT a.media_id FROM agent_reviews a JOIN media m ON a.media_id=m.id WHERE a.decision='reject' AND a.image_sha256=json_extract(m.metadata,'$.sha256')"))?;
     let ids: Vec<i64> = storage(
         query
@@ -60,6 +92,14 @@ impl SqliteCatalog {
     pub fn delete_review_scope(&mut self, ids: &BTreeSet<i64>) -> Result<(), IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        self.delete_review_scope_locked(ids)
+    }
+
+    /// Caller holds the media lock from scope revalidation through deletion.
+    pub(super) fn delete_review_scope_locked(
+        &mut self,
+        ids: &BTreeSet<i64>,
+    ) -> Result<(), IngestError> {
         let mut groups: BTreeMap<Option<i64>, BTreeSet<i64>> = BTreeMap::new();
         for id in ids {
             let row:Option<(String,Option<i64>,Option<String>)>=storage(self.connection.query_row("SELECT image_sha256,survivor_id,survivor_sha256 FROM agent_reviews WHERE media_id=?1 AND decision='reject'",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional())?;

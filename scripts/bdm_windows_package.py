@@ -16,6 +16,7 @@ SCRIPTS = (
     "scripts/modelscope_catalog.py",
     "scripts/modelscope_mcp.py",
     "scripts/pixel_art_publish.py",
+    "scripts/portable_batch.py",
 )
 PAYLOAD = (*EXES, *SCRIPTS, "portable.flag", "BUILD.json")
 

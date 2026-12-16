@@ -31,8 +31,12 @@ pub(super) fn credentials(root: &Path) -> (NativeCredentialStore, NativeCredenti
         NativeCredentialStore::gelbooru(portable.then_some(root)),
     )
 }
-fn fail(message: &str) -> IngestError {
-    IngestError::StorageDetails(json!({"code":"invalid_download","message":message,"next":{"action":"check_download_arguments"}}).to_string())
+fn fail(message: &'static str) -> IngestError {
+    super::contract::feedback(
+        "invalid_download",
+        message,
+        Some(json!({"action":"check_download_arguments"})),
+    )
 }
 
 pub(super) fn dispatch(
@@ -43,13 +47,17 @@ pub(super) fn dispatch(
 ) -> Result<ServiceReply, IngestError> {
     let id = input["download_id"].as_i64().unwrap_or(0);
     if operation == "download_status" {
-        let raw:String=storage(repo.connection.query_row("SELECT i.metadata FROM ingest_jobs i JOIN agent_downloads a ON i.id=a.id WHERE a.id=?1",[id],|r|r.get(0)))?;
+        let (raw,state):(String,String)=storage(repo.connection.query_row("SELECT i.metadata,a.state FROM ingest_jobs i JOIN agent_downloads a ON i.id=a.id WHERE a.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?))))?;
         let mut value: Value = serde_json::from_str(&raw).map_err(|_| IngestError::Storage)?;
         // Persisted source post URLs may contain transient signed parameters.
         // Only publish counters and the sanitized provider error in this summary.
-        value.as_object_mut().unwrap().remove("failed_posts");
-        value.as_object_mut().unwrap().remove("root");
         let job: IngestJob = serde_json::from_str(&raw).map_err(|_| IngestError::Storage)?;
+        let fields = value.as_object_mut().ok_or(IngestError::Storage)?;
+        fields.remove("failed_posts");
+        fields.remove("root");
+        // The worker may have crashed after saving a checkpoint. The lease owner
+        // table, not that checkpoint, is authoritative for pause/resume.
+        value["state"] = json!(state);
         value["source_label"] = json!(job.source_label());
         return Ok(ServiceReply::success(value));
     }
@@ -359,7 +367,7 @@ pub(super) fn tick_for(
     });
     if let Err(e) = &result {
         job.state = "failed".into();
-        job.error = Some(e.to_string());
+        job.error = Some(super::contract::safe_message(e));
     }
     if cancel.load(Ordering::Relaxed) {
         job.state = "paused".into();
@@ -398,12 +406,11 @@ pub(crate) fn control(
         [id],
         |r| r.get(0),
     ))?;
-    let state = match (action, current.as_str()) {
-        ("pause", "running") => "pausing",
-        ("pause", "queued") => "paused",
-        ("resume" | "retry", "paused" | "failed" | "deferred") => "queued",
-        _ => return Err(fail("Download state does not permit pause/resume/retry")),
-    };
+    let control =
+        serde_json::from_value(json!(action)).map_err(|_| fail("Unknown download action"))?;
+    let state = super::contract::TaskState::from_stored(&current)
+        .download_transition(&control)
+        .ok_or_else(|| fail("Download state does not permit pause/resume/retry"))?;
     storage(tx.execute(
         "UPDATE agent_downloads SET state=?2 WHERE id=?1",
         params![id, state],
@@ -420,10 +427,11 @@ pub(crate) fn control(
         "UPDATE ingest_jobs SET metadata=?2 WHERE id=?1",
         params![id, serde_json::to_string(&job).unwrap()],
     ))?;
+    let event = json!({"download_id":id,"state":state});
+    storage(tx.execute(
+        "INSERT INTO audit_log(action,metadata) VALUES('agent_job_event',?1)",
+        [event.to_string()],
+    ))?;
     storage(tx.commit())?;
-    repo.audit(
-        "agent_job_event",
-        &json!({"download_id":id,"state":state}).to_string(),
-    )?;
-    Ok(json!({"download_id":id,"state":state}))
+    Ok(event)
 }

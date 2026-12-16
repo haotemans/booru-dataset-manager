@@ -40,6 +40,7 @@ impl ServiceReply {
 #[derive(Clone)]
 pub struct AgentService {
     pub(super) catalog: PathBuf,
+    pub(super) google_approval: Option<super::source_use::OneShot>,
     pub(super) settings: Arc<Settings>,
 }
 impl AgentService {
@@ -90,6 +91,7 @@ impl AgentService {
         }
         Ok(Self {
             catalog: catalog.canonicalize()?,
+            google_approval: None,
             settings: Arc::new(Settings {
                 project_root: project_root.canonicalize()?,
                 library_root: library_root.canonicalize()?,
@@ -105,10 +107,28 @@ impl AgentService {
         SqliteCatalog::connect_existing(&self.catalog, read_only || !self.settings.writes)
             .map_err(|_| IngestError::Storage)
     }
+    /// Desktop-only entry; MCP callers cannot claim the human turn.
+    pub fn claim_human(&self, job_id: i64) -> ServiceReply {
+        if !self.settings.writes {
+            return ServiceReply::error(json!({"error":"A writable catalog is required"}));
+        }
+        match self.connection(false).and_then(|mut repo| {
+            super::jobs::claim_for(
+                &mut repo,
+                &json!({"job_id":job_id,"owner":"desktop-human","limit":1}),
+                true,
+            )
+        }) {
+            Ok(reply) => reply,
+            Err(error) => tools::error_result(error),
+        }
+    }
+
     pub fn policy(&self) -> ServiceReply {
         ServiceReply::success(
             json!({"protocol":"bdm-agent-v3","instructions":POLICY,"writes_enabled":self.settings.writes,
-        "capabilities":["finish_next","pipeline","quality_scan","aesthetic_scan","rich_text_regions","visual_regions","review_reasons","dataset_jsonl","crop_first_assessment","bucket_planning","jobs","work_leases","sql_paging","preset_crop_proposal","retained_element_boxes","tag_coverage_guard","typed_work_tools","display_preview_cache","compound_work","idempotent_claims"],
+        "google_screening":{"approval":"trusted_host_one_shot","scope":"catalog_library_media_sha256_sources_pipeline","cache_only_by_default":true},
+        "capabilities":["finish_next","pipeline","quality_scan","aesthetic_scan","rich_text_regions","visual_regions","review_reasons","dataset_jsonl","crop_first_assessment","bucket_planning","jobs","work_leases","sql_paging","preset_crop_proposal","retained_element_boxes","tag_coverage_guard","typed_work_tools","display_preview_cache","compound_work","idempotent_claims","bidirectional_curation_handoff"],
         "compound_tools":{"next":"bdm_work_next","apply_view":"bdm_work_apply_view","finish":"bdm_work_finish","inspection":"Inspect actual returned pixels before subsequent decisions; no crop-preview bypass","write_semantics":"Ordered recoverable phases, not atomic rollback; read assessment/annotation results independently"},
         "typed_tools":{"pipeline":"bdm_pipeline","quality_scan":"bdm_quality_scan","aesthetic_scan":"bdm_aesthetic_scan","jobs":"bdm_job","downloads":"bdm_download","claim":"bdm_work_claim","view":"bdm_work_view","preview":"bdm_work_preview","apply":"bdm_work_apply","assess":"bdm_work_assess","annotate":"bdm_work_annotate","lease":"bdm_work_control","legacy":"bdm_agent"},
         "display_preview":{"new_work_tools_default":"1024-edge JPEG quality 90","legacy_default":"1024-edge PNG","max_edge_range":[256,2048],"memory_cache_max_bytes":33554432,"memory_cache_max_entries":32,"native_training_pixels_unchanged":true,"repeat_full_view":"Send known_preview_token only if this client retains the inspected preview; first view of a lease and changed current SHA always return pixels"},
@@ -122,7 +142,7 @@ impl AgentService {
             Ok(r) => r,
             Err(e) => {
                 let mut reply = tools::error_result(e);
-                if operation.starts_with("work_") {
+                if operation.starts_with("work_") && super::SCHEMA_OPERATIONS.contains(&operation) {
                     reply.metadata["next"]["operation"] = json!(operation);
                     reply.metadata["next"]["work_id"] = json!(work_id);
                 }
@@ -135,7 +155,35 @@ impl AgentService {
         reply
     }
     fn try_execute(&self, operation: &str, input: Value) -> Result<ServiceReply, IngestError> {
-        macro_rules! args {($t:ty)=>{serde_json::from_value::<$t>(input).map_err(|e|IngestError::StorageDetails(json!({"code":"invalid_arguments","message":e.to_string(),"next":{"action":"check_schema"}}).to_string()))?};}
+        macro_rules! args {
+            ($t:ty) => {
+                serde_json::from_value::<$t>(input).map_err(|_| super::contract::feedback(
+                    "invalid_arguments","Invalid payload; check the published schema",
+                    Some(json!({"action":"check_schema"}))
+                ))?
+            };
+        }
+        if operation == "dataset" {
+            let command: crate::datasets::Command =
+                serde_json::from_value(input).map_err(|_| {
+                    super::contract::feedback(
+                        "invalid_arguments",
+                        "Invalid virtual dataset operation. Check describe.",
+                        None,
+                    )
+                })?;
+            if !command.read_only() && !self.settings.writes {
+                return Err(super::contract::feedback(
+                    "read_only",
+                    "Dataset edits require a write-enabled host.",
+                    None,
+                ));
+            }
+            let mut db = self.connection(command.read_only())?;
+            return db
+                .dataset(&self.settings.library_root, command)
+                .map(ServiceReply::success);
+        }
         let read_only = (operation == "character_repair" && input["apply"] != true)
             || matches!(
                 operation,
@@ -143,24 +191,42 @@ impl AgentService {
                     | "collections"
                     | "list"
                     | "view"
+                    | "character_relations_status"
                     | "bucket_plan"
                     | "doctor"
                     | "status"
                     | "jobs_list"
                     | "job_status"
+                    | "artist"
                     | "job_plan"
                     | "policy"
                     | "download_status"
+                    | "download_x_preflight"
                     | "describe"
             );
         let mut repo = self.connection(read_only)?;
         let settings = &self.settings;
         match operation {
+            "download_x_preflight" => Ok(super::x_preflight::preview(input)),
             "pipeline" => {
                 super::pipeline::dispatch(self, &mut repo, args!(super::control_params::Pipeline))
             }
             "quality_scan" => {
                 super::pipeline::quality(self, &repo, args!(super::control_params::QualityScan))
+            }
+            "artist" => repo
+                .artist(args!(crate::artists::Query))
+                .map(ServiceReply::success),
+            "artist_edit" => {
+                if !settings.writes {
+                    return Err(super::contract::feedback(
+                        "read_only",
+                        "Manual artist edits require a write-enabled host.",
+                        None,
+                    ));
+                }
+                repo.artist_edit(args!(crate::artists::Edit))
+                    .map(ServiceReply::success)
             }
             "aesthetic_scan" => {
                 super::pipeline::aesthetic(self, &repo, args!(super::control_params::AestheticScan))
@@ -218,7 +284,11 @@ impl AgentService {
             "character_repair" => {
                 let apply = input["apply"].as_bool().unwrap_or(false);
                 if apply && !settings.writes {
-                    return Err(IngestError::StorageDetails(json!({"code":"read_only","message":"Restart with --allow-writes for prefix repair"}).to_string()));
+                    return Err(super::contract::feedback(
+                        "read_only",
+                        "Restart with --allow-writes for prefix repair",
+                        None,
+                    ));
                 }
                 let ids: Vec<i64> = serde_json::from_value(input["media_ids"].clone())
                     .map_err(|_| IngestError::InvalidMedia)?;
@@ -252,6 +322,24 @@ impl AgentService {
                 tools::overwrite_media(&mut repo, settings, args!(OverwriteMediaArgs))
             }
             "import_local" => tools::import_local(&mut repo, settings, args!(ImportLocalArgs)),
+            "character_relations_status" => tools::character_relations_status(
+                &repo,
+                settings,
+                args!(CharacterRelationsStatusArgs),
+            ),
+            "character_relations_discover" => tools::character_relations_discover(
+                &mut repo,
+                settings,
+                args!(CharacterRelationsDiscoverArgs),
+            ),
+            "character_relations_decide" => tools::character_relations_decide(
+                &mut repo,
+                settings,
+                args!(CharacterRelationsDecideArgs),
+            ),
+            "character_override" => {
+                tools::character_override(&mut repo, settings, args!(CharacterOverrideArgs))
+            }
             "work_next" | "work_apply_view" | "work_finish" => {
                 super::composite::dispatch(self, &mut repo, operation, input)
             }

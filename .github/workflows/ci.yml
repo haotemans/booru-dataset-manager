@@ -33,7 +33,26 @@ jobs:
       - run: cargo test --workspace --locked --no-fail-fast
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo build --locked -p bdm-desktop -p bdm-agent
-      - name: Capture native workbench and collection pages
+      - name: Test offline batch transfer with BDM
+        if: runner.os == 'Linux'
+        env:
+          BDM_TEST_BIN: target/debug/bdm
+        run: python3 -m unittest discover -s tests -p 'test_portable_batch.py' -v
+      - name: Smoke-test BDM handoff with one General Safebooru image
+        if: runner.os == 'Linux' && github.event.pull_request.number == 29
+        run: |
+          scratch="$(mktemp -d)"
+          trap 'rm -rf "$scratch"' EXIT
+          rc=0
+          fixture="$(python3 scripts/ci_safebooru_fixture.py "$scratch")" || rc=$?
+          if [ "$rc" -eq 77 ]; then
+            echo 'Safebooru live fixture unavailable; not counted as a live smoke pass.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          test "$rc" -eq 0
+          BDM_SAFEBOORU_TEST_IMAGE="$fixture" cargo test --locked -p bdm-infrastructure safebooru_linux_curation_handoff -- --ignored --nocapture
+          echo 'Safebooru Linux smoke passed (local import, human → Agent, no model or backup calls).' >> "$GITHUB_STEP_SUMMARY"
+      - name: Capture native workbench, collection, and backup pages
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
@@ -43,8 +62,24 @@ jobs:
           xvfb-run -a -s "-screen 0 1600x1100x24" timeout 60s target/debug/bdm-desktop --capture "$RUNNER_TEMP/collections" --capture-collections
           test -s "$RUNNER_TEMP/collections/capture.complete"
           test -s "$RUNNER_TEMP/collections/artists.png"
+          # Run the desktop renderer with synthetic jobs, never a user catalog.
+          for mode in normal compact; do
+            extra=()
+            if [[ "$mode" == compact ]]; then extra+=(--compact); fi
+            dest="$RUNNER_TEMP/download-$mode"
+            xvfb-run -a -s "-screen 0 1600x1100x24" timeout 60s target/debug/bdm-desktop --capture "$dest" --capture-task-status "${extra[@]}"
+            test -s "$dest/capture.complete"
+            test -s "$dest/01-overview-empty.png"
+            cp "$dest/01-overview-empty.png" "$RUNNER_TEMP/board/download-status-$mode.png"
+          done
           test -s "$RUNNER_TEMP/collections/characters.png"
           cp "$RUNNER_TEMP/collections/"*.png "$RUNNER_TEMP/board/"
+          xvfb-run -a -s "-screen 0 1600x1100x24" timeout 60s target/debug/bdm-desktop --capture "$RUNNER_TEMP/backup" --capture-modelscope-upload
+          test -s "$RUNNER_TEMP/backup/capture.complete"
+          test -s "$RUNNER_TEMP/backup/modelscope-upload.png"
+          test -s "$RUNNER_TEMP/backup/modelscope-upload-confirm.png"
+          test -s "$RUNNER_TEMP/backup/modelscope-connection-settings.png"
+          cp "$RUNNER_TEMP/backup/"*.png "$RUNNER_TEMP/board/"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: runner.os == 'Linux'
         with:
@@ -102,3 +137,8 @@ jobs:
           BDM_ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
           BDM_ARTIFACT_SHA256: ${{ steps.upload.outputs.artifact-digest }}
         run: python scripts/bdm_windows_package.py verify
+      - name: Verify batch transfer with the downloaded Windows package
+        env:
+          BDM_TEST_BIN: ${{ runner.temp }}/bdm-windows-downloaded/bdm.exe
+          BDM_TEST_SCRIPTS: ${{ runner.temp }}/bdm-windows-downloaded/scripts
+        run: python -m unittest discover -s tests -p 'test_portable_batch.py' -v

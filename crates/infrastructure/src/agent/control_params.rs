@@ -3,6 +3,7 @@ use super::{
     params::{AnnotationPayload, AssessmentPayload},
     preview::PreviewOptions,
 };
+use crate::datasets::TextKind;
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 
@@ -207,12 +208,6 @@ pub enum OutputKind {
     Regions,
 }
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum TextKind {
-    Caption,
-    Tags,
-}
-#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ExportLayout {
     Flat,
@@ -227,11 +222,16 @@ macro_rules! job_plan_args {
             /// Curate only. Enable the illustration preset and require this aesthetic minimum (0..10).
             #[serde(skip_serializing_if="Option::is_none")]
             pub illustration_minimum: Option<f64>,
-            /// Supply 1..10000 distinct IDs OR an exact collection tag, never both.
-            #[serde(skip_serializing_if="Option::is_none")]
+            /// Choose one scope: 1..10000 distinct media IDs, collection_id or a unique exact collection tag.
+            #[serde(default, deserialize_with="super::params::supplied", skip_serializing_if="Option::is_none")]
+            #[schemars(with="Vec<i64>",length(min=1,max=10000))]
             pub media_ids: Option<Vec<i64>>,
-            #[serde(skip_serializing_if="Option::is_none")]
+            #[serde(default, deserialize_with="super::params::collection_tag", skip_serializing_if="Option::is_none")]
+            #[schemars(with="String",length(min=1))]
             pub collection: Option<String>,
+            #[serde(default, deserialize_with="super::params::supplied", skip_serializing_if="Option::is_none")]
+            #[schemars(with="i64",range(min=1))]
+            pub collection_id: Option<i64>,
             #[serde(skip_serializing_if="Option::is_none")]
             pub outputs: Option<Vec<OutputKind>>,
             #[serde(default)]
@@ -278,6 +278,8 @@ pub enum JobAction {
     Resume,
     Retry,
     Cancel,
+    HandoffHuman,
+    HandoffAgent,
 }
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -353,6 +355,16 @@ pub struct PixivDownloadSubmitArgs {
 }
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct XPreflightArgs {
+    /// HTTPS X/Twitter post links. One invalid URL rejects the entire batch.
+    #[schemars(length(min = 1, max = 100))]
+    pub links: Vec<String>,
+    /// Optional scenario limit, not authorization or a full cost estimate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_read_budget_microusd: Option<u32>,
+}
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DownloadStatusArgs {
     pub download_id: i64,
 }
@@ -379,6 +391,8 @@ pub enum DownloadRequest {
     QuerySubmit(DownloadQuerySubmitArgs),
     #[serde(rename = "download_pixiv_submit")]
     PixivSubmit(PixivDownloadSubmitArgs),
+    #[serde(rename = "download_x_preflight")]
+    XPreflight(XPreflightArgs),
     #[serde(rename = "download_status")]
     Status(DownloadStatusArgs),
     #[serde(rename = "download_control")]
@@ -460,6 +474,7 @@ pub const SCHEMA_OPERATIONS: &[&str] = &[
     "doctor",
     "status",
     "collections",
+    "dataset",
     "list",
     "view",
     "crop",
@@ -472,7 +487,13 @@ pub const SCHEMA_OPERATIONS: &[&str] = &[
     "delete_media",
     "overwrite_media",
     "import_local",
+    "character_relations_status",
+    "character_relations_discover",
+    "character_relations_decide",
+    "character_override",
     "bucket_plan",
+    "artist",
+    "artist_edit",
     "job_plan",
     "job_submit",
     "jobs_list",
@@ -482,6 +503,7 @@ pub const SCHEMA_OPERATIONS: &[&str] = &[
     "download_submit",
     "download_query_submit",
     "download_pixiv_submit",
+    "download_x_preflight",
     "download_status",
     "download_control",
     "work_claim",
@@ -512,6 +534,7 @@ pub fn operation_schema(operation: &str) -> Option<serde_json::Value> {
         "aesthetic_scan" => schema!(AestheticScan),
         "pipeline" => schema!(Pipeline),
         "collections" | "list" => schema!(ListArgs),
+        "dataset" => schema!(crate::datasets::Command),
         "view" => schema!(ViewArgs),
         "crop" => schema!(CropArgs),
         "restore" => schema!(RestoreArgs),
@@ -523,7 +546,13 @@ pub fn operation_schema(operation: &str) -> Option<serde_json::Value> {
         "delete_media" => schema!(DeleteMediaArgs),
         "overwrite_media" => schema!(OverwriteMediaArgs),
         "import_local" => schema!(ImportLocalArgs),
+        "character_relations_status" => schema!(CharacterRelationsStatusArgs),
+        "character_relations_discover" => schema!(CharacterRelationsDiscoverArgs),
+        "character_relations_decide" => schema!(CharacterRelationsDecideArgs),
+        "character_override" => schema!(CharacterOverrideArgs),
         "bucket_plan" => schema!(MediaIdArgs),
+        "artist" => schema!(crate::artists::Query),
+        "artist_edit" => schema!(crate::artists::Edit),
         "job_plan" => schema!(JobPlanArgs),
         "job_submit" => schema!(JobSubmitArgs),
         "jobs_list" => schema!(JobsListArgs),
@@ -532,6 +561,7 @@ pub fn operation_schema(operation: &str) -> Option<serde_json::Value> {
         "download_submit" => schema!(DownloadSubmitArgs),
         "download_query_submit" => schema!(DownloadQuerySubmitArgs),
         "download_pixiv_submit" => schema!(PixivDownloadSubmitArgs),
+        "download_x_preflight" => schema!(XPreflightArgs),
         "download_status" => schema!(DownloadStatusArgs),
         "download_control" => schema!(DownloadControlArgs),
         "work_claim" => schema!(WorkClaimArgs),

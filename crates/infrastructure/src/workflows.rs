@@ -1,14 +1,24 @@
 use crate::{catalog::SqliteCatalog, ingest::storage};
 use bdm_domain::{
     dedup::DuplicateCandidate,
-    ingest::StoredMedia,
-    tags::{NormalizedTags, TagRules},
+    ingest::{CharacterHierarchyOverride, StoredMedia},
+    tags::{CharacterHierarchyCheck, NormalizedTags, TagRules},
 };
 use bdm_ports::IngestError;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fs, io::Write, path::Path};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CharacterDiscoveryReport {
+    pub checked: usize,
+    pub skipped_cached: usize,
+    pub proposed: Vec<(String, String)>,
+    pub verified: Vec<(String, String)>,
+    pub pending_total: usize,
+    pub verified_total: usize,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -104,6 +114,135 @@ pub fn phash(path: &Path) -> Result<u64, IngestError> {
         .fold(0, |hash, (i, v)| hash | u64::from(*v > median) << i))
 }
 
+// A journal is recovery data, not authorization. Old releases serialized a bare
+// StoredMedia for both implicit similarity removals and user-confirmed deletions.
+// An envelope also makes those rows fail closed if an older binary is reopened.
+#[derive(Serialize, Deserialize)]
+enum InterruptedDeletion {
+    ReviewRequiredV1(StoredMedia),
+    StagedV2(StoredMedia, String),
+}
+
+// Only a recorded, same-volume staging directory may be restored. Never
+// replace an entry that appeared at the original path after a crash.
+fn deletion_stage(media: &StoredMedia, nonce: &str) -> Result<std::path::PathBuf, IngestError> {
+    let dir = media.path.parent().ok_or(IngestError::Integrity)?;
+    let root = dir.parent().ok_or(IngestError::Integrity)?;
+    if nonce.len() != 32
+        || !nonce.bytes().all(|v| v.is_ascii_hexdigit())
+        || dir.file_name().and_then(|v| v.to_str()) != Some(&media.post.md5)
+        || root.file_name().and_then(|v| v.to_str()) != Some("originals")
+        || !storage(fs::symlink_metadata(root))?.is_dir()
+    {
+        return Err(IngestError::Integrity);
+    }
+    Ok(root.join(format!(".bdm-delete-{nonce}")))
+}
+
+fn restore_stage(media: &StoredMedia, nonce: &str) -> Result<(), IngestError> {
+    let stage = deletion_stage(media, nonce)?;
+    if !storage(stage.try_exists())? {
+        return Ok(());
+    }
+    if !storage(fs::symlink_metadata(&stage))?.is_dir() {
+        return Err(IngestError::Integrity);
+    }
+    let mut staged = media.clone();
+    staged.path = stage.join(media.path.file_name().ok_or(IngestError::Integrity)?);
+    if !matches_working_file(&staged) {
+        return Err(IngestError::Integrity);
+    }
+    crate::ingest::publication::promote(&stage, media.path.parent().ok_or(IngestError::Integrity)?)
+}
+
+fn verify_delete_text(db: &rusqlite::Connection, media: &StoredMedia) -> Result<(), IngestError> {
+    for (kind, ext) in [("tags", "tags.txt"), ("caption", "txt")] {
+        let saved: Option<String> = storage(
+            db.query_row(
+                "SELECT content FROM text_artifacts WHERE media_id=?1 AND kind=?2 AND is_current=1",
+                params![media.id, kind],
+                |r| r.get(0),
+            )
+            .optional(),
+        )?;
+        if storage(fs::read(media.path.with_extension(ext)))?
+            != saved.unwrap_or_default().as_bytes()
+        {
+            return Err(IngestError::Integrity);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn matches_working_file(media: &StoredMedia) -> bool {
+    if !fs::symlink_metadata(&media.path).is_ok_and(|metadata| metadata.is_file()) {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(&media.path) else {
+        return false;
+    };
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).is_ok() && format!("{:x}", hash.finalize()) == media.sha256
+}
+
+fn delete_targets(media: &StoredMedia) -> Result<Vec<std::path::PathBuf>, IngestError> {
+    let directory = media.path.parent().ok_or(IngestError::Integrity)?;
+    let originals = directory.parent().ok_or(IngestError::Integrity)?;
+    if directory.file_name().and_then(|v| v.to_str()) != Some(&media.post.md5)
+        || originals.file_name().and_then(|v| v.to_str()) != Some("originals")
+        || media.path.file_stem().and_then(|v| v.to_str()) != Some("original")
+        || media.post.md5.len() != 32
+        || !media.post.md5.bytes().all(|b| b.is_ascii_hexdigit())
+        || storage(directory.canonicalize())?.parent()
+            != Some(storage(originals.canonicalize())?.as_path())
+        || !storage(fs::symlink_metadata(directory))?.is_dir()
+        || !storage(fs::symlink_metadata(originals))?.is_dir()
+        || !matches_working_file(media)
+    {
+        return Err(IngestError::Integrity);
+    }
+    // Never recursively erase an originals folder: it may also contain files
+    // added by the user, temporary repairs or another tool's recovery data.
+    let mut files = Vec::new();
+    let downloaded = directory.join(format!("downloaded-original.{}", media.post.file_ext));
+    for entry in storage(fs::read_dir(directory))? {
+        let entry = storage(entry)?;
+        let path = entry.path();
+        if !storage(entry.file_type())?.is_file() {
+            return Err(IngestError::Integrity);
+        }
+        if path == media.path {
+            continue;
+        }
+        if path != downloaded
+            && media
+                .edit
+                .as_ref()
+                .and_then(|e| e.source_archive.as_ref())
+                .is_none_or(|archive| archive.path != path)
+            && !matches!(
+                entry.file_name().to_str(),
+                Some(
+                    "original.raw_tags.txt"
+                        | "original.tags.txt"
+                        | "original.txt"
+                        | "preview.png"
+                        | "inpainting-mask.png"
+                        | ".png-output.json"
+                        | ".edit-source"
+                        | ".edit-parent.json"
+                )
+            )
+        {
+            return Err(IngestError::Integrity);
+        }
+        files.push(path);
+    }
+    files.sort();
+    files.push(media.path.clone());
+    Ok(files)
+}
+
 impl SqliteCatalog {
     /// Archive progress records only; preserve outputs, retry metadata and audit history.
     pub fn dismiss_task(&mut self, download: bool, id: i64) -> Result<(), IngestError> {
@@ -162,12 +301,14 @@ impl SqliteCatalog {
         storage(tx.commit())
     }
     pub fn recover_workflows(&mut self) -> Result<(), IngestError> {
-        for mut job in self.list_workflows()? {
-            if matches!(job.state.as_str(), "running" | "queued") {
-                job.state = "interrupted".into();
-                self.save_workflow(&job)?;
-            }
-        }
+        // The control plane owns managed jobs and reconciles expired workers.
+        // Opening the GUI must not overwrite a live daemon's state snapshot.
+        storage(self.connection.execute(
+            "UPDATE workflow_jobs SET metadata=json_set(metadata,'$.state','interrupted')
+             WHERE json_extract(metadata,'$.state') IN ('running','queued')
+             AND NOT EXISTS(SELECT 1 FROM agent_jobs WHERE agent_jobs.id=workflow_jobs.id)",
+            [],
+        ))?;
         Ok(())
     }
     pub fn list_artifacts(&self) -> Result<Vec<TextArtifact>, IngestError> {
@@ -333,6 +474,20 @@ impl SqliteCatalog {
         state: &str,
         reviewed: bool,
     ) -> Result<(tempfile::NamedTempFile, std::path::PathBuf), IngestError> {
+        let held: bool = storage(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deletion_journal WHERE media_id=?1)",
+            [media.id],
+            |row| row.get(0),
+        ))?;
+        if held {
+            return Err(IngestError::StorageDetails(
+                serde_json::json!({
+                    "code":"deletion_review_required",
+                    "message":"Keep existing sidecars until the interrupted deletion is reconciled"
+                })
+                .to_string(),
+            ));
+        }
         let target = media
             .path
             .with_extension(if kind == "tags" { "tags.txt" } else { "txt" });
@@ -380,10 +535,15 @@ impl SqliteCatalog {
             if apply {
                 let leased:bool=storage(self.connection.query_row("SELECT EXISTS(SELECT 1 FROM agent_work WHERE media_id=?1 AND lease IS NOT NULL AND expires>unixepoch())",[id],|r|r.get(0)))?;
                 if leased {
-                    return Err(IngestError::StorageDetails(serde_json::json!({"code":"media_leased","message":"Release active work before repairing its saved identities"}).to_string()));
+                    return Err(IngestError::Feedback {
+                        code: "media_leased",
+                        message: "Release active work before repairing its saved identities",
+                        next: None,
+                    });
                 }
             }
             let media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
+            let check = rules.evaluate_media_characters(&media);
             let mut q=storage(self.connection.prepare("SELECT kind,content,state,reviewed,provenance FROM text_artifacts WHERE media_id=?1 AND is_current=1 AND kind IN ('caption','tags') ORDER BY kind"))?;
             let artifacts: Vec<TextArtifact> = storage(
                 q.query_map([id], |r| {
@@ -399,6 +559,7 @@ impl SqliteCatalog {
                 .and_then(|r| r.collect()),
             )?;
             drop(q);
+            let mut media_changed = false;
             for artifact in artifacts {
                 let corrected = if artifact.kind == "caption" {
                     bdm_domain::tags::filter_media_caption(&artifact.content, &media, &rules)
@@ -408,6 +569,7 @@ impl SqliteCatalog {
                 if corrected == artifact.content {
                     continue;
                 }
+                media_changed = true;
                 let sidecar = media.path.with_extension(if artifact.kind == "caption" {
                     "txt"
                 } else {
@@ -427,18 +589,132 @@ impl SqliteCatalog {
                     self.audit("character_prefix_repair",&serde_json::json!({"id":id,"kind":artifact.kind,"previous_sha256":format!("{:x}",Sha256::digest(artifact.content.as_bytes())),"sha256":format!("{:x}",Sha256::digest(corrected.as_bytes())),"preserved_reviewed":artifact.reviewed}).to_string())?;
                     written += 1;
                 }
-                items.push(serde_json::json!({"media_id":id,"kind":artifact.kind,"changed":true,"written":apply&&!protected,"manual_or_missing_sidecar_preserved":protected}));
+                items.push(serde_json::json!({"media_id":id,"kind":artifact.kind,"changed":true,"written":apply&&!protected,"manual_or_missing_sidecar_preserved":protected,"ambiguous_bases":check.ambiguous_bases,"needs_character_review":!check.ambiguous_bases.is_empty()}));
+            }
+            if !media_changed && !check.ambiguous_bases.is_empty() {
+                items.push(serde_json::json!({"media_id":id,"kind":"character_check","changed":false,"written":false,"manual_or_missing_sidecar_preserved":false,"ambiguous_bases":check.ambiguous_bases,"needs_character_review":true}));
             }
         }
         Ok(
             serde_json::json!({"items":items,"files_written":written,"apply":apply,"raw_source_modified":false}),
         )
     }
+
+    pub fn set_media_character_override(
+        &mut self,
+        media_id: i64,
+        keep_bases: BTreeSet<String>,
+        drop_bases: BTreeSet<String>,
+    ) -> Result<CharacterHierarchyCheck, IngestError> {
+        let lock = self.media_lock.clone();
+        let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        let mut media = self
+            .media_by_id(media_id)?
+            .ok_or(IngestError::InvalidMedia)?;
+        let rules = self.tag_rules()?;
+        let valid_chars = rules.evaluate_media_characters(&media).raw_characters;
+        let normalize_set = |input: BTreeSet<String>| -> Result<BTreeSet<String>, IngestError> {
+            let mut out = BTreeSet::new();
+            for raw in input {
+                let canonical = rules.canonical(raw.trim());
+                if canonical.is_empty() || !valid_chars.contains(&canonical) {
+                    return Err(IngestError::InvalidMedia);
+                }
+                out.insert(canonical);
+            }
+            Ok(out)
+        };
+        let keep_bases = normalize_set(keep_bases)?;
+        let drop_bases = normalize_set(drop_bases)?;
+        if !keep_bases.is_disjoint(&drop_bases) {
+            return Err(IngestError::InvalidMedia);
+        }
+        let next = CharacterHierarchyOverride {
+            keep_bases,
+            drop_bases,
+        };
+        storage(self.connection.execute(
+            "UPDATE media SET metadata=json_set(metadata,'$.character_override',json(?2)) WHERE id=?1",
+            params![media_id, storage(serde_json::to_string(&next))?],
+        ))?;
+        self.audit(
+            "character_override",
+            &serde_json::json!({"media_id": media_id, "character_override": next}).to_string(),
+        )?;
+        media.character_override = next;
+        Ok(rules.evaluate_media_characters(&media))
+    }
+
+    pub fn discover_character_implications(
+        &mut self,
+        provider: &dyn bdm_ports::TagProvider,
+        scope_tags: Option<&BTreeSet<String>>,
+        refresh: bool,
+        auto_verify: bool,
+        throttle: bool,
+    ) -> Result<CharacterDiscoveryReport, IngestError> {
+        let mut rules = self.tag_rules()?;
+        let mut report = CharacterDiscoveryReport::default();
+        let candidates: Vec<String> = rules
+            .categories
+            .iter()
+            .filter(|(name, cat)| {
+                **cat == 4 && scope_tags.is_none_or(|scope| scope.contains(*name))
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in candidates {
+            if !refresh && rules.discovered_characters.contains(&name) {
+                report.skipped_cached += 1;
+                continue;
+            }
+            report.checked += 1;
+            let bases = provider.character_implications(&name)?;
+            for base in bases {
+                let canonical_base = rules.canonical(&base);
+                let canonical_variant = rules.canonical(&name);
+                if rules.rejected_characters.iter().any(|(b, v)| {
+                    rules.canonical(b) == canonical_base && rules.canonical(v) == canonical_variant
+                }) || rules.characters.iter().any(|r| {
+                    rules.canonical(&r.base) == canonical_base
+                        && rules.canonical(&r.variant) == canonical_variant
+                }) {
+                    continue;
+                }
+                let known_char = rules.categories.get(&base) == Some(&4)
+                    || rules.categories.get(&canonical_base) == Some(&4)
+                    || provider.lookup(&base)?.is_some_and(|tag| tag.category == 4);
+                if !known_char {
+                    continue;
+                }
+                rules.categories.insert(base.clone(), 4);
+                if auto_verify {
+                    if rules.accept_character_implication(&base, &name) {
+                        report.verified.push((base, name.clone()));
+                    }
+                } else if rules.propose_character_implication(&base, &name) {
+                    report.proposed.push((base, name.clone()));
+                }
+            }
+            rules.discovered_characters.insert(name);
+            self.save_tag_rules(&rules)?;
+            if throttle {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+        report.pending_total = rules.characters.iter().filter(|r| !r.verified).count();
+        report.verified_total = rules.characters.iter().filter(|r| r.verified).count();
+        Ok(report)
+    }
     pub fn materialize_artifacts(&self) -> Result<(), IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
         let media = self.list_media()?;
+        let held = self.held_deletion_ids()?;
         for artifact in self.list_artifacts()? {
+            if held.binary_search(&artifact.media_id).is_ok() {
+                continue;
+            }
             if let Some(item) = media.iter().find(|m| m.id == artifact.media_id) {
                 let path = item.path.with_extension(if artifact.kind == "tags" {
                     "tags.txt"
@@ -635,7 +911,7 @@ impl SqliteCatalog {
         for (id, hash) in [pair.first, pair.second].into_iter().zip(hashes) {
             if self
                 .media_by_id(id)?
-                .is_none_or(|media| media.sha256 != *hash)
+                .is_none_or(|media| media.sha256 != *hash || !matches_working_file(&media))
             {
                 return Err(IngestError::Integrity);
             }
@@ -707,12 +983,14 @@ impl SqliteCatalog {
         }
         for (id, hash) in [pair.first, pair.second].into_iter().zip(hashes) {
             let current: Option<String> = storage(
-                tx.query_row("SELECT sha256 FROM media WHERE id=?1", [id], |row| {
+                tx.query_row("SELECT metadata FROM media WHERE id=?1", [id], |row| {
                     row.get(0)
                 })
                 .optional(),
             )?;
-            if current.as_ref() != Some(hash) {
+            let metadata = current.ok_or(IngestError::Integrity)?;
+            let media: StoredMedia = storage(serde_json::from_str(&metadata))?;
+            if media.sha256 != *hash || !matches_working_file(&media) {
                 return Err(IngestError::Integrity);
             }
         }
@@ -750,11 +1028,46 @@ impl SqliteCatalog {
         if ids.is_empty() || survivor.is_some_and(|id| ids.contains(&id)) {
             return Err(IngestError::Storage);
         }
+        for item in &all {
+            delete_targets(item)?;
+            verify_delete_text(&self.connection, item)?;
+        }
+        if retained
+            .as_ref()
+            .is_some_and(|keep| !matches_working_file(keep))
+        {
+            return Err(IngestError::Integrity);
+        }
         let tx = storage(
             self.connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
         )?;
-        for item in all.iter().filter(|m| ids.contains(&m.id)) {
+        let mut stages = Vec::new();
+        for item in &all {
+            let nonce: String =
+                storage(tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0)))?;
+            stages.push(deletion_stage(item, &nonce)?);
+            storage(tx.execute(
+                "INSERT INTO deletion_journal VALUES(?1,?2)",
+                params![
+                    item.id,
+                    storage(serde_json::to_string(&InterruptedDeletion::StagedV2(
+                        item.clone(),
+                        nonce
+                    )))?
+                ],
+            ))?;
+        }
+        storage(tx.commit())?;
+        // Only process this invocation's explicit scope. Never drain other rows.
+        for (item, stage) in all.into_iter().zip(stages) {
+            let directory = item.path.parent().ok_or(IngestError::Integrity)?;
+            let tx = storage(
+                self.connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
+            )?;
+            let files = delete_targets(&item)?;
+            verify_delete_text(&tx, &item)?;
             if let Some(keep) = survivor {
                 storage(tx.execute("INSERT OR IGNORE INTO collection_media SELECT collection_id,?2 FROM collection_media WHERE media_id=?1",params![item.id,keep]))?;
                 storage(tx.execute(
@@ -771,10 +1084,6 @@ impl SqliteCatalog {
                 ))?;
             }
             storage(tx.execute(
-                "INSERT OR REPLACE INTO deletion_journal VALUES(?1,?2)",
-                params![item.id, storage(serde_json::to_string(item))?],
-            ))?;
-            storage(tx.execute(
                 "INSERT INTO audit_log(action,metadata) VALUES('delete',?1)",
                 [format!(
                         "removed={} retained={} reason={reason}",
@@ -784,72 +1093,179 @@ impl SqliteCatalog {
                             .unwrap_or_else(|| "none".into())
                     )],
             ))?;
-        }
-        storage(tx.commit())?;
-        self.recover_deletions_locked()
-    }
-    pub fn recover_deletions(&mut self) -> Result<(), IngestError> {
-        let lock = self.media_lock.clone();
-        let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
-        self.recover_deletions_locked()
-    }
-    fn recover_deletions_locked(&mut self) -> Result<(), IngestError> {
-        let pending: Vec<String> = {
-            let mut q = storage(
-                self.connection
-                    .prepare("SELECT metadata FROM deletion_journal"),
-            )?;
-            storage(
-                q.query_map([], |r| r.get(0))
-                    .and_then(|rows| rows.collect()),
-            )?
-        };
-        for json in pending {
-            let media: StoredMedia = storage(serde_json::from_str(&json))?;
-            let directory = media.path.parent().ok_or(IngestError::Storage)?;
-            if directory.file_name().and_then(|v| v.to_str()) != Some(&media.post.md5)
-                || directory
-                    .parent()
-                    .and_then(|v| v.file_name())
-                    .and_then(|v| v.to_str())
-                    != Some("originals")
-            {
-                return Err(IngestError::Storage);
-            }
-            if directory.exists() {
-                let resolved = storage(directory.canonicalize())?;
-                let parent = storage(
-                    directory
-                        .parent()
-                        .ok_or(IngestError::Storage)?
-                        .canonicalize(),
-                )?;
-                if resolved.parent() != Some(parent.as_path())
-                    || storage(fs::symlink_metadata(directory))?
-                        .file_type()
-                        .is_symlink()
-                {
-                    return Err(IngestError::Storage);
-                }
-                storage(fs::remove_dir_all(directory))?;
-            }
-            let tx = storage(
-                self.connection
-                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
-            )?;
             let has_agent_work: bool = storage(tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='agent_work')",
                 [],
                 |r| r.get(0),
             ))?;
             if has_agent_work {
-                storage(tx.execute("DELETE FROM agent_work WHERE media_id=?1", [media.id]))?;
+                crate::agent::jobs::remove_media_work(&tx, item.id)?;
             }
-            storage(tx.execute("DELETE FROM media WHERE id=?1", [media.id]))?;
-            storage(tx.execute("DELETE FROM deletion_journal WHERE media_id=?1", [media.id]))?;
-            storage(tx.commit())?;
+            storage(tx.execute("DELETE FROM media WHERE id=?1", [item.id]))?;
+            storage(tx.execute("DELETE FROM deletion_journal WHERE media_id=?1", [item.id]))?;
+            // A deferred constraint can still abort COMMIT. Keep the whole
+            // directory intact until success and restore it on rollback.
+            crate::ingest::publication::promote(directory, &stage)?;
+            if let Err(error) = tx.commit() {
+                crate::ingest::publication::promote(&stage, directory)?;
+                return storage(Err(error));
+            }
+            for file in files {
+                storage(fs::remove_file(
+                    stage.join(file.file_name().ok_or(IngestError::Integrity)?),
+                ))?;
+            }
+            storage(fs::remove_dir(stage))?;
         }
         Ok(())
+    }
+    /// Opening a library must not delete files. Freeze pre-V2 intents for review;
+    /// retain the original metadata and leave backup/relocation interlocks in force.
+    pub fn recover_deletions(&mut self) -> Result<(), IngestError> {
+        let lock = self.media_lock.clone();
+        let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        let ids = self.held_deletion_ids()?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let tx = storage(
+            self.connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
+        )?;
+        for id in ids {
+            let json: String = storage(tx.query_row(
+                "SELECT metadata FROM deletion_journal WHERE media_id=?1",
+                [id],
+                |r| r.get(0),
+            ))?;
+            if let Ok(InterruptedDeletion::StagedV2(held, nonce)) = serde_json::from_str(&json) {
+                let raw: String =
+                    storage(
+                        tx.query_row("SELECT metadata FROM media WHERE id=?1", [id], |r| r.get(0)),
+                    )?;
+                let current: StoredMedia = storage(serde_json::from_str(&raw))?;
+                if held.id != id || held.path != current.path || held.sha256 != current.sha256 {
+                    return Err(IngestError::Integrity);
+                }
+                restore_stage(&held, &nonce)?;
+                storage(tx.execute(
+                    "UPDATE deletion_journal SET metadata=?2 WHERE media_id=?1",
+                    params![
+                        id,
+                        storage(serde_json::to_string(
+                            &InterruptedDeletion::ReviewRequiredV1(held)
+                        ))?
+                    ],
+                ))?;
+                continue;
+            }
+            if let Ok(InterruptedDeletion::ReviewRequiredV1(held)) = serde_json::from_str(&json) {
+                if held.id != id {
+                    return Err(IngestError::Integrity);
+                }
+                continue;
+            }
+            let media: StoredMedia = storage(serde_json::from_str(&json))?;
+            if media.id != id {
+                return Err(IngestError::Integrity);
+            }
+            let held = InterruptedDeletion::ReviewRequiredV1(media);
+            storage(tx.execute(
+                "UPDATE deletion_journal SET metadata=?2 WHERE media_id=?1",
+                params![id, storage(serde_json::to_string(&held))?],
+            ))?;
+            storage(tx.execute(
+                "INSERT INTO audit_log(action,metadata) VALUES('legacy_deletion_held',?1)",
+                [format!("media={id}")],
+            ))?;
+        }
+        storage(tx.commit())
+    }
+
+    /// Recovery only offers to retain an original; it cannot replay a delete.
+    /// Missing or replaced files must be reconciled with a verified backup.
+    pub fn held_deletion_ids(&self) -> Result<Vec<i64>, IngestError> {
+        let mut q = storage(
+            self.connection
+                .prepare("SELECT media_id FROM deletion_journal ORDER BY media_id"),
+        )?;
+        storage(
+            q.query_map([], |r| r.get(0))
+                .and_then(|rows| rows.collect()),
+        )
+    }
+
+    /// Clear an interrupted delete after a human reconciles the current original.
+    /// This does NOT undo any historical source or text reassignment: legacy rows
+    /// have no trustworthy inverse. Keep the hold on missing or conflicting text.
+    pub fn keep_interrupted_deletion(
+        &mut self,
+        id: i64,
+        expected_sha256: &str,
+    ) -> Result<(), IngestError> {
+        let lock = self.media_lock.clone();
+        let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        let current = self.media_by_id(id)?.ok_or(IngestError::Integrity)?;
+        let tx = storage(
+            self.connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
+        )?;
+        let json: Option<String> = storage(
+            tx.query_row(
+                "SELECT metadata FROM deletion_journal WHERE media_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional(),
+        )?;
+        let InterruptedDeletion::ReviewRequiredV1(media) =
+            storage(serde_json::from_str(&json.ok_or(IngestError::Integrity)?))?
+        else {
+            return Err(IngestError::Integrity);
+        };
+        if media.id != id
+            || media.path != current.path
+            || media.sha256 != current.sha256
+            || media.sha256 != expected_sha256
+            || !matches_working_file(&current)
+        {
+            return Err(IngestError::Integrity);
+        }
+        // A legacy deletion can move the source relation before removing files.
+        // Current sidecars alone cannot prove that the original still owns it.
+        let primary_owner: Option<i64> = storage(
+            tx.query_row(
+                "SELECT media_id FROM media_sources WHERE provider=?1 AND post_id=?2",
+                params![media.post.provider.key(), media.post.id],
+                |row| row.get(0),
+            )
+            .optional(),
+        )?;
+        if primary_owner != Some(id) {
+            return Err(IngestError::Integrity);
+        }
+        for (kind, ext) in [("tags", "tags.txt"), ("caption", "txt")] {
+            let query = "SELECT content FROM text_artifacts
+                         WHERE media_id=?1 AND kind=?2 AND is_current=1";
+            let saved: Option<String> = storage(
+                tx.query_row(query, params![id, kind], |r| r.get(0))
+                    .optional(),
+            )?;
+            if (kind == "tags" && saved.is_none())
+                || storage(fs::read_to_string(current.path.with_extension(ext)))?
+                    != saved.unwrap_or_default()
+            {
+                return Err(IngestError::Integrity);
+            }
+        }
+        storage(tx.execute("DELETE FROM deletion_journal WHERE media_id=?1", [id]))?;
+        storage(tx.execute(
+            "INSERT INTO audit_log(action,metadata) VALUES('interrupted_deletion_kept',?1)",
+            [format!(
+                "media={id}; original retained; prior remaps not reverted"
+            )],
+        ))?;
+        storage(tx.commit())
     }
 }
 

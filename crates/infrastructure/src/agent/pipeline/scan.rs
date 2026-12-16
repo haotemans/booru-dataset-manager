@@ -126,6 +126,9 @@ impl Scan {
                     return Ok(json!({"media_id":id,"reason":"upload_limit"}));
                 }
             }
+            // Check every image, even if a prior item initialized a client.
+            // Never consume budget, place an intent, or load credentials on denial.
+            service.consume_google_approval(repo, &m, self.pipeline)?;
             if self.client.is_none() {
                 let key = std::env::var("GEMINI_API_KEY")
                     .ok()

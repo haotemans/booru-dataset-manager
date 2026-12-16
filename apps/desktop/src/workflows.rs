@@ -15,6 +15,8 @@ use std::{
     },
 };
 
+mod download_history;
+
 enum Event {
     Job(Box<WorkflowJob>),
     Rules(TagRules),
@@ -825,6 +827,7 @@ impl ExportCheck {
 
 #[derive(Default)]
 pub struct WorkflowSettings {
+    download_history: download_history::DownloadHistory,
     export_check: Option<ExportCheck>,
     pub overwrite_optimized: bool,
     pub optimize_hint: String,
@@ -1646,7 +1649,6 @@ impl BdmApp {
                 } else {
                     ""
                 };
-                let (state, color) = task_state(&job.state);
                 let error = job.error.as_ref().map(|error| {
                     if job.kind == "optimize" {
                         format!("最近失败：{error}")
@@ -1678,8 +1680,7 @@ impl BdmApp {
                         kind,
                         title,
                         subtitle,
-                        state,
-                        color,
+                        state: &job.state,
                         action,
                         enabled: !self.demo && !self.is_capture(),
                         error: error.as_deref(),
@@ -1765,8 +1766,7 @@ impl BdmApp {
                             "后台处理"
                         },
                         subtitle: "",
-                        state: "进行中",
-                        color: ACCENT,
+                        state: "running",
                         action: Some("暂停"),
                         enabled: !self.demo && !self.is_capture(),
                         error: None,
@@ -1864,6 +1864,11 @@ impl BdmApp {
     }
 
     pub fn workflow_history(&mut self, ui: &mut egui::Ui) {
+        // Entering the demo keeps the live catalog in memory; never expose
+        // its download queries as demo content.
+        if !self.demo || self.is_capture() {
+            self.workflows.download_history.show(ui, &self.ingest.jobs);
+        }
         let jobs: Vec<_> = self
             .workflows
             .jobs
@@ -1888,23 +1893,13 @@ impl BdmApp {
                                     "去重"
                                 } else if job.kind == "export" {
                                     "导出"
+                                } else if job.kind == "agent-curation" {
+                                    "Agent 数据处理"
                                 } else {
                                     "文本优化"
                                 };
                                 ui.label(format!("#{} {kind}", job.id));
-                                badge(
-                                    ui,
-                                    if job.state == "completed" {
-                                        "完成"
-                                    } else {
-                                        "未完成"
-                                    },
-                                    if job.state == "completed" {
-                                        ACCENT
-                                    } else {
-                                        MUTED
-                                    },
-                                );
+                                task_badge(ui, &job.state);
                                 if job.kind == "optimize" {
                                     ui.label(format!(
                                         "{} · 成功 {} / {} · 待重试 {}",
@@ -2039,14 +2034,14 @@ impl BdmApp {
                     .color(MUTED),
             )
             .on_hover_text(
-                "有效 Danbooru 关系自动处理；多个角色和具体变体仍保留。只有歧义关系需要确认。",
+                "增量查询 Danbooru 来源关系并提交审核；多人图会在疑似同框时自动保留母 Tag 供复核。",
             );
             if ui
                 .add_enabled_ui(editable, |ui| {
                     crate::widgets::tool_button(ui, "refresh", "刷新来源关系", false)
                 })
                 .inner
-                .on_hover_text("从 Danbooru 查询有效关系并自动处理。")
+                .on_hover_text("增量查询未检查过的角色在 Danbooru 的母子关系，并加入待确认列表。")
                 .clicked()
             {
                 if let Err(e) = self.discover_relationships(ui.ctx()) {
@@ -2080,7 +2075,35 @@ impl BdmApp {
             ui.add_space(6.0);
             crate::review_ui::section().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new("待确认角色关系").color(AMBER));
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("待确认角色关系")
+                            .size(12.0)
+                            .color(AMBER),
+                    );
+                    if ui
+                        .add_enabled_ui(editable, |ui| {
+                            crate::widgets::tool_button(ui, "check", "全部确认", false)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        let mut changed = false;
+                        for relation in &pending {
+                            if self
+                                .workflows
+                                .rules
+                                .confirm_character_relation(&relation.base, &relation.variant)
+                                .unwrap_or(false)
+                            {
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            self.save_relationships(ui.ctx());
+                        }
+                    }
+                });
                 egui::ScrollArea::vertical()
                     .id_salt("character-settings-pending-relations")
                     .max_height(100.0)
@@ -2285,50 +2308,22 @@ impl BdmApp {
         for c in &self.library.characters {
             rules.categories.insert(c.tag.clone(), 4);
         }
-        let names: Vec<_> = rules
-            .categories
-            .iter()
-            .filter(|(_, cat)| **cat == 4)
-            .map(|(tag, _)| tag.clone())
-            .collect();
+        repo.save_tag_rules(&rules).map_err(|e| e.to_string())?;
         let (sender, receiver) = mpsc::channel();
         let repaint = ctx.clone();
         let source_mode = self.prefs.download_source;
         std::thread::Builder::new()
             .name("character-relations".into())
             .spawn(move || {
-                use bdm_ports::TagProvider;
                 let result = (|| {
                     let provider = bdm_infrastructure::danbooru::DanbooruProvider::for_source(
                         credentials,
                         source_mode,
                     )
                     .map_err(|e| e.to_string())?;
-                    for name in names {
-                        for base in provider
-                            .character_implications(&name)
-                            .map_err(|e| e.to_string())?
-                        {
-                            if !rules
-                                .rejected_characters
-                                .contains(&(base.clone(), name.clone()))
-                                && provider
-                                    .lookup(&base)
-                                    .map_err(|e| e.to_string())?
-                                    .is_some_and(|tag| tag.category == 4)
-                                && !rules
-                                    .characters
-                                    .iter()
-                                    .any(|r| r.base == base && r.variant == name)
-                            {
-                                rules.categories.insert(base.clone(), 4);
-                                rules.accept_character_implication(&base, &name);
-                            }
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(250));
-                    }
-                    rules.process_discovered_characters();
-                    repo.save_tag_rules(&rules).map_err(|e| e.to_string())?;
+                    repo.discover_character_implications(&provider, None, false, false, true)
+                        .map_err(|e| e.to_string())?;
+                    let rules = repo.tag_rules().map_err(|e| e.to_string())?;
                     for media in repo.list_media().map_err(|e| e.to_string())? {
                         repo.normalize_media(&media).map_err(|e| e.to_string())?;
                     }
