@@ -71,11 +71,7 @@ pub fn read(path: &Path, selected: Option<i64>) -> Result<Snapshot, IngestError>
     if !installed {
         return Ok(Snapshot::default());
     }
-    let daemon = storage(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agent_daemon WHERE heartbeat>?1)",
-        [jobs::now() - 10],
-        |r| r.get(0),
-    ))?;
+    let daemon = jobs::daemon_status(&tx, path)?.is_some_and(|status| status.alive);
     let mut stmt=storage(tx.prepare(
         "SELECT * FROM (
          SELECT p.download_id AS k, json_extract(i.metadata,'$.tag') AS label,p.stage AS phase,p.job_id,
