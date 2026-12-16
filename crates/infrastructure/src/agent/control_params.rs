@@ -353,6 +353,16 @@ pub struct PixivDownloadSubmitArgs {
 }
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct XPreflightArgs {
+    /// HTTPS X/Twitter post links. One invalid URL rejects the entire batch.
+    #[schemars(length(min = 1, max = 100))]
+    pub links: Vec<String>,
+    /// Optional scenario limit, not authorization or a full cost estimate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_read_budget_microusd: Option<u32>,
+}
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DownloadStatusArgs {
     pub download_id: i64,
 }
@@ -379,6 +389,8 @@ pub enum DownloadRequest {
     QuerySubmit(DownloadQuerySubmitArgs),
     #[serde(rename = "download_pixiv_submit")]
     PixivSubmit(PixivDownloadSubmitArgs),
+    #[serde(rename = "download_x_preflight")]
+    XPreflight(XPreflightArgs),
     #[serde(rename = "download_status")]
     Status(DownloadStatusArgs),
     #[serde(rename = "download_control")]
@@ -482,6 +494,7 @@ pub const SCHEMA_OPERATIONS: &[&str] = &[
     "download_submit",
     "download_query_submit",
     "download_pixiv_submit",
+    "download_x_preflight",
     "download_status",
     "download_control",
     "work_claim",
@@ -532,6 +545,7 @@ pub fn operation_schema(operation: &str) -> Option<serde_json::Value> {
         "download_submit" => schema!(DownloadSubmitArgs),
         "download_query_submit" => schema!(DownloadQuerySubmitArgs),
         "download_pixiv_submit" => schema!(PixivDownloadSubmitArgs),
+        "download_x_preflight" => schema!(XPreflightArgs),
         "download_status" => schema!(DownloadStatusArgs),
         "download_control" => schema!(DownloadControlArgs),
         "work_claim" => schema!(WorkClaimArgs),
