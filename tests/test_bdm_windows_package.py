@@ -1,0 +1,97 @@
+"""Synthetic PE headers test packaging, not the compiled Windows executables."""
+import json
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from scripts import bdm_windows_package as package
+
+
+class ProvenanceTests(unittest.TestCase):
+    env = dict(GITHUB_EVENT_NAME="pull_request", GITHUB_SHA="a" * 40,
+               BDM_HEAD_SHA="b" * 40, GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="2",
+               GITHUB_REPOSITORY="owner/repo")
+
+    def test_merge_sha_and_pr_head_are_distinct(self):
+        with patch.object(package.subprocess, "check_output", side_effect=["a" * 40, "b" * 40]):
+            build = package.provenance(self.env)
+        self.assertEqual(build["commit"], "a" * 40)
+        self.assertEqual(build["head"], "b" * 40)
+
+    def test_unexpected_parent_or_checkout_is_rejected(self):
+        for actual in [("a" * 40, "c" * 40), ("c" * 40, "b" * 40)]:
+            with patch.object(package.subprocess, "check_output", side_effect=actual):
+                with self.assertRaisesRegex(ValueError, "Checkout"):
+                    package.provenance(self.env)
+
+    def test_push_does_not_require_a_second_parent(self):
+        with patch.object(package.subprocess, "check_output", return_value="a" * 40) as git:
+            build = package.provenance(dict(self.env, GITHUB_EVENT_NAME="push", BDM_HEAD_SHA="a" * 40))
+        self.assertEqual(build["commit"], build["head"])
+        git.assert_called_once_with(["git", "rev-parse", "HEAD"], text=True)
+
+
+class PackageTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        source = Path(temp.name)
+        (source / "target/release").mkdir(parents=True)
+        (source / "scripts").mkdir()
+        header = b"MZ" + bytes(58) + (64).to_bytes(4, "little")
+        header += b"PE\0\0\x64\x86" + bytes(18) + b"\x0b\x02"
+        for name in package.EXES:
+            (source / "target/release" / name).write_bytes(header + name.encode())
+        for name in package.SCRIPTS:
+            (source / name).write_text("# script")
+        (source / ".env").write_text("not part of the package")
+        self.build = {"commit": "a" * 40, "run_id": 123, "attempt": 1}
+        self.digest = package.stage(source, source / "stage", self.build)
+        self.copy = source / "download"
+        shutil.copytree(source / "stage", self.copy)
+
+    def verify(self):
+        package.verify(self.copy, self.build, self.digest)
+
+    def test_downloaded_copy_has_only_the_expected_files(self):
+        self.verify()
+        self.assertFalse((self.copy / ".env").exists())
+        self.assertEqual(json.loads((self.copy / "BUILD.json").read_bytes()), self.build)
+        self.assertEqual(len((self.copy / "SHA256SUMS").read_text().splitlines()), 8)
+
+    def test_wrong_attempt_rejected_even_for_same_commit(self):
+        self.build["attempt"] = 2
+        with self.assertRaisesRegex(ValueError, "different commit, run or attempt"):
+            self.verify()
+
+    def test_tampered_desktop_even_with_replaced_checksums(self):
+        with (self.copy / "bdm-desktop.exe").open("ab") as f:
+            f.write(b"modified")
+        with self.assertRaisesRegex(ValueError, "Payload checksum"):
+            self.verify()
+        (self.copy / "SHA256SUMS").write_bytes(package.checksums(self.copy).encode())
+        with self.assertRaisesRegex(ValueError, "pre-upload"):
+            self.verify()
+
+    def test_missing_cli(self):
+        (self.copy / "bdm.exe").unlink()
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            self.verify()
+
+    def test_reject_non_x64_or_truncated_executable(self):
+        exe = self.copy / "bdm.exe"
+        for bad in (exe.read_bytes().replace(b"\x64\x86", b"\x4c\x01"), b"MZ"):
+            exe.write_bytes(bad)
+            with self.assertRaisesRegex(ValueError, "x64"):
+                self.verify()
+
+    def test_undeclared_extra_file(self):
+        (self.copy / "private.sqlite").touch()
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            self.verify()
+
+
+if __name__ == "__main__":
+    unittest.main()
