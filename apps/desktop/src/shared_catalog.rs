@@ -290,6 +290,10 @@ impl SharedCatalog {
         self.pending.is_some()
     }
 
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
     pub fn visible(&self) -> bool {
         self.open
     }

@@ -1047,7 +1047,24 @@ fn network_download_overlaps_dual_signal_dedup_and_preserves_source_reuse() {
         .into_iter()
         .find(|m| m.id != first.id)
         .unwrap();
-    // Compatible stored embeddings exercise real retrieval/deletion without starting Python.
+    // Bound, compatible fixture embeddings force a dual match, not real model inference.
+    assert_ne!(first.sha256, second_media.sha256);
+    let before = f.repo.list_media().unwrap();
+    let before_files: Vec<_> = before
+        .iter()
+        .flat_map(|m| {
+            [
+                m.path.clone(),
+                m.path.with_extension("raw_tags.txt"),
+                m.path.with_extension("tags.txt"),
+                m.path.with_extension("txt"),
+            ]
+        })
+        .map(|path| {
+            let bytes = std::fs::read(&path).unwrap();
+            (path, bytes)
+        })
+        .collect();
     let mut vector = vec![0.0f32; 384];
     vector[0] = 1.0;
     for media in [&first, &second_media] {
@@ -1120,19 +1137,64 @@ fn network_download_overlaps_dual_signal_dedup_and_preserves_source_reuse() {
     started
         .recv_timeout(std::time::Duration::from_secs(5))
         .unwrap();
-    let mut job = f
-        .repo
-        .new_workflow("dedup-auto", vec![first.id, second_media.id])
+    // Startup recovery + resume must never turn an old running scan into a deletion.
+    let db = f.directory.path().join("catalog.sqlite3");
+    for kind in ["dedup-auto", "dedup", "agent-dedup"] {
+        let mut job = f
+            .repo
+            .new_workflow(kind, vec![first.id, second_media.id])
+            .unwrap();
+        job.state = "running".into();
+        f.repo.save_workflow(&job).unwrap();
+        let mut reopened = SqliteCatalog::open(&db).unwrap();
+        reopened.recover_workflows().unwrap();
+        let mut resumed = reopened.list_workflows().unwrap().remove(0);
+        assert_eq!(resumed.id, job.id);
+        assert_eq!(resumed.state, "interrupted");
+        crate::visual::run(
+            &mut reopened,
+            &mut resumed,
+            &root.join("missing-model"),
+            &cancel,
+            |_| {},
+        )
         .unwrap();
-    crate::visual::run(
-        &mut f.repo,
-        &mut job,
-        &root.join("missing-model"),
-        &cancel,
-        |_| {},
-    )
-    .unwrap();
-    assert_eq!(job.state, "completed");
+        assert_eq!(resumed.state, "completed");
+        assert_eq!(resumed.dedup_removed, 0);
+        assert_eq!(
+            resumed.dedup_review_pairs,
+            std::collections::BTreeSet::from([(first.id, second_media.id)])
+        );
+        assert_eq!(reopened.list_media().unwrap(), before);
+        for (path, bytes) in &before_files {
+            assert_eq!(&std::fs::read(path).unwrap(), bytes);
+        }
+        let candidates = reopened.list_candidates().unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert!(candidates[0].dual_confirmed());
+        assert_eq!(candidates[0].state, "pending");
+        for query in [
+            "SELECT COUNT(*) FROM deletion_journal",
+            "SELECT COUNT(*) FROM audit_log WHERE action='delete'",
+        ] {
+            assert_eq!(
+                reopened
+                    .connection
+                    .query_row(query, [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+    }
+    // Only an explicit, current pair decision can reach the existing deletion path.
+    let pair = f.repo.list_candidates().unwrap().remove(0);
+    f.repo
+        .resolve_candidate(
+            &pair,
+            &[first.sha256.clone(), second_media.sha256.clone()],
+            Some(first.id),
+        )
+        .unwrap();
     assert_eq!(f.repo.list_media().unwrap().len(), 1);
     assert!(!second_media.path.exists());
     // Import is still waiting on network while the separate worker finished deletion.
@@ -1146,18 +1208,26 @@ fn network_download_overlaps_dual_signal_dedup_and_preserves_source_reuse() {
         .unwrap()
         .unwrap());
     importer.join().unwrap();
-    assert!(f.repo.has_source(&second, collection).unwrap());
+    // The old source remains attached as provenance, not proof of identical
+    // bytes. The new download has a different provider item key.
+    assert_eq!(
+        f.repo.source_binding(second.source_key().unwrap()).unwrap(),
+        Some((bdm_domain::media::MediaId(first.id), second.clone()))
+    );
+    assert_eq!(
+        f.repo.has_source(&second, collection),
+        Err(IngestError::Integrity)
+    );
     assert_eq!(f.repo.list_media().unwrap().len(), 2);
     assert!(f.repo.list_media().unwrap().iter().all(|m| m.path.is_file()
         && !std::fs::read_to_string(m.path.with_extension("tags.txt"))
             .unwrap()
             .is_empty()));
-    assert!(f
-        .repo
-        .list_workflows()
-        .unwrap()
-        .iter()
-        .all(|j| j.kind == "dedup-auto"));
+    assert!(f.repo.list_workflows().unwrap().iter().all(|j| matches!(
+        j.kind.as_str(),
+        "dedup-auto" | "dedup" | "agent-dedup"
+    ) && j.state == "completed"
+        && j.dedup_removed == 0));
     let violations: i64 = f
         .repo
         .connection
@@ -2214,7 +2284,17 @@ fn dedup_delete_consolidates_sources_and_associations_permanently() {
     let all = f.repo.list_media().unwrap();
     assert_eq!(all.len(), 1);
     assert!(all[0].collections.contains(&another));
-    assert!(f.repo.has_source(&second.post, another).unwrap());
+    assert_eq!(
+        f.repo
+            .source_binding(second.post.source_key().unwrap())
+            .unwrap(),
+        Some((bdm_domain::media::MediaId(first.id), second.post.clone()))
+    );
+    assert_eq!(
+        f.repo.has_source(&second.post, another),
+        Err(IngestError::Integrity)
+    );
+    assert!(f.repo.has_source(&first.post, another).unwrap());
     let audits: i64 = f
         .repo
         .connection
@@ -2294,12 +2374,20 @@ fn visual_review_decisions_preserve_survivor_sources_and_reject_stale_pairs() {
             f.repo.resolve_candidate(&pair, &hashes, Some(first.id)),
             Err(IngestError::Integrity)
         );
-        // A fresh pending fixture exercises each explicit deletion direction.
-        f.repo
-            .connection
-            .execute("DELETE FROM duplicate_candidates", [])
-            .unwrap();
-        f.repo.save_candidate(&pair).unwrap();
+        // Restore through the desktop review operation, not a test-only database reset.
+        let ignored = f.repo.list_candidates().unwrap().remove(0);
+        assert_eq!(
+            f.repo
+                .restore_candidate(&ignored, &[first.sha256.clone(), "stale".into()]),
+            Err(IngestError::Integrity)
+        );
+        assert!(f.repo.candidate_rejected(first.id, second.id).unwrap());
+        f.repo.restore_candidate(&ignored, &hashes).unwrap();
+        assert_eq!(f.repo.list_candidates().unwrap(), vec![pair.clone()]);
+        assert_eq!(
+            f.repo.restore_candidate(&ignored, &hashes),
+            Err(IngestError::Integrity)
+        );
         let (keep, remove) = if keep_first {
             (&first, &second)
         } else {
@@ -2322,8 +2410,17 @@ fn visual_review_decisions_preserve_survivor_sources_and_reject_stale_pairs() {
             .collections
             .union(&second.collections)
             .all(|id| media[0].collections.contains(id)));
-        assert!(f.repo.has_source(&f.post, f.collection).unwrap());
-        assert!(f.repo.has_source(&post, f.collection).unwrap());
+        for source in [&f.post, &post] {
+            assert_eq!(
+                f.repo.source_binding(source.source_key().unwrap()).unwrap(),
+                Some((bdm_domain::media::MediaId(keep.id), source.clone()))
+            );
+        }
+        assert!(f.repo.has_source(&keep.post, f.collection).unwrap());
+        assert_eq!(
+            f.repo.has_source(&remove.post, f.collection),
+            Err(IngestError::Integrity)
+        );
         assert!(f.repo.list_candidates().unwrap().is_empty());
         assert_eq!(
             f.repo
@@ -2966,7 +3063,7 @@ fn export_filters_redundant_character_bases_without_rewriting_reviewed_artifacts
 
 #[test]
 #[ignore = "Runs pinned local DINOv3 model and performs real two-signal duplicate analysis on temporary synthetic images"]
-fn local_dinov3_scan_preserves_single_signal_and_removes_dual_match() {
+fn local_dinov3_scan_preserves_single_signal_and_dual_match() {
     let mut f = fixture();
     let root = f.directory.path().join("library");
     let cancel = AtomicBool::new(false);
@@ -3009,6 +3106,581 @@ fn local_dinov3_scan_preserves_single_signal_and_removes_dual_match() {
     job.cursor = 0;
     let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/dinov3");
     crate::visual::run(&mut f.repo, &mut job, &model, &cancel, |_| {}).unwrap();
-    assert_eq!(f.repo.list_media().unwrap().len(), 1);
+    assert_eq!(f.repo.list_media().unwrap().len(), 2);
+    assert_eq!(job.dedup_removed, 0);
+    let candidates = f.repo.list_candidates().unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert!(candidates[0].dual_confirmed());
+    assert_eq!(candidates[0].state, "pending");
     assert_eq!(job.state, "completed");
+}
+
+#[test]
+fn legacy_deletion_journal_does_not_resume_on_open_or_a_different_deletion() {
+    let mut f = fixture();
+    let root = f.directory.path().join("library");
+    let cancel = AtomicBool::new(false);
+    f.repo
+        .import(&f.post, &root, f.collection, 800, &cancel, &f.provider)
+        .unwrap();
+    let original = f.repo.list_media().unwrap().remove(0);
+    let before = std::fs::read(&original.path).unwrap();
+    let raw = std::fs::read(original.path.with_extension("raw_tags.txt")).unwrap();
+    // Legacy journals use the same shape for automatic and manually confirmed
+    // deletion, so no old pending entry can establish current human consent.
+    f.repo
+        .connection
+        .execute(
+            "INSERT INTO deletion_journal VALUES(?1,?2)",
+            rusqlite::params![original.id, serde_json::to_string(&original).unwrap()],
+        )
+        .unwrap();
+    let db = f.directory.path().join("catalog.sqlite3");
+    let mut repo = SqliteCatalog::open(&db).unwrap();
+    repo.recover_deletions().unwrap();
+    repo.recover_deletions().unwrap();
+    assert_eq!(
+        repo.media_by_id(original.id).unwrap().as_ref(),
+        Some(&original)
+    );
+    let mut second = f.post.clone();
+    second.id += 1;
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(800, 800))
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    f.provider.bytes = bytes.into_inner();
+    second.md5 = format!("{:x}", Md5::digest(&f.provider.bytes));
+    second.file_size = f.provider.bytes.len() as u64;
+    repo.import(&second, &root, f.collection, 800, &cancel, &f.provider)
+        .unwrap();
+    let other = repo
+        .list_media()
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id != original.id)
+        .unwrap();
+    repo.delete_media(
+        &std::collections::BTreeSet::from([other.id]),
+        None,
+        "explicit synthetic review",
+    )
+    .unwrap();
+    assert!(!other.path.exists());
+    assert_eq!(
+        repo.media_by_id(original.id).unwrap().as_ref(),
+        Some(&original)
+    );
+    assert_eq!(std::fs::read(&original.path).unwrap(), before);
+    assert_eq!(
+        std::fs::read(original.path.with_extension("raw_tags.txt")).unwrap(),
+        raw
+    );
+    assert_eq!(repo.held_deletion_ids().unwrap(), vec![original.id]);
+    let count: i64 = repo
+        .connection
+        .query_row(
+            "SELECT count(*) FROM audit_log WHERE action='legacy_deletion_held'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    let ids = std::collections::BTreeSet::from([original.id]);
+    assert!(repo
+        .delete_media(&ids, None, "do not overwrite pending recovery")
+        .is_err());
+    assert_eq!(
+        repo.keep_interrupted_deletion(original.id, "stale"),
+        Err(IngestError::Integrity)
+    );
+    std::fs::write(&original.path, b"externally changed").unwrap();
+    assert_eq!(
+        repo.keep_interrupted_deletion(original.id, &original.sha256),
+        Err(IngestError::Integrity)
+    );
+    assert_eq!(repo.held_deletion_ids().unwrap(), vec![original.id]);
+    std::fs::write(&original.path, &before).unwrap();
+    repo.keep_interrupted_deletion(original.id, &original.sha256)
+        .unwrap();
+    assert!(repo.held_deletion_ids().unwrap().is_empty());
+    assert_eq!(std::fs::read(&original.path).unwrap(), before);
+}
+
+#[test]
+fn deletion_refuses_untracked_files_and_changed_original_before_journaling() {
+    let mut f = fixture();
+    let root = f.directory.path().join("library");
+    f.repo
+        .import(
+            &f.post,
+            &root,
+            f.collection,
+            800,
+            &AtomicBool::new(false),
+            &f.provider,
+        )
+        .unwrap();
+    let original = f.repo.list_media().unwrap().remove(0);
+    let ids = std::collections::BTreeSet::from([original.id]);
+    let unknown = original.path.with_extension("user-copy.txt");
+    std::fs::write(&unknown, b"not owned by BDM").unwrap();
+    assert_eq!(
+        f.repo.delete_media(&ids, None, "test"),
+        Err(IngestError::Integrity)
+    );
+    assert_eq!(std::fs::read(&unknown).unwrap(), b"not owned by BDM");
+    assert!(original.path.is_file());
+    std::fs::remove_file(unknown).unwrap();
+    std::fs::write(&original.path, b"changed after review").unwrap();
+    assert_eq!(
+        f.repo.delete_media(&ids, None, "test"),
+        Err(IngestError::Integrity)
+    );
+    assert_eq!(
+        std::fs::read(&original.path).unwrap(),
+        b"changed after review"
+    );
+    assert_eq!(f.repo.list_media().unwrap(), vec![original]);
+    assert!(f.repo.held_deletion_ids().unwrap().is_empty());
+}
+
+#[test]
+fn desktop_startup_skips_held_missing_tags_and_external_text_without_touching_other_files() {
+    let mut f = fixture();
+    let root = f.directory.path().join("library");
+    let cancel = AtomicBool::new(false);
+    f.repo
+        .import(&f.post, &root, f.collection, 800, &cancel, &f.provider)
+        .unwrap();
+    let held = f.repo.list_media().unwrap().remove(0);
+    f.repo
+        .write_artifact(&held, "caption", "legacy caption", "test", "complete")
+        .unwrap();
+    let mut second = f.post.clone();
+    second.id += 1;
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(800, 800))
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    f.provider.bytes = bytes.into_inner();
+    second.md5 = format!("{:x}", Md5::digest(&f.provider.bytes));
+    second.file_size = f.provider.bytes.len() as u64;
+    f.repo
+        .import(&second, &root, f.collection, 800, &cancel, &f.provider)
+        .unwrap();
+    let other = f
+        .repo
+        .list_media()
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id != held.id)
+        .unwrap();
+    let untouched = std::fs::read(other.path.with_extension("tags.txt")).unwrap();
+    // Reproduce a v7 interruption after text remapping but before file removal.
+    f.repo
+        .connection
+        .execute(
+            "UPDATE text_artifacts SET media_id=?2,is_current=0 WHERE media_id=?1 AND kind='tags'",
+            rusqlite::params![held.id, other.id],
+        )
+        .unwrap();
+    f.repo
+        .connection
+        .execute(
+            "INSERT INTO deletion_journal VALUES(?1,?2)",
+            rusqlite::params![held.id, serde_json::to_string(&held).unwrap()],
+        )
+        .unwrap();
+    std::fs::write(held.path.with_extension("tags.txt"), b"manual tags").unwrap();
+    std::fs::write(held.path.with_extension("txt"), b"manual caption").unwrap();
+    let db = f.directory.path().join("catalog.sqlite3");
+    let mut repo = SqliteCatalog::open(&db).unwrap();
+    // Same recovery ordering as desktop open_catalog.
+    repo.recover_imports().unwrap();
+    repo.recover_repairs().unwrap();
+    repo.recover_deletions().unwrap();
+    repo.attach_known_collections().unwrap();
+    repo.recover_import_tags().unwrap();
+    repo.materialize_artifacts().unwrap();
+    repo.recover_workflows().unwrap();
+    assert_eq!(repo.list_media().unwrap().len(), 2);
+    assert_eq!(
+        std::fs::read(held.path.with_extension("tags.txt")).unwrap(),
+        b"manual tags"
+    );
+    assert_eq!(
+        std::fs::read(held.path.with_extension("txt")).unwrap(),
+        b"manual caption"
+    );
+    assert_eq!(
+        std::fs::read(other.path.with_extension("tags.txt")).unwrap(),
+        untouched
+    );
+    assert_eq!(std::fs::read(&other.path).unwrap(), f.provider.bytes);
+    assert_eq!(
+        repo.keep_interrupted_deletion(held.id, &held.sha256),
+        Err(IngestError::Integrity)
+    );
+    assert_eq!(repo.held_deletion_ids().unwrap(), vec![held.id]);
+}
+
+#[cfg(test)]
+mod held_deletion_safety {
+    use super::{fixture, Fixture};
+    use bdm_domain::ingest::StoredMedia;
+    use bdm_ports::IngestRepository;
+    use image::ImageEncoder;
+    use md5::{Digest, Md5};
+    use rusqlite::params;
+    use std::collections::BTreeSet;
+    use std::{fs, sync::atomic::AtomicBool};
+    #[test]
+    fn manual_pair_must_not_drop_newer_sidecar() {
+        let (mut f, a, b) = pair();
+        let candidate = bdm_domain::dedup::DuplicateCandidate {
+            first: a.id,
+            second: b.id,
+            phash_distance: Some(0),
+            cosine: Some(1.0),
+            model_version: Some("fixture".into()),
+            state: "pending".into(),
+        };
+        f.repo.save_candidate(&candidate).unwrap();
+        let hashes = [a.sha256.clone(), b.sha256.clone()];
+        let caption = b.path.with_extension("txt");
+        fs::write(&caption, b"only copy of human edit").unwrap();
+        let result = f.repo.resolve_candidate(&candidate, &hashes, Some(a.id));
+        assert!(
+            result.is_err()
+                && fs::read(&caption).is_ok_and(|c| c == b"only copy of human edit")
+                && b.path.is_file(),
+            "rejected={}, caption_exists={}, image_exists={}",
+            result.is_err(),
+            caption.exists(),
+            b.path.exists()
+        );
+    }
+
+    #[test]
+    fn interrupted_staging_restores_only_to_a_vacant_directory_and_keeps_review_hold() {
+        let (mut f, a, _) = pair();
+        let nonce = "d".repeat(32);
+        let dir = a.path.parent().unwrap();
+        let stage = dir.with_file_name(format!(".bdm-delete-{nonce}"));
+        let original = fs::read(&a.path).unwrap();
+        let intent = serde_json::json!({"StagedV2":[a,nonce]});
+        f.repo
+            .connection
+            .execute(
+                "INSERT INTO deletion_journal VALUES(?1,?2)",
+                params![a.id, intent.to_string()],
+            )
+            .unwrap();
+        fs::rename(dir, &stage).unwrap();
+        fs::create_dir(dir).unwrap();
+        fs::write(&a.path, b"replacement").unwrap();
+        assert!(f.repo.recover_deletions().is_err());
+        assert_eq!(fs::read(&a.path).unwrap(), b"replacement");
+        fs::remove_file(&a.path).unwrap();
+        fs::remove_dir(dir).unwrap();
+        f.repo.recover_deletions().unwrap();
+        f.repo.recover_deletions().unwrap();
+        assert_eq!(fs::read(&a.path).unwrap(), original);
+        assert_eq!(f.repo.held_deletion_ids().unwrap(), vec![a.id]);
+        assert!(!stage.exists());
+    }
+
+    #[test]
+    fn late_commit_failure_must_not_orphan_media() {
+        let (mut f, a, _b) = pair();
+        // 隔离测试库：仅模拟一个在 COMMIT 阶段才生效的引用约束。
+        f.repo.connection.execute_batch("CREATE TABLE qa58_ref(media_id INTEGER REFERENCES media(id) DEFERRABLE INITIALLY DEFERRED)").unwrap();
+        f.repo
+            .connection
+            .execute("INSERT INTO qa58_ref VALUES(?1)", [a.id])
+            .unwrap();
+        let original = fs::read(&a.path).unwrap();
+        let result = f
+            .repo
+            .delete_media(&BTreeSet::from([a.id]), None, "synthetic QA");
+        assert!(result.is_err());
+        assert!(f.repo.media_by_id(a.id).unwrap().is_some());
+        f.repo.recover_deletions().unwrap();
+        let held = f.repo.held_deletion_ids().unwrap();
+        assert!(
+            fs::read(&a.path).is_ok_and(|bytes| bytes == original),
+            "database rolled back, held={held:?}, original_exists={}",
+            a.path.exists()
+        );
+    }
+    fn pair() -> (Fixture, StoredMedia, StoredMedia) {
+        let mut f = fixture();
+        let dir = f.directory.path().join("library");
+        let cancel = AtomicBool::new(false);
+        f.repo
+            .import(&f.post, &dir, f.collection, 800, &cancel, &f.provider)
+            .unwrap();
+        let a = f.repo.list_media().unwrap().remove(0);
+        let image = image::load_from_memory(&f.provider.bytes)
+            .unwrap()
+            .to_rgb8();
+        let mut out = Vec::new();
+        image::codecs::png::PngEncoder::new_with_quality(
+            &mut out,
+            image::codecs::png::CompressionType::Best,
+            image::codecs::png::FilterType::NoFilter,
+        )
+        .write_image(image.as_raw(), 800, 800, image::ExtendedColorType::Rgb8)
+        .unwrap();
+        f.provider.bytes = out;
+        let mut next = f.post.clone();
+        next.id += 1;
+        next.md5 = format!("{:x}", Md5::digest(&f.provider.bytes));
+        next.file_size = f.provider.bytes.len() as u64;
+        f.repo
+            .import(&next, &dir, f.collection, 800, &cancel, &f.provider)
+            .unwrap();
+        let b = f
+            .repo
+            .list_media()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.id != a.id)
+            .unwrap();
+        assert_ne!(a.sha256, b.sha256);
+        (f, a, b)
+    }
+
+    fn source_owner(f: &Fixture, m: &StoredMedia) -> i64 {
+        f.repo
+            .connection
+            .query_row(
+                "SELECT media_id FROM media_sources WHERE provider='danbooru' AND post_id=?1",
+                [m.post.id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    fn legacy_remap(f: &mut Fixture, a: &StoredMedia, b: &StoredMedia) {
+        // 仅构造旧版异常退出的起点。实际恢复、写入和解除挂起均调用业务接口。
+        let tx = f.repo.connection.transaction().unwrap();
+        tx.execute("INSERT OR IGNORE INTO collection_media SELECT collection_id,?2 FROM collection_media WHERE media_id=?1",params![a.id,b.id]).unwrap();
+        tx.execute(
+            "UPDATE media_sources SET media_id=?2 WHERE media_id=?1",
+            params![a.id, b.id],
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE text_artifacts SET is_current=0,media_id=?2 WHERE media_id=?1",
+            params![a.id, b.id],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO deletion_journal VALUES(?1,?2)",
+            params![a.id, serde_json::to_string(a).unwrap()],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        f.repo.recover_deletions().unwrap();
+        assert_eq!(f.repo.held_deletion_ids().unwrap(), vec![a.id]);
+        assert_eq!(source_owner(f, a), b.id);
+    }
+
+    #[test]
+    fn held_tags_must_survive_normalization() {
+        let (mut f, a, b) = pair();
+        legacy_remap(&mut f, &a, &b);
+        let tags = a.path.with_extension("tags.txt");
+        fs::write(&tags, b"only copy of manual tags").unwrap();
+        f.repo.recover_import_tags().unwrap();
+        f.repo.materialize_artifacts().unwrap();
+        assert_eq!(fs::read(&tags).unwrap(), b"only copy of manual tags");
+        let _ = f.repo.normalize_media(&a);
+        assert!(
+            fs::read(&tags).is_ok_and(|t| t == b"only copy of manual tags"),
+            "held manual tags changed"
+        );
+    }
+
+    #[test]
+    fn legacy_remap_must_not_be_cleared_by_recreating_tags() {
+        let (mut f, a, b) = pair();
+        let original_tags = fs::read_to_string(a.path.with_extension("tags.txt")).unwrap();
+        legacy_remap(&mut f, &a, &b);
+        // Simulate a prior repair that already recreated matching metadata and
+        // sidecars, but did not undo the separate source reassignment.
+        f.repo
+            .connection
+            .execute(
+                "INSERT INTO text_artifacts(media_id,kind,content,sha256,provenance,state)
+                 VALUES(?1,'tags',?2,?3,'fixture','complete')",
+                params![a.id, original_tags, "test-fixture"],
+            )
+            .unwrap();
+        let result = f.repo.keep_interrupted_deletion(a.id, &a.sha256);
+        assert_eq!(source_owner(&f, &a), b.id);
+        let held = f.repo.held_deletion_ids().unwrap();
+        assert!(
+            result.is_err() && held.contains(&a.id),
+            "released={}, held={held:?}, source still mapped to another image",
+            result.is_ok()
+        );
+    }
+}
+
+#[test]
+fn incremental_discovery_and_multi_person_override_control_export_and_repair() {
+    struct MockImplicationProvider;
+    impl bdm_ports::TagProvider for MockImplicationProvider {
+        fn lookup(&self, name: &str) -> Result<Option<SourceTag>, bdm_ports::CatalogError> {
+            Ok(Some(SourceTag {
+                provider: bdm_domain::sources::SourceProvider::Danbooru,
+                id: 42,
+                name: name.into(),
+                category: 4,
+                post_count: 100,
+            }))
+        }
+
+        fn character_implications(
+            &self,
+            name: &str,
+        ) -> Result<Vec<String>, bdm_ports::CatalogError> {
+            Ok(if name == "kay_(arknights)" {
+                vec!["ceobe_(arknights)".into()]
+            } else {
+                Vec::new()
+            })
+        }
+    }
+
+    let mut f = fixture();
+    let cancel = AtomicBool::new(false);
+    f.post.tag_string = "ceobe_(arknights) kay_(arknights) 2girls".into();
+    f.post.tag_string_character = "ceobe_(arknights) kay_(arknights)".into();
+    f.post.tag_string_general = "2girls".into();
+    f.repo
+        .import(
+            &f.post,
+            &f.directory.path().join("library"),
+            f.collection,
+            800,
+            &cancel,
+            &f.provider,
+        )
+        .unwrap();
+    let media = f.repo.list_media().unwrap().remove(0);
+    f.repo.set_media_keep(media.id, true).unwrap();
+
+    let scope = BTreeSet::from(["kay_(arknights)".into()]);
+    let first = f
+        .repo
+        .discover_character_implications(
+            &MockImplicationProvider,
+            Some(&scope),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(first.checked, 1);
+    assert_eq!(
+        first.proposed,
+        vec![("ceobe_(arknights)".into(), "kay_(arknights)".into())]
+    );
+    assert_eq!(first.pending_total, 1);
+
+    let second = f
+        .repo
+        .discover_character_implications(
+            &MockImplicationProvider,
+            Some(&scope),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(second.checked, 0);
+    assert_eq!(second.skipped_cached, 1);
+
+    let mut rules = f.repo.tag_rules().unwrap();
+    assert_eq!(
+        rules.confirm_character_relation("ceobe_(arknights)", "kay_(arknights)"),
+        Ok(true)
+    );
+    f.repo.save_tag_rules(&rules).unwrap();
+
+    f.repo
+        .write_artifact(
+            &media,
+            "caption",
+            "ceobe (arknights), kay (arknights), Two girls eating waffles.",
+            "ai:test",
+            "complete",
+        )
+        .unwrap();
+    let preview = f.repo.repair_character_outputs(&[media.id], true).unwrap();
+    assert_eq!(preview["files_written"], 0);
+    assert_eq!(preview["items"][0]["needs_character_review"], true);
+
+    let check = f
+        .repo
+        .set_media_character_override(
+            media.id,
+            BTreeSet::from(["ceobe_(arknights)".into()]),
+            BTreeSet::new(),
+        )
+        .unwrap();
+    assert!(check.ambiguous_bases.is_empty());
+    assert_eq!(
+        check.preserved_bases,
+        BTreeSet::from(["ceobe_(arknights)".into()])
+    );
+
+    let mut job = f.repo.new_workflow("export", vec![media.id]).unwrap();
+    job.mode = "caption".into();
+    let dest_keep = f.directory.path().join("export-keep");
+    crate::export::run(&mut f.repo, &mut job, &dest_keep, &cancel, |_| {}).unwrap();
+    let exported_keep = std::fs::read_to_string(
+        dest_keep
+            .join(format!("media_{}", media.id))
+            .join(format!("media_{}.txt", media.id)),
+    )
+    .unwrap();
+    assert_eq!(
+        exported_keep,
+        "ceobe (arknights), kay (arknights), Two girls eating waffles."
+    );
+
+    f.repo
+        .set_media_character_override(
+            media.id,
+            BTreeSet::new(),
+            BTreeSet::from(["ceobe_(arknights)".into()]),
+        )
+        .unwrap();
+    let applied = f.repo.repair_character_outputs(&[media.id], true).unwrap();
+    assert_eq!(applied["files_written"], 2);
+    assert_eq!(
+        f.repo
+            .list_artifacts()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.media_id == media.id && a.kind == "caption")
+            .unwrap()
+            .content,
+        "kay (arknights), Two girls eating waffles."
+    );
+    assert_eq!(
+        f.repo
+            .list_artifacts()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.media_id == media.id && a.kind == "tags")
+            .unwrap()
+            .content,
+        "kay_(arknights), 2girls"
+    );
 }

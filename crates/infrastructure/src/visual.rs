@@ -1,9 +1,9 @@
 use crate::{
     catalog::SqliteCatalog,
     ingest::storage,
-    workflows::{phash, WorkflowJob},
+    workflows::{matches_working_file, phash, WorkflowJob},
 };
-use bdm_domain::dedup::{prefer_first, DuplicateCandidate, SurvivorQuality};
+use bdm_domain::dedup::DuplicateCandidate;
 use bdm_ports::IngestError;
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
@@ -301,19 +301,6 @@ fn binding(sha: &str) -> String {
     format!("sha256:{sha}")
 }
 
-fn bound(repo: &SqliteCatalog, id: i64, sha: &str) -> Result<bool, IngestError> {
-    storage(repo.connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM visual_buckets
-         WHERE media_id=?1 AND version=?2 AND bucket=?3)",
-        params![id, VERSION, binding(sha)],
-        |row| row.get(0),
-    ))
-}
-
-fn matches_disk(media: &bdm_domain::ingest::StoredMedia) -> bool {
-    crate::editing::hash(&media.path).is_ok_and(|sha| sha == media.sha256)
-}
-
 pub fn run(
     repo: &mut SqliteCatalog,
     job: &mut WorkflowJob,
@@ -459,14 +446,14 @@ fn run_with_phash(
             }
             incomplete |= vector.is_none();
             // Inference stays outside the cross-process lock. From this point through
-            // candidate selection and deletion no cooperating editor can change either image.
+            // candidate publication no cooperating editor can change either image.
             let lock = repo.media_lock.clone();
             let guard = lock.lock().map_err(|_| IngestError::Storage)?;
             repo.recover_overwrites_locked()?;
             if repo.media_by_id(id)?.is_none_or(|current| {
                 current.sha256 != media.sha256
                     || current.path != media.path
-                    || !matches_disk(&current)
+                    || !matches_working_file(&current)
             }) {
                 drop(guard);
                 job.analysis_errors
@@ -548,7 +535,7 @@ fn run_with_phash(
                 if distance > 2 && !cosine.is_some_and(|s| s >= threshold.unwrap_or(0.997)) {
                     continue;
                 }
-                let mut pair = DuplicateCandidate {
+                let pair = DuplicateCandidate {
                     first: id.min(other),
                     second: id.max(other),
                     phash_distance: Some(distance),
@@ -560,46 +547,25 @@ fn run_with_phash(
                 if rejected {
                     continue;
                 }
-                if pair.dual_confirmed() && job.kind != "agent-dedup" {
-                    if let (Some(a), Some(b)) = (repo.media_by_id(id)?, repo.media_by_id(other)?) {
-                        if a.sha256 != media.sha256 || !matches_disk(&a) || !matches_disk(&b) {
-                            job.analysis_errors
-                                .entry(id)
-                                .or_default()
-                                .push(format!("Pair {id}/{other} changed; deletion skipped"));
-                            if !job.deferred.contains(&id) {
-                                job.deferred.push(id);
-                            }
-                            continue;
+                // Even two matching signals and bound embeddings are not proof of
+                // byte identity or consent. This applies equally to resumed v7 jobs.
+                if pair.dual_confirmed() {
+                    let Some(other_media) = repo.media_by_id(other)? else {
+                        continue;
+                    };
+                    if !matches_working_file(&other_media) {
+                        job.analysis_errors
+                            .entry(id)
+                            .or_default()
+                            .push(format!("Pair {id}/{other} changed; review deferred"));
+                        if !job.deferred.contains(&id) {
+                            job.deferred.push(id);
                         }
-                        if !verified || !bound(repo, other, &b.sha256)? {
-                            repo.save_candidate(&pair)?;
-                            job.dedup_review_pairs.insert((pair.first, pair.second));
-                            continue;
-                        }
-                        let quality = |m: &bdm_domain::ingest::StoredMedia| -> Result<SurvivorQuality,IngestError> {
-                            let values:Option<(Option<f64>,Option<bool>)>=storage(repo.connection.query_row("SELECT aesthetic,watermark_free FROM media_quality WHERE media_id=?1",[m.id],|r|Ok((r.get(0)?,r.get(1)?))).optional())?;
-                            let (aesthetic,watermark_free)=values.unwrap_or_default();
-                            Ok(SurvivorQuality {pixels:u64::from(m.dimensions().0)*u64::from(m.dimensions().1),png:m.current_extension()=="png",id:m.id,aesthetic,watermark_free})
-                        };
-                        let (keep, remove) = if prefer_first(quality(&a)?, quality(&b)?) {
-                            (a.id, b.id)
-                        } else {
-                            (b.id, a.id)
-                        };
-                        let reason=format!("pHash={distance} cosine={cosine:?} model={VERSION}; priority aesthetic-if-both-known/pixels/PNG/confirmed-watermark-free/stable-id");
-                        let removed = BTreeSet::from([remove]);
-                        repo.delete_media_locked(&removed, Some(keep), &reason)?;
-                        job.dedup_removed += 1;
-                        pair.state = "automatic_removed".into();
-                        if remove == id {
-                            break;
-                        }
+                        continue;
                     }
-                } else {
-                    repo.save_candidate(&pair)?;
-                    job.dedup_review_pairs.insert((pair.first, pair.second));
                 }
+                repo.save_candidate(&pair)?;
+                job.dedup_review_pairs.insert((pair.first, pair.second));
             }
             storage(repo.connection.execute(
                 "UPDATE analysis_jobs SET state=?2,reason=?3 WHERE media_id=?1",
@@ -737,7 +703,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_delete_requires_bound_embeddings_and_unchanged_files_on_both_sides() {
+    fn dual_signal_review_preserves_unbound_images_and_defers_changed_files() {
         let mut f = crate::workflow_tests::fixture();
         let root = f.directory.path().join("library");
         let cancel = AtomicBool::new(false);
@@ -799,7 +765,7 @@ mod tests {
     }
 
     #[test]
-    fn relaxed_review_finds_cross_batch_variants_without_buckets_and_never_relaxes_deletion() {
+    fn relaxed_review_finds_cross_batch_variants_without_buckets_and_never_deletes() {
         let mut f = crate::workflow_tests::fixture();
         let cancel = AtomicBool::new(false);
         let root = f.directory.path().join("library");

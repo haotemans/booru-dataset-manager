@@ -212,6 +212,7 @@ dependencies = [
  "bdm-config",
  "bdm-domain",
  "bdm-ports",
+ "bdm-windows-fs",
  "fs2",
  "image",
  "keyring",
@@ -219,12 +220,14 @@ dependencies = [
  "reqwest",
  "rmcp",
  "rusqlite",
+ "rustix 1.1.5",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "winapi-util",
 ]
 
 [[package]]
@@ -233,6 +236,13 @@ version = "0.1.0"
 dependencies = [
  "bdm-domain",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "bdm-windows-fs"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -42,6 +42,9 @@ impl Entry {
 
     fn inspect(&mut self, root: &Path, job: &WorkflowJob, done: bool) -> Result<(), IngestError> {
         let (txt, receipt) = self.paths(root, &job.export_layout);
+        let base = format!("media_{}", self.media_id);
+        let directory = txt.parent().ok_or(IngestError::Integrity)?;
+        guard::pair(directory, &base, &receipt)?;
         if !txt.is_file() {
             if done || txt.exists() {
                 return Err(IngestError::Integrity);
@@ -63,8 +66,25 @@ impl Entry {
         };
         let matches = prior["media_id"] == self.media_id
             && prior["text_sha256"].as_str() == Some(hash.as_str());
-        if done && !matches {
-            return Err(IngestError::Integrity);
+        if done {
+            let name = prior["image"].as_str().ok_or(IngestError::Integrity)?;
+            let source = if self.resolution.is_some() {
+                prior["source_sha256"].as_str()
+            } else {
+                prior["sha256"].as_str()
+            };
+            if !matches
+                || prior["schema"] != "bdm-export-v1"
+                || !valid_image_name(&base, name)
+                || source != self.source_sha256.as_deref()
+                || prior
+                    .get("requested_text_sha256")
+                    .is_some_and(|expected| expected.as_str() != self.requested_sha256.as_deref())
+                || file_sha(&directory.join(name))?
+                    != prior["sha256"].as_str().ok_or(IngestError::Integrity)?
+            {
+                return Err(IngestError::Integrity);
+            }
         }
         self.action = if done && prior["text_preserved"] != true {
             "created"
@@ -98,6 +118,21 @@ impl Plan {
         artifacts: &[TextArtifact],
         rules: &TagRules,
     ) -> Result<Self, IngestError> {
+        // Training configs include every image in their folder, not just
+        // the new pairs. Do not let a managed directory become a training root.
+        for item in all {
+            if let Some(directory) = item.path.parent() {
+                let managed = directory
+                    .parent()
+                    .filter(|p| p.file_name().is_some_and(|name| name == "originals"))
+                    .unwrap_or(directory);
+                if root.starts_with(managed) {
+                    return Err(IngestError::StorageDetails(
+                        "导出目录位于原图库内。请为训练副本选择独立目录。".into(),
+                    ));
+                }
+            }
+        }
         let media: BTreeMap<_, _> = all.iter().map(|m| (m.id, m)).collect();
         let texts: BTreeMap<_, _> = artifacts
             .iter()
@@ -168,6 +203,40 @@ impl Plan {
         Ok(Self { rows, content })
     }
 
+    /// Validate previously accepted rows before continuing a paused job, and
+    /// again before writing any completion metadata. Do not rewrite a stale pair.
+    pub(super) fn verify_checkpoint(
+        &mut self,
+        root: &Path,
+        job: &WorkflowJob,
+    ) -> Result<(), IngestError> {
+        let completed = job.ids.get(..job.cursor).ok_or(IngestError::Integrity)?;
+        let expected = completed
+            .iter()
+            .copied()
+            .filter(|id| self.content.contains_key(id))
+            .collect::<std::collections::BTreeSet<_>>();
+        if expected != job.accepted {
+            return Err(IngestError::Integrity);
+        }
+        for row in &mut self.rows {
+            if !job.accepted.contains(&row.media_id) {
+                continue;
+            }
+            if row.action != "skipped" {
+                row.inspect(root, job, true)?;
+            } else {
+                // A partial multi-resolution export may have intentionally
+                // skipped this tier. Its existing receipt is evidence otherwise.
+                let (_, receipt) = row.paths(root, &job.export_layout);
+                if guard::open(&receipt)?.is_some() {
+                    return Err(IngestError::Integrity);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn summary(&self) -> String {
         let count = |action: &str| self.rows.iter().filter(|r| r.action == action).count();
         let conflicts = self.rows.iter().filter(|r| r.type_conflict).count();
@@ -190,15 +259,7 @@ impl Plan {
         Ok(format!("{:x}", Sha256::digest(bytes)))
     }
 
-    pub(super) fn finish(mut self, root: &Path, job: &mut WorkflowJob) -> Result<(), IngestError> {
-        for row in &mut self.rows {
-            if row.action != "skipped" {
-                if !job.accepted.contains(&row.media_id) {
-                    return Err(IngestError::Integrity);
-                }
-                row.inspect(root, job, true)?;
-            }
-        }
+    pub(super) fn finish(self, root: &Path, job: &mut WorkflowJob) -> Result<(), IngestError> {
         let summary = self.summary();
         let data = serde_json::json!({
             "schema":"bdm-export-report-v1", "job_id":job.id, "requested_kind":job.mode,

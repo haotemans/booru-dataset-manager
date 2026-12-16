@@ -143,3 +143,58 @@ pub fn card() -> egui::Frame {
         .rounding(10.0)
         .inner_margin(20.0)
 }
+
+/// Semantic status tokens independent of the application's default light theme.
+/// Pair ink with its own opaque surface; avoid relying on tint alone for meaning.
+#[derive(Clone, Copy)]
+pub(crate) enum StatusTone {
+    Quiet,
+    Active,
+    Attention,
+    Failure,
+    Success,
+}
+
+impl StatusTone {
+    pub(crate) fn colors(self, dark: bool) -> (Color32, Color32) {
+        let rgb = Color32::from_rgb;
+        match (dark, self) {
+            (false, Self::Quiet) => (rgb(74, 89, 111), rgb(240, 244, 249)),
+            (false, Self::Active) => (rgb(31, 87, 202), SOFT),
+            (false, Self::Attention) => (rgb(131, 82, 14), rgb(255, 246, 224)),
+            (false, Self::Failure) => (rgb(179, 39, 55), rgb(255, 239, 241)),
+            (false, Self::Success) => (rgb(16, 106, 79), rgb(229, 248, 240)),
+            (true, Self::Quiet) => (rgb(197, 209, 224), rgb(45, 55, 71)),
+            (true, Self::Active) => (rgb(161, 199, 255), rgb(29, 55, 93)),
+            (true, Self::Attention) => (rgb(255, 212, 139), rgb(78, 57, 29)),
+            (true, Self::Failure) => (rgb(255, 183, 190), rgb(86, 37, 48)),
+            (true, Self::Success) => (rgb(147, 227, 195), rgb(25, 66, 56)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_text_has_contrast_on_its_surface() {
+        fn luminance(color: Color32) -> f32 {
+            let linear = egui::Rgba::from(color);
+            0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b()
+        }
+        for tone in [
+            StatusTone::Quiet,
+            StatusTone::Active,
+            StatusTone::Attention,
+            StatusTone::Failure,
+            StatusTone::Success,
+        ] {
+            for dark in [false, true] {
+                let (ink, fill) = tone.colors(dark);
+                let (a, b) = (luminance(ink), luminance(fill));
+                assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5);
+            }
+        }
+    }
+}

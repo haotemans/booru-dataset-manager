@@ -129,6 +129,188 @@ fn durable_work_survives_new_clients_and_replays_once_without_model_or_gui() {
 }
 
 #[test]
+fn catalog_observer_detects_unaudited_commits_and_ignores_rollback() {
+    let (mut f, _, m) = fixture();
+    let path = f.directory.path().join("catalog.sqlite3");
+    let observer = CatalogObserver::open(&path).unwrap();
+    let before = observer.snapshot().unwrap().revision;
+    {
+        let tx = f.repo.connection.transaction().unwrap();
+        tx.execute("UPDATE media SET keep=1 WHERE id=?1", [m.id])
+            .unwrap();
+        tx.rollback().unwrap();
+    }
+    assert_eq!(observer.snapshot().unwrap().revision, before);
+    let audit = snapshot(&path).unwrap().revision;
+    f.repo.set_media_keep(m.id, true).unwrap();
+    assert_eq!(snapshot(&path).unwrap().revision, audit);
+    let changed = observer.snapshot().unwrap().revision;
+    assert_ne!(changed, before);
+    assert_eq!(observer.snapshot().unwrap().revision, changed);
+}
+
+#[test]
+fn opening_gui_preserves_managed_jobs_downloads_and_work_leases() {
+    for download_state in ["queued", "running"] {
+        let (mut f, _, m) = fixture();
+        let (s, item, job_id) = start_work(&f, m.id, "annotate");
+        let submitted = ok(
+            &s,
+            "download_submit",
+            json!({"request_id":"managed-download","collection_id":f.collection}),
+        );
+        let download_id = submitted["download_id"].as_i64().unwrap();
+        f.repo
+            .connection
+            .execute(
+                "UPDATE agent_downloads SET state=?2,expires=?3 WHERE id=?1",
+                rusqlite::params![download_id, download_state, jobs::now() + 300],
+            )
+            .unwrap();
+        f.repo
+            .connection
+            .execute(
+                "UPDATE ingest_jobs SET metadata=json_set(metadata,'$.state',?2) WHERE id=?1",
+                rusqlite::params![download_id, download_state],
+            )
+            .unwrap();
+        let legacy_workflow = f.repo.new_workflow("dedup", vec![m.id]).unwrap();
+        let mut legacy_download = f
+            .repo
+            .new_job(
+                f.collection,
+                "artist".into(),
+                f.directory.path().join("library"),
+                800,
+            )
+            .unwrap();
+        legacy_download.state = "running".into();
+        f.repo.save_job(&legacy_download).unwrap();
+
+        let mut reopened =
+            SqliteCatalog::open(&f.directory.path().join("catalog.sqlite3")).unwrap();
+        reopened.recover_imports().unwrap();
+        reopened.recover_workflows().unwrap();
+        assert_eq!(
+            ok(&s, "job_status", json!({"job_id":job_id}))["state"],
+            "running"
+        );
+        let workflows = reopened.list_workflows().unwrap();
+        assert_eq!(
+            workflows.iter().find(|j| j.id == job_id).unwrap().state,
+            "running"
+        );
+        assert_eq!(
+            workflows
+                .iter()
+                .find(|j| j.id == legacy_workflow.id)
+                .unwrap()
+                .state,
+            "interrupted"
+        );
+        assert_eq!(
+            ok(&s, "download_status", json!({"download_id":download_id}))["state"],
+            download_state
+        );
+        assert_eq!(
+            reopened
+                .list_jobs()
+                .unwrap()
+                .iter()
+                .find(|j| j.id == legacy_download.id)
+                .unwrap()
+                .state,
+            "interrupted"
+        );
+        // Recovery must not fence the daemon's already issued work lease.
+        ok(
+            &s,
+            "work_view",
+            leased_input(&item, "after-reopen", json!({})),
+        );
+    }
+}
+
+#[test]
+fn media_deletion_cleans_receipts_and_finishes_empty_jobs_even_after_retry() {
+    for completed in [false, true] {
+        let (mut f, _, m) = fixture();
+        let (s, item, job_id) = start_work(&f, m.id, "annotate");
+        ok(&s, "work_view", leased_input(&item, "view", json!({})));
+        let reply = s.execute(
+            "work_annotate",
+            leased_input(
+                &item,
+                "save",
+                json!({"caption":if completed {"A blue square."} else {""},"reason":"Observed","model":"test"}),
+            ),
+        );
+        assert_eq!(reply.is_error, !completed);
+        if !completed {
+            ok(&s, "job_control", json!({"job_id":job_id,"action":"pause"}));
+        }
+        f.repo
+            .connection
+            .execute_batch(
+                "CREATE TRIGGER fail_media_cleanup BEFORE DELETE ON media
+             BEGIN SELECT RAISE(ABORT,'synthetic interrupted cleanup'); END;",
+            )
+            .unwrap();
+        assert!(f
+            .repo
+            .delete_media(&BTreeSet::from([m.id]), None, "test")
+            .is_err());
+        assert!(m.path.is_file());
+        assert!(f.repo.media_by_id(m.id).unwrap().is_some());
+        let receipts: i64 = f
+            .repo
+            .connection
+            .query_row(
+                "SELECT count(*) FROM agent_receipts WHERE work_id=?1",
+                [item["work_id"].as_i64().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            receipts, 1,
+            "failed database cleanup must roll back receipts too"
+        );
+        f.repo
+            .connection
+            .execute_batch("DROP TRIGGER fail_media_cleanup")
+            .unwrap();
+        let mut reopened =
+            SqliteCatalog::open(&f.directory.path().join("catalog.sqlite3")).unwrap();
+        reopened.recover_deletions().unwrap();
+        reopened.recover_deletions().unwrap();
+        // V2 holds interrupted intents for review. Reopening must never replay them.
+        assert_eq!(reopened.held_deletion_ids().unwrap(), vec![m.id]);
+        assert!(m.path.is_file());
+        reopened.keep_interrupted_deletion(m.id, &m.sha256).unwrap();
+        reopened
+            .delete_media(&BTreeSet::from([m.id]), None, "explicit retry")
+            .unwrap();
+        assert!(!m.path.exists());
+        assert!(reopened.media_by_id(m.id).unwrap().is_none());
+        for table in ["agent_receipts", "agent_work", "deletion_journal"] {
+            let count: i64 = reopened
+                .connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
+        let expected = if completed { "completed" } else { "cancelled" };
+        assert_eq!(
+            ok(&s, "job_status", json!({"job_id":job_id}))["state"],
+            expected
+        );
+        let job = reopened.list_workflows().unwrap().remove(0);
+        assert_eq!(job.state, expected);
+        assert!(job.dismissed);
+    }
+}
+
+#[test]
 fn artist_attribution_changes_fence_previously_planned_annotations() {
     let (f, _, m) = fixture();
     let (s, item, _) = start_work(&f, m.id, "annotate");
@@ -144,6 +326,101 @@ fn artist_attribution_changes_fence_previously_planned_annotations() {
     );
     assert!(changed.is_error);
     assert_eq!(changed.metadata["code"], "annotation_conflict");
+}
+
+#[test]
+fn human_and_agent_handoff_continues_same_job_without_repeating_assessment() {
+    let (f, _, m) = fixture();
+    check_handoff(&f, m.id);
+}
+
+#[test]
+#[ignore = "requires one explicitly staged General Safebooru test image"]
+fn safebooru_linux_curation_handoff() {
+    let path = std::env::var("BDM_SAFEBOORU_TEST_IMAGE").expect("staged test image");
+    let (f, _, _) = fixture();
+    let s = service(&f, true);
+    let imported = ok(
+        &s,
+        "import_local",
+        json!({"paths":[path],"collection_id":f.collection,"reason":"Isolated Linux handoff smoke","model":"test","minimum_short_side":800}),
+    );
+    let id = imported["items"][0]["id"]
+        .as_i64()
+        .expect("test image imported");
+    check_handoff(&f, id);
+    println!("Safebooru smoke: local import, human review, Agent continuation and caption readback passed");
+}
+
+fn check_handoff(f: &crate::workflow_tests::Fixture, media_id: i64) {
+    let (s, old, job) = start_work(f, media_id, "curate");
+    ok(
+        &s,
+        "job_control",
+        json!({"job_id":job,"action":"handoff_human"}),
+    );
+    assert_eq!(
+        ok(&s, "job_status", json!({"job_id":job}))["handoff"],
+        "human"
+    );
+    assert_eq!(
+        s.execute("work_view", leased_input(&old, "stale-agent", json!({})))
+            .metadata["code"],
+        "lease_lost"
+    );
+    assert_eq!(
+        ok(&s, "work_claim", json!({"job_id":job,"owner":"agent"}))["items"],
+        json!([])
+    );
+    let manual = s.claim_human(job);
+    assert!(!manual.is_error, "{}", manual.metadata);
+    let item = manual.metadata["items"][0].clone();
+    assert_eq!(item["work_id"], old["work_id"]);
+    let report = json!({"decision":"keep","reason":"Human inspected this image","model":"human","style":"illustration","retained_elements":[]});
+    assert_eq!(
+        s.execute(
+            "work_assess",
+            leased_input(&item, "not-viewed", report.clone())
+        )
+        .metadata["code"],
+        "inspection_required"
+    );
+    ok(
+        &s,
+        "work_view",
+        leased_input(&item, "human-view", json!({})),
+    );
+    assert_eq!(
+        ok(&s, "work_assess", leased_input(&item, "human-keep", report))["next_stage"],
+        "annotation"
+    );
+    ok(
+        &s,
+        "job_control",
+        json!({"job_id":job,"action":"handoff_agent"}),
+    );
+    assert_eq!(s.claim_human(job).metadata["items"], json!([]));
+    let next = ok(&s, "work_claim", json!({"job_id":job,"owner":"agent"}))["items"][0].clone();
+    assert_eq!(next["stage"], "annotation");
+    assert_eq!(next["work_id"], old["work_id"]);
+    assert_eq!(next["expected_sha256"], old["expected_sha256"]);
+    ok(
+        &s,
+        "work_view",
+        leased_input(&next, "agent-view", json!({})),
+    );
+    assert_eq!(
+        ok(
+            &s,
+            "work_annotate",
+            leased_input(
+                &next,
+                "agent-caption",
+                json!({"caption":"A picture imported for a local curation workflow test.","reason":"Synthetic annotation to verify the save path","model":"test"})
+            )
+        )["next_stage"],
+        "completed"
+    );
 }
 
 #[test]
@@ -644,6 +921,21 @@ fn queued_query_download_creates_and_reuses_collection_idempotently() {
     );
 }
 
+fn reviewed_delete(
+    service: &AgentService,
+    op: &str,
+    input: serde_json::Value,
+) -> serde_json::Value {
+    let denied = service.execute(op, input.clone());
+    assert!(denied.is_error);
+    assert_eq!(denied.metadata["code"], "permission_denied");
+    let review = service.review_deletion(op, input).unwrap();
+    assert_eq!(review.impact()["operation"], op);
+    let reply = service.approve_deletion(review).unwrap();
+    assert!(!reply.is_error);
+    reply.metadata
+}
+
 #[test]
 fn delete_rejected_requires_confirm_and_reject_decision_and_preserves_survivor() {
     use image::ImageEncoder;
@@ -727,7 +1019,7 @@ fn delete_rejected_requires_confirm_and_reject_decision_and_preserves_survivor()
         .is_error
     );
 
-    let deleted = ok(
+    let deleted = reviewed_delete(
         &s,
         "delete_rejected",
         json!({
@@ -1437,6 +1729,7 @@ fn collection_and_image_pages_are_bounded_and_can_be_traversed_without_dropped_i
                     limit: Some(1),
                     after_id: after,
                     collection: None,
+                    collection_id: None,
                 },
             )
             .unwrap(),
@@ -2115,7 +2408,17 @@ fn delete_media_deletes_unreviewed_or_leased_guarded_items_and_preserves_survivo
         .find(|m| m.id != m1.id)
         .unwrap();
 
-    // A conflict on the last member must leave the entire batch untouched.
+    // A conflict on the last member must leave the entire batch untouched,
+    // even when a native host attempts to prepare the actual approval.
+    assert!(service(&f, true)
+        .review_deletion(
+            "delete_media",
+            json!({
+                "media_ids":[m1.id,m2.id], "expected_sha256":[m1.sha256,"stale"],
+                "confirm":true, "reason":"batch conflict", "model":"test-model"
+            })
+        )
+        .is_err());
     let stale = service(&f, true).execute(
         "delete_media",
         json!({
@@ -2176,7 +2479,7 @@ fn delete_media_deletes_unreviewed_or_leased_guarded_items_and_preserves_survivo
     );
 
     // Direct deletion works without prior agent_reviews rejection and preserves survivor links.
-    let deleted = ok(
+    let deleted = reviewed_delete(
         &s,
         "delete_media",
         json!({
@@ -2208,7 +2511,7 @@ fn delete_media_deletes_unreviewed_or_leased_guarded_items_and_preserves_survivo
             json!({"caption": "A blue square.", "reason": "Observed", "model": "test"}),
         ),
     );
-    let deleted_after_work = ok(
+    let deleted_after_work = reviewed_delete(
         &s_work,
         "delete_media",
         json!({
@@ -2391,4 +2694,204 @@ fn overwrite_media_commits_cropped_edit_and_replaces_pixels_from_local_file() {
         .as_ref()
         .and_then(|e| e.source_archive.as_ref())
         .is_none());
+}
+
+#[test]
+fn agent_character_review_blocks_ambiguous_keep_until_overridden_and_supports_decide_workflow() {
+    struct MockProvider;
+    impl bdm_ports::TagProvider for MockProvider {
+        fn lookup(
+            &self,
+            name: &str,
+        ) -> Result<Option<bdm_domain::catalog::SourceTag>, bdm_ports::CatalogError> {
+            Ok(Some(bdm_domain::catalog::SourceTag {
+                provider: bdm_domain::sources::SourceProvider::Danbooru,
+                id: 7,
+                name: name.into(),
+                category: 4,
+                post_count: 10,
+            }))
+        }
+
+        fn character_implications(
+            &self,
+            name: &str,
+        ) -> Result<Vec<String>, bdm_ports::CatalogError> {
+            Ok(if name == "kay_(arknights)" {
+                vec!["ceobe_(arknights)".into()]
+            } else {
+                Vec::new()
+            })
+        }
+    }
+
+    let (mut f, settings, mut m) = fixture();
+    m.post.tag_string = "ceobe_(arknights) kay_(arknights) 2girls".into();
+    m.post.tag_string_character = "ceobe_(arknights) kay_(arknights)".into();
+    m.post.tag_string_general = "2girls".into();
+    f.repo
+        .connection
+        .execute(
+            "UPDATE media SET metadata=?1 WHERE id=?2",
+            rusqlite::params![serde_json::to_string(&m).unwrap(), m.id],
+        )
+        .unwrap();
+    let mut rules = f.repo.tag_rules().unwrap();
+    rules.categories.insert("kay_(arknights)".into(), 4);
+    rules.categories.insert("ceobe_(arknights)".into(), 4);
+    f.repo.save_tag_rules(&rules).unwrap();
+
+    let discovered = payload(
+        &tools::character_relations_discover_with_provider(
+            &mut f.repo,
+            &MockProvider,
+            CharacterRelationsDiscoverArgs {
+                collection: None,
+                collection_id: None,
+                media_ids: Some(vec![m.id]),
+                refresh: false,
+                auto_verify: false,
+            },
+            false,
+        )
+        .unwrap(),
+    );
+    assert_eq!(discovered["discovery"]["pending_total"], 1);
+    assert_eq!(discovered["pending"][0]["base"], "ceobe_(arknights)");
+
+    let s = service(&f, true);
+    let decided = ok(
+        &s,
+        "character_relations_decide",
+        json!({
+            "decisions": [{
+                "base": "ceobe_(arknights)",
+                "variant": "kay_(arknights)",
+                "action": "confirm"
+            }]
+        }),
+    );
+    assert_eq!(decided["verified"].as_array().unwrap().len(), 1);
+    assert_eq!(decided["ambiguous_media"].as_array().unwrap().len(), 1);
+
+    let status = ok(
+        &s,
+        "character_relations_status",
+        json!({"media_ids": [m.id]}),
+    );
+    assert_eq!(
+        status["ambiguous_media"][0]["hierarchy"]["ambiguous_bases"],
+        json!(["ceobe_(arknights)"])
+    );
+
+    let viewed = payload(
+        &tools::view(
+            &mut f.repo,
+            &settings,
+            ViewArgs {
+                media_id: m.id,
+                original: false,
+                bbox_1000_xyxy: None,
+                preview: Default::default(),
+            },
+        )
+        .unwrap(),
+    );
+    assert_eq!(viewed["character_hierarchy"]["needs_review"], true);
+
+    let saved = payload(
+        &tools::annotate(
+            &mut f.repo,
+            &settings,
+            AnnotationArgs {
+                media_id: m.id,
+                expected_sha256: m.sha256.clone(),
+                caption: Some("Two dog-eared girls eating waffles side by side.".into()),
+                tags: Some(vec!["2girls".into()]),
+                text_regions: None,
+                special_elements: None,
+                visual_regions: None,
+                review_reasons: None,
+                require_final_assessment: false,
+                overwrite: true,
+                reason: "Initial visual annotation".into(),
+                model: "unit-test".into(),
+            },
+        )
+        .unwrap(),
+    );
+    assert!(saved["readback"][0]["content"]
+        .as_str()
+        .unwrap()
+        .starts_with("ceobe (arknights), kay (arknights),"));
+    assert_eq!(saved["character_hierarchy"]["needs_review"], true);
+
+    let blocked = tools::assess(
+        &mut f.repo,
+        &settings,
+        AssessArgs {
+            media_id: m.id,
+            expected_sha256: m.sha256.clone(),
+            stage: AssessmentStage::Final,
+            aesthetic: Some(8.0),
+            training_suitability: Some(8.0),
+            composition: Some(8.0),
+            detail: Some(8.0),
+            watermark_present: Some(false),
+            retained_elements: Some(Vec::new()),
+            style: "anime".into(),
+            decision: Decision::Keep,
+            crop_candidate: false,
+            crop_outcome: None,
+            reason: "Attempt approve before resolving ambiguous base".into(),
+            model: "unit-test".into(),
+        },
+    )
+    .unwrap_err();
+    assert!(blocked
+        .to_string()
+        .contains("character_hierarchy_review_required"));
+
+    let resolved = payload(
+        &tools::character_override(
+            &mut f.repo,
+            &settings,
+            CharacterOverrideArgs {
+                media_id: m.id,
+                expected_sha256: m.sha256.clone(),
+                keep_bases: vec!["ceobe_(arknights)".into()],
+                drop_bases: Vec::new(),
+                reason: "Confirmed original Ceobe and Endfield Kay appear separately".into(),
+                model: "unit-test".into(),
+            },
+        )
+        .unwrap(),
+    );
+    assert_eq!(resolved["character_hierarchy"]["needs_review"], false);
+
+    let approved = payload(
+        &tools::assess(
+            &mut f.repo,
+            &settings,
+            AssessArgs {
+                media_id: m.id,
+                expected_sha256: m.sha256.clone(),
+                stage: AssessmentStage::Final,
+                aesthetic: Some(8.0),
+                training_suitability: Some(8.0),
+                composition: Some(8.0),
+                detail: Some(8.0),
+                watermark_present: Some(false),
+                retained_elements: Some(Vec::new()),
+                style: "anime".into(),
+                decision: Decision::Keep,
+                crop_candidate: false,
+                crop_outcome: None,
+                reason: "Approved after resolving dual depiction".into(),
+                model: "unit-test".into(),
+            },
+        )
+        .unwrap(),
+    );
+    assert_eq!(approved["decision"], "keep");
 }

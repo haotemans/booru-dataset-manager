@@ -2,7 +2,7 @@
 
 ## Shared Git catalog
 
-In BDM, open **系统设置 → 魔搭备份 → 打开共享图库**. The catalog expands on the settings page. Use the same private dataset on both machines. Install Git and use the configured Python runtime or a Python interpreter with `modelscope-hub>=0.7.1,<1`, `filelock`, and `pywin32-ctypes` on Windows. A read token can pull and download. A write token is needed to push.
+In BDM, open **备份与同步 → 打开共享图库**. The catalog expands on the backup and sync page. Use the same private dataset on both machines. Install Git and use the configured Python runtime or a Python interpreter with `modelscope-hub>=0.7.1,<1`, `filelock`, and `pywin32-ctypes` on Windows. A read token can pull and download. A write token is needed to push.
 
 1. Click **拉取** to get the catalog and its history. Entries display before any images are downloaded. Select an entry and click **打开原图** to download and verify just that original. BDM generates its preview locally.
 2. Add an original by file path, or enter a local BDM media ID and click **导入已验证原图**. Import checks the source checksum, including for images whose working copies were edited. Edit names, labels, captions, collections or the local review decision in the shared catalog. **保存到本地** and **删除条目** stage changes in the local catalog.
@@ -17,14 +17,16 @@ python scripts/modelscope_catalog.py list
 python scripts/modelscope_catalog.py status
 ```
 
-The existing A/B buttons transfer a complete backup with the format described in the next section.
+The backup and restore controls transfer a complete backup with the format described in the next section.
 
 ## Windows transfer between two computers
 
-Open **系统设置 → 魔搭备份** in BDM on both computers. Select the same ModelScope site and enter the same private dataset ID. Save a write-capable Access Token on A and a token with dataset read access on B. The Windows Credential Manager stores the token. Leave the token field blank to reuse a saved token.
+Open **系统设置 → 魔搭仓库** in BDM on both computers. Expand **连接配置** on each machine, select the same ModelScope site, and enter the same private dataset ID. Save a write-capable Access Token on A and a token with dataset read access on B. The Windows Credential Manager stores the token. Leave the token field blank to reuse the saved token for the current target. Save configuration changes before running backup, restore, or shared-catalog actions. Enter a new token when switching sites.
 
-1. On A, pause background catalog jobs and finish pending edits. Click **A 机：上传本机图库** and wait for verification to finish. Leave the catalog idle during upload.
-2. On B, click **B 机：下载并打开**. After verification, BDM saves and closes the current window, then starts in the received catalog. Each backup ID gets its own data folder under `dist/modelscope-received`. A repeated download of the same version opens the existing local copy. Use **返回本机图库** in the same settings card to switch back.
+1. On A, pause background catalog jobs and finish pending edits. Open **备份与同步**, click **上传整库备份**, review the dataset and backup scope, then click **确认上传**. Wait for verification to finish; this is not a ModelScope moderation result. Leave the catalog idle during upload.
+2. On B, open **备份与同步** and click **下载备份并打开**. After verification, BDM saves and closes the current window, then starts in the received catalog. Each backup ID gets its own data folder under `dist/modelscope-received`. A repeated download of the same version opens the existing local copy. Use **返回本机图库** on the same backup page to switch back.
+
+If the last connection drops, BDM may show **发布状态待确认** with a backup ID. Reconnect and click **复核发布状态** before uploading again. Rechecking only reads the current pointer and verifies the matching manifest; it does not publish, resend, or roll back anything. After reopening BDM, use `python scripts/modelscope_backup.py backup-status <backup-id>` with the original dataset and site. “Not latest” identifies the current state, not whether the version was ever latest.
 
 The desktop uses the existing `scripts/modelscope_backup.py` command. Use the bundled Python runtime, the configured ModelScope MCP Python environment in `target/modelscope-mcp/venv`, or install the dependencies below into a Python interpreter available on `PATH`. `BDM_MODELSCOPE_PYTHON` can select a specific interpreter.
 
@@ -32,7 +34,7 @@ The desktop uses the existing `scripts/modelscope_backup.py` command. Use the bu
 
 Use the [backup script](../../scripts/modelscope_backup.py) from the machine that holds the BDM catalog. Close BDM desktop and stop any BDM CLI or MCP jobs before the backup. Run one backup at a time for each dataset branch.
 
-On each Windows computer, open **系统设置 → 魔搭备份** and save the private dataset ID and Access Token. BDM writes the dataset ID to `config/modelscope.json` beside the project or portable install and stores the token in Windows Credential Manager. When running the script from a separate copy of the project, use `--config` with the portable install's configuration file.
+On each Windows computer, open **系统设置 → 魔搭仓库** and save the private dataset ID and Access Token. BDM writes the dataset ID to `config/modelscope.json` beside the project or portable install and stores the token in Windows Credential Manager. When running the script from a separate copy of the project, use `--config` with the portable install's configuration file.
 
 For machines running BDM through Antigravity, follow the [MCP setup](../integrations/ANTIGRAVITY_MCP.md#modelscope-backup-and-restore-in-antigravity). The terminal `configure` command provides the hidden token prompt.
 
@@ -61,6 +63,6 @@ Normal originals are the only persistent local image copies. Do not build a comp
 
 Each version has an immutable manifest and SHA-256 checksums. Incremental uploads skip unchanged verified objects, but every successful version has a complete latest-state manifest and consistent DB snapshot. Update LATEST.json only after all required objects verify. Local deletions are excluded from the next manifest; historical remote objects may remain and are not auto-deleted.
 
-State flow: CREATED → SNAPSHOTTING → PLANNING → UPLOADING → VERIFYING → COMPLETED. Failure/cancel preserves prior latest pointer. Restore into a temporary destination, restore DB and only manifest-referenced media, verify hashes/sizes/SQLite integrity/relations/text, report missing/corrupt objects, switch only after full validation, and preserve rollback data.
+State flow: CREATED → SNAPSHOTTING → PLANNING → UPLOADING → VERIFYING → COMPLETED. Failure or cancellation before publishing preserves the prior latest pointer. If the final write or its readback is interrupted, publication can be unconfirmed; recheck instead of assuming the pointer did not change. Restore into a temporary destination, restore DB and only manifest-referenced media, verify hashes/sizes/SQLite integrity/relations/text, report missing/corrupt objects, switch only after full validation, and preserve rollback data.
 
 Remote layout: backups/<backup_id>/backup.json, database/app.sqlite3, images/, checksums.sha256, plus root LATEST.json. Before claiming support, test private-repo permissions, size limits, streaming/chunk/resume, commit semantics, remote readback/hash, quotas/rate limits, retries/timeouts and history behavior against the actual platform.

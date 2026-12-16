@@ -1,5 +1,7 @@
 # Booru Dataset Manager
 
+**Start here:** [仓库结构与文档导航 / Repository map](docs/README.md) · [Development and CI rules](AGENTS.md)
+
 The optional headless `bdm.exe` provides JSON CLI commands and stdio MCP using the same local operations as the desktop. Durable Agent jobs, download queues, inspection leases, bucket planning and failure recovery boundaries are documented in [Agent control plane v3](docs/agent-control-plane.md).
 
 Image sources are selectable in System Settings → 图片来源: Danbooru, Safebooru (`safebooru.donmai.us`, General-only with shared Danbooru IDs/account), and Gelbooru. The existing Automatic mode remains Danbooru → Gelbooru. See [provider integration and live verification limits](docs/integrations/SOURCE_PROVIDERS.md).
@@ -12,7 +14,7 @@ A Windows desktop application for managing booru-sourced image datasets, visual 
 
 Crop confirmation preserves the selection at native scale, aligns dimensions to 32 by edge trimming, and never resizes it. The toolbar shows the approximate tier and actual save dimensions without requiring a manual tier choice. Default flat export copies all eligible tiers at their current resolution, with matching TXT files and a 1024 training reference; the trainer handles any necessary scaling. Optional multi-resolution copies are explicitly enabled. Original downloads remain archived. See [training crops](docs/features/TRAINING_CROPS.md).
 
-The current built application is `target/debug/bdm-desktop.exe`; use this single entry for all features, including review, inpainting and cropping. Older named builds are archived under `target/archived-builds/`. Cargo's other files and directories under `target/debug/` are build caches, not alternative application versions.
+For a Windows test build, download `bdm-desktop-windows` from the matching successful [Rust CI run](https://github.com/haotemans/booru-dataset-manager/actions/workflows/ci.yml), extract the whole ZIP, and launch `bdm-desktop.exe`. The same package contains the optional `bdm.exe` CLI/MCP entry point. See the [repository map](docs/README.md) for the source layout and package boundaries.
 
 Image review defaults to thumbnails. System Settings → **图片查看 → 审核时自动加载原图** lets you enable background original loading on opening review or switching images; the setting defaults off and persists across restarts. Click **加载原图** or **使用缩略图** to override the current image; switching images follows the saved default. Closing review releases the original. **打开原图** opens the managed file in the system viewer. Crop/inpainting selections use current-image coordinates; saves preserve an original archive and update the working image; zoom/pan only affect the view. Local DINOv3 and inpainting inference use CPU even when CUDA is available.
 
@@ -24,7 +26,7 @@ Download, deduplication, API optimization and export task status/continuation co
 
 Use Rust 1.88 or newer and a native platform linker (MSVC Build Tools on Windows, or a configured MinGW toolchain).
 
-Runtime diagnostics are saved locally in `data/logs/desktop.log`; Rust panics also produce `data/logs/crash-<timestamp>-<pid>.log` with the source location and a forced backtrace. Recent crop actions include the media ID, image dimensions, ratio and selection bounds. Logs include startup/build identity and normal exit; an abrupt native/OS termination may leave only the last recorded action. Logs are not uploaded. The previous runtime log is retained as `desktop.previous.log` when the file exceeds 5 MiB at startup. Keep the Actions package's `bdm_desktop.pdb` beside `bdm-desktop.exe` for Windows stack symbols.
+Runtime diagnostics are saved locally in `data/logs/desktop.log`; Rust panics also produce `data/logs/crash-<timestamp>-<pid>.log` with the source location and a forced backtrace. Recent crop actions include the media ID, image dimensions, ratio and selection bounds. Logs include startup/build identity and normal exit; an abrupt native/OS termination may leave only the last recorded action. Logs are not uploaded. The previous runtime log is retained as `desktop.previous.log` when the file exceeds 5 MiB at startup. If a build supplies matching Windows debug symbols separately, keep them beside the executable when investigating a crash.
 
 ```powershell
 cargo run --locked -p bdm-desktop
@@ -88,3 +90,7 @@ License selection is pending. Do not assume this project is licensed for redistr
 - **导出:** Choose tags or caption plus an absolute destination. The initial layout writes one `media_<id>/` folder per Keep image, selected text as `<basename>.txt`, and an integrity manifest. Existing output must match both image hash and text; conflicts stop the job rather than overwrite.
 
 For local DINOv3 development, run `powershell -File scripts/setup_analysis.ps1`; **系统设置 → 下载模型** downloads the pinned model and checks the published SHA-256. This machine's model is prepared under `models/dinov3/` and the isolated Python runtime under `target/analysis-runtime/`. Release packaging of that runtime remains pending. Images never leave the computer during DINOv3 analysis; this version's AI requests contain text only.
+
+## 批次迁移
+
+[把一个筛选与标注批次带到另一台机器](docs/portable-batch.md)：支持离线批次导出／导入、私有魔搭仓库备份／导入，以及从批次 JSON 选中恢复点。

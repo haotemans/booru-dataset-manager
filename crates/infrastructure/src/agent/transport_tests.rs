@@ -132,6 +132,40 @@ fn mcp_lists_complete_typed_payloads_and_keeps_legacy_entry() {
 }
 
 #[test]
+fn artist_mcp_observes_cli_edits_but_exposes_no_edit_tool() {
+    let (f, _, _) = fixture();
+    let path = f.directory.path();
+    let db = path.join("catalog.sqlite3");
+    let library = path.join("library");
+    let server = AgentServer::open(&db, path, &library, true).unwrap();
+    let client = AgentService::open(&db, path, &library, true).unwrap();
+    let tools = serde_json::to_value(server.tool_router.list_all()).unwrap();
+    let tools = tools.as_array().unwrap();
+    assert!(!tools.iter().any(|t| t["name"] == "bdm_artist_edit"));
+    let tool = tools.iter().find(|t| t["name"] == "bdm_artist").unwrap();
+    assert_eq!(tool["inputSchema"]["type"], "object");
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    let create = json!({"action":"create","display_name":"登记","account":{"pixiv_uid":"777"}});
+    assert!(serde_json::from_value::<crate::artists::Query>(create.clone()).is_err());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let denied = runtime.block_on(server.bdm_agent(Parameters(OperationArgs {
+        operation: "artist_edit".into(),
+        input: create.clone(),
+    })));
+    assert_eq!(serde_json::to_value(denied).unwrap()["isError"], true);
+    let reply = client.execute("artist_edit", create);
+    assert!(!reply.is_error);
+    let request = Parameters(crate::artists::Query::Lookup {
+        account: crate::artists::Account::PixivUid("777".into()),
+    });
+    let (observed, _) = metadata(runtime.block_on(server.bdm_artist(request)));
+    assert_eq!(observed["artist_id"], reply.metadata["artist_id"]);
+}
+
+#[test]
 fn typed_mcp_job_view_and_annotation_use_existing_durable_state() {
     let (f, _, m) = fixture();
     let server = AgentServer::open(
@@ -303,4 +337,68 @@ fn display_preview_is_bounded_and_does_not_upscale_transparent_pixels() {
     .reply(json!({}), &options, false);
     assert_eq!(hit.metadata["display_preview"]["cache_hit"], true);
     assert!(Arc::strong_count(&hit.image.unwrap().bytes) >= 2);
+}
+
+#[test]
+fn virtual_dataset_mcp_mutations_and_readonly_share_service_state() {
+    let (f, _, media) = fixture();
+    let root = f.directory.path();
+    let server = |write| {
+        AgentServer::open(
+            &root.join("catalog.sqlite3"),
+            root,
+            &root.join("library"),
+            write,
+        )
+        .unwrap()
+    };
+    let writer = server(true);
+    let reader = server(false);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let request = |input| {
+        Parameters(OperationArgs {
+            operation: "dataset".into(),
+            input,
+        })
+    };
+    let create = json!({"action":"create","metadata":{"name":"MCP"}});
+    let denied = runtime.block_on(reader.bdm_agent(request(create.clone())));
+    assert_eq!(serde_json::to_value(denied).unwrap()["isError"], true);
+    let (result, _) = metadata(runtime.block_on(writer.bdm_agent(request(create))));
+    let id = &result["dataset_id"];
+    let add = json!({"action":"members","dataset_id":id,"expected_revision":1,"add":[media.id]});
+    let (update, _) = metadata(runtime.block_on(writer.bdm_agent(request(add))));
+    assert_eq!(update["changed_count"], 1);
+    let (state, _) = metadata(
+        runtime.block_on(reader.bdm_agent(request(json!({"action":"get","dataset_id":id})))),
+    );
+    assert_eq!(state["media_ids"], json!([media.id]));
+    assert_eq!(state["seq"], update["seq"]);
+    let read = json!({"action":"member_text","dataset_id":id,"media_id":media.id,"kind":"caption"});
+    let (before, _) = metadata(runtime.block_on(reader.bdm_agent(request(read.clone()))));
+    let write = json!({"action":"set_member_text","dataset_id":id,"media_id":media.id,
+        "kind":"caption", "expected_revision":before["revision"],
+        "expected_text_revision":before["text_revision"],"text":{"mode":"custom","content":"单图说明"}});
+    let denied = runtime.block_on(reader.bdm_agent(request(write.clone())));
+    assert_eq!(serde_json::to_value(denied).unwrap()["isError"], true);
+    let (result, _) = metadata(runtime.block_on(writer.bdm_agent(request(write))));
+    assert_eq!(result["revision"], 3);
+    let (after, _) = metadata(runtime.block_on(reader.bdm_agent(request(read))));
+    assert_eq!(after["effective_text"], "单图说明");
+    let (_service, _, _) = start_work(&f, media.id, "annotate");
+    let busy = runtime.block_on(writer.bdm_agent(request(json!({
+        "action":"set_member_text","dataset_id":id,"media_id":media.id,
+        "kind":"caption", "expected_revision":3, "expected_text_revision":after["text_revision"],
+        "text":{"mode":"blank"}
+    }))));
+    let failure = serde_json::to_value(busy).unwrap();
+    assert_eq!(failure["isError"], true);
+    assert_eq!(
+        serde_json::from_str::<Value>(failure["content"][0]["text"].as_str().unwrap()).unwrap()
+            ["code"],
+        "media_leased"
+    );
 }

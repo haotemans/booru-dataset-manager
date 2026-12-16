@@ -2,6 +2,8 @@ use bdm_domain::ingest::SourcePost;
 use bdm_domain::sources::DownloadSource;
 use bdm_ports::{CatalogError, IngestError, MediaProvider};
 
+pub mod x;
+
 pub struct SourceTagCategories {
     mode: DownloadSource,
     danbooru: Result<crate::danbooru::DanbooruProvider, CatalogError>,

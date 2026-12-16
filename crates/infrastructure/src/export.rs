@@ -8,13 +8,26 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+const WAIT_SPACE: &str = "磁盘空间预留不足，请释放空间或等待其他任务完成后再继续导出。";
+
+fn budget<T>(result: std::io::Result<T>) -> Result<T, IngestError> {
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::StorageFull => {
+            Err(IngestError::StorageDetails(WAIT_SPACE.into()))
+        }
+        other => storage(other),
+    }
+}
+
 mod annotations;
+mod guard;
 mod report;
 pub use report::{preview, Preview};
 #[cfg(test)]
 mod tests;
 
 fn validate_layout(job: &WorkflowJob, destination: &Path) -> Result<(), IngestError> {
+    guard::directory(destination)?;
     if !destination.exists() {
         return Ok(());
     }
@@ -62,8 +75,9 @@ pub fn run(
     }
     repo.save_workflow(job)?;
     let result: Result<(), IngestError> = (|| {
+        guard::directory(destination)?;
         let all = repo.list_media()?;
-        let plan = report::Plan::build(
+        let mut plan = report::Plan::build(
             job,
             destination,
             &all,
@@ -77,6 +91,10 @@ pub fn run(
                 ));
             }
             job.export_fingerprint.clear();
+        }
+        if job.cursor > 0 {
+            // A cursor is not proof that an earlier output pair still exists.
+            plan.verify_checkpoint(destination, job)?;
         }
         storage(fs::create_dir_all(destination))?;
         validate_layout(job, destination)?;
@@ -101,6 +119,10 @@ pub fn run(
             if format!("{:x}", Sha256::digest(&original)) != media.sha256 {
                 return Err(IngestError::Integrity);
             }
+            // The current input and a preserved manual TXT may differ. Bind
+            // both so that a stale request cannot validate a resumed pair.
+            let requested_text_sha256 = (!content.trim().is_empty())
+                .then(|| format!("{:x}", Sha256::digest(content.as_bytes())));
             if matches!(job.export_layout.as_str(), "flat" | "multi-resolution") {
                 let manifest = serde_json::json!({
                     "schema":"bdm-export-v1",
@@ -113,7 +135,8 @@ pub fn run(
                     "collections":media.collections,
                     "review":"keep",
                     "text_kind":job.mode,
-                    "text_sha256":format!("{:x}",Sha256::digest(content.as_bytes())),
+                    "text_sha256":requested_text_sha256,
+                    "requested_text_sha256":requested_text_sha256,
                     "layout":"flat"
                 });
                 if job.export_layout == "multi-resolution" {
@@ -132,6 +155,7 @@ pub fn run(
                         if content.trim().is_empty() && !txt.is_file() {
                             continue;
                         }
+                        guard::directory(&variant_root)?;
                         storage(fs::create_dir_all(&variant_root))?;
                         let mut variant = manifest.clone();
                         variant["source_sha256"] = media.sha256.clone().into();
@@ -173,7 +197,8 @@ pub fn run(
                 report(job);
                 continue;
             }
-            let manifest = serde_json::json!({"schema":"bdm-export-v1","media_id":id,"image":image_name,"sha256":media.sha256,"source":media.post,"current_dimensions":media.dimensions(),"edit":media.edit,"collections":media.collections,"review":"keep","text_kind":job.mode,"text_sha256":format!("{:x}",Sha256::digest(content.as_bytes()))});
+            let manifest = serde_json::json!({"schema":"bdm-export-v1","media_id":id,"image":image_name,"sha256":media.sha256,"source":media.post,"current_dimensions":media.dimensions(),"edit":media.edit,"collections":media.collections,"review":"keep","text_kind":job.mode,"text_sha256":requested_text_sha256,"requested_text_sha256":requested_text_sha256});
+            guard::directory(&directory)?;
             storage(fs::create_dir_all(&directory))?;
             write_managed_pair(
                 &directory,
@@ -190,6 +215,7 @@ pub fn run(
             report(job);
         }
         if job.cursor == job.ids.len() {
+            plan.verify_checkpoint(destination, job)?;
             annotations::write_index(repo, job, destination)?;
             if job.export_layout == "flat" && !job.accepted.is_empty() {
                 write_training_config(destination, 1024, false)?;
@@ -207,7 +233,13 @@ pub fn run(
         Ok(())
     })();
     if let Err(error) = &result {
-        job.state = "failed".into();
+        job.state = if matches!(error, IngestError::StorageDetails(reason) if reason == WAIT_SPACE)
+        {
+            "paused"
+        } else {
+            "failed"
+        }
+        .into();
         job.error = Some(error.to_string());
     }
     repo.save_workflow(job)?;
@@ -226,6 +258,8 @@ fn write_training_config(
         if !path.is_file() || !is_image_path(&path) {
             continue;
         }
+        guard::open(&path)?.ok_or(IngestError::Integrity)?;
+        guard::open(&path.with_extension("txt"))?;
         let (w, h) = storage(image::image_dimensions(&path))?;
         if fixed_geometry {
             let plan = bdm_domain::training::plan(w, h, resolution).map_err(|reason| {
@@ -261,9 +295,11 @@ fn write_training_config(
     let config = format!("# Generated by Booru Dataset Manager.\n# {policy}\n[general]\ncaption_extension = \".txt\"\nshuffle_caption = false\n\n[[datasets]]\nresolution = [{resolution}, {resolution}]\nenable_bucket = true\nbucket_no_upscale = true\nbucket_reso_steps = 32\nmin_bucket_reso = 576\nmax_bucket_reso = {max_bucket}\n\n[[datasets.subsets]]\nimage_dir = {image_dir}\nnum_repeats = 1\nrandom_crop = false\nflip_aug = false\ncolor_aug = false\n");
     let config_path = destination.join("dataset.toml");
     let manifest_directory = destination.join(".bdm-manifests");
+    guard::directory(&manifest_directory)?;
     storage(fs::create_dir_all(&manifest_directory))?;
     let manifest_path = manifest_directory.join("training-config.json");
-    if config_path.exists() {
+    guard::open(&manifest_path)?;
+    if guard::open(&config_path)?.is_some() {
         let existing = storage(fs::read(&config_path))?;
         if existing != config.as_bytes() {
             let previous: serde_json::Value =
@@ -318,6 +354,7 @@ fn training_variant(
 }
 
 fn atomic_write(path: &Path, data: &[u8]) -> Result<(), IngestError> {
+    guard::open(path)?;
     let mut temp = storage(tempfile::NamedTempFile::new_in(
         path.parent().ok_or(IngestError::Storage)?,
     ))?;
@@ -337,6 +374,7 @@ fn write_flat_pair(
     manifest: &serde_json::Value,
 ) -> Result<(), IngestError> {
     let manifest_dir = root.join(".bdm-manifests");
+    guard::directory(&manifest_dir)?;
     storage(fs::create_dir_all(&manifest_dir))?;
     write_managed_pair(
         root,
@@ -356,7 +394,10 @@ fn valid_image_name(base: &str, name: &str) -> bool {
 }
 
 fn file_sha(path: &Path) -> Result<String, IngestError> {
-    Ok(format!("{:x}", Sha256::digest(storage(fs::read(path))?)))
+    let mut file = guard::open(path)?.ok_or(IngestError::Integrity)?;
+    let mut digest = Sha256::new();
+    storage(std::io::copy(&mut file, &mut digest))?;
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn cleanup_export_images(
@@ -488,6 +529,7 @@ fn write_managed_pair(
     manifest: &serde_json::Value,
     manifest_path: &Path,
 ) -> Result<(), IngestError> {
+    guard::pair(root, base, manifest_path)?;
     let expected_image_sha = manifest["sha256"].as_str().ok_or(IngestError::Integrity)?;
     if !valid_image_name(base, image_name)
         || format!("{:x}", Sha256::digest(image_bytes)) != expected_image_sha
@@ -550,7 +592,8 @@ fn write_managed_pair(
         }
     }
     let mut next = manifest.clone();
-    if text_path.exists() {
+    let write_text = !storage(text_path.try_exists())?;
+    if !write_text {
         let actual = file_sha(&text_path)?;
         next["text_preserved"] = true.into();
         let kind = prior_manifest
@@ -560,27 +603,54 @@ fn write_managed_pair(
             .unwrap_or("unknown");
         next["text_kind"] = kind.into();
         next["text_sha256"] = actual.into();
-    } else {
-        if content.trim().is_empty() {
-            return Err(IngestError::Integrity);
-        }
+    } else if content.trim().is_empty() {
+        return Err(IngestError::Integrity);
+    }
+    let write_image = existing_sha.as_deref() != Some(expected_image_sha);
+    let receipt = (prior_manifest.as_ref() != Some(&next))
+        .then(|| storage(serde_json::to_vec(&next)))
+        .transpose()?;
+    let intent_bytes = prior_manifest
+        .as_ref()
+        .map(|previous| {
+            storage(serde_json::to_vec(
+                &serde_json::json!({"previous":previous,"next":next}),
+            ))
+        })
+        .transpose()?;
+
+    // Admission precedes any new image, TXT, update intent or receipt. Retain
+    // the old image's allocation until cleanup; never anticipate its deletion.
+    let lease = budget(crate::volume_budget::reserve_files(
+        root,
+        &metadata_dir,
+        &[
+            if write_text { content.len() as u64 } else { 0 },
+            if write_image {
+                image_bytes.len() as u64
+            } else {
+                0
+            },
+            receipt.as_ref().map_or(0, |bytes| bytes.len() as u64),
+            intent_bytes.as_ref().map_or(0, |bytes| bytes.len() as u64),
+        ],
+    ))?;
+    if write_text {
         let mut temp = storage(tempfile::NamedTempFile::new_in(root))?;
         storage(temp.write_all(content.as_bytes()))?;
         storage(temp.as_file().sync_all())?;
+        budget(lease.check(root))?;
         storage(temp.persist_noclobber(&text_path).map_err(|e| e.error))?;
     }
-    if let Some(previous) = &prior_manifest {
-        atomic_write(
-            &intent,
-            &storage(serde_json::to_vec(
-                &serde_json::json!({"previous":previous,"next":next}),
-            ))?,
-        )?;
+    if let Some(bytes) = intent_bytes {
+        budget(lease.check(root))?;
+        atomic_write(&intent, &bytes)?;
     }
-    if existing_sha.as_deref() != Some(expected_image_sha) {
+    if write_image {
         let mut temp = storage(tempfile::NamedTempFile::new_in(root))?;
         storage(temp.write_all(image_bytes))?;
         storage(temp.as_file().sync_all())?;
+        budget(lease.check(root))?;
         if existing_sha.is_some() {
             if file_sha(&image_path)?.as_str()
                 != existing_sha.as_deref().ok_or(IngestError::Integrity)?
@@ -592,9 +662,10 @@ fn write_managed_pair(
             storage(temp.persist_noclobber(&image_path).map_err(|e| e.error))?;
         }
     }
+    budget(lease.check(root))?;
     cleanup_export_images(root, base, prior_manifest.as_ref(), &next)?;
-    if prior_manifest.as_ref() != Some(&next) {
-        atomic_write(manifest_path, &storage(serde_json::to_vec(&next))?)?;
+    if let Some(bytes) = receipt {
+        atomic_write(manifest_path, &bytes)?;
     }
     if intent.is_file() {
         storage(fs::remove_file(intent))?;

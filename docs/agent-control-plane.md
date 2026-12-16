@@ -1,6 +1,6 @@
 # Headless CLI and durable Agent work (v3)
 
-The CLI `bdm.exe`, desktop MCP adapter and desktop task controls use the same local operations and persisted jobs. Vision/reasoning stays with the external Agent. Hosted annotation remains client-owned. The daemon can send images for Gemini screening only in explicitly authorized, budgeted pipelines. Existing desktop download and export use cases are reused.
+The CLI `bdm.exe`, desktop MCP adapter and desktop task controls use the same local operations and persisted jobs. Vision/reasoning stays with the external Agent. Hosted annotation remains client-owned. Google 美学筛选必须逐图取得可信宿主的一次性授权；默认 CLI/MCP 守护进程仅可做本地检查及查询缓存。 Existing desktop download and export use cases are reused.
 
 This implementation uses SQLite transactions plus a catalog-specific OS daemon lock as its local control plane. It does **not** implement the RFC's named-pipe/UDS RPC transport, distributed workers or a general resource scheduler. The old standalone MCP tools remain compatible.
 
@@ -22,6 +22,14 @@ The daemon runs in the foreground so a supervisor can own its lifetime. On Windo
 `doctor` checks catalog/library access, daemon heartbeat, source credential **presence**, and default DINO weight presence. It never returns keys. Input `{"probe_runtime":true}` additionally probes Python plus torch/timm/Pillow/numpy with a five-second timeout, without importing the model or using the network. Presence is not a model checksum or a successful source-network probe.
 
 `mcp-serve` exposes the same tools over stdio. The existing desktop `--mcp-server` command remains valid, so existing Agent configuration does not need its executable path changed.
+
+### 守护进程状态与重启（BDM V2）
+
+- `bdm status`、`bdm doctor`、MCP 的 `bdm_agent(operation="doctor")` 与桌面工作台读取同一个状态投影。无历史登记时 `daemon` 为 `null`。有登记时保留 `pid`、`alive`，增加 `owner_locked`、`stop_requested`。只读查询不创建锁文件。
+- 只有原有的系统独占锁仍被占用且 SQLite 心跳在最近 10 秒以内，才判定在线。进程被强制结束后，旧心跳不能单独证明在线。`owner_locked=true` 且 `alive=false` 表示锁仍被占用但心跳过期或系统时间变化，应先检查长任务，不要删除锁文件或强行接管。空闲队列仍每 250 ms 检查，心跳改为每 3 秒一次；这没有消除同库心跳对备份变更检测的影响。
+- `daemon_stop --allow-writes` 仍可直接请求当前实例在本次操作结束时退出。自动化客户端建议从最新状态读取 PID，并通过 `--input` 传入 `{"expected_pid":1234}`，将示例数字换成刚读取的 PID。如果当前 PID 不同则拒绝请求；无进程时返回 `{"stop_requested":false,"reason":"offline"}`，不为下一次启动排队。PID 可能被系统复用，不能作为跨重启的永久身份或授权凭据。停止请求不是退出回执，应等待进程退出并复查锁状态。
+- 重启仍使用原来的 `daemon-serve`，不创建第二个服务或重置任务。已提交的记录由原来的 SQLite 队列与幂等回执恢复。不可确定是否产生过文件副作用的任务保留原恢复规则，请先检查 `recovery_required`，不要盲目重跑。
+- 复验：`cargo test --locked -p bdm-agent --test cli` 覆盖独占、强杀、立即重启和过期停止请求；`cargo test --locked -p bdm-infrastructure --lib agent::jobs::daemon_tests` 通过独立客户端提交合成图片分桶任务，关闭提交端后启动守护进程，再次启动并重放同一请求，核对桌面状态及分桶审计记录只出现一次。桌面状态投影测试不等于真实 Windows 界面验收。
 
 ## Typed tools and schema discovery
 
@@ -76,13 +84,20 @@ Example `job_plan` / `job_submit` input:
 {
   "request_id": "curate-my-collection-001",
   "mode": "curate",
-  "collection": "EXACT_LOCAL_COLLECTION_TAG",
+  "collection_id": 123,
   "outputs": ["caption", "tags", "regions"],
   "overwrite": false
 }
 ```
 
-Use `media_ids` **or** `collection`, never both. A submission snapshots 1–10,000 IDs, image hashes and annotation revisions. Modes are `curate`, `annotate`, `bucket`, `export`; each remains independently usable. `job_plan` has no effects and returns `plan_sha256` plus at most 16 preview items by default (`include_items:true` explicitly requests the full snapshot). Optionally pass it as `expected_plan_sha256` on submit to detect changes between preview and submission. Submission retries use the same request ID and the exact original input; a changed input requires a new request ID. Replays retain the original scope, including after the job itself edits images or text.
+**集合范围（BDM-01）**：先用 `collections`（MCP `bdm_collections`）按名称子串查找，核对返回的 `provider`、`kind` 和 `id`。上例中的 123 要替换为该图库中的实际 ID。`list`、`job_plan`、`job_submit`、`import_local` 共用同一查询规则：
+
+- 首选 `collection_id`（正整数），不存在时返回 `collection_not_found`，绝不退回全库。
+- 旧参数 `collection` 仍支持唯一的精确名称。多个图源或类别重名时返回 `ambiguous_collection`，不合并范围、不选择第一项。找不到名称时，列表为空，任务拒绝，仅导入可以新建查询集合。规范化后与已有集合冲突时，改用 ID。
+- `job_plan` 的 `plan_sha256` 包含解析后的集合 ID，两个集合即便成员相同也不能交叉复用预览。升级前尚未提交的按名称预览请重新生成。已提交的相同请求仍按原回执重放。
+- 仅指现有图库集合，不是跨图库标识，也不是新增的训练数据集 ID；不修改数据库结构。桌面任务看板读取同一个任务快照，不按名称再次扩展范围。
+
+Use exactly one of `media_ids`, `collection_id` or `collection`. A submission snapshots 1–10,000 IDs, image hashes and annotation revisions. Modes are `curate`, `annotate`, `bucket`, `export`; each remains independently usable. `job_plan` has no effects and returns `plan_sha256` plus at most 16 preview items by default (`include_items:true` explicitly requests the full snapshot). Optionally pass it as `expected_plan_sha256` on submit to detect changes between preview and submission. Submission retries use the same request ID and the exact original input; a changed input requires a new request ID. Replays retain the original scope, including after the job itself edits images or text.
 
 1. Submit once. A running daemon performs local preflight; otherwise call `jobs_tick`. Already-complete requested outputs are skipped in normal annotation continuation. Original image files are verified before work is offered.
 2. `work_claim` with `{"owner":"actual-client-name","job_id":123,"limit":4}` returns up to 16 independent work items. Each includes `work_id`, `lease_token`, `generation`, `expected_sha256`, `stage` and expiration. Treat tokens as local credentials, not captions or logs.
@@ -113,6 +128,21 @@ Example write envelope:
 Empty region arrays assert an actual inspection found no such elements; do not fabricate an empty inspection. Identity formatting, variant merging and artist-first prefixes remain local. Raw source data is immutable. Regions-only jobs may save regions without touching existing training TXT. Corrections may omit fields already saved in earlier calls; completion is checked against persisted outputs, not just the latest response.
 
 Full curation routes preliminary crop candidates through a preview before a final decision. Applying a crop clears the full-image inspection receipt; the new saved PNG must be viewed again before final assessment. Final KEEP is required before full-curation annotation. Rejection enters the existing human deletion queue and never directly deletes image files.
+
+## Desktop and Agent synchronization
+
+Point the desktop and BDM MCP/CLI at the same catalog and library. The desktop
+keeps a read-only SQLite observer and checks committed changes about once per
+second, including native edits without audit events. Reads and rolled-back
+transactions do not generate refreshes. Downloads and workflows no longer block
+these polls. While an image editor is open, refresh waits until it closes to
+preserve unsaved input; pending committed changes are then loaded automatically.
+
+Every Agent operation opens a fresh catalog connection, so its next view/list
+reads native changes without restarting MCP. Image-hash, annotation-revision and
+lease checks continue to reject stale writes. This synchronization applies to
+one shared local catalog; separate catalogs on other machines still require the
+explicit ModelScope transfer/catalog synchronization operations.
 
 ## Lease, failure and recovery rules
 
@@ -177,11 +207,11 @@ Use these typed MCP tools with direct arguments. The service operations are `pip
 | bdm_pipeline | `{"action":"status","download_id":42}` | Counts only. Include after_id=0 for 24 screening rows, then use next_after_id. |
 | bdm_pipeline | `{"action":"advance","download_id":42}` | Without a daemon, advance only this download or its curation preflight. Long download and dedup steps may outlast an MCP client timeout. Check status before retrying. |
 | bdm_quality_scan | `{"media_ids":[7,9]}` | 1–64 local images, integrity, existing duplicate and rejection flags, short side, contrast and exact exclusion tags. No DINO run here. |
-| bdm_aesthetic_scan | `{"media_ids":[7,9],"illustration_minimum":7}` | 1–20 images, local gates then cached results. Set allow_google_upload=true only for approved images. |
+| bdm_aesthetic_scan | `{"media_ids":[7,9],"illustration_minimum":7}` | 1–20 images, local gates then cached results. allow_google_upload=true 只是意向，不授予外发权限。 |
 
 Pipeline preparation selects new imported records bound to the download, provider, post and collection, up to 10000. It excludes earlier collection members and linked duplicates. For multiple imports it runs non-deleting agent-dedup over the new batch. Missing model or incomplete scans block preparation. Only passing IDs enter a protected curate job. The default score threshold is 7, default short side 800. No automatic crop, annotation overwrite, deletion or export. Job completion can include deferred results.
 
-By default the Agent screens actual pixels during triage. Only to authorize paid Google screening of eligible originals, supply both allow_google_upload=true and max_uploads (1–10000) on pipeline submission. The executing process needs GEMINI_API_KEY. The budget reserves attempts before transmission and includes failed attempts. Over-budget cache misses are held. Cached decisions use the image SHA and model/rubric revision, independent of the score threshold. The desktop session cache remains separate. Use action=retry only after resolving a preparation failure. Download control and job control remain separate. Check the supplied screened_score on work_next, inspect pixels, and submit normal screening/assessment fields. Do not charge for the same score twice.
+By default the Agent screens actual pixels during triage. 流水线申请外发仍需同时声明 allow_google_upload=true 与 max_uploads (1–10000)，但本身不构成授权。 The executing process needs GEMINI_API_KEY. The budget reserves attempts before transmission and includes failed attempts. Over-budget cache misses are held. Cached decisions use the image SHA and model/rubric revision, independent of the score threshold. The desktop session cache remains separate. Use action=retry only after resolving a preparation failure. Download control and job control remain separate. Check the supplied screened_score on work_next, inspect pixels, and submit normal screening/assessment fields. Do not charge for the same score twice.
 
 ### Continuous review and retry boundaries
 
@@ -192,3 +222,35 @@ When policy advertises `finish_next`, a client continuing the same job can put `
 - `error` preserves the earlier save. Inspect next_item for lease or view errors. The composite never persists pixels in the write receipt.
 
 A screening tick handles up to 64 local decisions or cache hits, yielding after a network attempt. Pipeline status includes held and remaining counts, max_uploads, uploads_remaining and unconfirmed_upload. Before a Google call the service records an intent and reserves the attempt together. A matching cached result resolves an interruption. If the result is unknown, inspect billing before explicitly retrying the failed stage. Retry acknowledges the outstanding intent and does not replenish the budget. Standalone scans are separate from pipeline budgets.
+
+
+## BDM-04：v3 增量契约和兼容边界
+
+### 同一任务的三个入口
+
+已有 `bdm-agent-v3` 协议、操作名、退出码、`code`、`state`、`counts`、`items` 和分页字段不变。新增字段可忽略；严格拒绝未知输出字段的客户端应先升级解析器。下面以已有合成任务 17 为例，实际 ID 取提交回执：
+
+- 桌面任务板使用 `monitor::read(path, Some(-17))` 读取独立任务；暂停和恢复调用 `jobs::control_id`，下载走 `jobs::control_download`。无需人工直接写表。
+- CLI：`bdm job_status --catalog ABS_DB --project-root ABS_PROJECT --library-root ABS_LIBRARY --input -`，标准输入 `{"job_id":17}`。失败仍退出 2；命令行参数错误沿用嵌套 `error.code=cli_error`。
+- MCP：工具 `bdm_job`，参数 `{"operation":"job_status","input":{"job_id":17}}`，首个文本内容为同一服务 JSON。任务控制将 operation 改为 `job_control`，input 增加 `"action":"pause"`；需要可写服务。
+
+`job_status` 页和聚合计数来自同一 SQLite 读快照。新增 `progress` 含 `job_id,state,processed,total`，即使分页也统计整个任务；processed 包括成功、复核、延后、失败、待恢复和取消，**不等于成功数**。提交和控制与 `agent_job_event` 同事务；旧提交回放只返回原 ID 时请查状态。桌面按持久化修订号重新读，不承诺实时网络订阅。
+
+运行或暂停的任务可暂停、取消；仅暂停态可恢复。仅失败态可重试且不能包含结果不明的写入；取消不会改写已完成或待核验工作。下载暂停按队列/运行态进入 paused/pausing，原有 paused、failed、deferred 的 resume/retry 保留。未知未来状态不接受控制动作。
+
+服务错误保留原 v3 `code`；新增 `error_kind` 用于区分 `disk_full`、`database_busy`、`authentication`、`permission_denied`、`network`、`timeout`、`rate_limited`、`conflict` 等。仅在实际适配器保留错误类型时细分，普通存储错误不能据此推断空间耗尽。未经验证的诊断文本不解析为操作指令，不回显无效路径、未知参数或原始反序列化输入。历史错误和第三方框架日志不由此自动清理。
+
+### 受管来源和外发
+
+1. `AgentService::google_screen_scope` 仅供本地宿主读取确切图库、受管目录、媒体 ID、当前 SHA-256、流水线 ID（或独立任务）及所有来源的 provider/post_id。预览与消费许可各使用一个 SQLite 读快照复核媒体与全部来源，复用 `source_binding` 的图源键校验。主来源必须与原始记录一致；每条来源都必须显式声明平台、与关联键及原图 MD5、长度和尺寸一致、未标为删除且可定位作品和页面。宿主还绑定目录中记录的原件身份（SHA-256 和字节数），不以 MD5 作为许可依据；裁剪后若原件身份已不可追溯，不能批准新外发。来源不明、旧记录只有隐式默认平台、来源超过 256 条或其元数据合计超过 8 MiB 均不允许新外发，不影响本地查看。
+2. 宿主必须核对每个来源的用途限制、目标 Google 美学筛选及费用，取得用户批准后才能调用 `with_google_screen_approval` 绑定单图和进程内单调时钟的有效期。它不是 CLI 参数或 MCP 工具。**当前 CLI/MCP 无可信签发界面**，仅传布尔值或密钥不会启动新上传。需要审批准入的工作流等待宿主接线。
+3. 每次缓存未命中、且在预算内，重新核对范围；许可供所有服务克隆合计使用一次，失败也不自动重放。来源按稳定键排序，并在进程内绑定完整来源元数据的 SHA-256 修订摘要，不向调用端返回原始元数据。即使来源 ID 不变，元数据刷新后也须重新复核。无有效许可时，在读密钥、占用预算、创建上传意图和发出请求之前拒绝；本地筛选、缓存命中仍可用。旧批准不能推广到云备份、训练、再分发、其他图源、图片或其他服务。
+4. 这里不替代完整 L4 策略、来源授权证明、桌面其他独立外发路径或历史魔搭备份复核。未作真实收费请求。来源专项验证：`cargo test --locked -p bdm-infrastructure --lib -- agent::source_use ingest::source_identity`；其他验证：`cargo test --locked -p bdm-infrastructure --lib agent::`、`cargo test --locked -p bdm-agent --test cli`。使用临时库与合成图，不连接生产图库。
+
+## Desktop / Agent curation handoff
+
+A running curation job has one active turn: `agent` by default or `human`. The workbench controls “我来继续” and “交给 Agent” use the same job state as `bdm_job` with `operation: job_control` and `action: handoff_human` / `handoff_agent`. Use a handoff only when the user authorizes that transfer. In-flight writes block a transfer; a completed transfer invalidates old idle leases and previews but keeps the same batch, image revisions, saved work, and upload budget. `job_status.handoff` identifies the current turn. An Agent must not claim or create a duplicate job while the human has the turn.
+
+The first desktop slice can claim and actually view initial or post-crop review images, then explicitly approve unchanged pixels for annotation when no further crop or retained-element boxes are needed. The same assessment validator applies (including the configured illustration threshold). Returning the task to the Agent resumes from annotation, with a fresh inspection on the new lease, not a second initial review. Desktop crop/annotation controls outside this handoff screen do not yet count as queue steps. Upgrade desktop and MCP together before testing on one catalog.
+
+For an isolated Linux smoke test, set `BDM_SAFEBOORU_TEST_IMAGE` to an absolute path to one static General-rated PNG/JPEG with short side at least 800, then run the ignored `safebooru_linux_curation_handoff` test. The test imports the file into a disposable catalog and writes a synthetic caption; it does not call a model or contact backup services. It does not establish live BDM provider ingestion or human GUI input.

@@ -3,10 +3,12 @@
 pub mod aesthetic_screen;
 pub mod agent;
 pub mod ai;
+pub mod artists;
 pub mod catalog;
 mod coordination;
 pub mod credentials;
 pub mod danbooru;
+pub mod datasets;
 pub mod editing;
 pub mod export;
 pub mod gelbooru;
@@ -15,6 +17,7 @@ pub mod modelscope;
 pub mod pixiv;
 pub mod providers;
 pub mod visual;
+pub mod volume_budget;
 #[cfg(test)]
 mod workflow_tests;
 pub mod workflows;

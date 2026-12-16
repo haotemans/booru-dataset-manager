@@ -309,7 +309,7 @@ fn retry_after(headers: &HeaderMap) -> u64 {
 }
 
 impl DanbooruProvider {
-    pub fn character_implications(&self, name: &str) -> Result<Vec<String>, CatalogError> {
+    fn fetch_character_implications(&self, name: &str) -> Result<Vec<String>, CatalogError> {
         let bytes = Self::send(self.request("tag_implications.json").query(&[
             ("search[antecedent_name]", name),
             ("search[status]", "active"),
@@ -516,6 +516,10 @@ impl TagProvider for DanbooruProvider {
             ("only", "id,name,category,post_count"),
         ]);
         decode(Self::send(request)?.as_slice(), name)
+    }
+
+    fn character_implications(&self, name: &str) -> Result<Vec<String>, CatalogError> {
+        self.fetch_character_implications(name)
     }
 }
 

@@ -95,7 +95,7 @@ impl PreviewOptions {
                 .as_ref()
                 .is_some_and(|t| t.len() != 64 || !t.bytes().all(|b| b.is_ascii_hexdigit()))
         {
-            return Err(IngestError::StorageDetails(json!({"code":"invalid_preview","message":"max_edge must be 256..2048; known_preview_token must be the exact returned 64-character token"}).to_string()));
+            return Err(super::contract::feedback("invalid_preview","max_edge must be 256..2048; known_preview_token must be the exact returned 64-character token",None));
         }
         Ok(())
     }

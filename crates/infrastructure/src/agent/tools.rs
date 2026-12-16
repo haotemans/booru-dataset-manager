@@ -1,8 +1,8 @@
 use super::service::ServiceReply;
-use super::{params::*, state, Settings};
+use super::{collection_scope, params::*, state, Settings};
 use crate::{ai, catalog::SqliteCatalog, editing, ingest::storage};
 use bdm_domain::{editing::CropRect, ingest::StoredMedia};
-use bdm_ports::{CollectionRepository, IngestError};
+use bdm_ports::{IngestError, SourceCredentialStore};
 use image::GenericImageView;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -14,24 +14,21 @@ use std::{
     sync::atomic::AtomicBool,
 };
 
-fn fail(message: &str) -> IngestError {
-    IngestError::StorageDetails(message.into())
+fn fail(message: &'static str) -> IngestError {
+    super::contract::feedback("tool_failed", message, None)
 }
 pub(super) fn result(value: Value) -> ServiceReply {
     ServiceReply::success(value)
 }
-fn guidance_error(code: &str, message: &str, next: Value) -> IngestError {
-    fail(&json!({"status":"error","code":code,"message":message,"next":next}).to_string())
+pub(super) fn guidance_error(
+    code: &'static str,
+    message: &'static str,
+    next: Value,
+) -> IngestError {
+    super::contract::feedback(code, message, Some(next))
 }
 pub(super) fn error_result(error: IngestError) -> ServiceReply {
-    let mut value = match &error {
-        IngestError::StorageDetails(details) => serde_json::from_str::<Value>(details)
-            .ok().filter(|v| v["code"].is_string()),
-        _ => None,
-    }.unwrap_or_else(|| json!({"status":"error","code":"tool_failed","message":error.to_string(),
-        "next":{"action":"correct_request_or_report","hint":"Check tool schema and the error. Do not repeat unchanged inputs or start another workflow."}}));
-    value["status"] = json!("error");
-    ServiceReply::error(value)
+    ServiceReply::error(super::contract::public_error(&error))
 }
 fn writes(settings: &Settings) -> Result<(), IngestError> {
     if settings.writes {
@@ -248,18 +245,34 @@ fn baseline_visual_tags(
 fn tag_reduction_is_large(baseline: usize, removed: usize) -> bool {
     removed >= 5 && removed * 100 >= baseline * 30
 }
+fn character_hierarchy_json(check: &bdm_domain::tags::CharacterHierarchyCheck) -> Value {
+    json!({
+        "raw_characters": check.raw_characters,
+        "effective_characters": check.effective_characters,
+        "redundant_bases": check.redundant_bases,
+        "ambiguous_bases": check.ambiguous_bases,
+        "preserved_bases": check.preserved_bases,
+        "forced_drop_bases": check.forced_drop_bases,
+        "minimum_people": check.minimum_people,
+        "raw_character_count": check.raw_character_count,
+        "reduced_character_count": check.reduced_character_count,
+        "needs_review": !check.ambiguous_bases.is_empty(),
+    })
+}
+
 fn info(repo: &SqliteCatalog, m: &StoredMedia) -> Result<Value, IngestError> {
     let rules = repo.tag_rules()?;
     let artists = bdm_domain::tags::normalize_media_tags(m, &rules)
         .artists
         .join(" ");
+    let char_check = rules.evaluate_media_characters(m);
     let artifacts=artifacts(repo,m.id)?.into_iter().map(|a|{
         let content=a.content.chars().take(1200).collect::<String>();
         json!({"kind":a.kind,"state":a.state,"reviewed":a.reviewed,"content":content,"content_truncated":content.len()<a.content.len(),"generated":a.is_generated_output()})
     }).collect::<Vec<_>>();
     let edit=m.edit.as_ref().map(|e|json!({"operation":e.operation,"crop":e.crop,"training":e.training,"dimensions":e.dimensions,"verified_original":e.source_archive.as_ref().is_some_and(|a|a.downloaded_original)}));
     Ok(
-        json!({"id":m.id,"sha256":m.sha256,"dimensions":m.dimensions(),"original_dimensions":[m.post.image_width,m.post.image_height],"keep":m.keep,"artists":artists,"characters":m.post.tag_string_character,"general_tags":m.post.tag_string_general.chars().take(1000).collect::<String>(),"current_edit":edit,"text":artifacts,"agent_review":review_summary(repo,m)?}),
+        json!({"id":m.id,"sha256":m.sha256,"dimensions":m.dimensions(),"original_dimensions":[m.post.image_width,m.post.image_height],"keep":m.keep,"artists":artists,"characters":m.post.tag_string_character,"character_hierarchy":character_hierarchy_json(&char_check),"general_tags":m.post.tag_string_general.chars().take(1000).collect::<String>(),"current_edit":edit,"text":artifacts,"agent_review":review_summary(repo,m)?}),
     )
 }
 fn review_summary(repo: &SqliteCatalog, m: &StoredMedia) -> Result<Value, IngestError> {
@@ -279,7 +292,7 @@ fn page(mut rows: Vec<Value>, field: &str) -> ServiceReply {
     rows.truncate(count);
     let next = rows.last().and_then(|r| r["id"].as_i64());
     let action = if field == "collections" {
-        json!({"tool":"bdm_list_media","hint":"Use the selected collection tag; no need to list collections again."})
+        json!({"tool":"bdm_list_media","hint":"Use the selected collection_id; check provider and kind for same-name collections."})
     } else if rows.is_empty() {
         json!({"action":"scope_complete","hint":"No more images after this cursor. Report actual results."})
     } else {
@@ -317,12 +330,36 @@ pub(super) fn collections(
     _: &Settings,
     args: ListArgs,
 ) -> Result<ServiceReply, IngestError> {
+    let (after, through) = if let Some(id) = args.collection_id {
+        collection_scope::resolve(repo, Some(id), args.collection.as_deref())?;
+        (args.after_id.max(id - 1), id)
+    } else {
+        (args.after_id, i64::MAX)
+    };
     let needle = args.collection.unwrap_or_default().to_lowercase();
-    let mut query=storage(repo.connection.prepare("SELECT c.id,c.tag,c.category,c.provider,(SELECT count(*) FROM collection_media cm WHERE cm.collection_id=c.id) FROM collections c WHERE c.id>?1 AND instr(lower(c.tag),?2)>0 ORDER BY c.id LIMIT ?3"))?;
-    let rows=storage(query.query_map(params![args.after_id,needle,args.limit.unwrap_or(32).clamp(1,64)],|r| {
-        let category:i64=r.get(2)?;
-        Ok(json!({"id":r.get::<_,i64>(0)?,"tag":r.get::<_,String>(1)?,"kind":match category{0=>"query",1=>"artist",4=>"character",_=>"unknown"},"provider":r.get::<_,String>(3)?,"images":r.get::<_,i64>(4)?}))
-    }).and_then(|rows|rows.collect::<rusqlite::Result<Vec<_>>>()))?;
+    let limit = args.limit.unwrap_or(32).clamp(1, 64);
+    let mut query = storage(repo.connection.prepare(
+        "SELECT c.id, c.tag, c.category, c.provider,
+            (SELECT count(*) FROM collection_media cm WHERE cm.collection_id=c.id)
+         FROM collections c WHERE c.id>?1 AND c.id<=?2 AND instr(lower(c.tag),?3)>0
+         ORDER BY c.id LIMIT ?4",
+    ))?;
+    let rows = storage(
+        query
+            .query_map(params![after, through, needle, limit], |row| {
+                let kind = match row.get::<_, i64>(2)? {
+                    0 => "query",
+                    1 => "artist",
+                    4 => "character",
+                    _ => "unknown",
+                };
+                Ok(json!({
+                    "id":row.get::<_,i64>(0)?, "tag":row.get::<_,String>(1)?, "kind":kind,
+                    "provider":row.get::<_,String>(3)?, "images":row.get::<_,i64>(4)?,
+                }))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>()),
+    )?;
     Ok(page(rows, "collections"))
 }
 pub(super) fn list(
@@ -331,12 +368,11 @@ pub(super) fn list(
     args: ListArgs,
 ) -> Result<ServiceReply, IngestError> {
     let limit = args.limit.unwrap_or(12).clamp(1, 24);
-    let ids: Vec<i64> = if let Some(tag) = args.collection {
-        let mut q=storage(repo.connection.prepare("SELECT DISTINCT cm.media_id FROM collections c JOIN collection_media cm ON cm.collection_id=c.id WHERE c.tag=?1 AND cm.media_id>?2 ORDER BY cm.media_id LIMIT ?3"))?;
-        storage(
-            q.query_map(params![tag, args.after_id, limit], |r| r.get(0))
-                .and_then(|r| r.collect()),
-        )?
+    let ids: Vec<i64> = if args.collection_id.is_some() || args.collection.is_some() {
+        match collection_scope::resolve(repo, args.collection_id, args.collection.as_deref())? {
+            Some((id, _)) => collection_scope::members(repo, id, args.after_id, limit)?,
+            None => Vec::new(),
+        }
     } else {
         let mut q = storage(
             repo.connection
@@ -910,6 +946,7 @@ pub(super) fn annotate(
     } else {
         "saved"
     };
+    let char_check = rules.evaluate_media_characters(&m);
     let next = if !verified {
         json!({"action":"stop_and_report","hint":"Saved file differs from database. Do not repeat model calls."})
     } else if !details.review_reasons.is_empty() {
@@ -917,6 +954,9 @@ pub(super) fn annotate(
     } else if !rejected.is_empty() {
         json!({"tool":"bdm_save_annotation","args":{"media_id":m.id,"expected_sha256":m.sha256},
             "hint":"Correct rejected tags only if needed; omit saved caption. Unknown terms may stay in prose. Accepted tags are already saved: overwrite only with authorization. Do not retry unchanged terms."})
+    } else if !char_check.ambiguous_bases.is_empty() {
+        json!({"operation":"character_override","media_id":m.id,"expected_sha256":m.sha256,"ambiguous_bases":char_check.ambiguous_bases,
+            "hint":"Multi-person count tags conflict with automatic character base-tag reduction; inspect whether base and variant depict separate individuals and resolve via character_override."})
     } else {
         json!({"action":"continue_requested_workflow","hint":"Check readback semantics, then assess/annotate the next inspected image as requested. No extra list/view call is needed just to confirm this save."})
     };
@@ -924,6 +964,7 @@ pub(super) fn annotate(
         "annotation_details":if details_saved {Some(&details)}else{None}}).to_string())?;
     let mut response = json!({"media_id":m.id,"expected_sha256":m.sha256,"status":status,"saved":saved,"preserved":preserved,
         "accepted_tags":accepted,"rejected_tags":rejected,"tag_rejections":rejection_details,"tag_changes":tag_changes,"readback":readback,
+        "character_hierarchy":character_hierarchy_json(&char_check),
         "verification":{"sidecars_match":verified,"semantic_approval":false},
         "annotation_details":{"status":if details_saved {"saved"} else {"preserved"},"image_sha256":details.image_sha256,"text_region_count":details.text_regions.len(),"visual_region_count":details.visual_regions.len(),"special_elements":details.special_elements,"review_reasons":details.review_reasons},"next":next});
     if !rejected.is_empty() {
@@ -1019,6 +1060,25 @@ pub(super) fn assess(
             "Resolve manual-review concerns before automatic crop assessment or approval.",
             json!({"action":"leave_for_human_review","hint":"Resolve the recorded concern before explicitly clearing review_reasons and approving."}),
         ));
+    }
+    if !preliminary && matches!(args.decision, Decision::Keep) {
+        let rules = tag_rules(repo, &m)?;
+        let char_check = rules.evaluate_media_characters(&m);
+        if !char_check.ambiguous_bases.is_empty() {
+            return Err(guidance_error(
+                "character_hierarchy_review_required",
+                "Multi-person count tags conflict with automatic character base-tag reduction; resolve keep_bases or drop_bases before approving KEEP.",
+                json!({
+                    "operation": "character_override",
+                    "media_id": m.id,
+                    "expected_sha256": m.sha256,
+                    "ambiguous_bases": char_check.ambiguous_bases,
+                    "minimum_people": char_check.minimum_people,
+                    "reduced_character_count": char_check.reduced_character_count,
+                    "hint": "Inspect whether base and variant depict distinct individuals (keep_bases) or only the variant is named (drop_bases)."
+                }),
+            ));
+        }
     }
     let decision = match (preliminary, args.decision) {
         (true, _) => "defer",
@@ -1186,144 +1246,9 @@ pub(super) fn pair(
     ))
 }
 
-pub(super) fn delete_rejected(
-    repo: &mut SqliteCatalog,
-    settings: &Settings,
-    args: DeleteRejectedArgs,
-) -> Result<ServiceReply, IngestError> {
-    writes(settings)?;
-    provenance(&args.reason, &args.model)?;
-    if !args.confirm {
-        return Err(IngestError::StorageDetails(
-            json!({"code":"confirmation_required","message":"confirm=true required"}).to_string(),
-        ));
-    }
-    if args.media_ids.is_empty() || args.media_ids.len() > 64 {
-        return Err(IngestError::InvalidMedia);
-    }
-    let mut ids = std::collections::BTreeSet::new();
-    for &id in &args.media_ids {
-        if id <= 0 || !ids.insert(id) {
-            return Err(IngestError::InvalidMedia);
-        }
-        let row: Option<String> = storage(
-            repo.connection
-                .query_row(
-                    "SELECT image_sha256 FROM agent_reviews WHERE media_id=?1 AND decision='reject'",
-                    [id],
-                    |r| r.get(0),
-                )
-                .optional(),
-        )?;
-        let Some(sha) = row else {
-            return Err(IngestError::Integrity);
-        };
-        media(repo, settings, id, Some(&sha))?;
-    }
-    repo.delete_review_scope(&ids)?;
-    let deleted: Vec<i64> = ids.iter().copied().collect();
-    repo.audit(
-        "agent_delete_rejected",
-        &json!({"media_ids":deleted,"reason":args.reason,"model":args.model}).to_string(),
-    )?;
-    Ok(result(json!({
-        "deleted_ids": deleted,
-        "deleted_count": deleted.len(),
-        "files_deleted": deleted.len(),
-    })))
-}
-
-pub(super) fn delete_media(
-    repo: &mut SqliteCatalog,
-    settings: &Settings,
-    args: DeleteMediaArgs,
-) -> Result<ServiceReply, IngestError> {
-    writes(settings)?;
-    provenance(&args.reason, &args.model)?;
-    if !args.confirm {
-        return Err(guidance_error(
-            "confirmation_required",
-            "confirm=true required to permanently delete media.",
-            json!({"action":"confirm_delete"}),
-        ));
-    }
-    if args.media_ids.is_empty() || args.media_ids.len() > 64 {
-        return Err(guidance_error(
-            "invalid_arguments",
-            "Supply between 1 and 64 media_ids.",
-            json!({"action":"correct_request","fields":["media_ids"]}),
-        ));
-    }
-    if let Some(hashes) = &args.expected_sha256 {
-        if hashes.len() != args.media_ids.len() {
-            return Err(guidance_error(
-                "invalid_arguments",
-                "expected_sha256 length must match media_ids length.",
-                json!({"action":"correct_request","fields":["expected_sha256"]}),
-            ));
-        }
-    }
-    let mut ids = BTreeSet::new();
-    let mut versions = Vec::with_capacity(args.media_ids.len());
-    for (index, &id) in args.media_ids.iter().enumerate() {
-        if id <= 0 || !ids.insert(id) {
-            return Err(guidance_error(
-                "invalid_arguments",
-                "media_ids must contain distinct positive integer IDs.",
-                json!({"action":"correct_request","fields":["media_ids"]}),
-            ));
-        }
-        let current = media(repo, settings, id, None)?;
-        let expected = args
-            .expected_sha256
-            .as_ref()
-            .map_or(current.sha256.as_str(), |hashes| hashes[index].as_str());
-        versions.push((id, expected.to_owned()));
-    }
-    let survivor_version = if let Some(survivor) = args.survivor_id {
-        if survivor <= 0 || ids.contains(&survivor) {
-            return Err(guidance_error(
-                "invalid_arguments",
-                "survivor_id must be a positive media ID outside media_ids.",
-                json!({"action":"correct_request","fields":["survivor_id"]}),
-            ));
-        }
-        Some(media(repo, settings, survivor, None)?.sha256)
-    } else {
-        None
-    };
-    {
-        // Keep validation and journal creation in the same cross-process critical section.
-        let lock = repo.media_lock.clone();
-        let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
-        for (id, expected) in &versions {
-            media(repo, settings, *id, Some(expected))?;
-        }
-        if let Some((id, expected)) = args.survivor_id.zip(survivor_version.as_deref()) {
-            if media(repo, settings, id, None)?.sha256 != expected {
-                return Err(IngestError::Integrity);
-            }
-        }
-        repo.delete_media_locked(&ids, args.survivor_id, &args.reason)?;
-    }
-    let deleted: Vec<i64> = ids.iter().copied().collect();
-    repo.audit(
-        "agent_delete_media",
-        &json!({
-            "media_ids": deleted,
-            "survivor_id": args.survivor_id,
-            "reason": args.reason,
-            "model": args.model,
-        })
-        .to_string(),
-    )?;
-    Ok(result(json!({
-        "deleted_ids": deleted,
-        "deleted_count": deleted.len(),
-        "files_deleted": deleted.len(),
-        "survivor_id": args.survivor_id,
-    })))
-}
+mod deletion;
+pub use deletion::DeletionReview;
+pub(super) use deletion::{delete_media, delete_rejected};
 
 pub(super) fn overwrite_media(
     repo: &mut SqliteCatalog,
@@ -1428,7 +1353,7 @@ fn validate_external_image_file(
     if !path.is_file() {
         return Err(guidance_error(
             "file_not_found",
-            &format!("Local file does not exist or is not a regular file: {raw}"),
+            "Local file does not exist or is not a regular file.",
             json!({"action":"correct_request","fields":[field]}),
         ));
     }
@@ -1440,7 +1365,7 @@ fn validate_external_image_file(
     if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
         return Err(guidance_error(
             "unsupported_media_type",
-            &format!("Unsupported local image extension for {raw}; expected png/jpg/jpeg/webp."),
+            "Unsupported local image extension; expected png/jpg/jpeg/webp.",
             json!({"action":"correct_request","fields":[field]}),
         ));
     }
@@ -1473,60 +1398,6 @@ fn validate_local_import_paths(
         validated.push(canonical);
     }
     Ok(validated)
-}
-
-fn resolve_target_collection(
-    repo: &mut SqliteCatalog,
-    collection_id: Option<i64>,
-    collection: Option<String>,
-) -> Result<(i64, String, bool), IngestError> {
-    if let Some(id) = collection_id {
-        if id <= 0 {
-            return Err(guidance_error(
-                "invalid_arguments",
-                "collection_id must be a positive integer.",
-                json!({"action":"correct_request","fields":["collection_id"]}),
-            ));
-        }
-        let tag: Option<String> = storage(
-            repo.connection
-                .query_row("SELECT tag FROM collections WHERE id=?1", [id], |r| {
-                    r.get(0)
-                })
-                .optional(),
-        )?;
-        let Some(tag) = tag else {
-            return Err(guidance_error(
-                "collection_not_found",
-                "No collection found with this collection_id.",
-                json!({"tool":"bdm_collections"}),
-            ));
-        };
-        return Ok((id, tag, false));
-    }
-    let raw_tag = collection.unwrap_or_default();
-    let trimmed = raw_tag.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
-        return Err(guidance_error(
-            "invalid_arguments",
-            "collection must be a nonempty tag string.",
-            json!({"action":"correct_request","fields":["collection"]}),
-        ));
-    }
-    let existing: Option<(i64, String)> = storage(
-        repo.connection
-            .query_row(
-                "SELECT id, tag FROM collections WHERE tag=?1 ORDER BY id LIMIT 1",
-                [trimmed],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional(),
-    )?;
-    if let Some((id, tag)) = existing {
-        return Ok((id, tag, false));
-    }
-    let added = repo.add_query(trimmed)?;
-    Ok((added.record.id, added.record.name, added.created))
 }
 
 pub(super) fn import_local(
@@ -1587,14 +1458,68 @@ pub(super) fn import_local(
             ));
         }
     }
+    let planning = args.dry_run || args.expected_plan_sha256.is_some();
+    if planning
+        && (args.collection_id.is_none() || (args.dry_run && args.expected_plan_sha256.is_some()))
+    {
+        return Err(guidance_error(
+            "invalid_arguments",
+            "Choose an existing collection_id and either dry_run or expected_plan_sha256, not both.",
+            json!({"action":"correct_request","fields":["collection_id","dry_run","expected_plan_sha256"]}),
+        ));
+    }
     let validated_paths = validate_local_import_paths(&args.paths, &settings.library_root)?;
     let (collection_id, collection_tag, collection_created) =
-        resolve_target_collection(repo, args.collection_id, args.collection)?;
+        collection_scope::import_target(repo, args.collection_id, args.collection.as_deref())?;
 
+    let checked = if planning {
+        let plan =
+            repo.preview_local_files(&settings.library_root, &validated_paths, minimum_short_side)?;
+        let payload = storage(serde_json::to_vec(&(
+            "local-import-v1",
+            &settings.library_root,
+            collection_id,
+            &collection_tag,
+            minimum_short_side,
+            flatten_transparency,
+            args.keep,
+            &artist,
+            &character,
+            &general_tags,
+            &rating,
+            &plan,
+        )))?;
+        let fingerprint = format!("{:x}", sha2::Sha256::digest(payload));
+        if args.dry_run {
+            let ready = plan.blocked_count == 0;
+            return Ok(result(json!({
+                "status": "preview",
+                "collection_id": collection_id,
+                "collection": collection_tag,
+                "can_import": ready,
+                "plan_sha256": ready.then_some(fingerprint),
+                "plan": plan,
+                "source_cleanup": "disabled",
+                "txt_imported": false,
+            })));
+        }
+        if plan.blocked_count != 0
+            || args.expected_plan_sha256.as_deref() != Some(fingerprint.as_str())
+        {
+            return Err(guidance_error(
+                "stale_import_plan",
+                "Local files, options or destination changed or are not verifiable. Preview again.",
+                json!({"action":"preview_again","tool":"bdm_import_local"}),
+            ));
+        }
+        Some(plan)
+    } else {
+        None
+    };
     let mut items = Vec::with_capacity(validated_paths.len());
     let mut imported_ids = Vec::new();
     let mut duplicate_ids = Vec::new();
-    for path in validated_paths {
+    for (index, path) in validated_paths.into_iter().enumerate() {
         let spec = crate::ingest::LocalImportSpec {
             path: path.clone(),
             collection_id,
@@ -1606,7 +1531,16 @@ pub(super) fn import_local(
             general_tags: general_tags.clone(),
             rating: rating.clone(),
         };
-        let outcome = repo.import_local_file(&settings.library_root, &spec)?;
+        let expected = checked
+            .as_ref()
+            .map(|p| {
+                p.items[index]
+                    .source_sha256
+                    .as_deref()
+                    .ok_or(IngestError::Integrity)
+            })
+            .transpose()?;
+        let outcome = repo.import_local_file_checked(&settings.library_root, &spec, expected)?;
         if outcome.imported {
             imported_ids.push(outcome.media.id);
         } else {
@@ -1641,12 +1575,357 @@ pub(super) fn import_local(
         "collection_id": collection_id,
         "collection": collection_tag,
         "collection_created": collection_created,
+        "source_cleanup": "disabled",
+        "txt_imported": false,
         "imported_count": imported_ids.len(),
         "duplicate_count": duplicate_ids.len(),
         "items": items,
         "next": {
             "tool": "bdm_view_image",
             "hint": "Inspect each imported image with bdm_view_image before cropping, assessing, or annotating."
+        }
+    })))
+}
+
+fn resolve_scoped_media(
+    repo: &SqliteCatalog,
+    collection: Option<&str>,
+    collection_id: Option<i64>,
+    media_ids: Option<&[i64]>,
+) -> Result<(Vec<StoredMedia>, bool), IngestError> {
+    let selectors = usize::from(collection.is_some())
+        + usize::from(collection_id.is_some())
+        + usize::from(media_ids.is_some());
+    if selectors > 1 {
+        return Err(guidance_error(
+            "invalid_arguments",
+            "Supply at most one of collection, collection_id, or media_ids.",
+            json!({"action":"correct_request","fields":["collection","collection_id","media_ids"]}),
+        ));
+    }
+    if let Some(ids) = media_ids {
+        if ids.is_empty() || ids.len() > 256 {
+            return Err(guidance_error(
+                "invalid_arguments",
+                "media_ids must contain 1..=256 IDs.",
+                json!({"action":"correct_request","fields":["media_ids"]}),
+            ));
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let m = repo.media_by_id(id)?.ok_or_else(|| {
+                guidance_error(
+                    "media_not_found",
+                    "No image with this media_id.",
+                    json!({"tool":"bdm_list_media"}),
+                )
+            })?;
+            out.push(m);
+        }
+        return Ok((out, true));
+    }
+    let cid = if let Some(id) = collection_id {
+        let exists: bool = storage(repo.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM collections WHERE id=?1)",
+            [id],
+            |r| r.get(0),
+        ))?;
+        if !exists {
+            return Err(guidance_error(
+                "collection_not_found",
+                "No collection found with this collection_id.",
+                json!({"tool":"bdm_collections"}),
+            ));
+        }
+        Some(id)
+    } else if let Some(tag) = collection {
+        let trimmed = tag.trim();
+        let found: Option<i64> = storage(
+            repo.connection
+                .query_row(
+                    "SELECT id FROM collections WHERE tag=?1 ORDER BY id LIMIT 1",
+                    [trimmed],
+                    |r| r.get(0),
+                )
+                .optional(),
+        )?;
+        let Some(id) = found else {
+            return Err(guidance_error(
+                "collection_not_found",
+                "No collection found with this tag.",
+                json!({"tool":"bdm_collections"}),
+            ));
+        };
+        Some(id)
+    } else {
+        None
+    };
+    if let Some(cid) = cid {
+        let mut q = storage(
+            repo.connection
+                .prepare("SELECT DISTINCT media_id FROM collection_media WHERE collection_id=?1 ORDER BY media_id"),
+        )?;
+        let ids: Vec<i64> = storage(
+            q.query_map([cid], |r| r.get(0))
+                .and_then(|rows| rows.collect()),
+        )?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(m) = repo.media_by_id(id)? {
+                out.push(m);
+            }
+        }
+        Ok((out, true))
+    } else {
+        Ok((repo.list_media()?, false))
+    }
+}
+
+fn relations_summary(
+    rules: &bdm_domain::tags::TagRules,
+    media: &[StoredMedia],
+    scoped: bool,
+) -> Value {
+    let verified: Vec<_> = rules
+        .characters
+        .iter()
+        .filter(|r| r.verified)
+        .map(|r| json!({"base": r.base, "variant": r.variant, "evidence": r.evidence}))
+        .collect();
+    let pending: Vec<_> = rules
+        .characters
+        .iter()
+        .filter(|r| !r.verified)
+        .map(|r| json!({"base": r.base, "variant": r.variant, "evidence": r.evidence}))
+        .collect();
+    let rejected: Vec<_> = rules
+        .rejected_characters
+        .iter()
+        .map(|(base, variant)| json!({"base": base, "variant": variant}))
+        .collect();
+    let mut scope_chars = BTreeSet::new();
+    if scoped {
+        for m in media {
+            scope_chars.extend(rules.evaluate_media_characters(m).raw_characters);
+        }
+    } else {
+        for (tag, cat) in &rules.categories {
+            if *cat == 4 {
+                scope_chars.insert(tag.clone());
+            }
+        }
+    }
+    let unchecked_characters: Vec<_> = scope_chars
+        .iter()
+        .filter(|c| !rules.discovered_characters.contains(*c))
+        .cloned()
+        .collect();
+    let mut ambiguous_media = Vec::new();
+    let mut overridden_media = Vec::new();
+    for m in media {
+        let check = rules.evaluate_media_characters(m);
+        if !check.ambiguous_bases.is_empty() {
+            ambiguous_media.push(json!({
+                "media_id": m.id,
+                "sha256": m.sha256,
+                "keep": m.keep,
+                "hierarchy": character_hierarchy_json(&check),
+                "character_override": m.character_override,
+            }));
+        } else if !m.character_override.is_empty() {
+            overridden_media.push(json!({
+                "media_id": m.id,
+                "sha256": m.sha256,
+                "character_override": m.character_override,
+                "hierarchy": character_hierarchy_json(&check),
+            }));
+        }
+    }
+    json!({
+        "verified": verified,
+        "pending": pending,
+        "rejected": rejected,
+        "unchecked_character_count": unchecked_characters.len(),
+        "unchecked_characters": if unchecked_characters.len() <= 64 { json!(unchecked_characters) } else { Value::Null },
+        "ambiguous_media": ambiguous_media,
+        "overridden_media": overridden_media,
+    })
+}
+
+pub(super) fn character_relations_status(
+    repo: &SqliteCatalog,
+    _settings: &Settings,
+    args: CharacterRelationsStatusArgs,
+) -> Result<ServiceReply, IngestError> {
+    let rules = repo.tag_rules()?;
+    let (media, scoped) = resolve_scoped_media(
+        repo,
+        args.collection.as_deref(),
+        args.collection_id,
+        args.media_ids.as_deref(),
+    )?;
+    Ok(result(relations_summary(&rules, &media, scoped)))
+}
+
+pub(super) fn character_relations_discover(
+    repo: &mut SqliteCatalog,
+    settings: &Settings,
+    args: CharacterRelationsDiscoverArgs,
+) -> Result<ServiceReply, IngestError> {
+    writes(settings)?;
+    let (dan, _) = super::downloads::credentials(&settings.project_root);
+    let credentials = dan
+        .load()
+        .map_err(|_| bdm_ports::CatalogError::Credentials)?;
+    let provider = crate::danbooru::DanbooruProvider::for_source(
+        credentials,
+        bdm_domain::sources::DownloadSource::Automatic,
+    )?;
+    character_relations_discover_with_provider(repo, &provider, args, true)
+}
+
+pub(super) fn character_relations_discover_with_provider(
+    repo: &mut SqliteCatalog,
+    provider: &dyn bdm_ports::TagProvider,
+    args: CharacterRelationsDiscoverArgs,
+    throttle: bool,
+) -> Result<ServiceReply, IngestError> {
+    let (media, scoped) = resolve_scoped_media(
+        repo,
+        args.collection.as_deref(),
+        args.collection_id,
+        args.media_ids.as_deref(),
+    )?;
+    let scope_tags = if scoped {
+        let mut set = BTreeSet::new();
+        for m in &media {
+            for tag in m.post.tag_string_character.split_whitespace() {
+                set.insert(tag.to_owned());
+            }
+        }
+        Some(set)
+    } else {
+        None
+    };
+    let report = repo.discover_character_implications(
+        provider,
+        scope_tags.as_ref(),
+        args.refresh,
+        args.auto_verify,
+        throttle,
+    )?;
+    let rules = repo.tag_rules()?;
+    repo.audit(
+        "character_relations_discover",
+        &storage(serde_json::to_string(&report))?,
+    )?;
+    let mut body = relations_summary(&rules, &media, scoped);
+    body["discovery"] = storage(serde_json::to_value(&report))?;
+    if report.pending_total > 0 {
+        body["next"] = json!({
+            "operation": "character_relations_decide",
+            "hint": "Review pending base -> variant relations and confirm or reject them."
+        });
+    }
+    Ok(result(body))
+}
+
+pub(super) fn character_relations_decide(
+    repo: &mut SqliteCatalog,
+    settings: &Settings,
+    args: CharacterRelationsDecideArgs,
+) -> Result<ServiceReply, IngestError> {
+    writes(settings)?;
+    if args.decisions.is_empty() || args.decisions.len() > 64 {
+        return Err(guidance_error(
+            "invalid_arguments",
+            "Supply 1..=64 character relation decisions.",
+            json!({"action":"correct_request","fields":["decisions"]}),
+        ));
+    }
+    let mut rules = repo.tag_rules()?;
+    let mut applied = Vec::new();
+    for decision in &args.decisions {
+        match decision.action {
+            CharacterRelationAction::Confirm => {
+                let changed = rules
+                    .confirm_character_relation(&decision.base, &decision.variant)
+                    .map_err(|msg| {
+                        guidance_error(
+                            "invalid_character_relation",
+                            msg,
+                            json!({"base":decision.base,"variant":decision.variant}),
+                        )
+                    })?;
+                applied.push(json!({"base":decision.base,"variant":decision.variant,"action":"confirm","changed":changed}));
+            }
+            CharacterRelationAction::Reject => {
+                let changed = rules.reject_character_relation(&decision.base, &decision.variant);
+                applied.push(json!({"base":decision.base,"variant":decision.variant,"action":"reject","changed":changed}));
+            }
+        }
+    }
+    repo.save_tag_rules(&rules)?;
+    let all_media = repo.list_media()?;
+    for m in &all_media {
+        repo.normalize_media(m)?;
+    }
+    repo.audit(
+        "character_relations_decide",
+        &json!({"decisions": applied}).to_string(),
+    )?;
+    let mut body = relations_summary(&rules, &all_media, false);
+    body["applied"] = json!(applied);
+    body["next"] = json!({
+        "operation": "character_repair",
+        "hint": "Run character_repair on target media IDs (apply=false first) to preview/update saved caption/tags outputs while respecting multi-person safeguards."
+    });
+    Ok(result(body))
+}
+
+pub(super) fn character_override(
+    repo: &mut SqliteCatalog,
+    settings: &Settings,
+    args: CharacterOverrideArgs,
+) -> Result<ServiceReply, IngestError> {
+    writes(settings)?;
+    provenance(&args.reason, &args.model)?;
+    let m = media(repo, settings, args.media_id, Some(&args.expected_sha256))?;
+    seen(settings, &m.sha256)?;
+    let keep_bases: BTreeSet<String> = args.keep_bases.into_iter().collect();
+    let drop_bases: BTreeSet<String> = args.drop_bases.into_iter().collect();
+    let check = repo
+        .set_media_character_override(m.id, keep_bases.clone(), drop_bases.clone())
+        .map_err(|err| match err {
+            IngestError::InvalidMedia => guidance_error(
+                "invalid_character_override",
+                "keep_bases and drop_bases must be disjoint character tags present on this image.",
+                json!({"action":"correct_request","fields":["keep_bases","drop_bases"]}),
+            ),
+            other => other,
+        })?;
+    repo.audit(
+        "agent_character_override",
+        &json!({
+            "media_id": m.id,
+            "sha256": m.sha256,
+            "keep_bases": keep_bases,
+            "drop_bases": drop_bases,
+            "reason": args.reason,
+            "model": args.model,
+        })
+        .to_string(),
+    )?;
+    let updated = repo.media_by_id(m.id)?.ok_or(IngestError::Storage)?;
+    Ok(result(json!({
+        "media_id": m.id,
+        "expected_sha256": m.sha256,
+        "character_override": updated.character_override,
+        "character_hierarchy": character_hierarchy_json(&check),
+        "next": if !check.ambiguous_bases.is_empty() {
+            json!({"operation":"character_override","media_id":m.id,"ambiguous_bases":check.ambiguous_bases,"hint":"Remaining ambiguous base character tags still require keep_bases or drop_bases."})
+        } else {
+            json!({"operation":"character_repair","media_id":m.id,"hint":"Run character_repair if saved caption/tags outputs need updating."})
         }
     })))
 }

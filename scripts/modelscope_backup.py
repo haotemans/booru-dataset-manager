@@ -34,6 +34,12 @@ class BackupError(Exception):
     pass
 
 
+class PublicationUnconfirmed(BackupError):
+    def __init__(self, backup_id):
+        self.backup_id = backup_id
+        super().__init__(f'Backup {backup_id}: publication unconfirmed. Run backup-status {backup_id} before uploading again.')
+
+
 def read_settings(path):
     try:
         value = json.loads(path.read_text(encoding='utf-8-sig'))
@@ -379,9 +385,24 @@ def write_backup(source, roots, remote):
         remote.upload(f'{directory}/backup.json', manifest)
         remote.fetch(f'{directory}/backup.json', readback, manifest_info)
         latest = json_file(scratch / LATEST, {'id': backup_id, 'manifest': manifest_info})
-        remote.upload(LATEST, latest)
-        remote.fetch(LATEST, readback, file_info(latest))
+        publish_latest(remote, latest, readback, backup_id)
     return backup_id
+
+
+def publish_latest(remote, latest, readback, backup_id):
+    expected = file_info(latest)
+    try:
+        remote.upload(LATEST, latest)
+    except KeyboardInterrupt:
+        raise PublicationUnconfirmed(backup_id) from None
+    except Exception:
+        # A lost response does not prove the server rejected the write.
+        pass
+    try:
+        remote.fetch(LATEST, readback, expected)
+    except (Exception, KeyboardInterrupt):
+        # Do not repeat the write or roll back another client's newer pointer.
+        raise PublicationUnconfirmed(backup_id) from None
 
 
 def validated_entries(manifest, backup_id):
@@ -450,10 +471,11 @@ def relocate_catalog(stage, destination, manifest, entries):
         catalog_version(db)
 
 
-def latest_backup(remote):
+def latest_backup(remote, *, missing_ok=False):
     with TemporaryDirectory(prefix='bdm-modelscope-latest-') as tmp:
         pointer = Path(tmp) / LATEST
-        remote.fetch(LATEST, pointer)
+        if not remote.fetch(LATEST, pointer, missing_ok=missing_ok):
+            return None
         try:
             latest = json.loads(pointer.read_text(encoding='utf-8'))
             backup_id, info = latest['id'], latest['manifest']
@@ -463,6 +485,22 @@ def latest_backup(remote):
             return backup_id, info
         except (KeyError, TypeError, ValueError):
             raise BackupError('The latest backup pointer is invalid.') from None
+
+
+def backup_status(remote, backup_id):
+    if not BACKUP_ID.fullmatch(backup_id):
+        raise BackupError('Invalid backup identifier.')
+    pointer = latest_backup(remote, missing_ok=True)
+    if pointer is None:
+        return {'status': 'not_latest', 'backup_id': backup_id}
+    current, manifest_info = pointer
+    if current != backup_id:
+        return {'status': 'not_latest', 'backup_id': backup_id, 'latest_id': current}
+    with TemporaryDirectory(prefix='bdm-modelscope-status-') as tmp:
+        manifest = Path(tmp) / 'backup.json'
+        remote.fetch(f'backups/{current}/backup.json', manifest, manifest_info)
+        validated_entries(json.loads(manifest.read_text(encoding='utf-8')), current)
+    return {'status': 'verified', 'backup_id': current}
 
 
 def restore(destination, remote, backup_id, *, manifest_info=None):
@@ -529,6 +567,8 @@ def main():
     recovery = commands.add_parser('restore', help='Restore into a new data directory')
     recovery.add_argument('destination', type=Path)
     recovery.add_argument('--id', help='Restore a specific backup instead of LATEST.json')
+    status = commands.add_parser('backup-status', help='Read back an attempted publication without uploading')
+    status.add_argument('backup_id')
     receive = commands.add_parser('receive', help='Receive the latest backup in a versioned directory')
     receive.add_argument('destination', type=Path)
     args = parser.parse_args()
@@ -574,6 +614,10 @@ def main():
                 roots = backup_roots(source, args.library or ())
                 backup_id = write_backup(source, roots, remote)
                 message, details = f'Verified backup: {backup_id}', {'backup_id': backup_id}
+            elif args.command == 'backup-status':
+                details = backup_status(remote, args.backup_id)
+                message = (f"Verified latest backup: {args.backup_id}" if details['status'] == 'verified'
+                           else f"Backup {args.backup_id} is not latest; latest is {details['latest_id']}.")
             elif args.command in {'restore', 'receive'}:
                 destination = args.destination.resolve()
                 if args.command == 'receive':
@@ -585,6 +629,11 @@ def main():
             else:
                 message, details = f'Confirmed private ModelScope dataset: {repo}', {'dataset_id': repo}
         report(message, **details)
+    except PublicationUnconfirmed as exc:
+        if args.json:
+            report('', status='publication_unconfirmed', backup_id=exc.backup_id, error=str(exc))
+            sys.exit(1)
+        fail(str(exc))
     except BackupError as exc:
         fail(str(exc))
     except (GetPassWarning, EOFError):

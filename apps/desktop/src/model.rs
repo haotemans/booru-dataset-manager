@@ -11,10 +11,11 @@ pub enum Page {
     Tags,
     Api,
     Logs,
+    Backup,
     Settings,
 }
 impl Page {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Dashboard,
         Self::Artist,
         Self::Character,
@@ -22,6 +23,7 @@ impl Page {
         Self::Tags,
         Self::Api,
         Self::Logs,
+        Self::Backup,
         Self::Settings,
     ];
     pub fn title(self) -> &'static str {
@@ -33,6 +35,7 @@ impl Page {
             Self::Tags => "标签管理",
             Self::Api => "API 配置",
             Self::Logs => "运行日志",
+            Self::Backup => "备份与同步",
             Self::Settings => "系统设置",
         }
     }
@@ -45,6 +48,7 @@ impl Page {
             Self::Tags => "tag",
             Self::Api => "api",
             Self::Logs => "logs",
+            Self::Backup => "lock",
             Self::Settings => "settings",
         }
     }
