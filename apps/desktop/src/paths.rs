@@ -16,20 +16,15 @@ pub fn window_title() -> &'static str {
 
 pub fn project_root() -> PathBuf {
     let executable = std::env::current_exe().ok();
+    project_root_for(executable.as_deref())
+}
+
+fn project_root_for(executable: Option<&Path>) -> PathBuf {
     // A portable package must never inherit a nearby development catalog.
-    if let Some(directory) = executable.as_deref().and_then(portable_root) {
-        return directory;
-    }
     executable
-        .as_deref()
-        .and_then(repository_root)
-        .unwrap_or_else(|| {
-            executable
-                .as_deref()
-                .and_then(Path::parent)
-                .unwrap_or(Path::new("."))
-                .to_owned()
-        })
+        .and_then(|path| portable_root(path).or_else(|| repository_root(path)))
+        .or_else(|| executable.and_then(Path::parent).map(Path::to_owned))
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn portable_root(executable: &Path) -> Option<PathBuf> {
@@ -112,12 +107,23 @@ mod tests {
             Some(directory.path().to_owned())
         );
         std::fs::write(portable.join("portable.flag"), "").unwrap();
-        assert_eq!(portable_root(&executable), Some(portable));
+        assert_eq!(portable_root(&executable), Some(portable.clone()));
+        assert_eq!(project_root_for(Some(&executable)), portable);
     }
     #[test]
     fn development_defaults_stay_in_repository() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("apps/desktop")).unwrap();
+        std::fs::write(repo.path().join("Cargo.toml"), "").unwrap();
+        let build_exe = repo.path().join("target/debug/bdm-desktop.exe");
+        assert_eq!(project_root_for(Some(&build_exe)), repo.path());
+
+        // Cargo may place this test binary outside the source tree. Verify both
+        // the production fallback and that the app uses the selected data root.
+        let external = tempfile::tempdir().unwrap();
+        let standalone_exe = external.path().join("bdm-desktop.exe");
+        assert_eq!(project_root_for(Some(&standalone_exe)), external.path());
         let root = project_root();
-        assert!(root.join("Cargo.toml").is_file());
         assert_eq!(data_directory(), root.join("data"));
         assert_eq!(library_directory(), root.join("data/library"));
         let app =

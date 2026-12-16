@@ -6,8 +6,11 @@ use bdm_infrastructure::{
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, io::Read, path::PathBuf};
 
+mod dataset_split;
+
 const HELP: &str = "bdm <operation> --catalog ABS_DB --project-root ABS_DIR --library-root ABS_DIR [--input FILE|-] [--output IMAGE] [--allow-writes]
 Schema discovery (no database required): bdm schema [operation]
+Offline dataset partition (no database required): bdm dataset-split --input FILE|-
 Operations: policy, describe, doctor, status, collections, dataset, list, view, bucket_plan,
 artist (identity queries), artist_edit (manual identity changes; CLI only),
 character_repair (media_ids, apply=false by default; existing verified rules only),
@@ -36,6 +39,10 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     };
     if matches!(operation.as_str(), "--help" | "-h" | "help") {
         println!("{HELP}");
+        return Ok(true);
+    }
+    if operation == "dataset-split" {
+        dataset_split::run(args)?;
         return Ok(true);
     }
     if operation == "schema" {
