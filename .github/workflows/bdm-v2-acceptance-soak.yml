@@ -1,0 +1,53 @@
+name: BDM V2 Synthetic Soak
+on:
+  push:
+    branches: [feature/bdm-next-v2-soak]
+    paths: [.github/workflows/bdm-v2-acceptance-soak.yml]
+permissions:
+  contents: read
+concurrency:
+  group: bdm-v2-synthetic-soak
+  cancel-in-progress: true
+jobs:
+  linux-isolated-soak:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 155
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Verify exact shipped application source
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD^)" = '54f5aaf8ebcd95dd2b723f91f25b62ec6726700d'
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/bdm-v2-acceptance-soak.yml'
+      - name: Build shipped BDM CLI
+        run: cargo build --release --locked -p bdm-agent
+      - name: Run 30-minute idle and two-hour synthetic replay probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          logs="$RUNNER_TEMP/bdm-v2-soak"
+          mkdir -p "$logs"
+          sudo systemd-run --wait --pipe --collect --uid="$(id -u)" --working-directory="$GITHUB_WORKSPACE" -p MemoryMax=8G -p CPUQuota=400% /usr/bin/bash -c '
+            set -uo pipefail
+            cgroup_path=$(cut -d: -f3 /proc/self/cgroup)
+            cat "/sys/fs/cgroup${cgroup_path}/memory.max" "/sys/fs/cgroup${cgroup_path}/cpu.max" > "$1/cgroup-limits.txt"
+            test "$(head -n 1 "$1/cgroup-limits.txt")" = 8589934592 || exit 1
+            /usr/bin/python3 scripts/bdm_daemon_soak.py --bdm target/release/bdm --seconds 1800 --interval 5 > "$1/idle.jsonl" 2> "$1/idle.err" & idle=$!
+            /usr/bin/python3 scripts/bdm_daemon_soak.py --bdm target/release/bdm --seconds 7200 --interval 15 --bucket > "$1/batch.jsonl" 2> "$1/batch.err" & batch=$!
+            failure=0
+            wait "$idle" || failure=1
+            wait "$batch" || failure=1
+            tail -n 1 "$1/idle.jsonl" "$1/batch.jsonl"
+            exit "$failure"
+          ' -- "$logs"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: bdm-v2-synthetic-soak-evidence
+          path: ${{ runner.temp }}/bdm-v2-soak
+          retention-days: 7
+          if-no-files-found: warn
