@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, io::Read, path::PathBuf};
 
 const HELP: &str = "bdm <operation> --catalog ABS_DB --project-root ABS_DIR --library-root ABS_DIR [--input FILE|-] [--output IMAGE] [--allow-writes]
 Schema discovery (no database required): bdm schema [operation]
-Operations: policy, describe, doctor, status, collections, list, view, bucket_plan,
+Operations: policy, describe, doctor, status, collections, dataset, list, view, bucket_plan,
 character_repair (media_ids, apply=false by default; existing verified rules only),
 job_plan, job_submit, jobs_list, job_status, job_control, jobs_tick,
 download_submit, download_pixiv_submit, download_status, download_control,

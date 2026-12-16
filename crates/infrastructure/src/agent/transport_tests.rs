@@ -304,3 +304,43 @@ fn display_preview_is_bounded_and_does_not_upscale_transparent_pixels() {
     assert_eq!(hit.metadata["display_preview"]["cache_hit"], true);
     assert!(Arc::strong_count(&hit.image.unwrap().bytes) >= 2);
 }
+
+#[test]
+fn virtual_dataset_mcp_mutations_and_readonly_share_service_state() {
+    let (f, _, media) = fixture();
+    let root = f.directory.path();
+    let server = |write| {
+        AgentServer::open(
+            &root.join("catalog.sqlite3"),
+            root,
+            &root.join("library"),
+            write,
+        )
+        .unwrap()
+    };
+    let writer = server(true);
+    let reader = server(false);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let request = |input| {
+        Parameters(OperationArgs {
+            operation: "dataset".into(),
+            input,
+        })
+    };
+    let create = json!({"action":"create","metadata":{"name":"MCP"}});
+    let denied = runtime.block_on(reader.bdm_agent(request(create.clone())));
+    assert_eq!(serde_json::to_value(denied).unwrap()["isError"], true);
+    let (result, _) = metadata(runtime.block_on(writer.bdm_agent(request(create))));
+    let id = &result["dataset_id"];
+    let add = json!({"action":"members","dataset_id":id,"expected_revision":1,"add":[media.id]});
+    let (update, _) = metadata(runtime.block_on(writer.bdm_agent(request(add))));
+    assert_eq!(update["changed_count"], 1);
+    let (state, _) = metadata(
+        runtime.block_on(reader.bdm_agent(request(json!({"action":"get","dataset_id":id})))),
+    );
+    assert_eq!(state["media_ids"], json!([media.id]));
+    assert_eq!(state["seq"], update["seq"]);
+}

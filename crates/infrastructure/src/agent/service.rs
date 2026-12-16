@@ -136,6 +136,17 @@ impl AgentService {
     }
     fn try_execute(&self, operation: &str, input: Value) -> Result<ServiceReply, IngestError> {
         macro_rules! args {($t:ty)=>{serde_json::from_value::<$t>(input).map_err(|e|IngestError::StorageDetails(json!({"code":"invalid_arguments","message":e.to_string(),"next":{"action":"check_schema"}}).to_string()))?};}
+        if operation == "dataset" {
+            let command: crate::datasets::Command = serde_json::from_value(input)
+                .map_err(|_|IngestError::StorageDetails(json!({"code":"invalid_arguments","message":"Invalid virtual dataset operation. Check describe."}).to_string()))?;
+            if !command.read_only() && !self.settings.writes {
+                return Err(IngestError::StorageDetails(json!({"code":"read_only","message":"Dataset edits require a write-enabled host."}).to_string()));
+            }
+            let mut db = self.connection(command.read_only())?;
+            return db
+                .dataset(&self.settings.library_root, command)
+                .map(ServiceReply::success);
+        }
         let read_only = (operation == "character_repair" && input["apply"] != true)
             || matches!(
                 operation,
