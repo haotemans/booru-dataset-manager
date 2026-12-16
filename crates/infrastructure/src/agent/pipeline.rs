@@ -30,8 +30,8 @@ CREATE TABLE IF NOT EXISTS agent_upload_intent(
 CREATE TABLE IF NOT EXISTS agent_screen_cache(key TEXT PRIMARY KEY,result TEXT NOT NULL);
 ";
 
-fn fail(reason: &str) -> IngestError {
-    IngestError::StorageDetails(json!({"code":"pipeline_error","message":reason}).to_string())
+fn fail(reason: &'static str) -> IngestError {
+    super::contract::feedback("pipeline_error", reason, None)
 }
 
 fn lock(service: &AgentService) -> Result<std::fs::File, IngestError> {
@@ -254,10 +254,11 @@ fn advance(
     };
     if let Err(err) = result {
         let message = match err {
-            IngestError::StorageDetails(s) => serde_json::from_str::<Value>(&s)
-                .ok()
-                .filter(|v| v["code"] == "pipeline_error")
-                .and_then(|v| v["message"].as_str().map(str::to_owned)),
+            IngestError::Feedback {
+                code: "pipeline_error",
+                message,
+                ..
+            } => Some(message.to_owned()),
             _ => None,
         }
         .unwrap_or_else(|| "Preparation failed; inspect the local catalog and retry".to_string());

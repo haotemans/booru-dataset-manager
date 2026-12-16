@@ -14,24 +14,21 @@ use std::{
     sync::atomic::AtomicBool,
 };
 
-fn fail(message: &str) -> IngestError {
-    IngestError::StorageDetails(message.into())
+fn fail(message: &'static str) -> IngestError {
+    super::contract::feedback("tool_failed", message, None)
 }
 pub(super) fn result(value: Value) -> ServiceReply {
     ServiceReply::success(value)
 }
-fn guidance_error(code: &str, message: &str, next: Value) -> IngestError {
-    fail(&json!({"status":"error","code":code,"message":message,"next":next}).to_string())
+pub(super) fn guidance_error(
+    code: &'static str,
+    message: &'static str,
+    next: Value,
+) -> IngestError {
+    super::contract::feedback(code, message, Some(next))
 }
 pub(super) fn error_result(error: IngestError) -> ServiceReply {
-    let mut value = match &error {
-        IngestError::StorageDetails(details) => serde_json::from_str::<Value>(details)
-            .ok().filter(|v| v["code"].is_string()),
-        _ => None,
-    }.unwrap_or_else(|| json!({"status":"error","code":"tool_failed","message":error.to_string(),
-        "next":{"action":"correct_request_or_report","hint":"Check tool schema and the error. Do not repeat unchanged inputs or start another workflow."}}));
-    value["status"] = json!("error");
-    ServiceReply::error(value)
+    ServiceReply::error(super::contract::public_error(&error))
 }
 fn writes(settings: &Settings) -> Result<(), IngestError> {
     if settings.writes {
@@ -1194,8 +1191,10 @@ pub(super) fn delete_rejected(
     writes(settings)?;
     provenance(&args.reason, &args.model)?;
     if !args.confirm {
-        return Err(IngestError::StorageDetails(
-            json!({"code":"confirmation_required","message":"confirm=true required"}).to_string(),
+        return Err(super::contract::feedback(
+            "confirmation_required",
+            "confirm=true required",
+            None,
         ));
     }
     if args.media_ids.is_empty() || args.media_ids.len() > 64 {
@@ -1428,7 +1427,7 @@ fn validate_external_image_file(
     if !path.is_file() {
         return Err(guidance_error(
             "file_not_found",
-            &format!("Local file does not exist or is not a regular file: {raw}"),
+            "Local file does not exist or is not a regular file.",
             json!({"action":"correct_request","fields":[field]}),
         ));
     }
@@ -1440,7 +1439,7 @@ fn validate_external_image_file(
     if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
         return Err(guidance_error(
             "unsupported_media_type",
-            &format!("Unsupported local image extension for {raw}; expected png/jpg/jpeg/webp."),
+            "Unsupported local image extension; expected png/jpg/jpeg/webp.",
             json!({"action":"correct_request","fields":[field]}),
         ));
     }

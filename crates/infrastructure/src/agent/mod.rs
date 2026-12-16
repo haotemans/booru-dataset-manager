@@ -1,5 +1,6 @@
 //! Local stdio MCP adapter. The client supplies the vision/reasoning model.
 mod composite;
+pub mod contract;
 mod control_params;
 pub(crate) mod downloads;
 pub mod jobs;
@@ -112,7 +113,7 @@ impl AgentServer {
                 if settings.writes {
                     let _ = repo.audit(
                         "agent_tool_error",
-                        &json!({"error":error.to_string()}).to_string(),
+                        &json!({"error_kind":contract::ErrorKind::classify(error)}).to_string(),
                     );
                 }
             }

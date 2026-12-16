@@ -13,11 +13,16 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-fn error(code: &str, message: &str) -> IngestError {
-    IngestError::StorageDetails(json!({"code":code,"message":message}).to_string())
+fn error(code: &'static str, message: &'static str) -> IngestError {
+    super::contract::feedback(code, message, None)
 }
 fn parse<T: DeserializeOwned>(input: Value) -> Result<T, IngestError> {
-    serde_json::from_value(input).map_err(|e| error("invalid_arguments", &e.to_string()))
+    serde_json::from_value(input).map_err(|_| {
+        error(
+            "invalid_arguments",
+            "Invalid payload; check the published schema",
+        )
+    })
 }
 fn digest(value: &Value) -> String {
     format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
@@ -49,7 +54,10 @@ pub(super) fn dispatch(
         "work_next" => next(service, parse(input)?),
         "work_apply_view" => apply_view(service, parse(input)?),
         "work_finish" => finish_next(service, repo, parse(input)?),
-        _ => Err(error("unknown_operation", operation)),
+        _ => Err(error(
+            "unknown_operation",
+            "Unknown operation; check the published schema",
+        )),
     }
 }
 

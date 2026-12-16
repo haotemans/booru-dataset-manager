@@ -122,7 +122,7 @@ impl AgentService {
             Ok(r) => r,
             Err(e) => {
                 let mut reply = tools::error_result(e);
-                if operation.starts_with("work_") {
+                if operation.starts_with("work_") && super::SCHEMA_OPERATIONS.contains(&operation) {
                     reply.metadata["next"]["operation"] = json!(operation);
                     reply.metadata["next"]["work_id"] = json!(work_id);
                 }
@@ -135,7 +135,14 @@ impl AgentService {
         reply
     }
     fn try_execute(&self, operation: &str, input: Value) -> Result<ServiceReply, IngestError> {
-        macro_rules! args {($t:ty)=>{serde_json::from_value::<$t>(input).map_err(|e|IngestError::StorageDetails(json!({"code":"invalid_arguments","message":e.to_string(),"next":{"action":"check_schema"}}).to_string()))?};}
+        macro_rules! args {
+            ($t:ty) => {
+                serde_json::from_value::<$t>(input).map_err(|_| super::contract::feedback(
+                    "invalid_arguments","Invalid payload; check the published schema",
+                    Some(json!({"action":"check_schema"}))
+                ))?
+            };
+        }
         let read_only = (operation == "character_repair" && input["apply"] != true)
             || matches!(
                 operation,
@@ -218,7 +225,11 @@ impl AgentService {
             "character_repair" => {
                 let apply = input["apply"].as_bool().unwrap_or(false);
                 if apply && !settings.writes {
-                    return Err(IngestError::StorageDetails(json!({"code":"read_only","message":"Restart with --allow-writes for prefix repair"}).to_string()));
+                    return Err(super::contract::feedback(
+                        "read_only",
+                        "Restart with --allow-writes for prefix repair",
+                        None,
+                    ));
                 }
                 let ids: Vec<i64> = serde_json::from_value(input["media_ids"].clone())
                     .map_err(|_| IngestError::InvalidMedia)?;

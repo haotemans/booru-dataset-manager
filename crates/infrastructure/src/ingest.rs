@@ -21,6 +21,9 @@ pub(crate) fn storage<T, E: std::fmt::Debug + 'static>(
         if let Some(rusqlite::Error::SqliteFailure(code, _)) =
             value.downcast_ref::<rusqlite::Error>()
         {
+            if code.code == rusqlite::ErrorCode::DiskFull {
+                return IngestError::DiskFull;
+            }
             if matches!(
                 code.code,
                 rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
@@ -33,6 +36,12 @@ pub(crate) fn storage<T, E: std::fmt::Debug + 'static>(
             ));
         }
         if let Some(error) = value.downcast_ref::<std::io::Error>() {
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+            ) {
+                return IngestError::DiskFull;
+            }
             return IngestError::StorageDetails(format!(
                 "文件 {:?}，系统码 {:?}",
                 error.kind(),
