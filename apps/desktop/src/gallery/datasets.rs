@@ -57,21 +57,17 @@ struct Receipt {
 type Result<T> = std::result::Result<T, &'static str>;
 
 fn friendly(error: IngestError) -> &'static str {
-    if let IngestError::StorageDetails(details) = error {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&details) {
-            return match value["code"].as_str() {
-                Some("dataset_conflict") => "训练集已被修改。请刷新并重新核对，不会自动重试。",
-                Some("dataset_not_found") => "训练集已被移除，请返回列表。",
-                Some("dataset_text_in_use") => {
-                    "成员有独立训练文本，未移出。请先核对并处理独立文本。"
-                }
-                Some("dataset_name_taken") => "名称已使用，请换一个名称。",
-                Some("media_unavailable") => "图片缺失、不在当前图库或待删除。整批未加入。",
-                Some("dataset_schema_mismatch") => "训练集结构不兼容，已停止操作。",
-                Some("invalid_arguments") => "请检查名称和选图范围。",
-                _ => "操作未确认，请刷新核对。",
-            };
-        }
+    if let IngestError::Feedback { code, .. } = error {
+        return match code {
+            "dataset_conflict" => "训练集已被修改。请刷新并重新核对，不会自动重试。",
+            "dataset_not_found" => "训练集已被移除，请返回列表。",
+            "dataset_text_in_use" => "成员有独立训练文本，未移出。请先核对并处理独立文本。",
+            "dataset_name_taken" => "名称已使用，请换一个名称。",
+            "media_unavailable" => "图片缺失、不在当前图库或待删除。整批未加入。",
+            "dataset_schema_mismatch" => "训练集结构不兼容，已停止操作。",
+            "invalid_arguments" => "请检查名称和选图范围。",
+            _ => "操作未确认，请刷新核对。",
+        };
     }
     "无法访问训练集，请检查图库、磁盘空间和写入权限后刷新。"
 }

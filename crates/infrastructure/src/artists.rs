@@ -137,8 +137,12 @@ pub enum Edit {
     },
 }
 
-fn err(code: &str, msg: &str) -> IngestError {
-    IngestError::StorageDetails(json!({"code":code,"message":msg}).to_string())
+fn err(code: &'static str, message: &'static str) -> IngestError {
+    IngestError::Feedback {
+        code,
+        message,
+        next: None,
+    }
 }
 fn invalid() -> IngestError {
     err(

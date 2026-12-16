@@ -260,7 +260,7 @@ fn media_deletion_cleans_receipts_and_finishes_empty_jobs_even_after_retry() {
             .repo
             .delete_media(&BTreeSet::from([m.id]), None, "test")
             .is_err());
-        assert!(!m.path.exists());
+        assert!(m.path.is_file());
         assert!(f.repo.media_by_id(m.id).unwrap().is_some());
         let receipts: i64 = f
             .repo
@@ -283,6 +283,14 @@ fn media_deletion_cleans_receipts_and_finishes_empty_jobs_even_after_retry() {
             SqliteCatalog::open(&f.directory.path().join("catalog.sqlite3")).unwrap();
         reopened.recover_deletions().unwrap();
         reopened.recover_deletions().unwrap();
+        // V2 holds interrupted intents for review. Reopening must never replay them.
+        assert_eq!(reopened.held_deletion_ids().unwrap(), vec![m.id]);
+        assert!(m.path.is_file());
+        reopened.keep_interrupted_deletion(m.id, &m.sha256).unwrap();
+        reopened
+            .delete_media(&BTreeSet::from([m.id]), None, "explicit retry")
+            .unwrap();
+        assert!(!m.path.exists());
         assert!(reopened.media_by_id(m.id).unwrap().is_none());
         for table in ["agent_receipts", "agent_work", "deletion_journal"] {
             let count: i64 = reopened

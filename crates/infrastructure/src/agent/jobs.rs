@@ -497,7 +497,7 @@ fn update_progress(
     id: i64,
     action: Option<&str>,
 ) -> Result<JobProgress, IngestError> {
-    let (current,total,finished,failed):(String,i64,i64,i64)=storage(tx.query_row("SELECT j.state,count(*),sum(w.stage IN ('completed','review','deferred','failed','recovery_required','cancelled')),sum(w.stage IN ('failed','recovery_required')) FROM agent_jobs j JOIN agent_work w ON w.job_id=j.id WHERE j.id=?1 GROUP BY j.id",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))))?;
+    let (current,total,finished,failed):(String,i64,i64,i64)=storage(tx.query_row("SELECT j.state,count(w.id),coalesce(sum(w.stage IN ('completed','review','deferred','failed','recovery_required','cancelled')),0),coalesce(sum(w.stage IN ('failed','recovery_required')),0) FROM agent_jobs j LEFT JOIN agent_work w ON w.job_id=j.id WHERE j.id=?1 GROUP BY j.id",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))))?;
     let terminal = total == finished;
     let stopped = matches!(current.as_str(), "paused" | "cancelled");
     let state = if total == 0 {

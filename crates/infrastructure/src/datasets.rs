@@ -166,8 +166,12 @@ impl Command {
     }
 }
 
-fn err(code: &str, message: &str) -> IngestError {
-    IngestError::StorageDetails(json!({"code":code,"message":message}).to_string())
+fn err(code: &'static str, message: &'static str) -> IngestError {
+    IngestError::Feedback {
+        code,
+        message,
+        next: None,
+    }
 }
 fn invalid() -> IngestError {
     err("invalid_arguments","Check the dataset operation, positive IDs, bounded metadata and disjoint member selection.")
