@@ -25,3 +25,4 @@ fs2 = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6", features = ["windows-native"] }
+winapi-util = "0.1.11"
