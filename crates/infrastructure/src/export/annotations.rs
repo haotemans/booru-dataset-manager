@@ -19,7 +19,8 @@ pub(super) fn write_index(
     let path = root.join("annotations.jsonl");
     let receipt = root.join(".bdm-manifests/annotations-index.json");
     let mut entries = BTreeMap::<String, Value>::new();
-    if path.exists() {
+    super::guard::open(&receipt)?;
+    if super::guard::open(&path)?.is_some() {
         let previous: Value = storage(serde_json::from_slice(&storage(fs::read(&receipt))?))?;
         let actual = file_sha(&path)?;
         if previous["schema"] != "bdm-annotation-index-receipt-v1"
@@ -100,7 +101,7 @@ pub(super) fn write_index(
             } else {
                 directory.join("manifest.json")
             };
-            if !manifest.is_file() {
+            if super::guard::open(&manifest)?.is_none() {
                 continue;
             }
             let manifest: Value = storage(serde_json::from_slice(&storage(fs::read(&manifest))?))?;
@@ -110,7 +111,7 @@ pub(super) fn write_index(
                 return Err(IngestError::Integrity);
             }
             let image = directory.join(name);
-            if !image.is_file() {
+            if super::guard::open(&image)?.is_none() {
                 continue;
             }
             let relative = storage(image.strip_prefix(root))?

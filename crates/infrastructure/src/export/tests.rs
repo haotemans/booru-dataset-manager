@@ -309,3 +309,199 @@ fn partial_multires_reports_skipped_tiers_instead_of_creating_blank_text() {
     assert!(job.export_summary.contains("跳过 3"));
     assert!(!root.join("1024").join(name).exists());
 }
+
+#[test]
+fn shared_image_or_caption_rejected_before_creating_a_training_pair() {
+    for ext in ["png", "txt"] {
+        let (mut f, mut job, root) = export_fixture();
+        let media = f.repo.list_media().unwrap().remove(0);
+        let source = media.path.with_extension(ext);
+        let before = fs::read(&source).unwrap();
+        fs::create_dir(&root).unwrap();
+        let target = root.join(format!("media_{}.{ext}", media.id));
+        fs::hard_link(&source, &target).unwrap();
+        assert!(preview(&f.repo, &job).is_err());
+        assert!(run(
+            &mut f.repo,
+            &mut job,
+            &root,
+            &AtomicBool::new(false),
+            |_| {}
+        )
+        .is_err());
+        assert_eq!(job.state, "failed");
+        assert_eq!(job.cursor, 0);
+        assert!(job.accepted.is_empty());
+        assert!(!root.join(".bdm-manifests").exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(fs::read(&target).unwrap(), before);
+        assert_eq!(fs::read(&source).unwrap(), before);
+    }
+}
+
+#[test]
+fn completed_prefix_requires_unchanged_image_and_text_on_resume() {
+    let cancel = AtomicBool::new(false);
+    for (ext, replace) in [("png", false), ("png", true), ("txt", false), ("txt", true)] {
+        let (mut f, mut job, root) = export_fixture();
+        let id = job.ids[0];
+        // A later, non-existent media ID must never be processed if the
+        // durable first item can no longer be verified.
+        job.ids.push(id + 1);
+        run(&mut f.repo, &mut job, &root, &cancel, |j| {
+            if j.cursor == 1 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        })
+        .unwrap();
+        assert_eq!(job.state, "paused");
+        let mut job = f.repo.list_workflows().unwrap().remove(0);
+        assert_eq!(job.cursor, 1);
+        cancel.store(false, Ordering::Relaxed);
+        let file = root.join(format!("media_{id}.{ext}"));
+        let original = fs::read(&file).unwrap();
+        if replace {
+            let manual = if ext == "png" {
+                pixels(800, 90, image::ImageFormat::Png)
+            } else {
+                b"New manual caption".to_vec()
+            };
+            fs::write(&file, manual).unwrap();
+        } else {
+            fs::remove_file(&file).unwrap();
+        }
+        let before = fs::read(&file).ok();
+        assert!(run(&mut f.repo, &mut job, &root, &cancel, |_| {}).is_err());
+        assert_eq!(job.state, "failed");
+        assert_eq!(job.cursor, 1);
+        assert!(job.export_summary.is_empty());
+        assert_eq!(fs::read(&file).ok(), before);
+        for name in ["annotations.jsonl", "dataset.toml"] {
+            assert!(!root.join(name).exists());
+        }
+        assert!(!root.join(format!("bdm-export-{}.json", job.id)).exists());
+        fs::write(&file, &original).unwrap();
+        run(&mut f.repo, &mut job, &root, &cancel, |_| {}).unwrap();
+        assert_eq!(job.state, "completed");
+        assert_eq!(fs::read(&file).unwrap(), original);
+    }
+}
+
+#[test]
+fn training_edits_never_modify_the_managed_pair() {
+    let (mut f, mut job, root) = export_fixture();
+    let m = f.repo.list_media().unwrap().remove(0);
+    let before = fs::read(&m.path).unwrap();
+    let caption = fs::read(m.path.with_extension("txt")).unwrap();
+    let cancel = AtomicBool::new(false);
+    run(&mut f.repo, &mut job, &root, &cancel, |_| {}).unwrap();
+    job.cursor = 0;
+    run(&mut f.repo, &mut job, &root, &cancel, |_| {}).unwrap();
+    for ext in ["png", "txt"] {
+        fs::write(root.join(format!("media_{}.{ext}", m.id)), b"Training edit").unwrap();
+    }
+    assert_eq!(fs::read(&m.path).unwrap(), before);
+    assert_eq!(fs::read(m.path.with_extension("txt")).unwrap(), caption);
+}
+
+#[test]
+fn changed_output_before_report_does_not_publish_a_successful_index() {
+    let (mut f, mut job, root) = export_fixture();
+    let path = root.join(format!("media_{}.png", job.ids[0]));
+    let err = run(&mut f.repo, &mut job, &root, &AtomicBool::new(false), |j| {
+        if j.cursor == 1 && j.state == "running" {
+            fs::write(&path, b"External replacement").unwrap();
+        }
+    });
+    assert!(err.is_err());
+    assert_eq!(job.state, "failed");
+    assert!(!root.join("annotations.jsonl").exists());
+    assert_eq!(fs::read(&path).unwrap(), b"External replacement");
+}
+
+#[cfg(unix)]
+#[test]
+fn preview_and_execution_refuse_redirected_outputs_and_metadata() {
+    use std::os::unix::fs::symlink;
+    for redirected in [".bdm-manifests", "media_1.txt", "media_1.png", ""] {
+        let (mut f, mut job, root) = export_fixture();
+        let other = f.directory.path().join("unrelated");
+        fs::create_dir(&other).unwrap();
+        let link = if redirected.is_empty() {
+            root.clone()
+        } else {
+            fs::create_dir(&root).unwrap();
+            root.join(redirected.replace("_1", &format!("_{}", job.ids[0])))
+        };
+        if redirected.starts_with("media_") {
+            symlink(other.join("missing"), &link).unwrap();
+        } else {
+            symlink(&other, &link).unwrap();
+        }
+        assert!(preview(&f.repo, &job).is_err());
+        assert!(run(
+            &mut f.repo,
+            &mut job,
+            &root,
+            &AtomicBool::new(false),
+            |_| {}
+        )
+        .is_err());
+        assert!(link.is_symlink());
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_junction_is_not_an_independent_training_directory() {
+    let (mut f, mut job, root) = export_fixture();
+    let parent = f.directory.path();
+    fs::create_dir(parent.join("unrelated")).unwrap();
+    let junction = std::process::Command::new("cmd.exe")
+        .current_dir(parent)
+        .args(["/D", "/C", "mklink", "/J", "training", "unrelated"])
+        .output()
+        .unwrap();
+    assert!(junction.status.success(), "{junction:?}");
+    assert!(preview(&f.repo, &job).is_err());
+    assert!(run(
+        &mut f.repo,
+        &mut job,
+        &root,
+        &AtomicBool::new(false),
+        |_| {}
+    )
+    .is_err());
+    assert_eq!(fs::read_dir(parent.join("unrelated")).unwrap().count(), 0);
+}
+
+#[test]
+fn managed_media_directory_is_not_a_training_root() {
+    let (mut f, mut job, _) = export_fixture();
+    let media = f.repo.list_media().unwrap().remove(0);
+    let root = media.path.parent().unwrap();
+    job.destination = root.display().to_string();
+    let before = fs::read_dir(root).unwrap().count();
+    assert!(preview(&f.repo, &job).is_err());
+    assert!(run(&mut f.repo, &mut job, root, &AtomicBool::new(false), |_| {}).is_err());
+    assert_eq!(fs::read_dir(root).unwrap().count(), before);
+    assert!(!root.join("dataset.toml").exists());
+}
+
+#[test]
+fn resumed_request_cannot_silently_accept_a_changed_caption() {
+    let (mut f, mut job, root) = export_fixture();
+    let m = f.repo.list_media().unwrap().remove(0);
+    let cancel = AtomicBool::new(false);
+    run(&mut f.repo, &mut job, &root, &cancel, |_| {}).unwrap();
+    let output = root.join(format!("media_{}.txt", m.id));
+    let before = fs::read(&output).unwrap();
+    f.repo
+        .write_artifact(&m, "caption", "New caption.", "manual", "complete")
+        .unwrap();
+    assert!(run(&mut f.repo, &mut job, &root, &cancel, |_| {}).is_err());
+    assert_eq!(job.state, "failed");
+    assert_eq!(fs::read(output).unwrap(), before);
+    assert!(!root.join(format!("bdm-export-{}-1.json", job.id)).exists());
+}
