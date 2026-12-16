@@ -797,6 +797,9 @@ impl SqliteCatalog {
     }
 }
 
+mod local_preflight;
+pub use local_preflight::{LocalDisposition, LocalImportCheck, LocalImportPreview};
+
 pub struct LocalImportSpec {
     pub path: PathBuf,
     pub collection_id: i64,
@@ -837,11 +840,22 @@ fn canonical_tag_list(raw: &str) -> String {
 
 impl SqliteCatalog {
     /// Import a local image file directly into `library_root/originals/<md5>/` and attach it
-    /// to `spec.collection_id` (deduplicating by MD5 when the exact image already exists).
+    /// to `spec.collection_id` after validating the managed original on reuse.
     pub fn import_local_file(
         &mut self,
         root: &Path,
         spec: &LocalImportSpec,
+    ) -> Result<LocalImportOutcome, IngestError> {
+        self.import_local_file_checked(root, spec, None)
+    }
+
+    /// If supplied, verify the caller's expected hash against exactly the bytes
+    /// passed to the importer, not an earlier read of the same path.
+    pub fn import_local_file_checked(
+        &mut self,
+        root: &Path,
+        spec: &LocalImportSpec,
+        expected_source_sha256: Option<&str>,
     ) -> Result<LocalImportOutcome, IngestError> {
         if spec.collection_id <= 0
             || !valid_minimum_short_side(spec.minimum_short_side)
@@ -859,6 +873,11 @@ impl SqliteCatalog {
             return Err(IngestError::InvalidMedia);
         }
         let bytes = read_capped_bytes(&spec.path)?;
+        if expected_source_sha256
+            .is_some_and(|expected| expected != format!("{:x}", Sha256::digest(&bytes)))
+        {
+            return Err(IngestError::Integrity);
+        }
         let format = image::guess_format(&bytes).map_err(|_| IngestError::InvalidMedia)?;
         let file_ext = match format {
             image::ImageFormat::Png => "png",
@@ -1072,10 +1091,8 @@ impl SqliteCatalog {
             if source_sha256 != expected_source {
                 return Err(IngestError::Integrity);
             }
+            local_preflight::verify_reuse(self, root, &media, &bytes, &source_sha256, &post.md5)?;
             if preserve_existing_post {
-                if !media.path.is_file() {
-                    return Err(IngestError::Storage);
-                }
                 let tx = storage(
                     self.connection
                         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),

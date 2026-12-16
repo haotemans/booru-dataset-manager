@@ -1587,14 +1587,68 @@ pub(super) fn import_local(
             ));
         }
     }
+    let planning = args.dry_run || args.expected_plan_sha256.is_some();
+    if planning
+        && (args.collection_id.is_none() || (args.dry_run && args.expected_plan_sha256.is_some()))
+    {
+        return Err(guidance_error(
+            "invalid_arguments",
+            "Choose an existing collection_id and either dry_run or expected_plan_sha256, not both.",
+            json!({"action":"correct_request","fields":["collection_id","dry_run","expected_plan_sha256"]}),
+        ));
+    }
     let validated_paths = validate_local_import_paths(&args.paths, &settings.library_root)?;
     let (collection_id, collection_tag, collection_created) =
         resolve_target_collection(repo, args.collection_id, args.collection)?;
 
+    let checked = if planning {
+        let plan =
+            repo.preview_local_files(&settings.library_root, &validated_paths, minimum_short_side)?;
+        let payload = storage(serde_json::to_vec(&(
+            "local-import-v1",
+            &settings.library_root,
+            collection_id,
+            &collection_tag,
+            minimum_short_side,
+            flatten_transparency,
+            args.keep,
+            &artist,
+            &character,
+            &general_tags,
+            &rating,
+            &plan,
+        )))?;
+        let fingerprint = format!("{:x}", sha2::Sha256::digest(payload));
+        if args.dry_run {
+            let ready = plan.blocked_count == 0;
+            return Ok(result(json!({
+                "status": "preview",
+                "collection_id": collection_id,
+                "collection": collection_tag,
+                "can_import": ready,
+                "plan_sha256": ready.then_some(fingerprint),
+                "plan": plan,
+                "source_cleanup": "disabled",
+                "txt_imported": false,
+            })));
+        }
+        if plan.blocked_count != 0
+            || args.expected_plan_sha256.as_deref() != Some(fingerprint.as_str())
+        {
+            return Err(guidance_error(
+                "stale_import_plan",
+                "Local files, options or destination changed or are not verifiable. Preview again.",
+                json!({"action":"preview_again","tool":"bdm_import_local"}),
+            ));
+        }
+        Some(plan)
+    } else {
+        None
+    };
     let mut items = Vec::with_capacity(validated_paths.len());
     let mut imported_ids = Vec::new();
     let mut duplicate_ids = Vec::new();
-    for path in validated_paths {
+    for (index, path) in validated_paths.into_iter().enumerate() {
         let spec = crate::ingest::LocalImportSpec {
             path: path.clone(),
             collection_id,
@@ -1606,7 +1660,16 @@ pub(super) fn import_local(
             general_tags: general_tags.clone(),
             rating: rating.clone(),
         };
-        let outcome = repo.import_local_file(&settings.library_root, &spec)?;
+        let expected = checked
+            .as_ref()
+            .map(|p| {
+                p.items[index]
+                    .source_sha256
+                    .as_deref()
+                    .ok_or(IngestError::Integrity)
+            })
+            .transpose()?;
+        let outcome = repo.import_local_file_checked(&settings.library_root, &spec, expected)?;
         if outcome.imported {
             imported_ids.push(outcome.media.id);
         } else {
@@ -1641,6 +1704,8 @@ pub(super) fn import_local(
         "collection_id": collection_id,
         "collection": collection_tag,
         "collection_created": collection_created,
+        "source_cleanup": "disabled",
+        "txt_imported": false,
         "imported_count": imported_ids.len(),
         "duplicate_count": duplicate_ids.len(),
         "items": items,

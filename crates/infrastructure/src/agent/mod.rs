@@ -518,7 +518,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Import 1..=64 local .png/.jpg/.jpeg/.webp image files from absolute paths outside library_root into a target collection (by collection_id or collection tag), deduplicating exact MD5 matches. Inspect imported images with bdm_view_image before cropping, assessing, or annotating."
+        description = "Import 1..=64 local .png/.jpg/.jpeg/.webp image files from absolute paths outside library_root into a target collection (by collection_id or collection tag), keeping source files. For existing collection_id use dry_run=true first, then pass expected_plan_sha256 to detect changed inputs. Inspect imported images with bdm_view_image before cropping, assessing, or annotating."
     )]
     async fn bdm_import_local(
         &self,

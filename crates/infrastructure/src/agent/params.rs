@@ -254,9 +254,25 @@ pub struct OverwriteMediaArgs {
     pub model: String,
 }
 
+// A preview with blocked items returns null instead of a usable plan digest.
+// Explicitly passing that null must never fall back to the legacy unguarded import.
+fn supplied_import_digest<'de, D>(input: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(input).map(Some)
+}
+
 #[derive(Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImportLocalArgs {
+    /// Inspect a batch without changing media or collections. Requires an existing collection_id.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Reject changes since dry_run. A checksum is not permission to remove source files.
+    #[serde(default, deserialize_with = "supplied_import_digest")]
+    #[schemars(with = "String")]
+    pub expected_plan_sha256: Option<String>,
     /// 1..=64 distinct absolute paths to local .png/.jpg/.jpeg/.webp image files outside library_root.
     pub paths: Vec<String>,
     /// Existing target collection ID (mutually exclusive with collection).
