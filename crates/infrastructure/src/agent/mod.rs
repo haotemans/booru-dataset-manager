@@ -328,6 +328,7 @@ impl AgentServer {
         if !matches!(
             args.operation.as_str(),
             "describe"
+                | "dataset"
                 | "pipeline"
                 | "quality_scan"
                 | "aesthetic_scan"

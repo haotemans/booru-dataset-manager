@@ -1,0 +1,200 @@
+use super::{capture::Fixture, *};
+use std::time::{Duration, Instant};
+
+fn frame(
+    f: &mut Fixture,
+    ctx: &egui::Context,
+    events: Vec<egui::Event>,
+) -> Vec<(String, egui::Pos2)> {
+    f.app
+        .ingest
+        .thumbnails
+        .poll(ctx, &mut f.app.ingest.textures);
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(1050., 720.),
+            )),
+            events,
+            ..Default::default()
+        },
+        |ctx| f.app.shell(ctx),
+    );
+    output
+        .shapes
+        .into_iter()
+        .filter_map(|s| match s.shape {
+            egui::Shape::Text(t) => {
+                Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5))
+            }
+            egui::Shape::Mesh(m)
+                if m.calc_bounds().width() <= 66.
+                    && f.app
+                        .ingest
+                        .textures
+                        .get(&(f.ids[0] as usize))
+                        .is_some_and(|t| t.id() == m.texture_id) =>
+            {
+                Some(("member-image".to_owned(), m.calc_bounds().center()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+fn click(f: &mut Fixture, ctx: &egui::Context, label: &str) {
+    let text = frame(f, ctx, vec![]);
+    let pos = text
+        .iter()
+        .find_map(|(s, p)| (s == label).then_some(*p))
+        .unwrap_or_else(|| panic!("missing {label}: {text:?}"));
+    for pressed in [None, Some(true), Some(false)] {
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        if let Some(pressed) = pressed {
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        frame(f, ctx, events);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while f
+        .app
+        .dataset_panel
+        .as_ref()
+        .is_some_and(|p| p.busy.is_some())
+    {
+        assert!(Instant::now() < deadline, "dataset worker stalled");
+        frame(f, ctx, vec![]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+fn members(f: &Fixture, id: i64) -> (i64, Vec<usize>) {
+    match f.scope.request(detail(id, None, 0)).unwrap().view.unwrap() {
+        View::Detail {
+            dataset, media_ids, ..
+        } => (dataset.revision, media_ids),
+        _ => panic!("unexpected page"),
+    }
+}
+
+#[test]
+fn gallery_confirmation_roundtrip_preserves_original_and_deletion_state() {
+    let ctx = egui::Context::default();
+    crate::theme::setup(&ctx);
+    let mut f = Fixture::new().unwrap();
+    let id = f.ids[0] as usize;
+    let path = f.app.ingest.stored[&id].path.clone();
+    let original = std::fs::read(&path).unwrap();
+    f.app.dataset_panel.as_mut().unwrap().name = "本地测试".into();
+    click(&mut f, &ctx, "新建空集");
+    let Some(View::Detail { dataset, .. }) = &f.app.dataset_panel.as_ref().unwrap().view else {
+        panic!("no detail");
+    };
+    let set = dataset.dataset_id;
+    f.app.selected_media.insert(id);
+    click(&mut f, &ctx, "加入图库所选 (1)");
+    assert_eq!(members(&f, set), (1, vec![]));
+    click(&mut f, &ctx, "取消");
+    assert_eq!(members(&f, set), (1, vec![]));
+    click(&mut f, &ctx, "加入图库所选 (1)");
+    f.app.selected_media.insert(f.ids[1] as usize);
+    frame(&mut f, &ctx, vec![]);
+    assert!(f.app.dataset_panel.as_ref().unwrap().review.is_none());
+    f.app.selected_media.remove(&(f.ids[1] as usize));
+    click(&mut f, &ctx, "加入图库所选 (1)");
+    click(&mut f, &ctx, "确认加入");
+    assert_eq!(members(&f, set), (2, vec![id]));
+    click(&mut f, &ctx, "加入图库所选 (1)");
+    click(&mut f, &ctx, "确认加入");
+    assert_eq!(members(&f, set), (2, vec![id]));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !f.app.ingest.textures.contains_key(&id) {
+        assert!(
+            Instant::now() < deadline,
+            "waiting for the actual thumbnail"
+        );
+        frame(&mut f, &ctx, vec![]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    click(&mut f, &ctx, "member-image");
+    click(&mut f, &ctx, "移出成员 (1)");
+    click(&mut f, &ctx, "确认移出");
+    assert_eq!(members(&f, set), (3, vec![]));
+    assert_eq!(std::fs::read(path).unwrap(), original);
+    assert!(f.app.pending_deletion.is_empty());
+    assert_eq!(f.app.selected_media, BTreeSet::from([id]));
+}
+
+#[test]
+fn external_change_blocks_stale_review_and_switching_libraries_discards_it() {
+    let ctx = egui::Context::default();
+    crate::theme::setup(&ctx);
+    let mut f = Fixture::new().unwrap();
+    let set = f.create().unwrap();
+    f.app.selected_media.insert(f.ids[0] as usize);
+    click(&mut f, &ctx, "加入图库所选 (1)");
+    f.scope
+        .request(Command::Members {
+            dataset_id: set,
+            expected_revision: 1,
+            add: vec![f.ids[1]],
+            remove: vec![],
+        })
+        .unwrap();
+    click(&mut f, &ctx, "确认加入");
+    assert!(f
+        .app
+        .dataset_panel
+        .as_ref()
+        .unwrap()
+        .error
+        .unwrap()
+        .contains("已被修改"));
+    assert_eq!(members(&f, set), (2, vec![f.ids[1] as usize]));
+    click(&mut f, &ctx, "刷新列表");
+    assert!(
+        matches!(&f.app.dataset_panel.as_ref().unwrap().view,Some(View::List{datasets,..}) if datasets.len()==1 && datasets[0].member_count==1)
+    );
+    click(&mut f, &ctx, &format!("#{set} · 1 张   合成测试 · 渐变色"));
+    click(&mut f, &ctx, "加入图库所选 (1)");
+    assert!(f.app.dataset_panel.as_ref().unwrap().review.is_some());
+    f.app.prefs.root.push_str("-other");
+    frame(&mut f, &ctx, vec![]);
+    assert!(f.app.dataset_panel.is_none());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn native_capture_stages_use_real_queries_and_thumbnails() {
+    let ctx = egui::Context::default();
+    crate::theme::setup(&ctx);
+    let mut f = Fixture::new().unwrap();
+    for stage in 0..6 {
+        if stage > 0 {
+            f.advance(stage).unwrap();
+        }
+        let text = frame(&mut f, &ctx, vec![]);
+        assert!(text.iter().any(|(t, _)| t == "虚拟训练集"));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while f.app.ingest.textures.len() < 3 {
+        assert!(Instant::now() < deadline);
+        f.app
+            .ingest
+            .thumbnails
+            .poll(&ctx, &mut f.app.ingest.textures);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(f
+        .app
+        .dataset_panel
+        .as_ref()
+        .unwrap()
+        .error
+        .unwrap()
+        .contains("已被修改"));
+}

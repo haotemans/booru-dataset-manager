@@ -7,6 +7,7 @@ pub mod catalog;
 mod coordination;
 pub mod credentials;
 pub mod danbooru;
+pub mod datasets;
 pub mod editing;
 pub mod export;
 pub mod gelbooru;
