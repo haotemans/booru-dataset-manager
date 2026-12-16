@@ -88,7 +88,7 @@ fn apply_plan(tx: &Transaction<'_>, plan: &[Migration]) -> Result<(), CatalogErr
     if current == 0 {
         let occupied: bool = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%')",
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE lower(substr(name, 1, 7)) <> 'sqlite_')",
                 [],
                 |row| row.get(0),
             )
