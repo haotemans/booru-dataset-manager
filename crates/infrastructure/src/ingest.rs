@@ -1181,7 +1181,7 @@ impl SqliteCatalog {
             if !matches {
                 return Err(IngestError::Integrity);
             }
-            local_preflight::verify_reuse(self, root, &media, &bytes, &source_sha256, &post.md5)?;
+            local_preflight::verify_reuse(self, &root, &media, &bytes, &source_sha256, &post.md5)?;
             if preserve_existing_post {
                 let tx = storage(
                     self.connection
