@@ -14,9 +14,32 @@ pub struct OperationArgs {
 #[derive(Clone, Default, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ListArgs {
+    /// Exact local ID. Omit for an unfiltered list; null is not a valid ID.
+    #[serde(default, deserialize_with = "supplied")]
+    #[schemars(with = "i64", range(min = 1))]
+    pub collection_id: Option<i64>,
+    #[serde(default, deserialize_with = "collection_tag")]
+    #[schemars(with = "String", length(min = 1))]
     pub collection: Option<String>,
     pub after_id: i64,
     pub limit: Option<usize>,
+}
+
+// Option's default deserializer would turn an explicit null into "list everything".
+pub(super) fn supplied<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+pub(super) fn collection_tag<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    let tag = String::deserialize(d)?;
+    if tag.trim().is_empty() || tag.chars().any(char::is_control) {
+        return Err(serde::de::Error::custom("invalid collection tag"));
+    }
+    Ok(Some(tag))
 }
 
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -254,9 +277,25 @@ pub struct OverwriteMediaArgs {
     pub model: String,
 }
 
+// A preview with blocked items returns null instead of a usable plan digest.
+// Explicitly passing that null must never fall back to the legacy unguarded import.
+fn supplied_import_digest<'de, D>(input: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(input).map(Some)
+}
+
 #[derive(Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImportLocalArgs {
+    /// Inspect a batch without changing media or collections. Requires an existing collection_id.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Reject changes since dry_run. A checksum is not permission to remove source files.
+    #[serde(default, deserialize_with = "supplied_import_digest")]
+    #[schemars(with = "String")]
+    pub expected_plan_sha256: Option<String>,
     /// 1..=64 distinct absolute paths to local .png/.jpg/.jpeg/.webp image files outside library_root.
     pub paths: Vec<String>,
     /// Existing target collection ID (mutually exclusive with collection).

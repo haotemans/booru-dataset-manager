@@ -1146,7 +1146,16 @@ fn network_download_overlaps_dual_signal_dedup_and_preserves_source_reuse() {
         .unwrap()
         .unwrap());
     importer.join().unwrap();
-    assert!(f.repo.has_source(&second, collection).unwrap());
+    // The old source remains attached as provenance, not proof of identical
+    // bytes. The new download has a different provider item key.
+    assert_eq!(
+        f.repo.source_binding(second.source_key().unwrap()).unwrap(),
+        Some((bdm_domain::media::MediaId(first.id), second.clone()))
+    );
+    assert_eq!(
+        f.repo.has_source(&second, collection),
+        Err(IngestError::Integrity)
+    );
     assert_eq!(f.repo.list_media().unwrap().len(), 2);
     assert!(f.repo.list_media().unwrap().iter().all(|m| m.path.is_file()
         && !std::fs::read_to_string(m.path.with_extension("tags.txt"))
@@ -2214,7 +2223,17 @@ fn dedup_delete_consolidates_sources_and_associations_permanently() {
     let all = f.repo.list_media().unwrap();
     assert_eq!(all.len(), 1);
     assert!(all[0].collections.contains(&another));
-    assert!(f.repo.has_source(&second.post, another).unwrap());
+    assert_eq!(
+        f.repo
+            .source_binding(second.post.source_key().unwrap())
+            .unwrap(),
+        Some((bdm_domain::media::MediaId(first.id), second.post.clone()))
+    );
+    assert_eq!(
+        f.repo.has_source(&second.post, another),
+        Err(IngestError::Integrity)
+    );
+    assert!(f.repo.has_source(&first.post, another).unwrap());
     let audits: i64 = f
         .repo
         .connection
@@ -2322,8 +2341,17 @@ fn visual_review_decisions_preserve_survivor_sources_and_reject_stale_pairs() {
             .collections
             .union(&second.collections)
             .all(|id| media[0].collections.contains(id)));
-        assert!(f.repo.has_source(&f.post, f.collection).unwrap());
-        assert!(f.repo.has_source(&post, f.collection).unwrap());
+        for source in [&f.post, &post] {
+            assert_eq!(
+                f.repo.source_binding(source.source_key().unwrap()).unwrap(),
+                Some((bdm_domain::media::MediaId(keep.id), source.clone()))
+            );
+        }
+        assert!(f.repo.has_source(&keep.post, f.collection).unwrap());
+        assert_eq!(
+            f.repo.has_source(&remove.post, f.collection),
+            Err(IngestError::Integrity)
+        );
         assert!(f.repo.list_candidates().unwrap().is_empty());
         assert_eq!(
             f.repo

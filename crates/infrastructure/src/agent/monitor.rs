@@ -53,10 +53,7 @@ impl Item {
 
 impl Batch {
     pub fn live(&self) -> bool {
-        matches!(
-            self.state.as_str(),
-            "queued" | "running" | "pausing" | "screen" | "prepare"
-        )
+        super::contract::TaskState::from_stored(&self.state).live()
     }
 }
 
