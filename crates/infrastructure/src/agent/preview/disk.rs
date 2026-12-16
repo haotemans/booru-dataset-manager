@@ -95,12 +95,14 @@ impl Flight {
         if dir.starts_with(&settings.library_root) || settings.library_root.starts_with(&dir) {
             return None;
         }
-        let mut builder = fs::DirBuilder::new();
+        let builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
             builder.mode(0o700);
-        }
+            builder
+        };
         if let Err(e) = builder.create(&dir) {
             if e.kind() != io::ErrorKind::AlreadyExists {
                 return None;
