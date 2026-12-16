@@ -15,6 +15,7 @@ mod state;
 mod tools;
 pub use service::{AgentService, ServiceReply};
 pub use state::{snapshot, AgentSnapshot};
+pub use tools::DeletionReview;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -499,29 +500,25 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Permanently delete up to 64 media items already queued with decision='reject' in agent_reviews (requires confirm=true). Preserves survivor duplicate associations and removes files from disk and catalog."
+        description = "Legacy deletion request. CLI/MCP cannot authorize permanent deletion. Keep the image queued for local human review; confirm=true is not approval."
     )]
     async fn bdm_delete_rejected(
         &self,
         Parameters(args): Parameters<DeleteRejectedArgs>,
     ) -> CallToolResult {
-        self.task(false, move |repo, settings| {
-            tools::delete_rejected(repo, settings, args)
-        })
-        .await
+        self.execute_operation("delete_rejected".into(), json!(args))
+            .await
     }
 
     #[tool(
-        description = "Directly and permanently delete 1..=64 explicit media IDs from disk and catalog without requiring prior agent_reviews reject status (requires confirm=true). Optionally verify expected_sha256 per ID and transfer associations to survivor_id."
+        description = "Legacy deletion request. CLI/MCP cannot authorize permanent deletion. Keep the image queued for local human review; confirm=true is not approval."
     )]
     async fn bdm_delete_media(
         &self,
         Parameters(args): Parameters<DeleteMediaArgs>,
     ) -> CallToolResult {
-        self.task(false, move |repo, settings| {
-            tools::delete_media(repo, settings, args)
-        })
-        .await
+        self.execute_operation("delete_media".into(), json!(args))
+            .await
     }
 
     #[tool(

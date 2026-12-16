@@ -60,6 +60,14 @@ impl SqliteCatalog {
     pub fn delete_review_scope(&mut self, ids: &BTreeSet<i64>) -> Result<(), IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        self.delete_review_scope_locked(ids)
+    }
+
+    /// Caller holds the media lock from scope revalidation through deletion.
+    pub(super) fn delete_review_scope_locked(
+        &mut self,
+        ids: &BTreeSet<i64>,
+    ) -> Result<(), IngestError> {
         let mut groups: BTreeMap<Option<i64>, BTreeSet<i64>> = BTreeMap::new();
         for id in ids {
             let row:Option<(String,Option<i64>,Option<String>)>=storage(self.connection.query_row("SELECT image_sha256,survivor_id,survivor_sha256 FROM agent_reviews WHERE media_id=?1 AND decision='reject'",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional())?;
