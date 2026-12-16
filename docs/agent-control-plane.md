@@ -23,6 +23,14 @@ The daemon runs in the foreground so a supervisor can own its lifetime. On Windo
 
 `mcp-serve` exposes the same tools over stdio. The existing desktop `--mcp-server` command remains valid, so existing Agent configuration does not need its executable path changed.
 
+### 守护进程状态与重启（BDM V2）
+
+- `bdm status`、`bdm doctor`、MCP 的 `bdm_agent(operation="doctor")` 与桌面工作台读取同一个状态投影。无历史登记时 `daemon` 为 `null`。有登记时保留 `pid`、`alive`，增加 `owner_locked`、`stop_requested`。只读查询不创建锁文件。
+- 只有原有的系统独占锁仍被占用且 SQLite 心跳在最近 10 秒以内，才判定在线。进程被强制结束后，旧心跳不能单独证明在线。`owner_locked=true` 且 `alive=false` 表示锁仍被占用但心跳过期或系统时间变化，应先检查长任务，不要删除锁文件或强行接管。空闲队列仍每 250 ms 检查，心跳改为每 3 秒一次；这没有消除同库心跳对备份变更检测的影响。
+- `daemon_stop --allow-writes` 仍可直接请求当前实例在本次操作结束时退出。自动化客户端建议从最新状态读取 PID，并通过 `--input` 传入 `{"expected_pid":1234}`，将示例数字换成刚读取的 PID。如果当前 PID 不同则拒绝请求；无进程时返回 `{"stop_requested":false,"reason":"offline"}`，不为下一次启动排队。PID 可能被系统复用，不能作为跨重启的永久身份或授权凭据。停止请求不是退出回执，应等待进程退出并复查锁状态。
+- 重启仍使用原来的 `daemon-serve`，不创建第二个服务或重置任务。已提交的记录由原来的 SQLite 队列与幂等回执恢复。不可确定是否产生过文件副作用的任务保留原恢复规则，请先检查 `recovery_required`，不要盲目重跑。
+- 复验：`cargo test --locked -p bdm-agent --test cli` 覆盖独占、强杀、立即重启和过期停止请求；`cargo test --locked -p bdm-infrastructure --lib agent::jobs::daemon_tests` 通过独立客户端提交合成图片分桶任务，关闭提交端后启动守护进程，再次启动并重放同一请求，核对桌面状态及分桶审计记录只出现一次。桌面状态投影测试不等于真实 Windows 界面验收。
+
 ## Typed tools and schema discovery
 
 When policy advertises `typed_work_tools`, prefer these typed MCP adapters. They call the same operations and persisted state; `bdm_agent(operation,input)` remains compatible. Every typed tool exposes its full argument schema in `tools/list`, including nested regions, enums and required fields. Do not call `describe` before using these tools.

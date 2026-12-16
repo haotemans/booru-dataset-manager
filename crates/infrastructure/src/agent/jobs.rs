@@ -1353,22 +1353,14 @@ pub(super) fn dispatch(
             [],
             |r| r.get(0),
         ))?;
-        let daemon: Option<(i64, i64)> = storage(
-            repo.connection
-                .query_row(
-                    "SELECT pid,heartbeat FROM agent_daemon WHERE id=1",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional(),
-        )?;
+        let daemon = daemon_status(&repo.connection, &service.catalog)?;
         let runtime = if input["probe_runtime"].as_bool() == Some(true) {
             service.runtime_probe()
         } else {
             json!({"state":"not_probed","hint":"doctor with probe_runtime=true checks Python and modules without loading models or using the network"})
         };
         return Ok(ServiceReply::success(
-            json!({"protocol":"bdm-agent-v3","catalog_readable":true,"media_count":count,"library_exists":service.settings.library_root.is_dir(),"daemon":daemon.map(|(pid,time)|json!({"pid":pid,"alive":now()-time<10})),"sources":{"danbooru":credential_state(dan),"gelbooru":credential_state(gel)},"models":{"dinov3_weights_present":service.settings.project_root.join("models/dinov3/model.safetensors").is_file(),"runtime":runtime,"weight_integrity":"not_checked"},"network_probed":false,"secrets_returned":false}),
+            json!({"protocol":"bdm-agent-v3","catalog_readable":true,"media_count":count,"library_exists":service.settings.library_root.is_dir(),"daemon":daemon,"sources":{"danbooru":credential_state(dan),"gelbooru":credential_state(gel)},"models":{"dinov3_weights_present":service.settings.project_root.join("models/dinov3/model.safetensors").is_file(),"runtime":runtime,"weight_integrity":"not_checked"},"network_probed":false,"secrets_returned":false}),
         ));
     }
     if operation == "job_plan" {
@@ -1419,16 +1411,124 @@ pub(super) fn dispatch(
         )?)),
         "jobs_tick" => Ok(ServiceReply::success(tick(service, repo)?)),
         "work_claim" => claim(repo, &input),
-        "daemon_stop" => {
-            storage(
-                repo.connection
-                    .execute("UPDATE agent_daemon SET stop=1 WHERE id=1", []),
-            )?;
-            Ok(ServiceReply::success(json!({"stop_requested":true})))
-        }
+        "daemon_stop" => stop_daemon(service, repo, &input),
         op if op.starts_with("work_") => work(service, repo, &op[5..], input),
         _ => Err(error("unknown_operation", operation)),
     }
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct DaemonStatus {
+    pid: u32,
+    owner_locked: bool,
+    pub(super) alive: bool,
+    stop_requested: bool,
+}
+
+// A killed process leaves a fresh heartbeat in SQLite. The OS releases its
+// exclusive lock even after a hard kill. Never create a file from a read path,
+// and never mistake a permissions error for lock contention.
+fn daemon_lock_held(catalog: &Path) -> Result<bool, IngestError> {
+    let path = storage(catalog.canonicalize())?.with_extension("agent-daemon.lock");
+    let probe = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return storage(Err(e)),
+    };
+    match fs2::FileExt::try_lock_shared(&probe) {
+        Ok(()) => Ok(false), // dropping the handle releases our probe
+        Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(true),
+        Err(e) => storage(Err(e)),
+    }
+}
+
+pub(super) fn daemon_status(
+    db: &rusqlite::Connection,
+    catalog: &Path,
+) -> Result<Option<DaemonStatus>, IngestError> {
+    // Older read-only catalogs may predate the additive control-plane tables.
+    let installed: bool = storage(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_daemon')",
+        [],
+        |row| row.get(0),
+    ))?;
+    if !installed {
+        return Ok(None);
+    }
+    let row: Option<(u32, i64, bool)> = storage(
+        db.query_row(
+            "SELECT pid,heartbeat,stop FROM agent_daemon WHERE id=1 AND pid>0",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional(),
+    )?;
+    let Some((pid, heartbeat, stop)) = row else {
+        return Ok(None);
+    };
+    let owner_locked = heartbeat > 0 && daemon_lock_held(catalog)?;
+    Ok(Some(DaemonStatus {
+        pid,
+        owner_locked,
+        alive: owner_locked && (0..10).contains(&now().saturating_sub(heartbeat)),
+        stop_requested: owner_locked && stop,
+    }))
+}
+
+fn stop_daemon(
+    service: &AgentService,
+    repo: &mut SqliteCatalog,
+    input: &Value,
+) -> Result<ServiceReply, IngestError> {
+    if input
+        .as_object()
+        .is_none_or(|o| o.keys().any(|k| k != "expected_pid"))
+    {
+        return Err(error(
+            "invalid_arguments",
+            "daemon_stop accepts only expected_pid",
+        ));
+    }
+    let expected = input
+        .get("expected_pid")
+        .map(|v| {
+            v.as_u64()
+                .and_then(|p| u32::try_from(p).ok())
+                .filter(|p| *p > 0)
+                .ok_or_else(|| {
+                    error(
+                        "invalid_arguments",
+                        "expected_pid must be a positive process ID",
+                    )
+                })
+        })
+        .transpose()?;
+    // Serialize observation and stop against daemon registration. An obsolete
+    // request must neither enqueue a future stop nor stop a different PID.
+    let tx = storage(
+        repo.connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
+    )?;
+    let Some(owner) = daemon_status(&tx, &service.catalog)?.filter(|status| status.owner_locked)
+    else {
+        return Ok(ServiceReply::success(
+            json!({"stop_requested":false,"reason":"offline"}),
+        ));
+    };
+    if expected.is_some_and(|pid| pid != owner.pid) {
+        return Err(error(
+            "invalid_transition",
+            "Daemon owner changed; refresh status before stopping",
+        ));
+    }
+    storage(tx.execute(
+        "UPDATE agent_daemon SET stop=1 WHERE id=1 AND pid=?1",
+        [owner.pid],
+    ))?;
+    storage(tx.commit())?;
+    Ok(ServiceReply::success(
+        json!({"stop_requested":true,"pid":owner.pid}),
+    ))
 }
 
 pub fn serve_daemon(service: AgentService) -> Result<(), Box<dyn std::error::Error>> {
@@ -1443,25 +1543,75 @@ pub fn serve_daemon(service: AgentService) -> Result<(), Box<dyn std::error::Err
         .read(true)
         .write(true)
         .open(path)?;
-    owner
-        .try_lock_exclusive()
-        .map_err(|_| "A daemon already owns this catalog")?;
-    let mut repo = service.connection(false)?;
-    repo.connection.execute("INSERT INTO agent_daemon VALUES(1,?1,?2,0) ON CONFLICT(id) DO UPDATE SET pid=excluded.pid,heartbeat=excluded.heartbeat,stop=0",params![std::process::id(),now()])?;
-    loop {
-        let stop: bool =
-            repo.connection
-                .query_row("SELECT stop FROM agent_daemon WHERE id=1", [], |r| r.get(0))?;
-        if stop {
-            break;
+    // A read-only status check can briefly hold a shared probe after a crash.
+    // Retry contention for a bounded interval, never steal a live OS lock.
+    let mut retries = 3;
+    while let Err(e) = owner.try_lock_exclusive() {
+        if e.raw_os_error() != fs2::lock_contended_error().raw_os_error() {
+            return Err(e.into());
         }
-        repo.connection
-            .execute("UPDATE agent_daemon SET heartbeat=?1 WHERE id=1", [now()])?;
-        if tick(&service, &mut repo)?["processed"] == 0 {
-            std::thread::sleep(std::time::Duration::from_millis(250));
+        if retries == 0 {
+            return Err("A daemon already owns this catalog".into());
         }
+        retries -= 1;
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    repo.connection
-        .execute("UPDATE agent_daemon SET heartbeat=0 WHERE id=1", [])?;
+    let mut repo = service.connection(false)?;
+    let pid = std::process::id();
+    repo.connection.execute(
+        "INSERT INTO agent_daemon(id,pid,heartbeat,stop) VALUES(1,?1,?2,0)
+         ON CONFLICT(id) DO UPDATE SET pid=excluded.pid,heartbeat=excluded.heartbeat,stop=0",
+        params![pid, now()],
+    )?;
+    // Keep the lock until the owner-scoped exit marker is committed, including
+    // when a tick fails. A crash is handled by the read-only lock probe above.
+    let outcome = daemon_loop(&service, &mut repo, pid);
+    let cleanup = repo.connection.execute(
+        "UPDATE agent_daemon SET heartbeat=0 WHERE id=1 AND pid=?1",
+        [pid],
+    );
+    outcome?;
+    cleanup?;
     Ok(())
 }
+
+fn daemon_loop(
+    service: &AgentService,
+    repo: &mut SqliteCatalog,
+    pid: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::time::{Duration, Instant};
+    let mut last_heartbeat = Instant::now();
+    loop {
+        let stop: Option<bool> = repo
+            .connection
+            .query_row(
+                "SELECT stop FROM agent_daemon WHERE id=1 AND pid=?1 AND heartbeat>0",
+                [pid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match stop {
+            Some(true) => return Ok(()),
+            Some(false) => {}
+            None => return Err("Daemon lost its catalog registration".into()),
+        }
+        // Keep the 250 ms drain/queue poll, not a heartbeat write on every poll.
+        if last_heartbeat.elapsed() >= Duration::from_secs(3) {
+            let updated = repo.connection.execute(
+                "UPDATE agent_daemon SET heartbeat=?1 WHERE id=1 AND pid=?2 AND stop=0 AND heartbeat>0",
+                params![now(),pid],
+            )?;
+            if updated != 1 {
+                continue;
+            }
+            last_heartbeat = Instant::now();
+        }
+        if tick(service, repo)?["processed"] == 0 {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
+#[cfg(test)]
+mod daemon_tests;

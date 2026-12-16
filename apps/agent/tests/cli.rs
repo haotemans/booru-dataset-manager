@@ -243,23 +243,19 @@ fn schema_discovery_needs_no_catalog_and_has_complete_lease_payload() {
     assert_eq!(bad.status.code(), Some(2));
 }
 
-#[test]
-fn daemon_ownership_is_exclusive_and_stop_drains_cleanly() {
+fn start_daemon(root: &Path) -> ChildGuard {
     use std::{
         process::Stdio,
         time::{Duration, Instant},
     };
-    let root = tempfile::tempdir().unwrap();
-    std::fs::create_dir(root.path().join("library")).unwrap();
-    assert!(command(root.path(), "init", true).status.success());
     let child = Command::new(env!("CARGO_BIN_EXE_bdm"))
         .arg("daemon-serve")
         .arg("--catalog")
-        .arg(root.path().join("catalog.sqlite3"))
+        .arg(root.join("catalog.sqlite3"))
         .arg("--project-root")
-        .arg(root.path())
+        .arg(root)
         .arg("--library-root")
-        .arg(root.path().join("library"))
+        .arg(root.join("library"))
         .arg("--allow-writes")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -268,18 +264,98 @@ fn daemon_ownership_is_exclusive_and_stop_drains_cleanly() {
     let mut child = ChildGuard(child);
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
-        let status = command(root.path(), "status", false);
+        let status = command(root, "status", false);
         let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-        if status["daemon"]["alive"] == true {
-            break;
+        if status["daemon"]["alive"] == true && status["daemon"]["pid"] == child.0.id() {
+            return child;
         }
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "Daemon quit before startup"
+        );
         assert!(Instant::now() < deadline, "Daemon never became ready");
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(!command(root.path(), "daemon-serve", true).status.success());
-    assert!(command(root.path(), "daemon_stop", true).status.success());
-    while child.0.try_wait().unwrap().is_none() {
+}
+
+fn wait_for_drain(child: &mut ChildGuard) {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            assert!(status.success(), "Daemon failed to exit cleanly: {status}");
+            return;
+        }
         assert!(Instant::now() < deadline, "Daemon failed to drain");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn daemon_ownership_is_exclusive_and_stop_drains_cleanly() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("library")).unwrap();
+    assert!(command(root.path(), "init", true).status.success());
+    let mut child = start_daemon(root.path());
+    assert!(!command(root.path(), "daemon-serve", true).status.success());
+    assert!(command(root.path(), "daemon_stop", true).status.success());
+    wait_for_drain(&mut child);
+}
+
+#[test]
+fn hard_kill_restart_and_pid_guard_are_shared_by_desktop_and_service() {
+    use bdm_infrastructure::agent::{monitor, AgentService};
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let library = root.join("library");
+    let db = root.join("catalog.sqlite3");
+    std::fs::create_dir(&library).unwrap();
+    assert!(command(root, "init", true).status.success());
+    let service = AgentService::open(&db, root, &library, true).unwrap();
+    let status = || {
+        let result = service.execute("doctor", json!({}));
+        assert!(!result.is_error);
+        result.metadata["daemon"].clone()
+    };
+    assert!(status().is_null());
+    assert!(!monitor::read(&db, None).unwrap().daemon);
+    assert!(!db.with_extension("agent-daemon.lock").exists());
+    let child = start_daemon(root);
+    let old_pid = child.0.id();
+    assert!(monitor::read(&db, None).unwrap().daemon);
+    drop(child); // kill and reap, without a final SQLite heartbeat reset
+    let stopped = status();
+    assert_eq!(stopped["pid"], old_pid);
+    assert_eq!(stopped["alive"], false);
+    assert_eq!(stopped["owner_locked"], false);
+    assert!(!monitor::read(&db, None).unwrap().daemon);
+    let idle = service.execute("daemon_stop", json!({}));
+    assert!(!idle.is_error);
+    assert_eq!(idle.metadata["stop_requested"], false);
+
+    let mut replacement = start_daemon(root);
+    let pid = replacement.0.id();
+    assert_eq!(status()["pid"], pid);
+    assert!(monitor::read(&db, None).unwrap().daemon);
+    let other = if pid == old_pid {
+        pid.saturating_add(1)
+    } else {
+        old_pid
+    };
+    for invalid in [
+        json!({"expected_pid":other}),
+        json!({"expected_pid":0}),
+        json!({"expected_pid":null}),
+        json!({"expect_pid":pid}),
+    ] {
+        assert!(service.execute("daemon_stop", invalid).is_error);
+        assert_eq!(status()["stop_requested"], false);
+    }
+    let ok = service.execute("daemon_stop", json!({"expected_pid":pid}));
+    assert!(!ok.is_error);
+    assert_eq!(ok.metadata["stop_requested"], true);
+    wait_for_drain(&mut replacement);
+    assert_eq!(status()["alive"], false);
+    assert!(!monitor::read(&db, None).unwrap().daemon);
 }
