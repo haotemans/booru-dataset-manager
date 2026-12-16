@@ -1940,6 +1940,13 @@ fn stop_daemon(
 }
 
 pub fn serve_daemon(service: AgentService) -> Result<(), Box<dyn std::error::Error>> {
+    serve_daemon_with_refresh_schedules(service, false)
+}
+
+pub fn serve_daemon_with_refresh_schedules(
+    service: AgentService,
+    enable_refresh_schedules: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     use fs2::FileExt;
     if !service.settings.writes {
         return Err("Daemon requires --allow-writes".into());
@@ -1964,7 +1971,16 @@ pub fn serve_daemon(service: AgentService) -> Result<(), Box<dyn std::error::Err
         retries -= 1;
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    let schedule_binding = enable_refresh_schedules
+        .then(|| super::downloads::subscription::Binding::open(&service))
+        .transpose()?;
     let mut repo = service.connection(false)?;
+    if schedule_binding
+        .as_ref()
+        .is_some_and(|b| !b.matches_file(&service))
+    {
+        return Err("Catalog file was replaced during daemon startup".into());
+    }
     let pid = std::process::id();
     repo.connection.execute(
         "INSERT INTO agent_daemon(id,pid,heartbeat,stop) VALUES(1,?1,?2,0)
@@ -1973,7 +1989,7 @@ pub fn serve_daemon(service: AgentService) -> Result<(), Box<dyn std::error::Err
     )?;
     // Keep the lock until the owner-scoped exit marker is committed, including
     // when a tick fails. A crash is handled by the read-only lock probe above.
-    let outcome = daemon_loop(&service, &mut repo, pid);
+    let outcome = daemon_loop(&service, &mut repo, pid, schedule_binding.as_ref());
     let cleanup = repo.connection.execute(
         "UPDATE agent_daemon SET heartbeat=0 WHERE id=1 AND pid=?1",
         [pid],
@@ -1987,9 +2003,11 @@ fn daemon_loop(
     service: &AgentService,
     repo: &mut SqliteCatalog,
     pid: u32,
+    schedule_binding: Option<&super::downloads::subscription::Binding>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::time::{Duration, Instant};
     let mut last_heartbeat = Instant::now();
+    let mut next_schedule_poll = Instant::now();
     loop {
         let stop: Option<bool> = repo
             .connection
@@ -2016,6 +2034,15 @@ fn daemon_loop(
             last_heartbeat = Instant::now();
         }
         if tick(service, repo)?["processed"] == 0 {
+            if let Some(binding) = schedule_binding.filter(|_| Instant::now() >= next_schedule_poll)
+            {
+                // Check only on idle ticks; never catch up missed poll intervals.
+                match super::downloads::subscription::tick(service, repo, binding) {
+                    Ok(()) | Err(IngestError::DatabaseBusy) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                next_schedule_poll = Instant::now() + Duration::from_secs(15);
+            }
             std::thread::sleep(Duration::from_millis(250));
         }
     }

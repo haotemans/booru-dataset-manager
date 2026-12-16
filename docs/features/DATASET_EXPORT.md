@@ -48,3 +48,9 @@ For approved, revision-bound annotations, the separate
 [versioned recipe planner](../data/DATASET_RECIPE_V1.md) selects a reproducible
 mix of caption formats and train/validation cohorts from supplied frozen
 content references. It does not create or protect catalog-backed snapshots.
+
+## Offline pinned snapshot
+
+Use the [offline snapshot](../data/OFFLINE_SNAPSHOT_V1.md) commands to
+pin a completed, approved flat export to an independent content-addressed
+store and verify it without reopening the export or library.

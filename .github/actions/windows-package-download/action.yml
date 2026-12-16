@@ -1,0 +1,67 @@
+name: Retrieve Windows package by artifact ID
+description: Retry one same-run artifact lookup without reusing partial downloads.
+inputs:
+  artifact-id:
+    description: Positive artifact ID returned by upload-artifact.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Reserve empty download directories
+      shell: python
+      env:
+        ARTIFACT_ID: ${{ inputs.artifact-id }}
+      run: |
+        import os
+        from pathlib import Path
+        import re
+
+        # An empty ID would select every artifact in download-artifact.
+        if not re.fullmatch(r"[1-9][0-9]*", os.environ["ARTIFACT_ID"]):
+            raise ValueError("Expected one uploaded Windows artifact ID")
+        temp = Path(os.environ["RUNNER_TEMP"])
+        for slot in ("first", "retry"):
+            (temp / f"bdm-windows-download-{slot}").mkdir()
+
+    - name: Download exact artifact
+      id: first
+      continue-on-error: true
+      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+      with:
+        artifact-ids: ${{ inputs.artifact-id }}
+        merge-multiple: true
+        path: ${{ runner.temp }}/bdm-windows-download-first/
+
+    - name: Give the artifact service time to expose the uploaded ID
+      if: steps.first.outcome == 'failure'
+      shell: python
+      run: |
+        import time
+        time.sleep(10)
+
+    - name: Retry exact artifact once in a fresh directory
+      if: steps.first.outcome == 'failure'
+      id: retry
+      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+      with:
+        artifact-ids: ${{ inputs.artifact-id }}
+        merge-multiple: true
+        path: ${{ runner.temp }}/bdm-windows-download-retry/
+
+    - name: Publish successful download for mandatory verification
+      shell: python
+      env:
+        DOWNLOAD_SLOT: ${{ steps.first.outcome == 'success' && 'first' || steps.retry.outcome == 'success' && 'retry' || '' }}
+      run: |
+        import os
+        from pathlib import Path
+
+        slot = os.environ["DOWNLOAD_SLOT"]
+        if slot not in ("first", "retry"):
+            raise ValueError("No successful artifact download")
+        temp = Path(os.environ["RUNNER_TEMP"])
+        dest = temp / "bdm-windows-downloaded"
+        if os.path.lexists(dest):
+            raise FileExistsError(dest)
+        (temp / f"bdm-windows-download-{slot}").rename(dest)

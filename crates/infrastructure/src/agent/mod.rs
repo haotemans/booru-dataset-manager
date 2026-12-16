@@ -6,6 +6,7 @@ mod composite;
 pub mod contract;
 mod control_params;
 pub(crate) mod downloads;
+mod health;
 pub mod jobs;
 pub mod monitor;
 mod params;
@@ -171,6 +172,7 @@ fn operation_tool(operation: &str) -> &'static str {
         "pipeline" => "bdm_pipeline",
         "artist" => "bdm_artist",
         "changes" => "bdm_changes",
+        "catalog_health" => "bdm_catalog_health",
         "quality_scan" => "bdm_quality_scan",
         "aesthetic_scan" => "bdm_aesthetic_scan",
         "work_next" => "bdm_work_next",
@@ -188,6 +190,7 @@ fn operation_tool(operation: &str) -> &'static str {
         }
         "download_submit"
         | "download_refresh"
+        | "download_subscription"
         | "download_query_submit"
         | "download_pixiv_submit"
         | "download_x_preflight"
@@ -272,7 +275,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Submit/control source downloads; inspect progress by download_id. Use download_query_submit to create/reuse a Booru tag query collection (e.g. \"kay_(arknights)\"), download_submit for an existing collection_id, or download_pixiv_submit with the numeric artist user_id and optional max_works. download_refresh queues only newer post IDs for the latest completed fixed-source Booru run. download_x_preflight only checks X post links offline and never queues a transfer. Safebooru is the General-only Danbooru entrance. The daemon/jobs_tick runs queued transfers."
+        description = "Submit/control source downloads; inspect progress by download_id. Use download_query_submit to create/reuse a Booru tag query collection (e.g. \"kay_(arknights)\"), download_submit for an existing collection_id, or download_pixiv_submit with the numeric artist user_id and optional max_works. download_refresh queues only newer post IDs for the latest completed fixed-source Booru run. Use download_subscription to manage opt-in daemon schedules. download_x_preflight only checks X post links offline and never queues a transfer. Safebooru is the General-only Danbooru entrance. The daemon/jobs_tick runs queued transfers."
     )]
     async fn bdm_download(&self, Parameters(args): Parameters<DownloadRequest>) -> CallToolResult {
         let request = json!(args);
@@ -389,9 +392,11 @@ impl AgentServer {
                 | "character_relations_decide"
                 | "character_override"
                 | "changes"
+                | "catalog_health"
                 | "doctor"
                 | "download_submit"
                 | "download_refresh"
+                | "download_subscription"
                 | "download_query_submit"
                 | "download_status"
                 | "download_control"
@@ -446,6 +451,15 @@ impl AgentServer {
         Parameters(args): Parameters<changes::ChangesArgs>,
     ) -> CallToolResult {
         self.execute_operation("changes".into(), json!(args)).await
+    }
+
+    #[tool(
+        description = "Scan local SQLite metadata once (up to 30 seconds) for image, review, source, annotation-presence and job counts. Does not read images or validate visual semantics.",
+        annotations(read_only_hint = true)
+    )]
+    async fn bdm_catalog_health(&self, Parameters(args): Parameters<EmptyArgs>) -> CallToolResult {
+        self.execute_operation("catalog_health".into(), json!(args))
+            .await
     }
 
     #[tool(

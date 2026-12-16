@@ -38,7 +38,7 @@ When policy advertises `typed_work_tools`, prefer these typed MCP adapters. They
 | CLI operation | MCP tool / arguments |
 | --- | --- |
 | `job_plan`, `job_submit`, `jobs_list`, `job_status`, `job_control`, `jobs_tick` | `bdm_job(operation,input)`; input is typed for each operation |
-| `download_submit`, `download_query_submit`, `download_refresh`, `download_status`, `download_control` | `bdm_download(operation,input)` |
+| `download_submit`, `download_query_submit`, `download_refresh`, `download_subscription`, `download_status`, `download_control` | `bdm_download(operation,input)` |
 | `work_claim`, `work_view`, `work_preview`, `work_apply`, `work_assess`, `work_annotate` | Corresponding `bdm_work_*` tool, direct arguments without operation/input wrapper |
 | `work_heartbeat`, `work_release` | `bdm_work_control(action="heartbeat"/"release",work_id,lease_token,generation)` |
 
@@ -201,7 +201,7 @@ The Rust geometry is tested against 44 outputs generated from the user's local `
 
 `download_submit` accepts a unique `request_id`, an existing `collection_id`, `source` (`automatic`/`danbooru`/`safebooru`/`gelbooru`), and `minimum_short_side` (default 800). `safedanbooru` is an alias for `safebooru`: the fixed `safebooru.donmai.us` General-only entry, sharing Danbooru's IDs and account, with no source fallback. It queues the desktop ingestion use case; only daemon execution or `jobs_tick` starts network requests. Source credentials stay in the native credential store with the same portable/global account scope as the desktop. `download_status` and `download_control` use `download_id`; controls support pause/resume/retry with saved cursors and failed items, including the persisted safe-entry mode. Desktop controls route these managed downloads through the same queue.
 
-For a completed single-source Booru download, `download_refresh` queues one incremental run for newer post IDs only. See [explicit incremental refresh](features/INGEST_JOB_STATE.md#explicit-incremental-refresh) for the exact scope, cursor and retry rules.
+For a completed single-source Booru download, `download_refresh` queues one incremental run for newer post IDs only. See [explicit incremental refresh](features/INGEST_JOB_STATE.md#explicit-incremental-refresh) for the exact scope, cursor and retry rules. Use [scheduled refresh](features/INGEST_JOB_STATE.md#scheduled-refresh-opt-in) only with a deliberate local daemon opt-in.
 
 For Pixiv, call `bdm_download` with `operation: "download_pixiv_submit"` and `input: {"request_id":"pixiv-first-batch","user_id":87610448,"max_works":3}`. The numeric ID comes from `/users/<id>`. The first submission verifies the public profile and creates the artist collection. `max_works` optionally limits the newest artwork entries, including all eligible pages within each work. The queue downloads publicly accessible all-ages still originals and applies the usual size, dimension, and integrity checks. Monitor with `download_status` and process the returned `collection_id` through the ordinary annotation tools. Upgrade an older headless catalog with `bdm init --allow-writes` and the same catalog/project/library arguments while the old server is stopped. Schema v7 retains existing source IDs and adds a Pixiv namespace.
 

@@ -1,5 +1,4 @@
-//! Explicitly start one bounded-by-history update. No timers, no automatic
-//! startup network calls and no second downloader.
+//! Shared validation for one bounded-by-history Booru update.
 use super::{enqueue, fail, replay, AgentService, ServiceReply, SqliteCatalog};
 use crate::{
     agent::control_params::{DownloadRefreshArgs, RefreshSource},
@@ -21,7 +20,8 @@ pub(super) fn submit(
 ) -> Result<ServiceReply, IngestError> {
     let args: DownloadRefreshArgs =
         serde_json::from_value(input).map_err(|_| fail("Invalid download_refresh arguments"))?;
-    if args.download_id <= 0
+    if super::subscription::reserved_request_id(&args.request_id)
+        || args.download_id <= 0
         || args.collection_id <= 0
         || args.request_id.trim().is_empty()
         || args.request_id.len() > 128
@@ -31,11 +31,6 @@ pub(super) fn submit(
             "A request ID and positive download and collection IDs are required",
         ));
     }
-    let (mode, provider) = match args.source {
-        RefreshSource::Danbooru => (DownloadSource::Danbooru, SourceProvider::Danbooru),
-        RefreshSource::Safebooru => (DownloadSource::Safebooru, SourceProvider::Danbooru),
-        RefreshSource::Gelbooru => (DownloadSource::Gelbooru, SourceProvider::Gelbooru),
-    };
     let scope = json!([
         "download_refresh_v1",
         args.download_id,
@@ -51,21 +46,57 @@ pub(super) fn submit(
         return Ok(reply);
     }
 
+    super::subscription::check_manual_refresh(service, &tx, args.download_id)?;
+    let (prior, after_post_id) = eligible(
+        service,
+        &tx,
+        args.download_id,
+        args.collection_id,
+        args.source,
+    )?;
+    let job = successor(
+        &tx,
+        prior,
+        after_post_id,
+        &args.request_id,
+        &fingerprint,
+        false,
+    )?;
+    storage(tx.commit())?;
+    Ok(ServiceReply::success(json!({
+        "download_id":job.id, "collection_id":args.collection_id,
+        "refresh":job.progress.refresh, "state":"queued",
+        "next":{"operation":"jobs_tick","hint":"The daemon or jobs_tick will run this one update."}
+    })))
+}
+
+pub(super) fn eligible(
+    service: &AgentService,
+    tx: &rusqlite::Transaction<'_>,
+    download_id: i64,
+    collection_id: i64,
+    source: RefreshSource,
+) -> Result<(IngestJob, i64), IngestError> {
+    let (mode, provider) = match source {
+        RefreshSource::Danbooru => (DownloadSource::Danbooru, SourceProvider::Danbooru),
+        RefreshSource::Safebooru => (DownloadSource::Safebooru, SourceProvider::Danbooru),
+        RefreshSource::Gelbooru => (DownloadSource::Gelbooru, SourceProvider::Gelbooru),
+    };
     let (raw, tag): (String, String) = storage(
         tx.query_row(
             "SELECT i.metadata,c.tag FROM agent_downloads a
              JOIN ingest_jobs i ON i.id=a.id JOIN collections c ON c.id=i.collection_id
              WHERE a.id=?1 AND a.state='completed' AND c.id=?2 AND c.provider!='pixiv'
                AND NOT EXISTS (SELECT 1 FROM agent_pipelines p WHERE p.download_id=a.id)",
-            params![args.download_id, args.collection_id],
+            params![download_id, collection_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional(),
     )?
     .ok_or_else(|| fail("Use a completed single-source download in the same collection"))?;
     let prior: IngestJob = storage(serde_json::from_str(&raw))?;
-    if prior.id != args.download_id
-        || prior.collection_id != args.collection_id
+    if prior.id != download_id
+        || prior.collection_id != collection_id
         || prior.tag != tag
         || bdm_domain::catalog::normalize_download_query(&tag).as_deref() != Some(tag.as_str())
         || prior.root != service.settings.library_root
@@ -89,39 +120,46 @@ pub(super) fn submit(
             "A successor already exists. Follow download_status progress.next_refresh_id",
         ));
     }
-    let after_post_id = completed_floor(&tx, &prior)?;
+    let after_post_id = completed_floor(tx, &prior)?;
+    Ok((prior, after_post_id))
+}
+
+pub(super) fn successor(
+    tx: &rusqlite::Transaction<'_>,
+    prior: IngestJob,
+    after_post_id: i64,
+    request_id: &str,
+    fingerprint: &str,
+    start: bool,
+) -> Result<IngestJob, IngestError> {
     let refresh = RefreshWindow {
         parent_download_id: prior.id,
         after_post_id,
     };
-    let job = IngestJob {
+    let parent = prior.id;
+    let mut job = IngestJob {
         id: 0,
-        state: "queued".into(),
+        state: if start { "running" } else { "queued" }.into(),
         before_id: None,
         dismissed: false,
         progress: IngestProgress {
-            refresh: Some(refresh.clone()),
+            refresh: Some(refresh),
             ..Default::default()
         },
         ..prior
     };
-    let id = enqueue(&tx, job, &args.request_id, &fingerprint)?;
+    enqueue(tx, &mut job, request_id, fingerprint)?;
     // BEGIN IMMEDIATE serializes retries and competing clients. Link the
     // successor atomically, without rewriting unknown fields on old records.
     if storage(tx.execute(
         "UPDATE ingest_jobs SET metadata=json_set(metadata,'$.progress.next_refresh_id',?2)
          WHERE id=?1 AND json_extract(metadata,'$.progress.next_refresh_id') IS NULL",
-        params![args.download_id, id],
+        params![parent, job.id],
     ))? != 1
     {
         return Err(IngestError::Integrity);
     }
-    storage(tx.commit())?;
-    Ok(ServiceReply::success(json!({
-        "download_id":id, "collection_id":args.collection_id,
-        "refresh":refresh, "state":"queued",
-        "next":{"operation":"jobs_tick","hint":"The daemon or jobs_tick will run this one update."}
-    })))
+    Ok(job)
 }
 
 /// Outcomes are keyed by (job, provider, post). The descending resume cursor is

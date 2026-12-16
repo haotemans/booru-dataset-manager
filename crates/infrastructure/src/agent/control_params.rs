@@ -374,6 +374,34 @@ pub enum RefreshSource {
     Gelbooru,
 }
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionAction {
+    Pause,
+    Resume,
+    Cancel,
+}
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DownloadSubscriptionArgs {
+    Create {
+        request_id: String,
+        download_id: i64,
+        collection_id: i64,
+        source: RefreshSource,
+        /// Seconds between refresh starts (30 minutes to 30 days).
+        #[schemars(range(min = 1800, max = 2592000))]
+        interval_seconds: i64,
+    },
+    List {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        after_id: Option<i64>,
+    },
+    Control {
+        subscription_id: i64,
+        command: SubscriptionAction,
+    },
+}
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DownloadQuerySubmitArgs {
     pub request_id: String,
@@ -432,6 +460,8 @@ pub enum DownloadRequest {
     Submit(DownloadSubmitArgs),
     #[serde(rename = "download_refresh")]
     Refresh(DownloadRefreshArgs),
+    #[serde(rename = "download_subscription")]
+    Subscription(DownloadSubscriptionArgs),
     #[serde(rename = "download_query_submit")]
     QuerySubmit(DownloadQuerySubmitArgs),
     #[serde(rename = "download_pixiv_submit")]
@@ -519,6 +549,7 @@ pub const SCHEMA_OPERATIONS: &[&str] = &[
     "doctor",
     "status",
     "changes",
+    "catalog_health",
     "collections",
     "dataset",
     "list",
@@ -549,6 +580,7 @@ pub const SCHEMA_OPERATIONS: &[&str] = &[
     "jobs_tick",
     "download_submit",
     "download_refresh",
+    "download_subscription",
     "download_query_submit",
     "download_pixiv_submit",
     "download_x_preflight",
@@ -576,7 +608,7 @@ pub fn operation_schema(operation: &str) -> Option<serde_json::Value> {
         };
     }
     match operation {
-        "policy" | "status" | "jobs_tick" => schema!(EmptyArgs),
+        "policy" | "status" | "jobs_tick" | "catalog_health" => schema!(EmptyArgs),
         "doctor" => schema!(DoctorArgs),
         "quality_scan" => schema!(QualityScan),
         "aesthetic_scan" => schema!(AestheticScan),
@@ -610,6 +642,7 @@ pub fn operation_schema(operation: &str) -> Option<serde_json::Value> {
         "job_control" => schema!(JobControlArgs),
         "download_submit" => schema!(DownloadSubmitArgs),
         "download_refresh" => schema!(DownloadRefreshArgs),
+        "download_subscription" => schema!(DownloadSubscriptionArgs),
         "download_query_submit" => schema!(DownloadQuerySubmitArgs),
         "download_pixiv_submit" => schema!(PixivDownloadSubmitArgs),
         "download_x_preflight" => schema!(XPreflightArgs),

@@ -1,5 +1,5 @@
 //! Transport-independent operations used by the headless CLI and MCP adapter.
-use super::{params::*, tools, Settings, POLICY};
+use super::{control_params::EmptyArgs, params::*, tools, Settings, POLICY};
 use crate::catalog::SqliteCatalog;
 use bdm_ports::IngestError;
 use serde_json::{json, Value};
@@ -135,6 +135,7 @@ impl AgentService {
         "typed_tools":{"pipeline":"bdm_pipeline","quality_scan":"bdm_quality_scan","aesthetic_scan":"bdm_aesthetic_scan","jobs":"bdm_job","downloads":"bdm_download","claim":"bdm_work_claim","view":"bdm_work_view","preview":"bdm_work_preview","apply":"bdm_work_apply","assess":"bdm_work_assess","annotate":"bdm_work_annotate","lease":"bdm_work_control","legacy":"bdm_agent"},
         "display_preview":{"new_work_tools_default":"1024-edge JPEG quality 90","legacy_default":"1024-edge PNG","max_edge_range":[256,2048],"memory_cache_max_bytes":33554432,"memory_cache_max_entries":32,"native_training_pixels_unchanged":true,"repeat_full_view":"Send known_preview_token only if this client retains the inspected preview; first view of a lease and changed current SHA always return pixels"},
         "crop_ratios":bdm_domain::training::RATIOS.iter().map(|r|r.0).collect::<Vec<_>>(),
+        "catalog_health":{"version":1,"operation":"catalog_health","tool":"bdm_catalog_health","scan":"full_local_metadata","visual_semantics_verified":false},
         "catalog_changes":{"version":1,"operation":"changes","tool":"bdm_changes","cli_stream":"watch","max_page_size":256,"snapshot_on_gap":true},
         "image_retention":{"original":1,"current":1,"thumbnail":1},"next":{"action":"resolve_scope_then_submit_or_inspect"}}),
         )
@@ -190,7 +191,12 @@ impl AgentService {
                 .dataset(&self.settings.library_root, command)
                 .map(ServiceReply::success);
         }
+        if operation == "catalog_health" {
+            let _: EmptyArgs = args!(EmptyArgs);
+            return super::health::run(&self.connection(true)?);
+        }
         let read_only = (operation == "character_repair" && input["apply"] != true)
+            || (operation == "download_subscription" && input["action"] == "list")
             || matches!(
                 operation,
                 "quality_scan"
@@ -353,6 +359,7 @@ impl AgentService {
             }
             "download_submit"
             | "download_refresh"
+            | "download_subscription"
             | "download_query_submit"
             | "download_pixiv_submit"
             | "download_control"

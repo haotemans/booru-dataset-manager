@@ -8,23 +8,29 @@ use std::{collections::BTreeMap, io::Read, path::PathBuf};
 
 mod dataset_recipe;
 mod dataset_split;
+mod offline_snapshot;
 mod watch;
 
 const HELP: &str = "bdm <operation> --catalog ABS_DB --project-root ABS_DIR --library-root ABS_DIR [--input FILE|-] [--output IMAGE] [--allow-writes]
 Schema discovery (no database required): bdm schema [operation]
 Read-only: changes (one page), watch (JSONL stream); same --input {\"after\":0,\"limit\":64}.
+Catalog health: catalog_health scans SQLite metadata on request (no image reads).
 Offline dataset partition (no database required): bdm dataset-split --input FILE|-
 Offline training recipe (no database required): bdm dataset-recipe --recipe FILE --manifest FILE
+Offline snapshot (existing disjoint absolute directories required):
+  bdm snapshot-create --approved-export ABS_DIR --store ABS_DIR
+  bdm snapshot-verify --store ABS_DIR --snapshot SHA256
 Operations: policy, describe, doctor, status, collections, dataset, list, view, bucket_plan,
 artist (identity queries), artist_edit (manual identity changes; CLI only),
 character_repair (media_ids, apply=false by default; existing verified rules only),
 job_plan, job_submit, jobs_list, job_status, job_control, jobs_tick,
-download_submit, download_query_submit, download_refresh, download_pixiv_submit, download_status, download_control,
+download_submit, download_query_submit, download_refresh, download_subscription, download_pixiv_submit, download_status, download_control,
 download_x_preflight (offline X post links only; never fetches or queues media),
 work_claim, work_view, work_preview, work_apply, work_assess, work_annotate,
 work_next (claim+view), work_apply_view (apply+view), work_finish (final assessment+annotation),
 work_heartbeat, work_release, recycle, daemon-serve, daemon_stop, mcp-serve, init.
 download_submit source: automatic|danbooru|safebooru|gelbooru. Safebooru uses safebooru.donmai.us (General only, shared Danbooru account/IDs).
+daemon-serve --enable-refresh-schedules explicitly permits eligible subscriptions on this catalog.
 Readonly by default. Inputs are JSON objects; '-' reads stdin. View image bytes
 are written only to an explicit --output path. No GUI or hosted model is started.
 Preview options in view/work_view/work_preview: preview={max_edge:256..2048,format:png|jpeg};
@@ -53,6 +59,10 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         dataset_split::run(args)?;
         return Ok(true);
     }
+    if matches!(operation.as_str(), "snapshot-create" | "snapshot-verify") {
+        offline_snapshot::run(&operation, args)?;
+        return Ok(true);
+    }
     if operation == "schema" {
         let requested = args.next();
         if args.next().is_some() {
@@ -68,9 +78,17 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     }
     let mut flags = BTreeMap::new();
     let mut writes = false;
+    let mut enable_refresh_schedules = false;
     while let Some(key) = args.next() {
         if key == "--allow-writes" {
             writes = true;
+            continue;
+        }
+        if key == "--enable-refresh-schedules"
+            && operation == "daemon-serve"
+            && !enable_refresh_schedules
+        {
+            enable_refresh_schedules = true;
             continue;
         }
         if ![
@@ -110,12 +128,12 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         println!("{}", json!({"initialized":true}));
         return Ok(true);
     }
-    // Feed reads never upgrade the catalog or create auxiliary tables, even
+    // Read-only diagnostics never create auxiliary tables or make recovery writes, even
     // when the caller passes a shared set of write-enabled CLI flags.
-    let feed = matches!(operation.as_str(), "changes" | "watch");
-    let service = AgentService::open(&catalog, &project, &library, writes && !feed)?;
+    let diagnostic = matches!(operation.as_str(), "changes" | "watch" | "catalog_health");
+    let service = AgentService::open(&catalog, &project, &library, writes && !diagnostic)?;
     if operation == "daemon-serve" {
-        jobs::serve_daemon(service)?;
+        jobs::serve_daemon_with_refresh_schedules(service, enable_refresh_schedules)?;
         return Ok(true);
     }
     if operation == "mcp-serve" {

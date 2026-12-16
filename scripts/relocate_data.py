@@ -10,6 +10,8 @@ from pathlib import Path
 import shutil
 import sqlite3
 
+from modelscope_backup import clear_refresh_schedules
+
 
 def sha256(path):
     digest = hashlib.sha256()
@@ -49,6 +51,8 @@ def main():
         "catalog.sqlite3", "catalog.sqlite3-wal", "catalog.sqlite3-shm"))
     copied = sqlite3.connect(staging / "catalog.sqlite3")
     connection.backup(copied)
+    with copied:
+        clear_refresh_schedules(copied)
     counts = {table: connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
               for table in ("media", "media_sources", "collections", "collection_media",
                             "ingest_jobs", "workflow_jobs", "text_artifacts")}

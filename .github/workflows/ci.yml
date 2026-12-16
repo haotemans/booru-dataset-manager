@@ -126,11 +126,9 @@ jobs:
           path: ${{ runner.temp }}/bdm-windows-package/
           if-no-files-found: error
       - name: Download the just-uploaded package into an empty directory
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        uses: ./.github/actions/windows-package-download
         with:
-          artifact-ids: ${{ steps.upload.outputs.artifact-id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/bdm-windows-downloaded/
+          artifact-id: ${{ steps.upload.outputs.artifact-id }}
       - name: Verify retrieved payload and run the packaged CLI offline
         env:
           BDM_CHECKSUMS_SHA256: ${{ steps.package.outputs.checksums_sha256 }}

@@ -285,7 +285,7 @@ fn stage_current(
                 "coordinate_space":"source_current_image","coordinate_sha256":detail.and_then(|d|d.image_sha256.as_deref()),
                 "annotation_matches_source_current":detail.and_then(|d|d.image_sha256.as_deref()).map(|sha|sha==media.sha256),
                 "source_current_sha256":media.sha256,"source_current_dimensions":media.dimensions(),"export_transform":manifest.get("training"),
-                "source":media.post,"annotation_details":detail,"text_artifacts":texts,"exported_text_kind":manifest["text_kind"],
+                "source":media.post,"annotation_details":detail,"annotation_sha256":annotation_sha,"text_artifacts":texts,"exported_text_kind":manifest["text_kind"],
                 "exported_text_sha256":manifest["text_sha256"],"history":history});
             if detail.is_some_and(|d| d.training.is_some()) {
                 record["training_validation"] = json!({"local_validation":"passed","semantic_approval":null,"requires_visual_review":true});

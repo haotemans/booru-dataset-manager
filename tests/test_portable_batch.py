@@ -116,6 +116,7 @@ class PortableBatchTests(unittest.TestCase):
             "CREATE TRIGGER extra AFTER UPDATE ON media BEGIN SELECT 1; END",
             "CREATE TRIGGER bdm_catalog_evt_media_update AFTER UPDATE ON media BEGIN SELECT 1; END",
             "CREATE TABLE bdm_catalog_evt_v1(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE agent_refresh_subscriptions(id INTEGER PRIMARY KEY)",
         ]:
             with self.subTest(sql=sql), closing(sqlite3.connect(self.catalog)) as db:
                 db.execute(sql)
@@ -173,6 +174,22 @@ class PortableBatchTests(unittest.TestCase):
             with self.assertRaisesRegex(BackupError, "Active recycle holds require"):
                 export_batch(self.data, 9, self.bundle)
         self.assertFalse(self.bundle.exists())
+
+    def test_export_removes_host_bound_schedules_from_staged_copy_only(self):
+        schema = Path(__file__).resolve().parents[1] / "crates/infrastructure/src/agent/downloads/schema.sql"
+        with closing(sqlite3.connect(self.catalog)) as db, db:
+            db.executescript(schema.read_text(encoding="utf-8"))
+            db.execute("INSERT INTO ingest_jobs VALUES(4,5)")
+            db.execute("INSERT INTO agent_downloads VALUES(4,'initial','fingerprint','completed',0)")
+            db.execute("""INSERT INTO agent_refresh_subscriptions
+                VALUES(1,'scope',4,4,5,'safebooru',?,1800,0,'active',NULL)""",
+                ("d" * 64,))
+        export_batch(self.data, 9, self.bundle)
+        received = self.root / "scheduled-restore"
+        import_batch(self.bundle / MANIFEST, received)
+        for path, n in [(self.catalog, 1), (self.bundle / DATABASE, 0), (received / DATABASE, 0)]:
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM agent_refresh_subscriptions").fetchone(), (n,))
 
     def test_offline_export_then_import_from_json(self):
         export_batch(self.data, 9, self.bundle)

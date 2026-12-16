@@ -145,6 +145,24 @@ class ModelScopeBackupTests(unittest.TestCase):
     def write(self):
         return backup.write_backup(self.data, [self.default_library, self.custom_library], self.remote)
 
+    def test_restore_clears_exact_schedule_schema_and_leaves_live_catalog_intact(self):
+        schema = PROJECT / 'crates/infrastructure/src/agent/downloads/schema.sql'
+        self.db.executescript(schema.read_text(encoding='utf-8'))
+        with self.db:
+            self.db.execute("INSERT INTO collections(id,tag,category) VALUES(4,'character',4)")
+            self.db.execute("INSERT INTO ingest_jobs VALUES(5,4,'{}')")
+            self.db.execute("INSERT INTO agent_downloads VALUES(5,'first','fingerprint','queued',0)")
+            self.db.execute("""INSERT INTO agent_refresh_subscriptions
+                VALUES(1,'scope',5,5,4,'safebooru',?,1800,0,'active',NULL)""", ('d' * 64,))
+        version = self.write()
+        target = self.root / 'restored-schedule'
+        backup.restore(target, self.remote, version)
+        with sqlite3.connect(target / backup.DATABASE) as copied:
+            self.assertEqual(copied.execute("SELECT count(*) FROM agent_refresh_subscriptions").fetchone(), (0,))
+            self.assertEqual(copied.execute("SELECT state FROM agent_downloads WHERE id=5").fetchone(), ('paused',))
+            self.assertEqual(copied.execute("SELECT json_extract(metadata,'$.state') FROM ingest_jobs WHERE id=5").fetchone(), ('paused',))
+        self.assertEqual(self.db.execute("SELECT state FROM agent_refresh_subscriptions").fetchone(), ('active',))
+
     def test_restore_and_reuse_objects(self):
         first = self.write()
         self.remote.uploads.clear()

@@ -21,7 +21,8 @@ fn daemon_resumes_the_durable_queue_without_a_live_submitter_or_duplicate_effect
     assert!(daemon_loop(
         &srv,
         &mut srv.connection(false).unwrap(),
-        std::process::id()
+        std::process::id(),
+        None,
     )
     .is_err());
     let before = monitor::read(&db, Some(-job)).unwrap();

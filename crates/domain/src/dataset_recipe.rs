@@ -53,6 +53,12 @@ impl CaptionWeights {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ContentHash([u8; 32]);
 
+impl From<[u8; 32]> for ContentHash {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
 impl fmt::Display for ContentHash {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
         for byte in self.0 {

@@ -19,7 +19,7 @@ from modelscope_backup import (
     configured_dataset, configured_site, file_info, object_key, valid_dataset, validated_entries,
     pinned_extension, recycle_objects, schema_objects, suspend_recycle_guards_on_copy,
     windows_extended_path, windows_token,
-    windows_path_spelling,
+    windows_path_spelling, REFRESH_SCHEDULE_TABLE, refresh_schedule_objects,
 )
 
 
@@ -54,12 +54,14 @@ def tables(db):
     rows = schema_objects(db)
     feed = pinned_extension(rows, "bdm_catalog_evt_", EVENT_SIGNATURE, "change-feed")
     recycle = recycle_objects(db, rows)
-    rows = [row for row in rows if row not in feed and row not in recycle]
+    schedules = refresh_schedule_objects(db)
+    pinned = feed + recycle + schedules
+    rows = [row for row in rows if row not in pinned]
     if any(kind not in ("table", "index") or table not in SAFE_TABLES
            or (kind == "table" and not sql.lstrip().upper().startswith("CREATE TABLE "))
            for kind, _, table, sql in rows):
         raise BackupError("Unknown BDM catalog structure. Use the matching app version.")
-    return {name for kind, name, _, _ in rows + feed + recycle if kind == "table"}
+    return {name for kind, name, _, _ in rows + pinned if kind == "table"}
 
 
 @contextmanager
@@ -120,7 +122,7 @@ def prune_snapshot(db, job, present, state):
         if table in present:
             db.execute(f"DELETE FROM {table} WHERE NOT ({condition})", args)
 
-    for table in ("agent_claims", "agent_daemon", "agent_screen_cache",
+    for table in (REFRESH_SCHEDULE_TABLE, "agent_claims", "agent_daemon", "agent_screen_cache",
                   "agent_upload_intent", "api_rate_state", "agent_receipts"):
         keep(table, "0")
     for table, column in MEDIA_TABLES.items():
@@ -336,7 +338,7 @@ def rebase_batch_catalog(stage, destination, manifest, entries, mapped):
                     or db.execute("SELECT 1 FROM agent_work WHERE lease IS NOT NULL OR owner IS NOT NULL").fetchone()
                     or db.execute("SELECT 1 FROM media WHERE id NOT IN keep_media").fetchone()):
                 raise BackupError("Catalog and manifest do not describe one portable, stopped batch.")
-            for name in ("agent_claims", "agent_daemon", "agent_receipts", "agent_upload_intent", EVENT_TABLE):
+            for name in ("agent_claims", "agent_daemon", "agent_receipts", "agent_upload_intent", EVENT_TABLE, REFRESH_SCHEDULE_TABLE):
                 if name in present and db.execute(f"SELECT 1 FROM {name}").fetchone():
                     raise BackupError("The package contains active session state.")
             for media_id, raw in db.execute("SELECT id,metadata FROM media").fetchall():

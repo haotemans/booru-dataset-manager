@@ -283,10 +283,47 @@ def catalog_version(db):
     return db.execute('PRAGMA user_version').fetchone()[0]
 
 
+REFRESH_SCHEDULE_TABLE = 'agent_refresh_subscriptions'
+# SQLite's normalized statements from downloads/schema.sql. Reject unknown
+# objects in this namespace, including an injected trigger on the table.
+REFRESH_SCHEDULE_SIGNATURE = '18f271335ead0599bf5653e8117dbd4e22f4f93d1576626e1840a621c6a4744d'
+
+
+def refresh_schedule_objects(db):
+    rows = db.execute(
+        "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND "
+        "(lower(tbl_name)=? OR substr(lower(name),1,?)=?) ORDER BY name",
+        (REFRESH_SCHEDULE_TABLE, len(REFRESH_SCHEDULE_TABLE), REFRESH_SCHEDULE_TABLE),
+    ).fetchall()
+    if rows:
+        digest = sha256()
+        for row in rows:
+            for field in row:
+                if not isinstance(field, str):
+                    raise BackupError('Invalid refresh schedule object.')
+                digest.update(field.replace('\r\n', '\n').encode() + b'\0')
+        if digest.hexdigest() != REFRESH_SCHEDULE_SIGNATURE:
+            raise BackupError('Unknown BDM refresh schedule schema.')
+    return rows
+
+
+def clear_refresh_schedules(db):
+    if refresh_schedule_objects(db):
+        head = f"SELECT head_download_id FROM {REFRESH_SCHEDULE_TABLE}"
+        db.execute(f'''UPDATE ingest_jobs
+            SET metadata=json_set(metadata,'$.state','paused','$.dismissed',json('false'))
+            WHERE id IN (SELECT id FROM agent_downloads WHERE id IN ({head})
+                         AND state IN ('running','pausing','queued'))''')
+        db.execute(f'''UPDATE agent_downloads SET state='paused',expires=0
+            WHERE id IN ({head}) AND state IN ('running','pausing','queued')''')
+        db.execute(f'DELETE FROM {REFRESH_SCHEDULE_TABLE}')
+
+
 def clear_agent_sessions(db):
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     db.execute('PRAGMA secure_delete=ON')
     with db:
+        clear_refresh_schedules(db)
         if 'agent_claims' in tables:
             db.execute('DELETE FROM agent_claims')
         if 'agent_work' in tables:
@@ -499,6 +536,7 @@ def relocate_catalog(stage, destination, manifest, entries):
         db.execute('BEGIN IMMEDIATE')
         if catalog_version(db) != manifest['schema']:
             raise BackupError('Backup schema version mismatch.')
+        clear_refresh_schedules(db)
         with suspend_recycle_guards_on_copy(db):
             for table in ('media', 'ingest_jobs', 'workflow_jobs'):
                 if not db.execute('SELECT 1 FROM sqlite_master WHERE name=?', (table,)).fetchone():

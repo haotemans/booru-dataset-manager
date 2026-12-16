@@ -25,7 +25,7 @@ Progress reports completed/total items and current stage. When total is unknown 
 
 ## One-shot job lifecycle
 
-Ingestion jobs are finite and user-initiated. The user creates a job from source/search inputs; the job runs until it completes, is cancelled, fails into a persisted resumable state, or requires review. It must not restart or schedule itself after reaching a terminal state. Scheduled/continuous monitoring is not part of the initial ingestion workflow.
+Ingestion jobs are finite and user-initiated. The user creates a job from source/search inputs; the job runs until it completes, is cancelled, fails into a persisted resumable state, or requires review. It must not restart or schedule itself after reaching a terminal state. A separate, explicitly enabled subscription can schedule later incremental runs. An individual ingestion job does not schedule itself.
 
 Each job is a separately persisted, resumable work unit with a stable ID, immutable input snapshot, cursor/checkpoint, stage, progress and per-item outcomes. A failed/cancelled job must not invalidate items already committed successfully. Keep this contract independent of source adapter implementation so providers can be implemented and verified one at a time.
 
@@ -42,7 +42,21 @@ A completed `download_query_submit` or `download_submit` run pinned to **danboor
 - The worker inherits the query, collection, library root, source, minimum short side and transparency setting. Safebooru remains General-only. The source, collection and root must match. Automatic/fallback, Pixiv and pipeline jobs cannot seed an update. No caller-supplied cursor, policy override, new credential source or timer is accepted.
 - `progress.refresh.after_post_id` is the largest provider-specific ID examined in the completed run, **not** the descending `before_id` resume cursor. Skipped and duplicate posts count. An empty update carries the prior boundary forward (zero on an empty initial run). Pages must pass the usual source, query, ordering and rating checks before stopping at or below this boundary. No old files are fetched by the refresh.
 - Start work through the existing daemon or `jobs_tick`. Pause, resume or retry the returned ID through `download_control`. Failed or deferred runs cannot advance the chain. Use a normal full submission to backfill late tags, changed historical posts, a different policy or incomplete legacy checkpoints. Completed runs predating this feature need an explicit source and matching persisted outcomes, not a schema migration.
-- Each request queues **one** finite job. There is no recurring scheduler or automatic subscription on startup, including in restored and portable catalogs. Existing queued jobs still follow the normal daemon policy.
+- Each request queues **one** finite job. It does not create scheduled work. Existing queued jobs still follow the normal daemon policy.
+
+## Scheduled refresh (opt-in)
+
+Create a subscription from a completed eligible fixed-source run using the CLI operation `download_subscription` or `bdm_download` with the same operation:
+
+```json
+{"action":"create","download_id":42,"collection_id":8,"source":"safebooru","interval_seconds":21600,"request_id":"fox-subscribe-v1"}
+```
+
+The JSON above is the CLI input; in MCP wrap it as `input`. Use `{"action":"list"}` (optional `after_id`) for the status, latest download, and next eligibility time. To stop future starts, send `{"action":"control","subscription_id":1,"command":"pause"}`; `resume` starts a new interval and `cancel` ends the subscription permanently without removing job history. An already claimed download may finish. Use `download_control` on the head download to pause that work itself. To run the same chain manually, cancel the subscription then refresh its completed head.
+
+Both the subscription and the actual daemon process must opt in. Start `bdm daemon-serve` with the normal absolute paths plus **`--allow-writes --enable-refresh-schedules`**. Ordinary daemon start, single-shot `jobs_tick`, MCP and desktop never start scheduled work themselves. At most 64 non-cancelled subscriptions may share one local catalog binding; intervals are 30 minutes to 30 days. Creation and resume wait one full interval. The daemon checks only on idle ticks, at most once each 15 seconds, and serially starts at most one due download per check. Missed periods do not create multiple downloads. In-flight job expiry pauses the download; a failed, deferred or interrupted head does not advance the chain. Inspect and explicitly retry that job; after it completes, resume the schedule if it is blocked. Automatic source fallback and automatic restart of failed jobs are disabled here.
+
+The schedule belongs to the canonical project/catalog/library paths and the catalog's native file identity and creation time (filesystems that cannot supply these stay manual-only). Normal restart preserves it, but a copied catalog or same-path file replacement cannot activate the copied schedule. Official ModelScope backup/restore strips schedules in staged copies without changing your live catalog; the local relocation command and portable batches also strip them and reject packages containing schedule rows. Older BDM clients do not run the scheduler. Stop BDM before third-party in-place SQLite restore or replacement, and start without the enable flag to check subscriptions and re-enroll deliberately. In-place writes by external tools on the same file identity are not a supported restore mechanism or detectable by the file fence. Do not retry incremental jobs with binaries that predate incremental refresh support.
 
 ## Independent DINOv3 analysis work
 

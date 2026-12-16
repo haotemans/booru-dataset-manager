@@ -21,6 +21,7 @@ fn budget<T>(result: std::io::Result<T>) -> Result<T, IngestError> {
 
 mod annotations;
 mod guard;
+pub mod offline_snapshot;
 mod report;
 pub use report::{preview, Preview};
 #[cfg(test)]

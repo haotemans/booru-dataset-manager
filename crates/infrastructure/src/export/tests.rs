@@ -810,3 +810,185 @@ fn a_previous_machine_txt_cannot_authorize_pending_text_or_an_unrelated_crop() {
         first_index
     );
 }
+
+#[test]
+fn offline_snapshot_real_export_pins_original_and_rejects_corruption() {
+    let (mut f, mut job, root) = export_fixture();
+    let id = job.ids[0];
+    // A realistic f64 input is bound by the producer's annotation digest,
+    // not by reparsing and reserializing annotations in the snapshot consumer.
+    let provenance = r#"{"schema_version":"fixture","aesthetics":{"model":"fixture",
+        "rating":{"aesthetic_score":0.9278548327875292652,"composition_score":1.7,
+        "detail_score":2.6,"completion_score":3.5,"is_sketch":false,
+        "is_comic":false,"watermark":false,"reason":"Synthetic test"}}}"#;
+    f.repo
+        .connection
+        .execute(
+            "INSERT INTO media_quality(media_id,provenance) VALUES(?1,?2)",
+            rusqlite::params![id, provenance],
+        )
+        .unwrap();
+    run(
+        &mut f.repo,
+        &mut job,
+        &root,
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    let store = f.directory.path().join("snapshot_store");
+    fs::create_dir(&store).unwrap();
+    let store_in_export = root.join("wrong_store");
+    fs::create_dir(&store_in_export).unwrap();
+    assert!(offline_snapshot::create(&root, &store_in_export).is_err());
+    assert_eq!(fs::read_dir(&store_in_export).unwrap().count(), 0);
+
+    let before_image = fs::read(root.join(format!("media_{id}.png"))).unwrap();
+    let before_index = fs::read(root.join("annotations.jsonl")).unwrap();
+    let index_entry: serde_json::Value = serde_json::from_slice(&before_index).unwrap();
+    let export_receipt: serde_json::Value = serde_json::from_slice(
+        &fs::read(root.join(format!(".bdm-manifests/media_{id}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert!(index_entry["annotation_sha256"].is_string());
+    assert_eq!(
+        index_entry["annotation_sha256"],
+        export_receipt["requested_annotation_sha256"]
+    );
+    let first = offline_snapshot::create(&root, &store).unwrap();
+    assert_eq!(first.asset_count, 1);
+    let second = offline_snapshot::create(&root, &store).unwrap();
+    assert_eq!(first.snapshot_sha256, second.snapshot_sha256);
+    assert_eq!(fs::read_dir(store.join("snapshots")).unwrap().count(), 1);
+    assert_eq!(
+        fs::read(root.join(format!("media_{id}.png"))).unwrap(),
+        before_image
+    );
+    assert_eq!(
+        fs::read(root.join("annotations.jsonl")).unwrap(),
+        before_index
+    );
+
+    fs::write(
+        root.join(format!("media_{id}.png")),
+        b"changed training image",
+    )
+    .unwrap();
+    assert!(offline_snapshot::create(&root, &store).is_err());
+    assert_eq!(fs::read_dir(store.join("snapshots")).unwrap().count(), 1);
+    // Store verification has no dependency on the export, project or catalog.
+    fs::remove_dir_all(&root).unwrap();
+    let verified = offline_snapshot::verify(&store, first.snapshot_sha256).unwrap();
+    assert_eq!(verified.asset_count, 1);
+
+    // Even a semantics-preserving rewrite must fail on manifest bytes.
+    let manifest = store
+        .join("snapshots")
+        .join(format!("{}.jsonl", first.snapshot_sha256));
+    let original_manifest = fs::read(&manifest).unwrap();
+    let mut nearly_same = original_manifest.clone();
+    let boundary = nearly_same.iter().position(|&byte| byte == b'\n').unwrap();
+    nearly_same.insert(boundary, b' ');
+    fs::write(&manifest, &nearly_same).unwrap();
+    assert!(offline_snapshot::verify(&store, first.snapshot_sha256).is_err());
+    fs::write(&manifest, &original_manifest).unwrap();
+    offline_snapshot::verify(&store, first.snapshot_sha256).unwrap();
+
+    let hash = format!("{:x}", Sha256::digest(&before_image));
+    let pinned_image = store.join("blobs").join(&hash[..2]).join(&hash[2..]);
+    assert_eq!(fs::read(&pinned_image).unwrap(), before_image);
+    fs::write(&pinned_image, b"corrupted snapshot data").unwrap();
+    assert!(offline_snapshot::verify(&store, first.snapshot_sha256).is_err());
+    fs::remove_file(&pinned_image).unwrap();
+    assert!(offline_snapshot::verify(&store, first.snapshot_sha256).is_err());
+}
+
+#[test]
+fn offline_snapshot_requires_finalized_index_and_approved_text() {
+    let (mut f, mut job, root) = export_fixture();
+    let id = job.ids[0];
+    run(
+        &mut f.repo,
+        &mut job,
+        &root,
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    let store = f.directory.path().join("snapshot_store");
+    fs::create_dir(&store).unwrap();
+    let marker_path = root.join(".bdm-manifests/annotations-index.json");
+    let marker = fs::read(&marker_path).unwrap();
+    let mut pending: serde_json::Value = serde_json::from_slice(&marker).unwrap();
+    pending["pending_sha256"] = pending["sha256"].clone();
+    fs::write(&marker_path, serde_json::to_vec(&pending).unwrap()).unwrap();
+    assert!(offline_snapshot::create(&root, &store).is_err());
+    assert!(!store.join("snapshots").exists());
+
+    fs::write(&marker_path, marker).unwrap();
+    let pair_receipt = root.join(format!(".bdm-manifests/media_{id}.json"));
+    let actual = fs::read(&pair_receipt).unwrap();
+    let mut mismatched: serde_json::Value = serde_json::from_slice(&actual).unwrap();
+    mismatched["requested_annotation_sha256"] = "dd".repeat(32).into();
+    fs::write(&pair_receipt, serde_json::to_vec(&mismatched).unwrap()).unwrap();
+    assert!(offline_snapshot::create(&root, &store).is_err());
+    assert_eq!(fs::read_dir(store.join("snapshots")).unwrap().count(), 0);
+    fs::write(pair_receipt, actual).unwrap();
+
+    let text = root.join(format!("media_{id}.txt"));
+    fs::write(&text, b"outside write").unwrap();
+    assert!(offline_snapshot::create(&root, &store).is_err());
+    assert_eq!(fs::read_dir(store.join("snapshots")).unwrap().count(), 0);
+    assert_eq!(fs::read(text).unwrap(), b"outside write");
+}
+
+#[test]
+fn offline_snapshot_new_caption_does_not_duplicate_shared_image() {
+    let (mut f, mut job, output) = export_fixture();
+    let store = f.directory.path().join("snapshot_store");
+    fs::create_dir(&store).unwrap();
+    let cancel = AtomicBool::new(false);
+    run(&mut f.repo, &mut job, &output, &cancel, |_| {}).unwrap();
+    let first = offline_snapshot::create(&output, &store).unwrap();
+    let image = f.repo.media_by_id(job.ids[0]).unwrap().unwrap();
+    let count_objects = || -> usize {
+        fs::read_dir(store.join("blobs"))
+            .unwrap()
+            .map(|shard| fs::read_dir(shard.unwrap().path()).unwrap().count())
+            .sum()
+    };
+    assert_eq!(count_objects(), 5);
+
+    f.repo
+        .write_artifact(
+            &image,
+            "caption",
+            "A new landscape description.",
+            "test",
+            "complete",
+        )
+        .unwrap();
+    // Reusing the export directory preserves existing text by design.
+    // A new snapshot must not quietly adopt that older TXT.
+    job.cursor = 0;
+    run(&mut f.repo, &mut job, &output, &cancel, |_| {}).unwrap();
+    assert!(offline_snapshot::create(&output, &store).is_err());
+    assert_eq!(fs::read_dir(store.join("snapshots")).unwrap().count(), 1);
+    let objects_before_revision = count_objects();
+    let revised = f.directory.path().join("revised-training");
+    job.destination = revised.display().to_string();
+    job.cursor = 0;
+    run(&mut f.repo, &mut job, &revised, &cancel, |_| {}).unwrap();
+    let second = offline_snapshot::create(&revised, &store).unwrap();
+    assert_ne!(first.snapshot_sha256, second.snapshot_sha256);
+    // New TXT, receipt, index, and index receipt; unchanged image is reused.
+    assert_eq!(count_objects(), objects_before_revision + 4);
+    for snapshot in [first, second] {
+        assert_eq!(
+            offline_snapshot::verify(&store, snapshot.snapshot_sha256)
+                .unwrap()
+                .asset_count,
+            1
+        );
+    }
+}
