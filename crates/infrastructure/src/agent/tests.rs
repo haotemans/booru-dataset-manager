@@ -644,6 +644,21 @@ fn queued_query_download_creates_and_reuses_collection_idempotently() {
     );
 }
 
+fn reviewed_delete(
+    service: &AgentService,
+    op: &str,
+    input: serde_json::Value,
+) -> serde_json::Value {
+    let denied = service.execute(op, input.clone());
+    assert!(denied.is_error);
+    assert_eq!(denied.metadata["code"], "permission_denied");
+    let review = service.review_deletion(op, input).unwrap();
+    assert_eq!(review.impact()["operation"], op);
+    let reply = service.approve_deletion(review).unwrap();
+    assert!(!reply.is_error);
+    reply.metadata
+}
+
 #[test]
 fn delete_rejected_requires_confirm_and_reject_decision_and_preserves_survivor() {
     use image::ImageEncoder;
@@ -727,7 +742,7 @@ fn delete_rejected_requires_confirm_and_reject_decision_and_preserves_survivor()
         .is_error
     );
 
-    let deleted = ok(
+    let deleted = reviewed_delete(
         &s,
         "delete_rejected",
         json!({
@@ -2115,7 +2130,17 @@ fn delete_media_deletes_unreviewed_or_leased_guarded_items_and_preserves_survivo
         .find(|m| m.id != m1.id)
         .unwrap();
 
-    // A conflict on the last member must leave the entire batch untouched.
+    // A conflict on the last member must leave the entire batch untouched,
+    // even when a native host attempts to prepare the actual approval.
+    assert!(service(&f, true)
+        .review_deletion(
+            "delete_media",
+            json!({
+                "media_ids":[m1.id,m2.id], "expected_sha256":[m1.sha256,"stale"],
+                "confirm":true, "reason":"batch conflict", "model":"test-model"
+            })
+        )
+        .is_err());
     let stale = service(&f, true).execute(
         "delete_media",
         json!({
@@ -2176,7 +2201,7 @@ fn delete_media_deletes_unreviewed_or_leased_guarded_items_and_preserves_survivo
     );
 
     // Direct deletion works without prior agent_reviews rejection and preserves survivor links.
-    let deleted = ok(
+    let deleted = reviewed_delete(
         &s,
         "delete_media",
         json!({
@@ -2208,7 +2233,7 @@ fn delete_media_deletes_unreviewed_or_leased_guarded_items_and_preserves_survivo
             json!({"caption": "A blue square.", "reason": "Observed", "model": "test"}),
         ),
     );
-    let deleted_after_work = ok(
+    let deleted_after_work = reviewed_delete(
         &s_work,
         "delete_media",
         json!({

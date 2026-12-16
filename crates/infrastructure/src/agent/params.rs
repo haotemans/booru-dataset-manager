@@ -203,18 +203,18 @@ pub struct PairArgs {
     pub model: String,
 }
 
-#[derive(Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DeleteRejectedArgs {
     /// 1..=64 distinct media IDs already queued with decision='reject' in agent_reviews.
     pub media_ids: Vec<i64>,
-    /// Must be true to permanently delete the queued files from disk and catalog.
+    /// Legacy request flag; never an approval. Permanent deletion requires trusted local review.
     pub confirm: bool,
     pub reason: String,
     pub model: String,
 }
 
-#[derive(Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DeleteMediaArgs {
     /// 1..=64 distinct media IDs to permanently delete from disk and catalog.
@@ -225,7 +225,7 @@ pub struct DeleteMediaArgs {
     /// Optional surviving media ID outside media_ids to inherit collection, source, and text associations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub survivor_id: Option<i64>,
-    /// Must be true to permanently delete files from disk and catalog.
+    /// Legacy request flag; never an approval. Permanent deletion requires trusted local review.
     pub confirm: bool,
     pub reason: String,
     pub model: String,
