@@ -1,0 +1,233 @@
+use super::*;
+use std::{process::Command, thread, time::Instant};
+
+const GIB: u64 = 1 << 30;
+
+fn ten() -> io::Result<u64> {
+    Ok(RECOVERY_FLOOR + 10 * GIB)
+}
+
+fn wait_for(predicate: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !predicate() {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "test process stalled"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn worker(index: &str) {
+    let dir = std::env::current_dir().unwrap();
+    let target = dir.join(index);
+    let _catalog = crate::catalog::SqliteCatalog::open(&target.join("catalog.sqlite3")).unwrap();
+    fs::write(dir.join(format!("ready-{index}")), []).unwrap();
+    wait_for(|| dir.join("start").exists());
+    match reserve_at(&dir.join("registry"), &target, 6 * GIB, ten) {
+        Ok(lease) => {
+            assert_eq!(lease.admitted_bytes, 6 * GIB);
+            lease.check(&target).unwrap();
+            fs::write(dir.join(format!("held-{index}")), []).unwrap();
+            wait_for(|| dir.join("release").exists());
+            drop(lease);
+        }
+        Err(e) if e.kind() == ErrorKind::StorageFull => {
+            fs::write(dir.join(format!("wait-{index}")), []).unwrap();
+        }
+        other => panic!("unexpected admission: {other:?}"),
+    }
+}
+
+#[test]
+fn two_catalogs_share_capacity_and_killed_owner_is_reclaimed() {
+    // Only the OS free-space *number* is synthetic. Two real test processes,
+    // two SQLite catalogs, the actual lock protocol, no allocation of GiBs.
+    if let Ok(index) = std::env::var("BDM_TEST_VOLUME_RACE_CHILD") {
+        assert!(matches!(index.as_str(), "a" | "b"));
+        return worker(&index);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("a")).unwrap();
+    #[cfg(unix)]
+    {
+        fs::create_dir(root.join("real-b")).unwrap();
+        std::os::unix::fs::symlink(root.join("real-b"), root.join("b")).unwrap();
+    }
+    #[cfg(windows)]
+    fs::create_dir(root.join("b")).unwrap();
+    let mut children = ["a", "b"].map(|index| {
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "volume_budget::tests::two_catalogs_share_capacity_and_killed_owner_is_reclaimed",
+            ])
+            .current_dir(root)
+            .env("BDM_TEST_VOLUME_RACE_CHILD", index)
+            .spawn()
+            .unwrap()
+    });
+
+    wait_for(|| root.join("ready-a").exists() && root.join("ready-b").exists());
+    fs::write(root.join("start"), []).unwrap();
+    for index in ["a", "b"] {
+        wait_for(|| {
+            ["held", "wait"]
+                .iter()
+                .any(|s| root.join(format!("{s}-{index}")).exists())
+        });
+    }
+    let held = ["a", "b"].map(|i| root.join(format!("held-{i}")).exists());
+    assert_ne!(held[0], held[1]);
+    let winner = usize::from(held[1]);
+    assert!(children[1 - winner].wait().unwrap().success());
+    let registry = root.join("registry");
+    let extra = reserve_at(&registry, root, 4 * GIB, ten).unwrap();
+    assert_eq!(
+        reserve_at(&registry, root, 1, ten).unwrap_err().kind(),
+        ErrorKind::StorageFull
+    );
+    children[winner].kill().unwrap();
+    assert!(!children[winner].wait().unwrap().success());
+    let replacement = reserve_at(&registry, root, 6 * GIB, ten).unwrap();
+    assert_eq!(
+        reserve_at(&registry, root, 1, ten).unwrap_err().kind(),
+        ErrorKind::StorageFull
+    );
+    drop((extra, replacement));
+    let all = reserve_at(&registry, root, 10 * GIB, ten).unwrap();
+    all.check(root).unwrap();
+    assert!(fs::metadata(registry.join("claims.sqlite3")).unwrap().len() < (1 << 20));
+    assert!(fs::read_dir(&registry).unwrap().count() <= 3);
+}
+
+#[test]
+fn stale_generation_or_replaced_directory_blocks_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("registry");
+    let target = dir.path().join("target");
+    fs::create_dir(&target).unwrap();
+    let lease = reserve_at(&registry, &target, 1, ten).unwrap();
+    lease.check(&target).unwrap();
+    fs::rename(&target, dir.path().join("old")).unwrap();
+    fs::create_dir(&target).unwrap();
+    assert!(lease.check(&target).is_err());
+    let old = dir.path().join("old");
+    lease.check(&old).unwrap();
+    let db = Connection::open(registry.join("claims.sqlite3")).unwrap();
+    db.execute("UPDATE claims SET generation=randomblob(16)", [])
+        .unwrap();
+    assert!(lease.check(&old).is_err());
+}
+
+#[test]
+fn free_space_floor_checked_without_overflow_or_partial_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path();
+    let registry = target.join("registry");
+    for (free, request) in [
+        (0, 0),
+        (RECOVERY_FLOOR - 1, 1),
+        (RECOVERY_FLOOR, 1),
+        (u64::MAX, u64::MAX),
+    ] {
+        assert_eq!(
+            reserve_at(&registry, target, request, || Ok(free))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::StorageFull
+        );
+    }
+    let a = reserve_at(&registry, target, 6 * GIB, ten).unwrap();
+    let b = reserve_at(&registry, target, 4 * GIB, ten).unwrap();
+    drop(a);
+    assert_eq!(
+        reserve_at(&registry, target, 6 * GIB, || Ok(RECOVERY_FLOOR + 8 * GIB))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::StorageFull
+    );
+    drop(b);
+}
+
+#[test]
+fn missing_recorded_lock_does_not_silently_reset_reservations() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("registry");
+    drop(reserve_at(&registry, dir.path(), 1, ten).unwrap());
+    fs::remove_file(registry.join("1.lock")).unwrap();
+    assert!(reserve_at(&registry, dir.path(), 1, ten).is_err());
+}
+
+#[test]
+fn real_export_pauses_before_writing_a_pair_then_resumes() {
+    use bdm_ports::IngestRepository;
+    use std::sync::atomic::AtomicBool;
+
+    let mut f = crate::workflow_tests::fixture();
+    let root = f.directory.path().join("library");
+    let cancel = AtomicBool::new(false);
+    f.repo
+        .import(&f.post, &root, f.collection, 800, &cancel, &f.provider)
+        .unwrap();
+    let media = f.repo.list_media().unwrap().remove(0);
+    f.repo.set_media_keep(media.id, true).unwrap();
+    f.repo
+        .write_artifact(&media, "caption", "A landscape.", "test", "complete")
+        .unwrap();
+    let mut job = f.repo.new_workflow("export", vec![media.id]).unwrap();
+    job.mode = "caption".into();
+    let destination = f.directory.path().join("导出 目录");
+    let pair = destination.join(format!("media_{}", media.id));
+    let image = pair.join(format!("media_{}.png", media.id));
+    let txt = pair.join(format!("media_{}.txt", media.id));
+    let receipt = pair.join("manifest.json");
+
+    // Hold all credit in this test's private registry only. The export takes
+    // the normal public path and measures actual free bytes on this volume.
+    let held = reserve_at(&budget_root().unwrap(), &root, i64::MAX as u64, || {
+        Ok(u64::MAX)
+    })
+    .unwrap();
+    let result = crate::export::run(&mut f.repo, &mut job, &destination, &cancel, |_| {});
+    assert!(result.is_err());
+    assert_eq!(job.state, "paused");
+    assert_eq!(job.cursor, 0);
+    assert!(!image.exists() && !txt.exists() && !receipt.exists());
+    let mut job = f
+        .repo
+        .list_workflows()
+        .unwrap()
+        .into_iter()
+        .find(|other| other.id == job.id)
+        .unwrap();
+    assert_eq!(job.state, "paused");
+    assert_eq!(job.cursor, 0);
+    drop(held);
+    crate::export::run(&mut f.repo, &mut job, &destination, &cancel, |_| {}).unwrap();
+    assert_eq!(job.state, "completed");
+    assert_eq!(fs::read(&image).unwrap(), fs::read(&media.path).unwrap());
+    assert_eq!(fs::read_to_string(&txt).unwrap(), "A landscape.");
+    assert!(receipt.is_file());
+}
+
+#[test]
+fn foreign_database_or_future_ledger_is_left_untouched() {
+    for sql in [
+        "CREATE TABLE SQLiteData(v TEXT)",
+        "PRAGMA user_version=2",
+        "PRAGMA application_id=42",
+        "PRAGMA user_version=1",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let registry = root.path().join("registry");
+        prepare(&registry).unwrap();
+        let db = registry.join("claims.sqlite3");
+        Connection::open(&db).unwrap().execute_batch(sql).unwrap();
+        let before = fs::read(&db).unwrap();
+        assert!(reserve_at(&registry, root.path(), 1, ten).is_err());
+        assert_eq!(before, fs::read(&db).unwrap());
+    }
+}
