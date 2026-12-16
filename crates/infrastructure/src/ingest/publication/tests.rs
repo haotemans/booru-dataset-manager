@@ -247,3 +247,113 @@ fn replaced_stage_or_hardlinked_sidecar_is_not_promoted() {
     assert!(!target.exists());
     assert_eq!(fs::read(linked).unwrap(), b"");
 }
+#[test]
+fn legacy_normalized_import_holds_unverified_original_and_recovers_verified_archive() {
+    let mut f = fixture();
+    let root = f.directory.path().join("library");
+    let source = f.directory.path().join("transparent.png");
+    image::RgbaImage::from_pixel(32, 32, image::Rgba([100, 40, 20, 127]))
+        .save(&source)
+        .unwrap();
+    let source_bytes = fs::read(&source).unwrap();
+    let md5 = format!("{:x}", md5::Md5::digest(&source_bytes));
+    let spec = LocalImportSpec {
+        path: source.clone(),
+        collection_id: f.collection,
+        minimum_short_side: 1,
+        flatten_transparency: true,
+        keep: true,
+        artist: "illustrator".into(),
+        character: "character".into(),
+        general_tags: "legacy".into(),
+        rating: "g".into(),
+    };
+    f.repo.connection.execute_batch(
+        "CREATE TEMP TRIGGER reject_legacy BEFORE INSERT ON media BEGIN SELECT RAISE(ABORT,'test'); END;"
+    ).unwrap();
+    assert!(f.repo.import_local_file(&root, &spec).is_err());
+    f.repo
+        .connection
+        .execute_batch("DROP TRIGGER reject_legacy")
+        .unwrap();
+    let Journal::PublishV1 { mut media, .. } = serde_json::from_str(&pending(&f.repo)).unwrap();
+    let archive = media.path.with_file_name("downloaded-original.png");
+    let derived_bytes = fs::read(&media.path).unwrap();
+    assert_ne!(derived_bytes, source_bytes);
+    assert_eq!(fs::read(&archive).unwrap(), source_bytes);
+
+    let set_legacy = |repo: &SqliteCatalog, value: &StoredMedia| {
+        let token = serde_json::to_string(value).unwrap();
+        repo.connection
+            .execute(
+                "UPDATE import_journal SET metadata=?1 WHERE md5=?2",
+                rusqlite::params![token, md5],
+            )
+            .unwrap();
+        token
+    };
+    let expect_held = |repo: &mut SqliteCatalog, token: &str| {
+        assert_eq!(repo.recover_imports(), Err(IngestError::Integrity));
+        assert_eq!(pending(repo), token);
+        assert!(repo.list_media().unwrap().is_empty());
+    };
+    let token = set_legacy(&f.repo, &media);
+
+    // Even a valid, same-sized derivative is not the exact source file.
+    fs::write(&archive, &derived_bytes).unwrap();
+    expect_held(&mut f.repo, &token);
+    assert_eq!(fs::read(&archive).unwrap(), derived_bytes);
+
+    fs::remove_file(&archive).unwrap();
+    expect_held(&mut f.repo, &token);
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&source, &archive).unwrap();
+        expect_held(&mut f.repo, &token);
+        fs::remove_file(&archive).unwrap();
+    }
+
+    // A legacy row lacking the source fingerprint cannot assert that the
+    // derivative or an archive of uncertain provenance is the original.
+    let actual_source_sha = std::mem::take(&mut media.source_sha256);
+    let no_source_hash = set_legacy(&f.repo, &media);
+    expect_held(&mut f.repo, &no_source_hash);
+    fs::write(&archive, &source_bytes).unwrap();
+    expect_held(&mut f.repo, &no_source_hash);
+
+    media.source_sha256 = actual_source_sha;
+    set_legacy(&f.repo, &media);
+    for _ in 0..2 {
+        f.repo.recover_imports().unwrap();
+    }
+    let saved = f.repo.list_media().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].source_sha256, media.source_sha256);
+    assert_eq!(saved[0].sha256, media.sha256);
+    assert_eq!(fs::read(archive).unwrap(), source_bytes);
+    assert_eq!(fs::read(source).unwrap(), source_bytes);
+    assert_eq!(fs::read(&saved[0].path).unwrap(), derived_bytes);
+}
+
+#[test]
+fn legacy_unmodified_import_without_source_sha_recovers_by_source_md5_and_working_sha() {
+    let (mut f, _, target) = blocked_import(true);
+    let Journal::PublishV1 { mut media, .. } = serde_json::from_str(&pending(&f.repo)).unwrap();
+    media.source_sha256.clear();
+    f.repo
+        .connection
+        .execute(
+            "UPDATE import_journal SET metadata=?1 WHERE md5=?2",
+            rusqlite::params![serde_json::to_string(&media).unwrap(), media.post.md5],
+        )
+        .unwrap();
+    f.repo.recover_imports().unwrap();
+    let saved = f.repo.list_media().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].sha256, media.sha256);
+    assert_eq!(
+        fs::read(target.join("original.png")).unwrap(),
+        f.provider.bytes
+    );
+}

@@ -110,6 +110,33 @@ fn verify_package(directory: &Path, media: &StoredMedia, preview: &str) -> Resul
     Ok(())
 }
 
+fn verify_legacy_package(directory: &Path, media: &StoredMedia) -> Result<(), IngestError> {
+    if !present(&media.path, false)? || !present(&media.thumbnail, false)? {
+        return Err(IngestError::Integrity);
+    }
+    let bytes = super::read_capped_bytes(&media.path)?;
+    if format!("{:x}", Sha256::digest(&bytes)) != media.sha256
+        || validate(&bytes, &media.post, media.minimum_short_side).is_err()
+    {
+        return Err(IngestError::Integrity);
+    }
+    let archive = directory.join(format!("downloaded-original.{}", media.post.file_ext));
+    if media.source_sha256.is_empty() {
+        // Old records without a source hash can attest only to an
+        // unmodified working file. Never infer that the flattened image
+        // is the source, or trust an unverified archive by its name.
+        if present(&archive, false)? || format!("{:x}", md5::Md5::digest(&bytes)) != media.post.md5
+        {
+            return Err(IngestError::Integrity);
+        }
+    } else if (media.source_sha256 != media.sha256 || present(&archive, false)?)
+        && hash(&archive)? != media.source_sha256
+    {
+        return Err(IngestError::Integrity);
+    }
+    Ok(())
+}
+
 fn target(media: &StoredMedia) -> Result<&Path, IngestError> {
     let directory = media.path.parent().ok_or(IngestError::Integrity)?;
     let originals = directory.parent().ok_or(IngestError::Integrity)?;
@@ -206,17 +233,7 @@ impl SqliteCatalog {
         // v7 wrote bare StoredMedia with no staging identity. Never guess a
         // source by enumerating stray .import-* directories.
         let media: StoredMedia = storage(serde_json::from_str(token))?;
-        if media.post.md5 != md5
-            || !present(target(&media)?, true)?
-            || !present(&media.path, false)?
-            || !present(&media.thumbnail, false)?
-        {
-            return Err(IngestError::Integrity);
-        }
-        let bytes = super::read_capped_bytes(&media.path)?;
-        if format!("{:x}", Sha256::digest(&bytes)) != media.sha256
-            || validate(&bytes, &media.post, media.minimum_short_side).is_err()
-        {
+        if media.post.md5 != md5 {
             return Err(IngestError::Integrity);
         }
         self.commit_media(&media, Some(token), None)
@@ -248,6 +265,8 @@ pub(super) fn finish(
     }
     if let Ok(Journal::PublishV1 { preview_hash, .. }) = serde_json::from_str(token) {
         verify_package(directory, media, &preview_hash)?;
+    } else {
+        verify_legacy_package(directory, media)?;
     }
     sync_dir(originals)?;
     sync_dir(originals.parent().ok_or(IngestError::Integrity)?)
