@@ -14,7 +14,7 @@ pub mod source_use;
 mod state;
 mod tools;
 pub use service::{AgentService, ServiceReply};
-pub use state::{snapshot, AgentSnapshot};
+pub use state::{snapshot, AgentSnapshot, CatalogObserver};
 pub use tools::DeletionReview;
 #[cfg(test)]
 mod tests;
@@ -350,6 +350,10 @@ impl AgentServer {
                 | "quality_scan"
                 | "aesthetic_scan"
                 | "character_repair"
+                | "character_relations_status"
+                | "character_relations_discover"
+                | "character_relations_decide"
+                | "character_override"
                 | "doctor"
                 | "download_submit"
                 | "download_query_submit"

@@ -12,6 +12,34 @@ pub struct AgentSnapshot {
     pub rejected: BTreeSet<usize>,
 }
 
+/// A persistent read-only connection observes commits from every other catalog
+/// connection, including native edits which do not append an audit event.
+/// SQLite data_version values are comparable only on this same connection.
+pub struct CatalogObserver {
+    connection: Connection,
+}
+
+impl CatalogObserver {
+    pub fn open(path: &Path) -> Result<Self, IngestError> {
+        let connection = storage(Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ))?;
+        storage(connection.busy_timeout(Duration::from_millis(100)))?;
+        Ok(Self { connection })
+    }
+
+    pub fn snapshot(&self) -> Result<AgentSnapshot, IngestError> {
+        // Read the version before the rows: a concurrent commit will either be
+        // included now or cause another refresh on the next poll.
+        let revision = storage(
+            self.connection
+                .pragma_query_value(None, "data_version", |r| r.get(0)),
+        )?;
+        read_snapshot(&self.connection, revision)
+    }
+}
+
 pub fn snapshot(path: &Path) -> Result<AgentSnapshot, IngestError> {
     let connection = storage(Connection::open_with_flags(
         path,
@@ -26,6 +54,10 @@ pub fn snapshot(path: &Path) -> Result<AgentSnapshot, IngestError> {
         [],
         |r| r.get(0),
     ))?;
+    read_snapshot(&connection, revision)
+}
+
+fn read_snapshot(connection: &Connection, revision: i64) -> Result<AgentSnapshot, IngestError> {
     let mut query = storage(connection.prepare("SELECT a.media_id FROM agent_reviews a JOIN media m ON a.media_id=m.id WHERE a.decision='reject' AND a.image_sha256=json_extract(m.metadata,'$.sha256')"))?;
     let ids: Vec<i64> = storage(
         query
