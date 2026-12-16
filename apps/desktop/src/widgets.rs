@@ -326,25 +326,15 @@ pub struct TaskRow<'a> {
     pub title: &'a str,
     pub subtitle: &'a str,
     pub state: &'a str,
-    pub color: Color32,
     pub action: Option<&'a str>,
     pub enabled: bool,
     pub error: Option<&'a str>,
 }
 
-pub fn task_state(state: &str) -> (&'static str, Color32) {
-    match state {
-        "completed" => ("已完成", ACCENT),
-        "running" => ("进行中", ACCENT),
-        "paused" | "interrupted" | "cancelled" => ("已暂停", MUTED),
-        "queued" => ("等待中", MUTED),
-        "needs_model" => ("模型未就绪", AMBER),
-        "awaiting_approval" => ("待确认", AMBER),
-        "deferred" => ("待重试", AMBER),
-        "failed" => ("失败", DANGER),
-        _ => ("未完成", MUTED),
-    }
-}
+mod task_status;
+pub(crate) use task_status::{task_badge, task_label};
+
+const TASK_STATE_WIDTH: f32 = 94.0;
 
 /// Shared task hierarchy: identity, fixed status/action columns, then readable metrics.
 pub fn task_row(ui: &mut Ui, row: TaskRow<'_>, details: impl FnOnce(&mut Ui)) -> bool {
@@ -353,7 +343,7 @@ pub fn task_row(ui: &mut Ui, row: TaskRow<'_>, details: impl FnOnce(&mut Ui)) ->
         ui.spacing_mut().item_spacing.y = 4.0;
         ui.spacing_mut().button_padding = vec2(10.0, 4.0);
         let mut clicked = false;
-        let title_width = (ui.available_width() - 170.0).max(80.0);
+        let title_width = (ui.available_width() - TASK_STATE_WIDTH - 74.0 - 16.0).max(80.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.allocate_ui_with_layout(
@@ -370,11 +360,11 @@ pub fn task_row(ui: &mut Ui, row: TaskRow<'_>, details: impl FnOnce(&mut Ui)) ->
                 },
             );
             ui.allocate_ui_with_layout(
-                vec2(80.0, 30.0),
+                vec2(TASK_STATE_WIDTH, 30.0),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    ui.set_width(80.0);
-                    badge(ui, row.state, row.color);
+                    ui.set_width(TASK_STATE_WIDTH);
+                    task_badge(ui, row.state);
                 },
             );
             ui.allocate_ui_with_layout(

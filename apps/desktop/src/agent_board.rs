@@ -28,13 +28,8 @@ pub(crate) struct Board {
 
 fn label(stage: &str) -> &str {
     match stage {
-        "queued" => "排队中",
-        "running" => "进行中",
-        "paused" => "已暂停",
-        "pausing" => "暂停中",
-        "prepare" => "去重检查",
-        "screen" => "本地与美学筛选",
-        "empty" => "无待标注图片",
+        "queued" | "running" | "paused" | "pausing" | "prepare" | "screen" | "empty" | "failed"
+        | "recovery_required" | "completed" | "cancelled" => task_label(stage),
         "waiting" => "等待检查",
         "held" => "筛选拦截",
         "passed" => "预检通过",
@@ -43,11 +38,8 @@ fn label(stage: &str) -> &str {
         "final" => "裁后复查",
         "annotation" => "联合标注",
         "review" => "待人工审核",
+        // An individual image can be deliberately deferred, unlike a failed download.
         "deferred" => "已延后",
-        "failed" => "失败",
-        "recovery_required" => "待恢复",
-        "completed" => "已完成",
-        "cancelled" => "已取消",
         "local" | "local_running" => "本地预检",
         "short_side" => "短边不足",
         "low_contrast" => "低对比度",
@@ -256,10 +248,10 @@ impl BdmApp {
                         .selected_text(name(batch)).show_ui(ui,|ui|{
                             ui.selectable_value(&mut selection,None,"自动跟随进行中的任务");
                             for b in &board.data.batches{
-                                ui.selectable_value(&mut selection,Some(b.key),format!("{} · {}",name(b),label(&b.state)));
+                                ui.selectable_value(&mut selection,Some(b.key),format!("{} · {}",name(b),task_label(&b.state)));
                             }
                         });
-                    ui.colored_label(if batch.live(){ACCENT}else{MUTED},format!("• {}",label(&batch.state)));
+                    task_badge(ui, &batch.state);
                     if let Some(job)=batch.job{ui.colored_label(MUTED, format!("任务 #{job}"));}
                     if ui.button("复制接手指令").on_hover_text("粘贴给 Agent，接着当前进度处理").clicked(){
                         let scope=if batch.key>0{format!("download_id={}",batch.key)}else{format!("job_id={}",-batch.key)};
@@ -556,6 +548,9 @@ mod tests {
         let output = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| app.board_page(ui));
         });
+        assert!(output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == "进行中")
+        }));
         let body = egui::TextStyle::Body.resolve(&ctx.style());
         for sample in ["• 视觉初审", "#1", "8.7", "67%", "复制接手指令"] {
             let text = output.shapes.iter().find_map(|shape| match &shape.shape {

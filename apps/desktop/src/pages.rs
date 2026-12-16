@@ -764,6 +764,8 @@ mod tests {
                 for label in [
                     "图片下载",
                     "dashboard_download_fixture",
+                    "已中断",
+                    "已暂停",
                     "去重",
                     "文本优化",
                     "导出",

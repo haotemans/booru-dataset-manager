@@ -918,7 +918,6 @@ impl BdmApp {
                     ui.separator();
                     ui.add_space(6.0);
                 }
-                let (state, color) = task_state(&job.state);
                 let active = self.ingest_active();
                 let managed = self
                     .catalog
@@ -957,8 +956,7 @@ impl BdmApp {
                             job.source_label(),
                             job.minimum_short_side
                         ),
-                        state,
-                        color,
+                        state: &job.state,
                         action,
                         enabled: !self.demo && !self.is_capture(),
                         error: job.error.as_deref().or(job.fallback_reason.as_deref()),
