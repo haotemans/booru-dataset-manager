@@ -3296,3 +3296,128 @@ fn desktop_startup_skips_held_missing_tags_and_external_text_without_touching_ot
     );
     assert_eq!(repo.held_deletion_ids().unwrap(), vec![held.id]);
 }
+
+#[cfg(test)]
+mod held_deletion_safety {
+    use super::{fixture, Fixture};
+    use bdm_domain::ingest::StoredMedia;
+    use bdm_ports::IngestRepository;
+    use image::ImageEncoder;
+    use md5::{Digest, Md5};
+    use rusqlite::params;
+    use std::{fs, sync::atomic::AtomicBool};
+    fn pair() -> (Fixture, StoredMedia, StoredMedia) {
+        let mut f = fixture();
+        let dir = f.directory.path().join("library");
+        let cancel = AtomicBool::new(false);
+        f.repo
+            .import(&f.post, &dir, f.collection, 800, &cancel, &f.provider)
+            .unwrap();
+        let a = f.repo.list_media().unwrap().remove(0);
+        let image = image::load_from_memory(&f.provider.bytes)
+            .unwrap()
+            .to_rgb8();
+        let mut out = Vec::new();
+        image::codecs::png::PngEncoder::new_with_quality(
+            &mut out,
+            image::codecs::png::CompressionType::Best,
+            image::codecs::png::FilterType::NoFilter,
+        )
+        .write_image(image.as_raw(), 800, 800, image::ExtendedColorType::Rgb8)
+        .unwrap();
+        f.provider.bytes = out;
+        let mut next = f.post.clone();
+        next.id += 1;
+        next.md5 = format!("{:x}", Md5::digest(&f.provider.bytes));
+        next.file_size = f.provider.bytes.len() as u64;
+        f.repo
+            .import(&next, &dir, f.collection, 800, &cancel, &f.provider)
+            .unwrap();
+        let b = f
+            .repo
+            .list_media()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.id != a.id)
+            .unwrap();
+        assert_ne!(a.sha256, b.sha256);
+        (f, a, b)
+    }
+
+    fn source_owner(f: &Fixture, m: &StoredMedia) -> i64 {
+        f.repo
+            .connection
+            .query_row(
+                "SELECT media_id FROM media_sources WHERE provider='danbooru' AND post_id=?1",
+                [m.post.id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    fn legacy_remap(f: &mut Fixture, a: &StoredMedia, b: &StoredMedia) {
+        // 仅构造旧版异常退出的起点。实际恢复、写入和解除挂起均调用业务接口。
+        let tx = f.repo.connection.transaction().unwrap();
+        tx.execute("INSERT OR IGNORE INTO collection_media SELECT collection_id,?2 FROM collection_media WHERE media_id=?1",params![a.id,b.id]).unwrap();
+        tx.execute(
+            "UPDATE media_sources SET media_id=?2 WHERE media_id=?1",
+            params![a.id, b.id],
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE text_artifacts SET is_current=0,media_id=?2 WHERE media_id=?1",
+            params![a.id, b.id],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO deletion_journal VALUES(?1,?2)",
+            params![a.id, serde_json::to_string(a).unwrap()],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        f.repo.recover_deletions().unwrap();
+        assert_eq!(f.repo.held_deletion_ids().unwrap(), vec![a.id]);
+        assert_eq!(source_owner(f, a), b.id);
+    }
+
+    #[test]
+    fn held_tags_must_survive_normalization() {
+        let (mut f, a, b) = pair();
+        legacy_remap(&mut f, &a, &b);
+        let tags = a.path.with_extension("tags.txt");
+        fs::write(&tags, b"only copy of manual tags").unwrap();
+        f.repo.recover_import_tags().unwrap();
+        f.repo.materialize_artifacts().unwrap();
+        assert_eq!(fs::read(&tags).unwrap(), b"only copy of manual tags");
+        let _ = f.repo.normalize_media(&a);
+        assert!(
+            fs::read(&tags).is_ok_and(|t| t == b"only copy of manual tags"),
+            "held manual tags changed"
+        );
+    }
+
+    #[test]
+    fn legacy_remap_must_not_be_cleared_by_recreating_tags() {
+        let (mut f, a, b) = pair();
+        let original_tags = fs::read_to_string(a.path.with_extension("tags.txt")).unwrap();
+        legacy_remap(&mut f, &a, &b);
+        // Simulate a prior repair that already recreated matching metadata and
+        // sidecars, but did not undo the separate source reassignment.
+        f.repo
+            .connection
+            .execute(
+                "INSERT INTO text_artifacts(media_id,kind,content,sha256,provenance,state)
+                 VALUES(?1,'tags',?2,?3,'fixture','complete')",
+                params![a.id, original_tags, "test-fixture"],
+            )
+            .unwrap();
+        let result = f.repo.keep_interrupted_deletion(a.id, &a.sha256);
+        assert_eq!(source_owner(&f, &a), b.id);
+        let held = f.repo.held_deletion_ids().unwrap();
+        assert!(
+            result.is_err() && held.contains(&a.id),
+            "released={}, held={held:?}, source still mapped to another image",
+            result.is_ok()
+        );
+    }
+}

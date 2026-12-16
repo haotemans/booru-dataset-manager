@@ -410,6 +410,20 @@ impl SqliteCatalog {
         state: &str,
         reviewed: bool,
     ) -> Result<(tempfile::NamedTempFile, std::path::PathBuf), IngestError> {
+        let held: bool = storage(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deletion_journal WHERE media_id=?1)",
+            [media.id],
+            |row| row.get(0),
+        ))?;
+        if held {
+            return Err(IngestError::StorageDetails(
+                serde_json::json!({
+                    "code":"deletion_review_required",
+                    "message":"Keep existing sidecars until the interrupted deletion is reconciled"
+                })
+                .to_string(),
+            ));
+        }
         let target = media
             .path
             .with_extension(if kind == "tags" { "tags.txt" } else { "txt" });
@@ -995,6 +1009,19 @@ impl SqliteCatalog {
             || media.sha256 != expected_sha256
             || !matches_working_file(&current)
         {
+            return Err(IngestError::Integrity);
+        }
+        // A legacy deletion can move the source relation before removing files.
+        // Current sidecars alone cannot prove that the original still owns it.
+        let primary_owner: Option<i64> = storage(
+            tx.query_row(
+                "SELECT media_id FROM media_sources WHERE provider=?1 AND post_id=?2",
+                params![media.post.provider.key(), media.post.id],
+                |row| row.get(0),
+            )
+            .optional(),
+        )?;
+        if primary_owner != Some(id) {
             return Err(IngestError::Integrity);
         }
         for (kind, ext) in [("tags", "tags.txt"), ("caption", "txt")] {
