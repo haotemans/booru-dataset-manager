@@ -11,39 +11,111 @@ concurrency:
 jobs:
   linux-isolated-soak:
     runs-on: ubuntu-24.04
-    timeout-minutes: 155
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: Verify exact shipped application source
         shell: bash
         run: |
-          test "$(git rev-parse HEAD^)" = '54f5aaf8ebcd95dd2b723f91f25b62ec6726700d'
-          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/bdm-v2-acceptance-soak.yml'
+          shipped='54f5aaf8ebcd95dd2b723f91f25b62ec6726700d'
+          git merge-base --is-ancestor "$shipped" HEAD
+          test "$(git diff --name-only "$shipped" HEAD)" = '.github/workflows/bdm-v2-acceptance-soak.yml'
       - name: Build shipped BDM CLI
         run: cargo build --release --locked -p bdm-agent
-      - name: Run 30-minute idle and two-hour synthetic replay probes
+      - name: Verify effective resource limits and run isolated probes
         shell: bash
         run: |
           set -euo pipefail
           logs="$RUNNER_TEMP/bdm-v2-soak"
           mkdir -p "$logs"
-          sudo systemd-run --wait --pipe --collect --uid="$(id -u)" --working-directory="$GITHUB_WORKSPACE" -p MemoryMax=8G -p CPUQuota=400% /usr/bin/bash -c '
-            set -uo pipefail
-            cgroup_path=$(cut -d: -f3 /proc/self/cgroup)
-            cat "/sys/fs/cgroup${cgroup_path}/memory.max" "/sys/fs/cgroup${cgroup_path}/cpu.max" > "$1/cgroup-limits.txt"
-            test "$(head -n 1 "$1/cgroup-limits.txt")" = 8589934592 || exit 1
-            /usr/bin/python3 scripts/bdm_daemon_soak.py --bdm target/release/bdm --seconds 1800 --interval 5 > "$1/idle.jsonl" 2> "$1/idle.err" & idle=$!
-            /usr/bin/python3 scripts/bdm_daemon_soak.py --bdm target/release/bdm --seconds 7200 --interval 15 --bucket > "$1/batch.jsonl" 2> "$1/batch.err" & batch=$!
-            failure=0
-            wait "$idle" || failure=1
-            wait "$batch" || failure=1
-            tail -n 1 "$1/idle.jsonl" "$1/batch.jsonl"
-            exit "$failure"
-          ' -- "$logs"
+          cat > "$logs/probe.sh" <<'BASH'
+          set -euo pipefail
+          logs=$1
+          /usr/bin/python3 - "$2" <<'PY' | tee "$logs/cgroup-limits.txt"
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          unit = sys.argv[1]
+          control_group = subprocess.check_output(
+              ["systemctl", "show", "--property=ControlGroup", "--value", unit],
+              text=True,
+          ).strip()
+          membership = Path("/proc/self/cgroup").read_text()
+          print(f"unit={unit} ControlGroup={control_group!r} membership={membership!r}", flush=True)
+          if not control_group.startswith("/") or control_group == "/":
+              raise SystemExit("No isolated systemd control group")
+          groups = dict(line.split(":", 2)[1:] for line in membership.splitlines()
+                        if line.count(":") >= 2)
+          limits = {}
+          for line in Path("/proc/self/mountinfo").read_text().splitlines():
+              left, right = line.split(" - ", 1)
+              fs, _, opts = right.split(maxsplit=2)
+              if fs not in ("cgroup", "cgroup2"):
+                  continue
+              root, mount = (Path(v.replace(r"\040", " ")) for v in left.split()[3:5])
+              print(f"{fs}: {root} at {mount}, {opts}", flush=True)
+              rel = [Path(control_group)]
+              for controllers, group in groups.items():
+                  if (fs == "cgroup2" and not controllers) or (
+                      fs == "cgroup" and set(controllers.split(",")) & set(opts.split(","))
+                  ):
+                      if Path(group).name == unit or root.name == unit:
+                          rel.append(Path(group))
+              for group in rel:
+                  if not group.is_relative_to(root):
+                      continue
+                  path = mount / group.relative_to(root)
+                  if str(os.getpid()) not in (
+                      (path / "cgroup.procs").read_text().splitlines()
+                      if (path / "cgroup.procs").is_file() else []
+                  ):
+                      continue
+                  for name in ("memory.max", "cpu.max", "memory.limit_in_bytes",
+                               "cpu.cfs_quota_us", "cpu.cfs_period_us"):
+                      f = path / name
+                      if f.is_file():
+                          limits[name] = f.read_text().strip()
+          print(f"verified_process_controller_values={limits}", flush=True)
+          memory = limits.get("memory.max", limits.get("memory.limit_in_bytes"))
+          cpu = (limits["cpu.max"].split() if "cpu.max" in limits else
+                 [limits.get("cpu.cfs_quota_us"), limits.get("cpu.cfs_period_us")])
+          if memory != str(8 << 30) or not all(v and v.isdecimal() for v in cpu):
+              raise SystemExit("Cannot verify exact 8 GiB memory and numeric CPU cap")
+          quota, period = map(int, cpu)
+          if period <= 0 or quota != 4 * period or len(os.sched_getaffinity(0)) < 4:
+              raise SystemExit("Cannot verify four-CPU budget")
+          PY
+          # Smoke-test the binary and replay under the verified controls before the long clock.
+          /usr/bin/python3 scripts/bdm_daemon_soak.py --bdm target/release/bdm --seconds 5 --interval 1 --bucket > "$logs/smoke.jsonl" 2> "$logs/smoke.err"
+          /usr/bin/python3 scripts/bdm_daemon_soak.py --bdm target/release/bdm --seconds 1800 --interval 5 > "$logs/idle.jsonl" 2> "$logs/idle.err"
+          /usr/bin/python3 scripts/bdm_daemon_soak.py --bdm target/release/bdm --seconds 7200 --interval 15 --bucket > "$logs/batch.jsonl" 2> "$logs/batch.err"
+          /usr/bin/python3 - "$logs" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          for label, minimum in (("smoke", 5), ("idle", 1800), ("batch", 7200)):
+              data = [json.loads(row) for row in (root / f"{label}.jsonl").read_text().splitlines()]
+              summaries = [row for row in data if row.get("kind") == "summary"]
+              if len(summaries) != 1 or summaries[0]["seconds"] < minimum:
+                  raise SystemExit(f"{label}: missing full-duration summary")
+              row = summaries[0]
+              if label != "idle" and not (row["bucket_effects"] == row["completed_jobs"] > 0):
+                  raise SystemExit(f"{label}: replay count mismatch")
+              print(label, json.dumps(row), flush=True)
+          PY
+          BASH
+          unit="bdm-soak-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.service"
+          sudo systemd-run --unit="$unit" --wait --pipe --collect \
+            --uid="$(id -u)" --working-directory="$GITHUB_WORKSPACE" \
+            -p MemoryMax=8G -p CPUQuota=400% /usr/bin/bash "$logs/probe.sh" "$logs" "$unit"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
