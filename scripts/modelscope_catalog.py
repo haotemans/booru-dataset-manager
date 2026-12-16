@@ -35,6 +35,18 @@ REVIEWS = {'unreviewed', 'approved', 'rejected'}
 HOSTS = {'modelscope.cn': 'www.modelscope.cn', 'modelscope.ai': 'www.modelscope.ai'}
 
 
+def require_no_recycled_media(db, media_id=None):
+    # The shared catalog cannot represent logical holds. Check within the
+    # source snapshot and again under the write transaction after network I/O.
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_reviews'").fetchone():
+        return
+    if db.execute(
+        "SELECT 1 FROM agent_reviews WHERE decision='recycled' AND (? IS NULL OR media_id=?) LIMIT 1",
+        (media_id, media_id),
+    ).fetchone():
+        raise BackupError('Shared catalog sync cannot carry recycled images. Restore them in BDM first.')
+
+
 def image_extension(path):
     with path.open('rb') as stream:
         header = stream.read(12)
@@ -286,6 +298,8 @@ class Catalog:
         if type(media_id) is not int or media_id < 1 or not catalog.is_file():
             raise BackupError('Choose an existing BDM catalog and media ID.')
         with closing(sqlite3.connect(catalog.as_uri() + '?mode=ro', uri=True)) as db:
+            db.execute('BEGIN')
+            require_no_recycled_media(db, media_id)
             row = db.execute('SELECT metadata FROM media WHERE id=?', (media_id,)).fetchone()
             if not row:
                 raise BackupError(f'BDM media {media_id} was not found.')
@@ -331,6 +345,8 @@ class Catalog:
 
         exported = 0
         with closing(sqlite3.connect(catalog.as_uri() + '?mode=ro', uri=True)) as db:
+            db.execute('BEGIN')
+            require_no_recycled_media(db)
             tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             media_rows = db.execute('SELECT id, metadata FROM media ORDER BY id').fetchall()
             artifacts = {}
@@ -443,6 +459,8 @@ class Catalog:
             with closing(sqlite3.connect(catalog, timeout=5.0)) as db:
                 db.execute('PRAGMA foreign_keys = ON')
                 db.execute('PRAGMA busy_timeout = 3000')
+                db.execute('BEGIN IMMEDIATE')
+                require_no_recycled_media(db)
                 tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 by_key = {}
                 for media_id, raw_meta in db.execute('SELECT id, metadata FROM media'):

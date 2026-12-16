@@ -206,7 +206,7 @@ impl SqliteCatalog {
     }
     pub fn pending_analysis(&self) -> Result<Vec<i64>, IngestError> {
         let mut query = storage(self.connection.prepare(
-            "SELECT media_id FROM analysis_jobs WHERE state IN ('pending','needs_model') ORDER BY media_id DESC",
+            "SELECT media_id FROM analysis_jobs WHERE state IN ('pending','needs_model') AND NOT EXISTS(SELECT 1 FROM agent_reviews WHERE media_id=analysis_jobs.media_id AND decision='recycled') ORDER BY media_id DESC",
         ))?;
         storage(
             query
@@ -224,9 +224,9 @@ impl SqliteCatalog {
         // Keep the predicates identical to the partial indexes. A parameterized
         // OR forces a scan of completed jobs even when only a few are pending.
         let sql = if model_available {
-            "SELECT media_id FROM analysis_jobs WHERE state IN ('pending','needs_model') ORDER BY media_id LIMIT ?1"
+            "SELECT media_id FROM analysis_jobs WHERE state IN ('pending','needs_model') AND NOT EXISTS(SELECT 1 FROM agent_reviews WHERE media_id=analysis_jobs.media_id AND decision='recycled') ORDER BY media_id LIMIT ?1"
         } else {
-            "SELECT media_id FROM analysis_jobs WHERE state='pending' ORDER BY media_id LIMIT ?1"
+            "SELECT media_id FROM analysis_jobs WHERE state='pending' AND NOT EXISTS(SELECT 1 FROM agent_reviews WHERE media_id=analysis_jobs.media_id AND decision='recycled') ORDER BY media_id LIMIT ?1"
         };
         let mut query = storage(self.connection.prepare(sql))?;
         storage(
@@ -274,6 +274,7 @@ impl SqliteCatalog {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
         let tx = storage(self.connection.transaction())?;
+        crate::agent::recycle::require_active(&tx, id)?;
         if storage(tx.execute("UPDATE media SET keep=?2 WHERE id=?1", params![id, keep]))? != 1 {
             return Err(IngestError::Storage);
         }
@@ -541,7 +542,9 @@ impl SqliteCatalog {
         backfill_artist_scopes(&tx)?;
         {
             let mut query = storage(
-                tx.prepare("SELECT s.media_id,s.metadata,m.metadata FROM media_sources s JOIN media m ON s.media_id=m.id ORDER BY s.media_id"),
+                tx.prepare("SELECT s.media_id,s.metadata,m.metadata FROM media_sources s JOIN media m ON s.media_id=m.id
+                 WHERE NOT EXISTS (SELECT 1 FROM agent_reviews r WHERE r.media_id=m.id AND r.decision='recycled')
+                 ORDER BY s.media_id"),
             )?;
             for row in storage(query.query_map([], |row| {
                 Ok((
@@ -569,6 +572,7 @@ impl SqliteCatalog {
                 // Its remaining sidecars may now be the only copy of manual edits.
                 "SELECT m.id FROM media m
                  WHERE NOT EXISTS (SELECT 1 FROM deletion_journal j WHERE j.media_id=m.id)
+                   AND NOT EXISTS (SELECT 1 FROM agent_reviews r WHERE r.media_id=m.id AND r.decision='recycled')
                    AND NOT EXISTS (SELECT 1 FROM text_artifacts a WHERE a.media_id=m.id AND a.kind='tags' AND a.is_current=1)",
             ))?;
             storage(
@@ -689,7 +693,9 @@ fn attach_post_collections(
 /// source-discovered card or a coincidental co-occurring artist name.
 fn backfill_artist_scopes(tx: &rusqlite::Transaction<'_>) -> Result<(), IngestError> {
     let mut scopes: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
-    let mut query=storage(tx.prepare("SELECT DISTINCT s.media_id,c.tag FROM ingest_outcomes o JOIN ingest_jobs j ON j.id=o.job_id JOIN collections c ON c.id=j.collection_id JOIN media_sources s ON s.provider=o.provider AND s.post_id=o.post_id JOIN media m ON m.id=s.media_id WHERE c.category=1 AND o.outcome IN ('imported','duplicate') AND NOT EXISTS(SELECT 1 FROM json_each(m.metadata,'$.artist_scope') a WHERE a.value=c.tag)"))?;
+    let mut query=storage(tx.prepare("SELECT DISTINCT s.media_id,c.tag FROM ingest_outcomes o JOIN ingest_jobs j ON j.id=o.job_id JOIN collections c ON c.id=j.collection_id JOIN media_sources s ON s.provider=o.provider AND s.post_id=o.post_id JOIN media m ON m.id=s.media_id WHERE c.category=1 AND o.outcome IN ('imported','duplicate')
+        AND NOT EXISTS(SELECT 1 FROM agent_reviews r WHERE r.media_id=m.id AND r.decision='recycled')
+        AND NOT EXISTS(SELECT 1 FROM json_each(m.metadata,'$.artist_scope') a WHERE a.value=c.tag)"))?;
     for row in storage(query.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))))?
     {
         let (id, tag) = storage(row)?;

@@ -130,6 +130,45 @@ class SharedCatalogTests(unittest.TestCase):
         db.close()
         return db_path
 
+    def test_recycled_media_is_not_published_or_demoted(self):
+        db = self._create_bdm_catalog(
+            self.root / 'data_a', media_id=1, post_id=501, md5='abc111',
+            tag='artist_a', label='landscape', caption='preserved', review='recycled',
+        )
+        with self.assertRaisesRegex(BackupError, 'recycled'):
+            self.run_on(self.a, 'sync', catalog=str(db))
+        with self.assertRaisesRegex(BackupError, 'recycled'):
+            self.a.import_media(str(db), 1)
+        self.assertEqual(self.remote.uploads, [])
+        self.assertEqual(self.remote.downloads, [])
+        self.assertEqual(self.run_on(self.a, 'list')['entries'], [])
+        with sqlite3.connect(db) as conn:
+            self.assertEqual(conn.execute('SELECT decision FROM agent_reviews').fetchone(), ('recycled',))
+        conn.close()
+
+    def test_recycle_during_sync_aborts_remote_writeback(self):
+        db = self._create_bdm_catalog(
+            self.root / 'data_a', media_id=1, post_id=511, md5='abc111',
+            tag='artist_a', label='landscape', caption='preserved', review='approved',
+        )
+        actual_push = self.a.push
+
+        def push_then_recycle():
+            result = actual_push()
+            with sqlite3.connect(db) as conn:
+                conn.execute("UPDATE agent_reviews SET decision='recycled'")
+                conn.execute("UPDATE text_artifacts SET content='new' WHERE kind='caption'")
+            conn.close()
+            return result
+
+        self.a.push = push_then_recycle
+        with self.assertRaisesRegex(BackupError, 'recycled'):
+            self.run_on(self.a, 'sync', catalog=str(db))
+        with sqlite3.connect(db) as conn:
+            self.assertEqual(conn.execute('SELECT decision FROM agent_reviews').fetchone(), ('recycled',))
+            self.assertEqual(conn.execute("SELECT content FROM text_artifacts WHERE kind='caption'").fetchone(), ('new',))
+        conn.close()
+
     def test_bidirectional_sync_merges_two_machines_without_conflicts(self):
         db_a = self._create_bdm_catalog(
             self.root / 'data_a', media_id=1, post_id=101, md5='aaa111',

@@ -125,6 +125,55 @@ class PortableBatchTests(unittest.TestCase):
                 kind, name = sql.split()[1:3]
                 db.execute(f"DROP {kind} {name.split('(')[0]}")
 
+    def install_fixture_holds(self, db):
+        db.executescript("""
+            ALTER TABLE media ADD COLUMN md5 TEXT;
+            CREATE TABLE agent_reviews(media_id INTEGER PRIMARY KEY REFERENCES media(id), decision TEXT, report TEXT);
+            CREATE TABLE deletion_journal(media_id INTEGER PRIMARY KEY REFERENCES media(id), metadata TEXT);
+            INSERT INTO agent_reviews VALUES
+                (1,'recycled','{"recycle":{"batch_id":"selected-fixture"}}'),
+                (3,'recycled','{"recycle":{"batch_id":"private unselected hold"}}');
+        """)
+        ddl = (Path(__file__).resolve().parents[1] /
+               "crates/infrastructure/src/agent/recycle/guard.sql").read_text(encoding="utf-8")
+        db.executescript(ddl)
+
+    def test_selected_recycle_remains_guarded_after_offline_transfer(self):
+        with closing(sqlite3.connect(self.catalog)) as db:
+            self.install_fixture_holds(db)
+        export_batch(self.data, 9, self.bundle)
+        received = self.root / "received"
+        import_batch(self.bundle / MANIFEST, received)
+        for catalog, expected_ids in [(self.catalog, [1, 3]), (received / DATABASE, [1])]:
+            with closing(sqlite3.connect(catalog)) as db:
+                self.assertEqual(db.execute(
+                    "SELECT media_id FROM agent_reviews WHERE decision='recycled' ORDER BY media_id"
+                ).fetchall(), [(ident,) for ident in expected_ids])
+                self.assertEqual(db.execute("SELECT report FROM agent_reviews WHERE media_id=1").fetchone(),
+                                 ('{"recycle":{"batch_id":"selected-fixture"}}',))
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "restore_recycled_media_first"):
+                    db.execute("INSERT INTO deletion_journal VALUES(1,'legacy intent')")
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "restore_recycled_media_first"):
+                    db.execute("UPDATE agent_reviews SET decision='defer' WHERE media_id=1")
+        self.assertNotIn(b"private unselected hold", (self.bundle / DATABASE).read_bytes())
+
+    def test_unguarded_or_imitation_recycle_objects_fail_closed(self):
+        with closing(sqlite3.connect(self.catalog)) as db:
+            self.install_fixture_holds(db)
+            db.executescript("""
+                DROP TRIGGER bdm_recycle_guard_review_update;
+                CREATE TRIGGER bdm_recycle_guard_review_update BEFORE UPDATE ON agent_reviews
+                BEGIN SELECT 1; END;
+            """)
+            with self.assertRaisesRegex(BackupError, "recycle guard schema"):
+                export_batch(self.data, 9, self.bundle)
+            objects = db.execute("SELECT type,name FROM sqlite_schema WHERE name GLOB 'bdm_recycle_guard_*'").fetchall()
+            for kind, name in objects:
+                db.execute(f'DROP {kind} "{name}"')
+            with self.assertRaisesRegex(BackupError, "Active recycle holds require"):
+                export_batch(self.data, 9, self.bundle)
+        self.assertFalse(self.bundle.exists())
+
     def test_offline_export_then_import_from_json(self):
         export_batch(self.data, 9, self.bundle)
         self.assertNotIn(b"live-lease-secret", (self.bundle / DATABASE).read_bytes())

@@ -151,3 +151,119 @@ fn extreme_portrait_10000_by_30300() {
     }
     assert_eq!(hash(&m.path).unwrap(), source);
 }
+
+#[test]
+fn native_crop_applies_actual_source_pixels_then_restores_bytes() {
+    let (f, _, _) = fixture();
+    let s = service(&f, true);
+    let path = f.directory.path().join("crop.png");
+    synthetic(&path, 768, 16_448);
+    let source = hash(&path).unwrap();
+    let imported = ok(
+        &s,
+        "import_local",
+        json!({"paths":[path],"collection_id":f.collection,"minimum_short_side":768,"model":"test","reason":"Long synthetic image"}),
+    );
+    let id = imported["items"][0]["id"].as_i64().unwrap();
+    let viewed = ok(&s, "view", json!({"media_id":id}));
+    assert_eq!(viewed["view_transform"]["decoder"], "png_rows");
+    let mut proposal = json!({
+        "media_id":id, "expected_sha256":source, "ratio":"1:1", "bbox_1000_xyxy":[0,450,1000,550],
+        "model":"test","reason":"Preserve the center boundary"
+    });
+    let preview = ok(&s, "crop", proposal.clone());
+    proposal["apply"] = json!(true);
+    proposal["preview_sha256"] = preview["preview_sha256"].clone();
+    let applied = ok(&s, "crop", proposal);
+    let current = f.repo.media_by_id(id).unwrap().unwrap();
+    assert_eq!(applied["media"]["sha256"], preview["preview_sha256"]);
+    assert_eq!(current.dimensions(), (768, 768));
+    let image = image::open(&current.path).unwrap();
+    // Both normalized ends floor to native pixels (7401..9046).
+    // The centered 768px crop starts at 7839, so row 8224 maps to 385.
+    assert_eq!(preview["selection"]["y"], 7839);
+    assert_eq!(image.get_pixel(0, 384), Rgba([253, 55, 23, 255]));
+    assert_eq!(image.get_pixel(767, 385), Rgba([31, 80, 249, 255]));
+    ok(&s, "view", json!({"media_id":id,"original":true}));
+    ok(
+        &s,
+        "restore",
+        json!({"media_id":id,"expected_sha256":current.sha256,"reason":"Return to uncropped source","model":"test"}),
+    );
+    let restored = f.repo.media_by_id(id).unwrap().unwrap();
+    assert!(restored.edit.is_none());
+    assert_eq!(restored.dimensions(), (768, 16_448));
+    assert_eq!(hash(&restored.path).unwrap(), source);
+}
+
+#[test]
+fn native_crop_keeps_hidden_channels_and_rejects_corrupt_or_animated_sources() {
+    use crate::ingest::large_png::native_crop;
+    use std::sync::atomic::AtomicBool;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("source.png");
+    let dims = (16_385, 2);
+    let mut source = RgbaImage::from_pixel(dims.0, dims.1, Rgba([15, 74, 192, 255]));
+    source.put_pixel(7, 1, Rgba([125, 32, 49, 0]));
+    source.save(&file).unwrap();
+    let selected = bdm_domain::editing::CropRect {
+        x: 6,
+        y: 1,
+        width: 2,
+        height: 1,
+    };
+    let crop = |cancel| native_crop(&file, dims, selected, &AtomicBool::new(cancel));
+    assert!(crop(true).is_err());
+    let result = crop(false).unwrap().unwrap();
+    assert_eq!(result.get_pixel(0, 0), Rgba([15, 74, 192, 255]));
+    assert_eq!(result.get_pixel(1, 0), Rgba([125, 32, 49, 0]));
+    let bytes = fs::read(&file).unwrap();
+    fs::write(&file, &bytes[..bytes.len() - 12]).unwrap();
+    assert!(crop(false).is_err());
+
+    let mut encoder = png::Encoder::new(fs::File::create(&file).unwrap(), dims.0, dims.1);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_animated(1, 0).unwrap();
+    let mut output = encoder.write_header().unwrap();
+    output.write_image_data(&source).unwrap();
+    output.finish().unwrap();
+    assert!(crop(false).is_err());
+    assert!(render(
+        Cursor::new(fs::read(&file).unwrap()),
+        dims,
+        selected,
+        256,
+        false
+    )
+    .is_err());
+}
+
+#[test]
+fn local_quality_scans_stream_long_png_without_original_upload() {
+    let (f, _, _) = fixture();
+    let s = service(&f, true);
+    let path = f.directory.path().join("quality.png");
+    synthetic(&path, 96, 16_385);
+    let sha = hash(&path).unwrap();
+    let imported = ok(
+        &s,
+        "import_local",
+        json!({"paths":[path],"collection_id":f.collection,"minimum_short_side":96,"reason":"Long synthetic quality check","model":"test"}),
+    );
+    let id = imported["items"][0]["id"].as_i64().unwrap();
+    let mut args = json!({"media_ids":[id],"minimum_short_side":96});
+    let quality = ok(&s, "quality_scan", args.clone());
+    assert_eq!(quality["passed_ids"], json!([id]), "{quality}");
+    assert_eq!(
+        ok(&s, "aesthetic_scan", args.clone())["items"][0]["reason"],
+        "not_scored"
+    );
+    // No authorization, key, upload or external model is used in this test.
+    args["allow_google_upload"] = json!(true);
+    let response = ok(&s, "aesthetic_scan", args);
+    assert_eq!(response["items"][0]["reason"], "oversized_original");
+    assert_eq!(
+        hash(&f.repo.media_by_id(id).unwrap().unwrap().path).unwrap(),
+        sha
+    );
+}

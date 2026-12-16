@@ -160,7 +160,7 @@ pub(crate) fn render<R: BufRead + Seek>(
 
 /// Input bytes are already subject to the ingest cap. Small images still use
 /// the regular decoder and transparency policy, including interlaced PNG.
-pub(super) fn import_preview(
+pub(crate) fn import_preview(
     bytes: &[u8],
     dims: (u32, u32),
     minimum: u32,
@@ -191,4 +191,95 @@ pub(super) fn import_preview(
     }
     drop(decoder);
     render(Cursor::new(bytes), dims, full(dims), 384, flatten).map(Some)
+}
+
+/// Preserve native channel values (even RGB under zero alpha). Unlike a view,
+/// a crop must never be made by scaling an existing thumbnail or dropping bits.
+pub(crate) fn native_crop(
+    path: &std::path::Path,
+    dims: (u32, u32),
+    rect: CropRect,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Option<DynamicImage>, IngestError> {
+    use super::storage;
+    use image::ImageBuffer;
+    use std::sync::atomic::Ordering;
+
+    let (width, height) = dims;
+    let pixels = u64::from(width) * u64::from(height);
+    if !rect.valid(dims) || width.max(height) > MAX_EDGE || pixels > MAX_PIXELS {
+        return Err(IngestError::InvalidMedia);
+    }
+    if width.max(height) <= 16_384 && pixels <= FULL_DECODE_BUDGET / 8 {
+        return Ok(None);
+    }
+    let _permit = LARGE_PREVIEW.lock().map_err(|_| IngestError::Storage)?;
+    let input = std::io::BufReader::new(storage(std::fs::File::open(path))?);
+    let mut decoder = png::Decoder::new_with_limits(
+        input,
+        png::Limits {
+            bytes: METADATA_BUDGET,
+        },
+    );
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().map_err(|_| IngestError::InvalidMedia)?;
+    let info = reader.info();
+    if (info.width, info.height) != dims {
+        return Err(IngestError::Integrity);
+    }
+    let (color, bits) = reader.output_color_type();
+    let channels = color.samples();
+    let bytes = pixels * channels as u64 * if bits == png::BitDepth::Sixteen { 2 } else { 1 };
+    if !oversized(dims, bytes) {
+        return Ok(None);
+    }
+    let (w, h) = (rect.width, rect.height);
+    let size = u64::from(w) * u64::from(h) * channels as u64;
+    // The existing apply transaction must still be able to reload, encode and
+    // verify the result. A large source does not justify an unbounded result.
+    if size > FULL_DECODE_BUDGET
+        || info.interlaced
+        || info.animation_control.is_some()
+        || info.frame_control.is_some()
+        || bits != png::BitDepth::Eight
+        || color == png::ColorType::Indexed
+    {
+        return Err(IngestError::InvalidMedia);
+    }
+    let mut raw = Vec::with_capacity(size as usize);
+    let start = rect.x as usize * channels;
+    let end = start + w as usize * channels;
+    for y in 0..height {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(IngestError::Cancelled);
+        }
+        let row = reader
+            .next_row()
+            .map_err(|_| IngestError::InvalidMedia)?
+            .ok_or(IngestError::InvalidMedia)?;
+        if row.data().len() != width as usize * channels {
+            return Err(IngestError::InvalidMedia);
+        }
+        if y >= rect.y && y < rect.y + h {
+            raw.extend_from_slice(&row.data()[start..end]);
+        }
+    }
+    if reader
+        .next_row()
+        .map_err(|_| IngestError::InvalidMedia)?
+        .is_some()
+    {
+        return Err(IngestError::InvalidMedia);
+    }
+    reader.finish().map_err(|_| IngestError::InvalidMedia)?;
+    let crop = match channels {
+        1 => ImageBuffer::from_raw(w, h, raw).map(DynamicImage::ImageLuma8),
+        2 => ImageBuffer::from_raw(w, h, raw).map(DynamicImage::ImageLumaA8),
+        3 => ImageBuffer::from_raw(w, h, raw).map(DynamicImage::ImageRgb8),
+        4 => ImageBuffer::from_raw(w, h, raw).map(DynamicImage::ImageRgba8),
+        _ => None,
+    };
+    crop.ok_or(IngestError::InvalidMedia).map(Some)
 }

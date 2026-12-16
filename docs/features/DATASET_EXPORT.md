@@ -41,3 +41,10 @@ Freeze the report alongside the dataset to reproduce its exact splits; adding a
 link can merge cohorts and change a partition. This is a planning command,
 not an immutable snapshot or an automatic export policy. The input is limited
 to 128 MiB, 1,000,000 IDs, and 4,000,000 links.
+
+## Offline training recipe planner
+
+For approved, revision-bound annotations, the separate
+[versioned recipe planner](../data/DATASET_RECIPE_V1.md) selects a reproducible
+mix of caption formats and train/validation cohorts from supplied frozen
+content references. It does not create or protect catalog-backed snapshots.

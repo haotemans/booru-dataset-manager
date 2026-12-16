@@ -8,11 +8,15 @@ use rusqlite::params;
 
 const ALL: &str = "SELECT m.id,m.metadata,m.keep,
     (SELECT json_group_array(collection_id) FROM collection_media WHERE media_id=m.id)
-    FROM media m WHERE m.id>?1 ORDER BY m.id LIMIT ?2";
+    FROM media m WHERE m.id>?1
+      AND NOT EXISTS(SELECT 1 FROM agent_reviews r WHERE r.media_id=m.id AND r.decision='recycled')
+    ORDER BY m.id LIMIT ?2";
 const SCOPED: &str = "SELECT m.id,m.metadata,m.keep,
     (SELECT json_group_array(collection_id) FROM collection_media WHERE media_id=m.id)
     FROM collection_media cm CROSS JOIN media m ON m.id=cm.media_id
-    WHERE cm.collection_id=?3 AND cm.media_id>?1 ORDER BY cm.media_id LIMIT ?2";
+    WHERE cm.collection_id=?3 AND cm.media_id>?1
+      AND NOT EXISTS(SELECT 1 FROM agent_reviews r WHERE r.media_id=m.id AND r.decision='recycled')
+    ORDER BY cm.media_id LIMIT ?2";
 
 impl SqliteCatalog {
     /// One statement, including all collection links, so the row and links

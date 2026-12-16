@@ -33,6 +33,15 @@ def main():
         raise ValueError("staging exists; inspect the previous migration first")
     database = source / "catalog.sqlite3"
     connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
+    # Current holds protect media metadata against path rewrites. Stop
+    # before copying a large library into a staging tree that cannot commit.
+    if connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_reviews'"
+    ).fetchone() and connection.execute(
+            "SELECT 1 FROM agent_reviews WHERE decision='recycled' LIMIT 1"
+    ).fetchone():
+        connection.close()
+        raise ValueError("restore recycled images in BDM before relocating the library")
     for table in ("import_journal", "deletion_journal"):
         if connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]:
             raise ValueError("recover outstanding file journals before migration")

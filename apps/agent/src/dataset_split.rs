@@ -27,7 +27,7 @@ struct Plan {
     validation_basis_points: u16,
 }
 
-fn bounded_vec<'de, D, T, const LIMIT: usize>(input: D) -> Result<Vec<T>, D::Error>
+pub(crate) fn bounded_vec<'de, D, T, const LIMIT: usize>(input: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,

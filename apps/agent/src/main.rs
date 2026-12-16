@@ -6,6 +6,7 @@ use bdm_infrastructure::{
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, io::Read, path::PathBuf};
 
+mod dataset_recipe;
 mod dataset_split;
 mod watch;
 
@@ -13,15 +14,16 @@ const HELP: &str = "bdm <operation> --catalog ABS_DB --project-root ABS_DIR --li
 Schema discovery (no database required): bdm schema [operation]
 Read-only: changes (one page), watch (JSONL stream); same --input {\"after\":0,\"limit\":64}.
 Offline dataset partition (no database required): bdm dataset-split --input FILE|-
+Offline training recipe (no database required): bdm dataset-recipe --recipe FILE --manifest FILE
 Operations: policy, describe, doctor, status, collections, dataset, list, view, bucket_plan,
 artist (identity queries), artist_edit (manual identity changes; CLI only),
 character_repair (media_ids, apply=false by default; existing verified rules only),
 job_plan, job_submit, jobs_list, job_status, job_control, jobs_tick,
-download_submit, download_pixiv_submit, download_status, download_control,
+download_submit, download_query_submit, download_refresh, download_pixiv_submit, download_status, download_control,
 download_x_preflight (offline X post links only; never fetches or queues media),
 work_claim, work_view, work_preview, work_apply, work_assess, work_annotate,
 work_next (claim+view), work_apply_view (apply+view), work_finish (final assessment+annotation),
-work_heartbeat, work_release, daemon-serve, daemon_stop, mcp-serve, init.
+work_heartbeat, work_release, recycle, daemon-serve, daemon_stop, mcp-serve, init.
 download_submit source: automatic|danbooru|safebooru|gelbooru. Safebooru uses safebooru.donmai.us (General only, shared Danbooru account/IDs).
 Readonly by default. Inputs are JSON objects; '-' reads stdin. View image bytes
 are written only to an explicit --output path. No GUI or hosted model is started.
@@ -41,6 +43,10 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     };
     if matches!(operation.as_str(), "--help" | "-h" | "help") {
         println!("{HELP}");
+        return Ok(true);
+    }
+    if operation == "dataset-recipe" {
+        dataset_recipe::run(args)?;
         return Ok(true);
     }
     if operation == "dataset-split" {

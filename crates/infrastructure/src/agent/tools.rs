@@ -93,6 +93,7 @@ pub(super) fn media(
     })?;
     checked_path(&m.path, settings)?;
     if expected.is_some() {
+        super::recycle::require_active(&repo.connection, id)?;
         let exists: bool = storage(repo.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='agent_work')",
             [],
@@ -1170,6 +1171,14 @@ pub(super) fn assess(
     let mut report = storage(serde_json::to_value(&args))?;
     report["proposed_decision"] = json!(args.decision);
     report["decision"] = json!(decision);
+    // Bind a recycle preview to this review, not to a later identical verdict.
+    if decision == "reject" {
+        report["review_id"] = json!(storage(repo.connection.query_row(
+            "SELECT lower(hex(randomblob(16)))",
+            [],
+            |row| row.get::<_, String>(0)
+        ))?);
+    }
     let transaction = storage(repo.connection.unchecked_transaction())?;
     state::save_review(repo, m.id, &m.sha256, decision, &report, None)?;
     if !preliminary {

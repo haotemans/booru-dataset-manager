@@ -25,3 +25,67 @@ The desktop provides one toolbar delete entry on both Artist and Character lists
 ## Production cleanup and remaining limits
 
 Production media cleanup is connected through SQLite and a durable deletion journal for originals, sidecars, owned artifacts/analysis and references. Active processing blocks deletion confirmation. If collection record deletion fails after media cleanup, the remaining records and error are retained for retry. Cross-process coordination and a complete partial-failure recovery UI remain pending. Sample cascades remain memory-only. See [workflow delivery](../planning/WORKFLOW_DELIVERY.md) and [collection workflow](COLLECTION_CATALOG.md).
+
+## Opt-in logical recycle (CLI and MCP)
+
+The separate `recycle` operation (`bdm_recycle`, see `bdm schema recycle`)
+can put an already rejected image on hold **before** local deletion confirmation.
+It never purges, moves, renames or re-encodes a file, never restores an earlier
+physical deletion, and does not authorize the legacy deletion commands. It
+does not reclaim storage. Normal assessment alone does not stage anything.
+
+Example JSON inputs, in order:
+
+1. Preview a hold: `{"action":"stage","media_ids":[42],"actor":"review-desk","policy_version":"curation-v1"}`
+2. Inspect the returned IDs, model, reason and hashes. To commit, repeat the
+   same input with `"expected_plan_sha256":"<returned plan_sha256>"` on a
+   write-enabled host. A successful hold returns a `batch_id`.
+3. Inspect holds: `{"action":"list","after_id":0,"limit":24}`. Continue with
+   `next_after_id` until null. A `batch_id` filter is optional.
+4. Preview recovery: `{"action":"restore","batch_id":"<returned batch_id>","actor":"review-desk"}`.
+   Alternatively, replace `batch_id` with `"media_ids":[42]`. Review the
+   remaining scope, then repeat with its own plan SHA as in step 2.
+
+Both writes are atomic for 1–64 distinct IDs, including their audit entry.
+The actor and rule version are declared provenance, not authentication.
+The service checks the configured library, file hash, source references,
+sidecars, current review and annotation revision. It refuses active or
+unresolved Agent work. Staging is limited to ordinary final rejects: no
+current Keep, manual or AI text, character override, edit, annotation
+details, duplicate relation, virtual dataset membership or deletion journal.
+Changed evidence requires reinspection, not an overwrite. If a response is
+lost, check the list before retrying; repeating a committed plan cannot
+apply it again.
+
+The hold is stored with the review in SQLite. Files, annotations and
+associations remain in place. Held items leave the local pending-deletion
+queue, Agent lists, new work scopes and pending analysis. They remain
+unapproved for training export. They can still be inspected directly.
+Restore changes the decision to **defer** for fresh human review, not keep
+or reject. The pre-hold proposal and recycle history are retained in the
+report and audit trail. Restore before modifying or deleting a held item.
+Use only updated clients on a library with active holds. The desktop gallery
+is not a dedicated recycle view; use the CLI/MCP list and restore controls.
+
+The first committed hold installs an independently pinned set of SQLite
+guards and a partial index in that same transaction. They prevent deletion
+journal inserts, media deletion or replacement (including MD5 conflicts),
+and overwriting or removing a held review. A verified restore temporarily
+suspends **only** the review update guard inside its immediate write
+transaction, reinstates it and rechecks the pinned schema before commit.
+Failure rolls the DDL back with the rows. This does not change the v1 event
+signature. These guards do not protect filesystem changes made outside BDM
+or by old clients before they attempt SQL. **Stop older clients before
+staging, and do not run them against a library with active holds.**
+
+ModelScope shared-catalog sync cannot represent logical holds. It refuses
+the initial snapshot if any hold exists and rechecks under a write lock
+before importing remote changes. Direct sharing of an individual held item
+is refused as well. A hold placed during network transfer blocks writeback;
+it does not retract an earlier snapshot already in transit.
+
+Startup defers artist-scope backfill, collection attachment, tag repair
+and sidecar materialization for held images. This preserves manual file
+changes for reconciliation instead of replacing them during startup.
+Normal backfill resumes after restore. The offline relocation script
+requires all holds to be restored before making a staging copy.

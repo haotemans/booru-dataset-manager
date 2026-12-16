@@ -1,11 +1,19 @@
 use eframe::egui;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
-    sync::mpsc::{self, Receiver, SyncSender, TrySendError},
+    sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
 };
 
 const CACHE_LIMIT: usize = 128;
+const THUMBNAIL_EDGE: u32 = 384;
+const FAILURE_CACHE_LIMIT: usize = 2_048;
+// Conservatively keep the existing LRU size: 128 × 384² RGBA pixels = 72 MiB.
+// This is the payload per cache, not driver, staging or decoder memory.
+const _: () = assert!(
+    CACHE_LIMIT * (THUMBNAIL_EDGE as usize).pow(2) * std::mem::size_of::<egui::Color32>()
+        <= 192 * 1024 * 1024
+);
 const QUEUE_LIMIT: usize = 8;
 const UPLOADS_PER_FRAME: usize = 4;
 
@@ -30,6 +38,7 @@ pub struct Thumbnails {
     worker: Option<Worker>,
     pending: BTreeMap<usize, u64>,
     failed: BTreeSet<usize>,
+    failed_order: VecDeque<usize>,
     used: BTreeMap<usize, u64>,
     clock: u64,
 }
@@ -37,8 +46,29 @@ pub struct Thumbnails {
 impl Thumbnails {
     pub fn invalidate(&mut self, id: usize) {
         self.pending.remove(&id);
-        self.failed.remove(&id);
+        if self.failed.remove(&id) {
+            self.failed_order.retain(|&old| old != id);
+        }
         self.used.remove(&id);
+    }
+
+    // Avoid decoding the same missing path every frame without retaining
+    // one entry forever for each broken image in a million-row collection.
+    fn remember_failure(&mut self, id: usize) {
+        if self.failed.insert(id) {
+            if self.failed_order.len() == FAILURE_CACHE_LIMIT {
+                let expired = self.failed_order.pop_front().unwrap();
+                self.failed.remove(&expired);
+            }
+            self.failed_order.push_back(id);
+        }
+    }
+
+    fn worker_disconnected(&mut self) {
+        self.worker = None;
+        for id in std::mem::take(&mut self.pending).into_keys() {
+            self.remember_failure(id);
+        }
     }
 
     pub fn request(&mut self, ctx: &egui::Context, id: usize, path: PathBuf) {
@@ -77,7 +107,7 @@ impl Thumbnails {
                 })
                 .is_err()
             {
-                self.failed.insert(id);
+                self.remember_failure(id);
                 return;
             }
             self.worker = Some(Worker { sender, receiver });
@@ -97,7 +127,8 @@ impl Thumbnails {
                 ctx.request_repaint_after(std::time::Duration::from_millis(30));
             }
             Err(TrySendError::Disconnected(_)) => {
-                self.failed.insert(id);
+                self.worker_disconnected();
+                self.remember_failure(id);
             }
         }
     }
@@ -109,12 +140,18 @@ impl Thumbnails {
 
     pub fn poll(&mut self, ctx: &egui::Context, cache: &mut BTreeMap<usize, egui::TextureHandle>) {
         for _ in 0..UPLOADS_PER_FRAME {
-            let Some(reply) = self
-                .worker
-                .as_ref()
-                .and_then(|worker| worker.receiver.try_recv().ok())
-            else {
+            let Some(worker) = &self.worker else {
                 break;
+            };
+            let reply = match worker.receiver.try_recv() {
+                Ok(reply) => reply,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    // No more replies are possible. Do not keep a 30 ms
+                    // repaint loop alive forever after a decoder exits.
+                    self.worker_disconnected();
+                    break;
+                }
             };
             if self.pending.get(&reply.id) != Some(&reply.ticket) {
                 continue;
@@ -140,7 +177,7 @@ impl Thumbnails {
                 );
                 self.touch(reply.id);
             } else {
-                self.failed.insert(reply.id);
+                self.remember_failure(reply.id);
             }
         }
         if !self.pending.is_empty() {
@@ -158,12 +195,12 @@ fn decode(path: &std::path::Path, original: bool) -> Option<egui::ColorImage> {
     limits.max_alloc = Some(if original { 128 } else { 16 } * 1024 * 1024);
     reader.limits(limits);
     let decoded = reader.decode().ok()?;
-    let decoded = if decoded.width() > 384 || decoded.height() > 384 {
-        decoded.thumbnail(384, 384)
+    let decoded = if decoded.width() > THUMBNAIL_EDGE || decoded.height() > THUMBNAIL_EDGE {
+        decoded.thumbnail(THUMBNAIL_EDGE, THUMBNAIL_EDGE)
     } else {
         decoded
     }
-    .to_rgba8();
+    .into_rgba8();
     Some(egui::ColorImage::from_rgba_unmultiplied(
         [decoded.width() as usize, decoded.height() as usize],
         decoded.as_raw(),
@@ -225,6 +262,56 @@ mod tests {
         assert!(!cache.contains_key(&201));
         assert_eq!(thumbnails.pending[&201], 3);
     }
+    #[test]
+    fn broken_catalog_cannot_grow_negative_cache_without_bound() {
+        let mut thumbnails = Thumbnails::default();
+        for id in 0..10_000 {
+            thumbnails.remember_failure(id);
+            thumbnails.remember_failure(id);
+        }
+        assert_eq!(thumbnails.failed.len(), FAILURE_CACHE_LIMIT);
+        assert_eq!(thumbnails.failed_order.len(), FAILURE_CACHE_LIMIT);
+        assert!(!thumbnails.failed.contains(&0));
+        let oldest = 10_000 - FAILURE_CACHE_LIMIT;
+        thumbnails.invalidate(oldest);
+        thumbnails.remember_failure(oldest);
+        thumbnails.remember_failure(10_000);
+        assert!(thumbnails.failed.contains(&oldest));
+        assert!(!thumbnails.failed.contains(&(oldest + 1)));
+        assert_eq!(thumbnails.failed_order.len(), FAILURE_CACHE_LIMIT);
+    }
+
+    #[test]
+    fn decoder_disconnect_retires_pending_tickets_and_allows_a_fresh_worker() {
+        let ctx = egui::Context::default();
+        let (requests, _) = mpsc::sync_channel(QUEUE_LIMIT);
+        let (_, receiver) = mpsc::sync_channel(QUEUE_LIMIT);
+        let mut thumbnails = Thumbnails {
+            worker: Some(Worker {
+                sender: requests,
+                receiver,
+            }),
+            pending: BTreeMap::from([(12, 1), (24, 2)]),
+            ..Default::default()
+        };
+        thumbnails.poll(&ctx, &mut BTreeMap::new());
+        assert!(thumbnails.worker.is_none());
+        assert!(thumbnails.pending.is_empty());
+        assert_eq!(thumbnails.failed, BTreeSet::from([12, 24]));
+        thumbnails.request(&ctx, 36, PathBuf::new());
+        assert!(thumbnails.worker.is_some());
+        assert!(thumbnails.pending.contains_key(&36));
+    }
+
+    #[test]
+    fn scaled_texture_payload_obeys_edge_cap_and_preserves_aspect() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("wide.png");
+        image::RgbaImage::new(1536, 384).save(&path).unwrap();
+        let preview = decode(&path, false).unwrap();
+        assert_eq!(preview.size, [384, 96]);
+    }
+
     #[test]
     fn failed_decode_is_cached_until_invalidation() {
         let ctx = egui::Context::default();

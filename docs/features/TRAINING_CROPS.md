@@ -171,3 +171,16 @@ coordinates. Repeat requests reuse the revision-bound display cache.
 
 Run the opt-in large synthetic import and viewing test with
 `cargo test --locked -p bdm-infrastructure --lib extreme_portrait_10000_by_30300 -- --ignored --nocapture`.
+
+### Native crop and restore on an oversized PNG
+
+For the static PNGs above, the native crop path can select a region of up
+to 256 MiB decoded from an 8-bit-per-channel source (including expanded
+palettes and grayscale). It reads whole rows and retains only the native
+selection. This is **not** the display reduction: it preserves source channel
+values including colors under zero alpha. Larger results and oversized
+16-bit sources fail closed, rather than being downscaled or truncated.
+The ordinary preview proof, explicit apply and original archive checks still
+apply. Restoring a verified original regenerates only its thumbnail by row
+reduction, not the archived bytes. This does not extend full-resolution
+inpainting, desktop display or training export decoders.

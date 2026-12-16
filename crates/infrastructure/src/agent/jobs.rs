@@ -259,6 +259,7 @@ pub fn plan(repo: &SqliteCatalog, input: &Value) -> Result<Value, IngestError> {
     }
     let mut items = Vec::new();
     for id in &ids {
+        super::recycle::require_active(&repo.connection, *id)?;
         let m = repo
             .media_by_id(*id)?
             .ok_or_else(|| error("media_not_found", "Scope contains missing media"))?;
@@ -391,6 +392,10 @@ fn submit(repo: &mut SqliteCatalog, input: Value) -> Result<ServiceReply, Ingest
         ],
     ))?;
     for item in plan["items"].as_array().unwrap() {
+        super::recycle::require_active(
+            &tx,
+            item["media_id"].as_i64().ok_or(IngestError::Integrity)?,
+        )?;
         storage(tx.execute(
             "INSERT INTO agent_work(job_id,media_id,sha,revision,stage) VALUES(?1,?2,?3,?4,'local')",
             params![id, item["media_id"].as_i64(), item["sha256"].as_str(),item["annotation_revision"].as_str()],

@@ -91,6 +91,7 @@ impl SqliteCatalog {
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
         let tx = storage(self.connection.transaction())?;
         for id in ids {
+            super::recycle::require_active(&tx, *id)?;
             storage(tx.execute("UPDATE agent_reviews SET decision='defer',survivor_id=NULL,survivor_sha256=NULL WHERE media_id=?1",[id]))?;
         }
         storage(tx.execute(
@@ -114,12 +115,14 @@ impl SqliteCatalog {
     ) -> Result<(), IngestError> {
         let mut groups: BTreeMap<Option<i64>, BTreeSet<i64>> = BTreeMap::new();
         for id in ids {
+            super::recycle::require_active(&self.connection, *id)?;
             let row:Option<(String,Option<i64>,Option<String>)>=storage(self.connection.query_row("SELECT image_sha256,survivor_id,survivor_sha256 FROM agent_reviews WHERE media_id=?1 AND decision='reject'",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional())?;
             let survivor = if let Some((sha, survivor, survivor_sha)) = row {
                 if self.media_by_id(*id)?.is_none_or(|m| m.sha256 != sha) {
                     return Err(IngestError::Integrity);
                 }
                 if let Some(keep) = survivor {
+                    super::recycle::require_active(&self.connection, keep)?;
                     if ids.contains(&keep)
                         || self
                             .media_by_id(keep)?
@@ -169,6 +172,7 @@ pub(super) fn save_review(
     report: &serde_json::Value,
     survivor: Option<(i64, &str)>,
 ) -> Result<(), IngestError> {
+    super::recycle::require_active(&repo.connection, id)?;
     storage(repo.connection.execute("INSERT INTO agent_reviews(media_id,image_sha256,decision,report,survivor_id,survivor_sha256) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(media_id) DO UPDATE SET image_sha256=excluded.image_sha256,decision=excluded.decision,report=excluded.report,survivor_id=excluded.survivor_id,survivor_sha256=excluded.survivor_sha256",params![id,sha,decision,storage(serde_json::to_string(report))?,survivor.map(|v|v.0),survivor.map(|v|v.1)]))?;
     Ok(())
 }

@@ -477,6 +477,7 @@ impl SqliteCatalog {
         state: &str,
         reviewed: bool,
     ) -> Result<(tempfile::NamedTempFile, std::path::PathBuf), IngestError> {
+        crate::agent::recycle::require_active(tx, media.id)?;
         let held: bool = storage(tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM deletion_journal WHERE media_id=?1)",
             [media.id],
@@ -611,6 +612,7 @@ impl SqliteCatalog {
     ) -> Result<CharacterHierarchyCheck, IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        crate::agent::recycle::require_active(&self.connection, media_id)?;
         let mut media = self
             .media_by_id(media_id)?
             .ok_or(IngestError::InvalidMedia)?;
@@ -713,7 +715,18 @@ impl SqliteCatalog {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
         let media = self.list_media()?;
-        let held = self.held_deletion_ids()?;
+        // Never overwrite a manual sidecar while a logical hold is active.
+        // Keep the legacy deletion recovery queue independent of recycle holds.
+        let mut query = storage(self.connection.prepare(
+            "SELECT media_id FROM deletion_journal
+             UNION SELECT media_id FROM agent_reviews WHERE decision='recycled'
+             ORDER BY media_id",
+        ))?;
+        let held: Vec<i64> = storage(
+            query
+                .query_map([], |r| r.get(0))
+                .and_then(|rows| rows.collect()),
+        )?;
         for artifact in self.list_artifacts()? {
             if held.binary_search(&artifact.media_id).is_ok() {
                 continue;
@@ -1020,6 +1033,9 @@ impl SqliteCatalog {
         survivor: Option<i64>,
         reason: &str,
     ) -> Result<(), IngestError> {
+        for id in ids.iter().copied().chain(survivor) {
+            crate::agent::recycle::require_active(&self.connection, id)?;
+        }
         self.recover_overwrites_locked()?;
         let all = ids
             .iter()

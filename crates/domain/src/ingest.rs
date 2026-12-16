@@ -171,8 +171,21 @@ impl StoredMedia {
     }
 }
 
+/// One opt-in refresh of a completed, single-source download. The floor is
+/// exclusive and never moves while descending pages or retrying individual posts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RefreshWindow {
+    pub parent_download_id: i64,
+    pub after_post_id: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IngestProgress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh: Option<RefreshWindow>,
+    /// One completed download may have at most one successor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_refresh_id: Option<i64>,
     pub examined: u64,
     pub imported: u64,
     pub duplicates: u64,

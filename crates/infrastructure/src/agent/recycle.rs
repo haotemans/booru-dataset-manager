@@ -1,0 +1,383 @@
+//! Logical quarantine. No file moves, no purging, no new path supplied by callers.
+//! An ordinary final reject is still just a review proposal until explicitly staged.
+mod guard;
+use super::{contract::feedback, jobs, AgentService, ServiceReply};
+use crate::{catalog::SqliteCatalog, ingest::storage, workflows};
+use bdm_ports::IngestError;
+use rmcp::schemars;
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{collections::BTreeSet, fs, path::Path};
+
+type Result<T> = std::result::Result<T, IngestError>;
+const MAX: usize = 64;
+
+#[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(extend("type" = "object"))]
+pub(super) enum Command {
+    /// Keyset pagination over currently held images, optionally within one batch.
+    List {
+        #[serde(default)]
+        after_id: i64,
+        limit: Option<usize>,
+        batch_id: Option<String>,
+    },
+    /// Preview up to 64 ordinary final rejects. Echo the exact plan SHA to commit.
+    Stage {
+        media_ids: Vec<i64>,
+        actor: String,
+        policy_version: String,
+        expected_plan_sha256: Option<String>,
+    },
+    /// Supply either media_ids or batch_id. Restores to defer, never to approved.
+    Restore {
+        media_ids: Option<Vec<i64>>,
+        batch_id: Option<String>,
+        actor: String,
+        expected_plan_sha256: Option<String>,
+    },
+}
+
+fn conflict() -> IngestError {
+    feedback(
+        "invalid_transition",
+        "Not an eligible final rejection or held item, or a protected dependency exists. Review the current image and its work before retrying.",
+        None,
+    )
+}
+
+fn invalid() -> IngestError {
+    feedback("invalid_arguments","Use 1..64 distinct positive IDs or one restore batch, a named actor and a policy version for stage.",None)
+}
+
+pub(crate) fn require_active(db: &Connection, id: i64) -> Result<()> {
+    let held: bool = storage(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_reviews WHERE media_id=?1 AND decision='recycled')",
+        [id],
+        |row| row.get(0),
+    ))?;
+    if held {
+        return Err(feedback(
+            "invalid_transition",
+            "Restore the recycled image before editing, queuing or deleting it.",
+            Some(json!({"operation":"recycle","action":"list"})),
+        ));
+    }
+    Ok(())
+}
+
+fn batch_valid(batch: &str) -> bool {
+    batch.len() == 32
+        && batch
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn named(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 128
+        && text.trim() == text
+        && !text.chars().any(char::is_control)
+}
+
+fn held_page(
+    db: &Connection,
+    after: i64,
+    batch: Option<&str>,
+    limit: usize,
+) -> Result<Vec<(i64, Value)>> {
+    if after < 0 || !(1..=MAX).contains(&limit) || batch.is_some_and(|b| !batch_valid(b)) {
+        return Err(invalid());
+    }
+    let mut query = storage(db.prepare(
+        "SELECT media_id, report FROM agent_reviews
+         WHERE decision='recycled' AND media_id>?1
+           AND (?2 IS NULL OR json_extract(report,'$.recycle.batch_id')=?2)
+         ORDER BY media_id LIMIT ?3",
+    ))?;
+    let mut rows = storage(query.query(params![after, batch, limit + 1]))?;
+    let mut result = Vec::new();
+    while let Some(row) = storage(rows.next())? {
+        let report: String = storage(row.get(1))?;
+        result.push((
+            storage(row.get(0))?,
+            storage(serde_json::from_str(&report))?,
+        ));
+    }
+    Ok(result)
+}
+
+fn summary(id: i64, report: &Value) -> Value {
+    json!({"media_id":id,"image_sha256":report["expected_sha256"],"decision":report["decision"],"reason":report["reason"],"model":report["model"],"recycle":report["recycle"]})
+}
+
+/// Bounded set query: do not scan every historical work item once per image.
+fn check_scope(db: &Connection, ids: &[i64], stage: bool) -> Result<()> {
+    if ids.is_empty()
+        || ids.len() > MAX
+        || ids.iter().any(|&id| id <= 0)
+        || ids.iter().collect::<BTreeSet<_>>().len() != ids.len()
+    {
+        return Err(invalid());
+    }
+    let ids = storage(serde_json::to_string(ids))?;
+    let active:bool=storage(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_work WHERE media_id IN (SELECT value FROM json_each(?1))
+          AND (busy<>0 OR lease IS NOT NULL OR stage NOT IN ('completed','review','deferred','cancelled')))",
+        [&ids], |r|r.get(0)))?;
+    if active {
+        return Err(feedback(
+            "media_leased",
+            "Finish or reconcile outstanding work before changing the recycle state.",
+            None,
+        ));
+    }
+    if stage {
+        let linked:bool=storage(db.query_row(
+            "WITH scope AS (SELECT value FROM json_each(?1))
+             SELECT EXISTS(SELECT 1 FROM duplicate_candidates WHERE first_id IN scope OR second_id IN scope)
+             OR EXISTS(SELECT 1 FROM agent_reviews WHERE survivor_id IN scope)",
+            [&ids],|r|r.get(0)))?;
+        if linked {
+            return Err(conflict());
+        }
+        let datasets:bool=storage(db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='virtual_dataset_members')",[],|r|r.get(0)))?;
+        if datasets && storage(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM virtual_dataset_members WHERE media_id IN (SELECT value FROM json_each(?1)))",
+            [&ids], |r|r.get::<_,bool>(0)))? {
+            return Err(conflict());
+        }
+    }
+    Ok(())
+}
+
+fn inspect(repo: &SqliteCatalog, root: &Path, id: i64, stage: bool) -> Result<(Value, String)> {
+    let db = &repo.connection;
+    let decision = if stage { "reject" } else { "recycled" };
+    let (sha, raw): (String, String) = storage(
+        db.query_row(
+            "SELECT image_sha256,report FROM agent_reviews
+         WHERE media_id=?1 AND decision=?2 AND survivor_id IS NULL AND survivor_sha256 IS NULL
+           AND NOT EXISTS(SELECT 1 FROM deletion_journal WHERE media_id=?1)",
+            params![id, decision],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional(),
+    )?
+    .ok_or_else(conflict)?;
+    let report: Value = storage(serde_json::from_str(&raw))?;
+    let media = repo.media_by_id(id)?.ok_or_else(conflict)?;
+    if media.keep
+        || report["media_id"] != id
+        || report["stage"] != "final"
+        || report["decision"] != decision
+        || report["proposed_decision"] != "reject"
+        || report["expected_sha256"] != sha
+        || report["crop_candidate"] != false
+        || !report["model"].is_string()
+        || !report["reason"].is_string()
+        || (!stage
+            && !report["recycle"]["batch_id"]
+                .as_str()
+                .is_some_and(batch_valid))
+    {
+        return Err(conflict());
+    }
+    if stage && (media.edit.is_some() || !media.character_override.is_empty() || storage(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM text_artifacts WHERE media_id=?1 AND is_current=1
+            AND (reviewed=1 OR provenance!='local-normalization-v1'))
+         OR EXISTS(SELECT 1 FROM media_quality WHERE media_id=?1 AND coalesce(provenance,'{}')!='{}')",
+        [id],|r|r.get::<_,bool>(0)))?) {
+        return Err(conflict());
+    }
+    if media.sha256 != sha
+        || !storage(media.path.canonicalize())?.starts_with(root)
+        || !workflows::matches_working_file(&media)
+    {
+        return Err(feedback(
+            "stale_image",
+            "The file, path or image hash changed; inspect the original before retrying.",
+            None,
+        ));
+    }
+    for ext in ["txt", "tags.txt"] {
+        if !fs::symlink_metadata(media.path.with_extension(ext))
+            .is_ok_and(|m| m.is_file() && m.len() <= 65536)
+        {
+            return Err(conflict());
+        }
+    }
+    workflows::verify_delete_text(db, &media)?;
+    let mut sources=storage(db.prepare("SELECT provider,post_id FROM media_sources WHERE media_id=?1 ORDER BY provider,post_id LIMIT 257"))?;
+    let keys: Vec<(String, i64)> = storage(
+        sources
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .and_then(|rows| rows.collect()),
+    )?;
+    if keys.len() > 256 {
+        return Err(conflict());
+    }
+    let revision = jobs::digest(&json!([
+        media,
+        keys,
+        report,
+        jobs::annotation_revision(repo, &media)?
+    ]));
+    Ok((report, revision))
+}
+
+pub(super) fn dispatch(service: &AgentService, command: Command) -> Result<ServiceReply> {
+    let (media_ids, batch, actor, policy, expected) = match command {
+        Command::List {
+            after_id,
+            limit,
+            batch_id,
+        } => {
+            let repo = service.connection(true)?;
+            let limit = limit.unwrap_or(24);
+            let rows = held_page(&repo.connection, after_id, batch_id.as_deref(), limit)?;
+            let items = rows
+                .iter()
+                .take(limit)
+                .map(|(id, r)| summary(*id, r))
+                .collect::<Vec<_>>();
+            let next = (rows.len() > limit).then(|| rows[limit - 1].0);
+            return Ok(ServiceReply::success(
+                json!({"items":items,"next_after_id":next}),
+            ));
+        }
+        Command::Stage {
+            media_ids,
+            actor,
+            policy_version,
+            expected_plan_sha256,
+        } => (
+            Some(media_ids),
+            None,
+            actor,
+            Some(policy_version),
+            expected_plan_sha256,
+        ),
+        Command::Restore {
+            media_ids,
+            batch_id,
+            actor,
+            expected_plan_sha256,
+        } => (media_ids, batch_id, actor, None, expected_plan_sha256),
+    };
+    if !named(&actor)
+        || policy.as_deref().is_some_and(|v| !named(v))
+        || media_ids.is_some() == batch.is_some()
+    {
+        return Err(invalid());
+    }
+    let stage = policy.is_some();
+    let write = expected.is_some();
+    if write && !service.settings.writes {
+        return Err(feedback(
+            "read_only",
+            "Recycle changes require a write-enabled host.",
+            None,
+        ));
+    }
+    let repo = service.connection(!write)?;
+    let _guard = if write {
+        Some(repo.media_lock.lock().map_err(|_| IngestError::Storage)?)
+    } else {
+        None
+    };
+    let tx = storage(Transaction::new_unchecked(
+        &repo.connection,
+        if write {
+            TransactionBehavior::Immediate
+        } else {
+            TransactionBehavior::Deferred
+        },
+    ))?;
+    let ids = match media_ids {
+        Some(ids) => ids,
+        None => held_page(&tx, 0, batch.as_deref(), MAX)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect(),
+    };
+    check_scope(&tx, &ids, stage)?;
+    let mut evidence = Vec::new();
+    let mut rows = Vec::new();
+    for id in &ids {
+        let (report, revision) = inspect(&repo, &service.settings.library_root, *id, stage)?;
+        evidence.push(revision);
+        rows.push((*id, report));
+    }
+    let action = if stage {
+        "recycle_stage"
+    } else {
+        "recycle_restore"
+    };
+    let plan = jobs::digest(&json!([
+        "logical-recycle-v1",
+        action,
+        batch,
+        actor,
+        policy,
+        ids,
+        evidence
+    ]));
+    let mut batch_id = batch;
+    if let Some(expected) = expected {
+        if expected != plan {
+            return Err(feedback(
+                "annotation_conflict",
+                "The recycle plan changed. Preview this scope again.",
+                None,
+            ));
+        }
+        if stage {
+            batch_id = Some(storage(tx.query_row(
+                "SELECT lower(hex(randomblob(16)))",
+                [],
+                |r| r.get(0),
+            ))?);
+        }
+        let restore_sql = guard::before(&tx, stage)?;
+        let now = jobs::now();
+        for (id, report) in &mut rows {
+            if stage {
+                report["decision"] = json!("recycled");
+                report["recycle"] = json!({"batch_id":batch_id,"actor":actor,"policy_version":policy,"staged_at":now});
+            } else {
+                report["decision"] = json!("defer");
+                report["recycle"]["restored_by"] = json!(actor);
+                report["recycle"]["restored_at"] = json!(now);
+            }
+            if storage(tx.execute(
+                "UPDATE agent_reviews SET decision=?2,report=?3 WHERE media_id=?1 AND decision=?4",
+                params![
+                    *id,
+                    report["decision"].as_str(),
+                    report.to_string(),
+                    if stage { "reject" } else { "recycled" }
+                ],
+            ))? != 1
+            {
+                return Err(conflict());
+            }
+        }
+        guard::after(&tx, restore_sql)?;
+    }
+    let items = rows
+        .iter()
+        .map(|(id, r)| summary(*id, r))
+        .collect::<Vec<_>>();
+    let reply = json!({"applied":write,"action":action,"plan_sha256":plan,"batch_id":batch_id,"actor":actor,"items":items,"files_deleted":0});
+    if write {
+        repo.audit(action, &reply.to_string())?;
+    }
+    storage(tx.commit())?;
+    Ok(ServiceReply::success(reply))
+}
+
+#[cfg(test)]
+mod tests;

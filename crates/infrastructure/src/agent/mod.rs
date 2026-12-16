@@ -11,6 +11,7 @@ pub mod monitor;
 mod params;
 mod pipeline;
 mod preview;
+pub(crate) mod recycle;
 pub mod service;
 pub mod source_use;
 mod state;
@@ -186,11 +187,13 @@ fn operation_tool(operation: &str) -> &'static str {
             "bdm_job"
         }
         "download_submit"
+        | "download_refresh"
         | "download_query_submit"
         | "download_pixiv_submit"
         | "download_x_preflight"
         | "download_status"
         | "download_control" => "bdm_download",
+        "recycle" => "bdm_recycle",
         "delete_rejected" => "bdm_delete_rejected",
         "delete_media" => "bdm_delete_media",
         "overwrite_media" => "bdm_overwrite_media",
@@ -269,7 +272,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Submit/control source downloads; inspect progress by download_id. Use download_query_submit to create/reuse a Booru tag query collection (e.g. \"kay_(arknights)\"), download_submit for an existing collection_id, or download_pixiv_submit with the numeric artist user_id and optional max_works. download_x_preflight only checks X post links offline and never queues a transfer. Safebooru is the General-only Danbooru entrance. The daemon/jobs_tick runs queued transfers."
+        description = "Submit/control source downloads; inspect progress by download_id. Use download_query_submit to create/reuse a Booru tag query collection (e.g. \"kay_(arknights)\"), download_submit for an existing collection_id, or download_pixiv_submit with the numeric artist user_id and optional max_works. download_refresh queues only newer post IDs for the latest completed fixed-source Booru run. download_x_preflight only checks X post links offline and never queues a transfer. Safebooru is the General-only Danbooru entrance. The daemon/jobs_tick runs queued transfers."
     )]
     async fn bdm_download(&self, Parameters(args): Parameters<DownloadRequest>) -> CallToolResult {
         let request = json!(args);
@@ -376,6 +379,7 @@ impl AgentServer {
             args.operation.as_str(),
             "describe"
                 | "dataset"
+                | "recycle"
                 | "pipeline"
                 | "quality_scan"
                 | "aesthetic_scan"
@@ -387,6 +391,7 @@ impl AgentServer {
                 | "changes"
                 | "doctor"
                 | "download_submit"
+                | "download_refresh"
                 | "download_query_submit"
                 | "download_status"
                 | "download_control"
@@ -543,6 +548,13 @@ impl AgentServer {
             tools::pair(repo, settings, args)
         })
         .await
+    }
+
+    #[tool(
+        description = "List, preview or commit reversible logical quarantine of ordinary final rejects. Never purges files. Omit expected_plan_sha256 to preview stage/restore; echo the returned plan_sha256 to commit. Restore returns to deferred review."
+    )]
+    async fn bdm_recycle(&self, Parameters(args): Parameters<recycle::Command>) -> CallToolResult {
+        self.execute_operation("recycle".into(), json!(args)).await
     }
 
     #[tool(

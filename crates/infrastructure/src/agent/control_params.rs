@@ -356,6 +356,25 @@ pub struct DownloadSubmitArgs {
 }
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct DownloadRefreshArgs {
+    pub request_id: String,
+    /// Latest completed non-pipeline download in this chain.
+    pub download_id: i64,
+    /// Must match the completed scope, not a new collection.
+    pub collection_id: i64,
+    /// Must match the pinned source. Automatic and fallback runs are ineligible.
+    pub source: RefreshSource,
+}
+#[derive(Clone, Copy, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RefreshSource {
+    Danbooru,
+    #[serde(alias = "safedanbooru")]
+    Safebooru,
+    Gelbooru,
+}
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DownloadQuerySubmitArgs {
     pub request_id: String,
     /// Booru tag query joined with spaces (AND), e.g. "kay_(arknights)".
@@ -411,6 +430,8 @@ pub struct DownloadControlArgs {
 pub enum DownloadRequest {
     #[serde(rename = "download_submit")]
     Submit(DownloadSubmitArgs),
+    #[serde(rename = "download_refresh")]
+    Refresh(DownloadRefreshArgs),
     #[serde(rename = "download_query_submit")]
     QuerySubmit(DownloadQuerySubmitArgs),
     #[serde(rename = "download_pixiv_submit")]
@@ -508,6 +529,7 @@ pub const SCHEMA_OPERATIONS: &[&str] = &[
     "assess",
     "scan",
     "pair",
+    "recycle",
     "delete_rejected",
     "delete_media",
     "overwrite_media",
@@ -526,6 +548,7 @@ pub const SCHEMA_OPERATIONS: &[&str] = &[
     "job_control",
     "jobs_tick",
     "download_submit",
+    "download_refresh",
     "download_query_submit",
     "download_pixiv_submit",
     "download_x_preflight",
@@ -568,6 +591,7 @@ pub fn operation_schema(operation: &str) -> Option<serde_json::Value> {
         "assess" => schema!(AssessArgs),
         "scan" => schema!(ScanArgs),
         "pair" => schema!(PairArgs),
+        "recycle" => schema!(super::recycle::Command),
         "delete_rejected" => schema!(DeleteRejectedArgs),
         "delete_media" => schema!(DeleteMediaArgs),
         "overwrite_media" => schema!(OverwriteMediaArgs),
@@ -585,6 +609,7 @@ pub fn operation_schema(operation: &str) -> Option<serde_json::Value> {
         "job_status" => schema!(JobStatusArgs),
         "job_control" => schema!(JobControlArgs),
         "download_submit" => schema!(DownloadSubmitArgs),
+        "download_refresh" => schema!(DownloadRefreshArgs),
         "download_query_submit" => schema!(DownloadQuerySubmitArgs),
         "download_pixiv_submit" => schema!(PixivDownloadSubmitArgs),
         "download_x_preflight" => schema!(XPreflightArgs),

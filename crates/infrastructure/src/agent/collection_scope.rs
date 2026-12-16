@@ -67,7 +67,7 @@ pub(super) fn members(
     limit: usize,
 ) -> Result<Vec<i64>, IngestError> {
     let mut query = storage(repo.connection.prepare(
-        "SELECT media_id FROM collection_media WHERE collection_id=?1 AND media_id>?2 ORDER BY media_id LIMIT ?3",
+        "SELECT media_id FROM collection_media WHERE collection_id=?1 AND NOT EXISTS (SELECT 1 FROM agent_reviews WHERE media_id=collection_media.media_id AND decision='recycled') AND media_id>?2 ORDER BY media_id LIMIT ?3",
     ))?;
     storage(
         query
@@ -122,7 +122,7 @@ pub(super) fn matches_snapshot(
         }
     }
     let mut stmt = storage(tx.prepare(
-        "SELECT media_id FROM collection_media WHERE collection_id=?1 ORDER BY media_id",
+        "SELECT media_id FROM collection_media WHERE collection_id=?1 AND NOT EXISTS (SELECT 1 FROM agent_reviews WHERE media_id=collection_media.media_id AND decision='recycled') ORDER BY media_id",
     ))?;
     let mut rows = storage(stmt.query([collection]))?;
     for item in plan["items"].as_array().ok_or(IngestError::Storage)? {

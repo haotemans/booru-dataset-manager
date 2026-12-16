@@ -1715,6 +1715,10 @@ mod tests {
                         subject("left", "jacket", [0, 100, 490, 900]),
                         subject("right", "coat", [510, 100, 1000, 900]),
                         subject("invalid", "gloves", [10, 10, 1001, 80]),
+                        subject("duplicate", "hat_a", [10, 10, 100, 80]),
+                        subject("duplicate", "hat_b", [40, 10, 200, 80]),
+                        subject("ambiguous_a", "hat_c", [50, 10, 250, 80]),
+                        subject("ambiguous_b", "hat_d", [50, 10, 250, 80]),
                     ],
                 }),
                 ..Default::default()
@@ -1777,9 +1781,11 @@ mod tests {
         ] {
             assert!(visible.iter().any(|label| label == s), "{visible:?}");
         }
-        assert!(!visible
-            .iter()
-            .any(|s| s == "invalid" || s.contains("gloves")));
+        assert!(!visible.iter().any(|s| matches!(
+            s.as_str(),
+            "invalid" | "duplicate" | "ambiguous_a" | "ambiguous_b"
+        ) || s.contains("gloves")
+            || s.contains("hat_")));
         assert!(app.workflows.artifacts.is_empty());
         app.image_editor.visible = true;
         app.image_editor.show_preview = true;

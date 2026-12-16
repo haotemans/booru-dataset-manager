@@ -5,7 +5,10 @@ use bdm_infrastructure::ai::{SubjectInstance, TrainingAnnotation};
 pub(super) fn subjects(training: &TrainingAnnotation) -> impl Iterator<Item = &SubjectInstance> {
     // Imported records need not have passed the current writer. Malformed
     // coordinates and unusable IDs must not reach the painter or the legend.
-    training.instances.iter().take(64).filter(|subject| {
+    // If identifiers or coordinates collide, neither row can be safely
+    // attributed. Bound the scan even for malformed imported records.
+    let subjects = training.instances.as_slice();
+    subjects.iter().take(64).filter(move |subject| {
         !subject.instance_id.is_empty()
             && subject.instance_id.len() <= 64
             && subject
@@ -13,6 +16,12 @@ pub(super) fn subjects(training: &TrainingAnnotation) -> impl Iterator<Item = &S
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             && subject.valid_bbox()
+            && subjects.len() <= 64
+            && !subjects.iter().any(|other| {
+                !std::ptr::eq(*subject, other)
+                    && (other.instance_id == subject.instance_id
+                        || other.bbox_1000_xyxy == subject.bbox_1000_xyxy)
+            })
     })
 }
 

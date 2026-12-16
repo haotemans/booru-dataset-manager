@@ -1,0 +1,408 @@
+use super::*;
+use crate::{
+    agent::{
+        snapshot,
+        tests::{fixture, ok, service, start_work},
+        AgentServer,
+    },
+    ingest::LocalImportSpec,
+};
+use bdm_domain::ingest::StoredMedia;
+use rmcp::handler::server::wrapper::Parameters;
+use std::sync::atomic::AtomicBool;
+
+fn reject(s: &AgentService, m: &StoredMedia) {
+    ok(s, "view", json!({"media_id":m.id}));
+    ok(
+        s,
+        "assess",
+        json!({"media_id":m.id,"expected_sha256":m.sha256,"decision":"reject","stage":"final","style":"illustration","reason":"Synthetic fixture","model":"unit-test","retained_elements":[]}),
+    );
+}
+
+fn stage(ids: &[i64]) -> Value {
+    json!({"action":"stage","media_ids":ids,"actor":"test-runner","policy_version":"fixture-v1"})
+}
+
+fn preview(s: &AgentService, mut request: Value) -> Value {
+    let plan = ok(s, "recycle", request.clone());
+    assert_eq!(plan["applied"], false);
+    request["expected_plan_sha256"] = plan["plan_sha256"].clone();
+    request
+}
+
+#[test]
+fn logical_hold_survives_reopen_blocks_writes_and_restores_to_defer() {
+    let (mut f, _, m) = fixture();
+    let s = service(&f, true);
+    let r = service(&f, false);
+    let db = f.directory.path().join("catalog.sqlite3");
+    let paths = [
+        m.path.clone(),
+        m.path.with_extension("tags.txt"),
+        m.path.with_extension("txt"),
+        m.thumbnail.clone(),
+    ];
+    let bytes = || {
+        paths
+            .iter()
+            .map(|p| fs::read(p).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let before = bytes();
+    reject(&s, &m);
+    let request = preview(&r, stage(&[m.id]));
+    assert_eq!(
+        r.execute("recycle", request.clone()).metadata["code"],
+        "read_only"
+    );
+    assert_eq!(snapshot(&db).unwrap().rejected.len(), 1);
+    let result = ok(&s, "recycle", request.clone());
+    assert_eq!(result["files_deleted"], 0);
+    assert_eq!(result["items"][0]["decision"], "recycled");
+    assert!(s.execute("recycle", request).is_error);
+    assert!(snapshot(&db).unwrap().rejected.is_empty());
+    assert_eq!(ok(&r, "list", json!({"after_id":0}))["images"], json!([]));
+    assert!(
+        s.execute(
+            "job_submit",
+            json!({"request_id":"held","mode":"annotate","media_ids":[m.id]})
+        )
+        .is_error
+    );
+    assert!(!f.repo.pending_analysis().unwrap().contains(&m.id));
+    let ids = BTreeSet::from([m.id]);
+    assert!(f.repo.set_media_keep(m.id, true).is_err());
+    assert!(f.repo.clear_agent_rejections(&ids).is_err());
+    assert!(f.repo.delete_review_scope(&ids).is_err());
+    assert!(f.repo.delete_media(&ids, None, "direct").is_err());
+    assert!(f
+        .repo
+        .write_artifact(&m, "caption", "changed", "manual", "complete")
+        .is_err());
+    let mut export = f.repo.new_workflow("export", vec![m.id]).unwrap();
+    export.mode = "tags".into();
+    let output = f.directory.path().join("export");
+    crate::export::run(
+        &mut f.repo,
+        &mut export,
+        &output,
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    assert!(export.accepted.is_empty());
+    assert_eq!(bytes(), before);
+    drop(s);
+    let reopened = service(&f, true);
+    let list = ok(&reopened, "recycle", json!({"action":"list"}));
+    assert_eq!(list["items"][0]["model"], "unit-test");
+    assert_eq!(list["items"][0]["recycle"]["policy_version"], "fixture-v1");
+    let restore = preview(
+        &reopened,
+        json!({"action":"restore","media_ids":[m.id],"actor":"reviewer"}),
+    );
+    let reply = ok(&reopened, "recycle", restore);
+    assert_eq!(reply["items"][0]["decision"], "defer");
+    assert_eq!(reply["items"][0]["recycle"]["restored_by"], "reviewer");
+    assert_eq!(
+        ok(&r, "recycle", json!({"action":"list"}))["items"],
+        json!([])
+    );
+    assert_eq!(
+        ok(
+            &r,
+            "list",
+            json!({"after_id":0,"collection_id":f.collection})
+        )["images"][0]["id"],
+        m.id
+    );
+    let restored = f.repo.media_by_id(m.id).unwrap().unwrap();
+    assert_eq!(restored.collections, m.collections);
+    assert!(!restored.keep);
+    assert_eq!(bytes(), before);
+    assert!(snapshot(&db).unwrap().rejected.is_empty());
+    f.repo.set_media_keep(m.id, true).unwrap();
+}
+
+#[test]
+fn conflicting_or_stale_reviews_never_apply() {
+    let (mut f, _, m) = fixture();
+    let s = service(&f, true);
+    assert!(s.execute("recycle", stage(&[m.id])).is_error);
+    reject(&s, &m);
+    let stale = preview(&s, stage(&[m.id]));
+    reject(&s, &m);
+    assert_eq!(
+        s.execute("recycle", stale).metadata["code"],
+        "annotation_conflict"
+    );
+    let new = preview(&s, stage(&[m.id]));
+    let original = fs::read(&m.path).unwrap();
+    fs::write(&m.path, b"new pixels").unwrap();
+    assert_eq!(
+        s.execute("recycle", new.clone()).metadata["code"],
+        "stale_image"
+    );
+    fs::write(&m.path, original).unwrap();
+    let sidecar = m.path.with_extension("txt");
+    let text = fs::read(&sidecar).unwrap();
+    fs::write(&sidecar, b"new manual annotation").unwrap();
+    assert!(s.execute("recycle", new.clone()).is_error);
+    assert_eq!(fs::read(&sidecar).unwrap(), b"new manual annotation");
+    fs::write(&sidecar, text).unwrap();
+    f.repo.review_artifact(m.id, "tags").unwrap();
+    assert!(s.execute("recycle", new).is_error);
+    assert!(s.execute("recycle", stage(&[m.id])).is_error);
+    assert_eq!(
+        f.repo.agent_review_value(m.id).unwrap().unwrap()["decision"],
+        "reject"
+    );
+}
+
+#[test]
+fn outstanding_work_prevents_quarantine() {
+    let (f, _, m) = fixture();
+    let s = service(&f, true);
+    reject(&s, &m);
+    let request = preview(&s, stage(&[m.id]));
+    let (_worker, _, _) = start_work(&f, m.id, "annotate");
+    assert_eq!(
+        s.execute("recycle", request).metadata["code"],
+        "media_leased"
+    );
+}
+
+#[test]
+fn batch_is_atomic_paginated_and_excludes_possible_variations() {
+    let (mut f, _, m) = fixture();
+    let path = f.directory.path().join("second.png");
+    image::RgbImage::from_pixel(96, 96, image::Rgb([71, 72, 73]))
+        .save(&path)
+        .unwrap();
+    let second = f
+        .repo
+        .import_local_file(
+            &f.directory.path().join("library"),
+            &LocalImportSpec {
+                path,
+                collection_id: f.collection,
+                minimum_short_side: 96,
+                flatten_transparency: false,
+                keep: false,
+                artist: String::new(),
+                character: String::new(),
+                general_tags: "landscape".into(),
+                rating: "g".into(),
+            },
+        )
+        .unwrap()
+        .media;
+    let s = service(&f, true);
+    reject(&s, &m);
+    reject(&s, &second);
+    let ids = [m.id, second.id];
+    let request = preview(&s, stage(&ids));
+    f.repo.connection.execute_batch("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log WHEN NEW.action='recycle_stage' BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+    assert!(s.execute("recycle", request.clone()).is_error);
+    let db = f.directory.path().join("catalog.sqlite3");
+    assert_eq!(snapshot(&db).unwrap().rejected.len(), 2);
+    f.repo
+        .connection
+        .execute_batch("DROP TRIGGER fail_audit")
+        .unwrap();
+    let batch = ok(&s, "recycle", request)["batch_id"].clone();
+    let page = ok(
+        &s,
+        "recycle",
+        json!({"action":"list","batch_id":batch,"limit":1}),
+    );
+    assert_eq!(page["items"][0]["media_id"], m.id);
+    let last = ok(
+        &s,
+        "recycle",
+        json!({"action":"list","after_id":page["next_after_id"]}),
+    );
+    assert_eq!(last["items"][0]["media_id"], second.id);
+    assert!(last["next_after_id"].is_null());
+    let restore = preview(
+        &s,
+        json!({"action":"restore","batch_id":batch,"actor":"reviewer"}),
+    );
+    assert_eq!(
+        ok(&s, "recycle", restore)["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    reject(&s, &m);
+    f.repo
+        .connection
+        .execute(
+            "INSERT INTO duplicate_candidates(first_id,second_id,metadata) VALUES(?1,?2,'{}')",
+            ids,
+        )
+        .unwrap();
+    assert!(s.execute("recycle", stage(&[m.id])).is_error);
+}
+
+#[tokio::test]
+async fn typed_mcp_and_cli_service_share_holds() {
+    let (f, _, m) = fixture();
+    let s = service(&f, true);
+    reject(&s, &m);
+    let server = AgentServer::open(
+        &f.directory.path().join("catalog.sqlite3"),
+        f.directory.path(),
+        &f.directory.path().join("library"),
+        true,
+    )
+    .unwrap();
+    let req = preview(&s, stage(&[m.id]));
+    let reply = server
+        .bdm_recycle(Parameters(serde_json::from_value(req).unwrap()))
+        .await;
+    assert_ne!(reply.is_error, Some(true));
+    assert_eq!(
+        ok(&s, "recycle", json!({"action":"list"}))["items"][0]["media_id"],
+        m.id
+    );
+}
+
+#[test]
+fn scopes_fail_closed() {
+    let (f, _, m) = fixture();
+    let s = service(&f, true);
+    for input in [
+        stage(&[]),
+        stage(&[m.id, m.id]),
+        stage(&[1; 65]),
+        json!({"action":"purge","media_ids":[m.id]}),
+        json!({"action":"restore","actor":"x"}),
+        json!({"action":"restore","media_ids":[m.id],"batch_id":"abc","actor":"x"}),
+        json!({"action":"list","limit":0}),
+        json!({"action":"list","after_id":-1}),
+    ] {
+        assert!(s.execute("recycle", input).is_error);
+    }
+}
+
+#[test]
+fn legacy_sql_cannot_demote_replace_delete_or_journal_a_hold() {
+    let (f, _, m) = fixture();
+    let s = service(&f, true);
+    reject(&s, &m);
+    ok(&s, "recycle", preview(&s, stage(&[m.id])));
+    let db = Connection::open(f.directory.path().join("catalog.sqlite3")).unwrap();
+    db.execute_batch("PRAGMA recursive_triggers=OFF; PRAGMA foreign_keys=OFF;")
+        .unwrap();
+    let original = f.repo.agent_review_value(m.id).unwrap().unwrap();
+    for query in [
+        "INSERT INTO deletion_journal(media_id,metadata) VALUES(?1,'{}')",
+        "UPDATE agent_reviews SET decision='defer' WHERE media_id=?1",
+        "UPDATE agent_reviews SET report='{}' WHERE media_id=?1",
+        "DELETE FROM agent_reviews WHERE media_id=?1",
+        "INSERT OR REPLACE INTO agent_reviews(media_id,image_sha256,decision,report) VALUES(?1,'bad','reject','{}')",
+        "INSERT INTO agent_reviews(media_id,image_sha256,decision,report) VALUES(?1,'bad','keep','{}') ON CONFLICT(media_id) DO UPDATE SET decision=excluded.decision",
+        "UPDATE media SET keep=1 WHERE id=?1",
+        "DELETE FROM media WHERE id=?1",
+        "INSERT OR REPLACE INTO media(id,md5,metadata) VALUES(?1,'other','{}')",
+        "INSERT OR REPLACE INTO media(md5,metadata) SELECT md5,'{}' FROM media WHERE id=?1",
+    ] {
+        let error=db.execute(query,[m.id]).expect_err(query);
+        assert!(error.to_string().contains("restore_recycled_media_first"),"{query} : {error}");
+    }
+    let request = preview(
+        &s,
+        json!({"action":"restore","media_ids":[m.id],"actor":"reviewer"}),
+    );
+    db.execute_batch("CREATE TRIGGER fail_restore BEFORE UPDATE ON agent_reviews WHEN NEW.decision='defer' BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+    assert!(s.execute("recycle", request.clone()).is_error);
+    db.execute_batch("DROP TRIGGER fail_restore").unwrap();
+    assert!(db
+        .execute(
+            "UPDATE agent_reviews SET decision='defer' WHERE media_id=?1",
+            [m.id]
+        )
+        .is_err());
+    assert_eq!(f.repo.agent_review_value(m.id).unwrap().unwrap(), original);
+    ok(&s, "recycle", request);
+    reject(&s, &m);
+    ok(&s, "recycle", preview(&s, stage(&[m.id])));
+    assert!(db
+        .execute(
+            "UPDATE agent_reviews SET decision='keep' WHERE media_id=?1",
+            [m.id]
+        )
+        .is_err());
+    assert_eq!(crate::editing::hash(&m.path).unwrap(), m.sha256);
+}
+
+#[test]
+fn altered_guard_ddl_fails_closed() {
+    let (f, _, m) = fixture();
+    let s = service(&f, true);
+    reject(&s, &m);
+    let request = preview(&s, stage(&[m.id]));
+    f.repo.connection.execute_batch("CREATE TRIGGER bdm_recycle_guard_review_update BEFORE UPDATE ON agent_reviews BEGIN SELECT 1; END;").unwrap();
+    assert!(s.execute("recycle", request).is_error);
+    assert_eq!(
+        f.repo.agent_review_value(m.id).unwrap().unwrap()["decision"],
+        "reject"
+    );
+}
+
+#[test]
+fn startup_backfill_waits_for_held_media_then_resumes() {
+    use bdm_ports::IngestRepository;
+    let (mut f, _, m) = fixture();
+    let s = service(&f, true);
+    reject(&s, &m);
+    ok(&s, "recycle", preview(&s, stage(&[m.id])));
+    let target:i64=f.repo.connection.query_row(
+        "INSERT INTO collections(provider,category,tag) VALUES('danbooru',1,'historical_artist') RETURNING id",
+        [],|r|r.get(0)
+    ).unwrap();
+    let job = f
+        .repo
+        .new_job(
+            target,
+            "historical_artist".into(),
+            f.directory.path().join("library"),
+            800,
+        )
+        .unwrap();
+    f.repo
+        .record_source_outcome(job.id, &f.post, "imported")
+        .unwrap();
+    let mut reopened = SqliteCatalog::open(&f.directory.path().join("catalog.sqlite3")).unwrap();
+    let sidecar = m.path.with_extension("tags.txt");
+    let previous = fs::read(&sidecar).unwrap();
+    fs::write(&sidecar, b"manual change during hold").unwrap();
+    reopened.recover_imports().unwrap();
+    reopened.recover_repairs().unwrap();
+    reopened.recover_deletions().unwrap();
+    reopened.attach_known_collections().unwrap();
+    reopened.recover_import_tags().unwrap();
+    reopened.materialize_artifacts().unwrap();
+    reopened.recover_workflows().unwrap();
+    assert_eq!(fs::read(&sidecar).unwrap(), b"manual change during hold");
+    fs::write(&sidecar, previous).unwrap();
+    assert_eq!(
+        reopened.media_by_id(m.id).unwrap().unwrap().artist_scope,
+        m.artist_scope
+    );
+    let restore = preview(
+        &s,
+        json!({"action":"restore","media_ids":[m.id],"actor":"reviewer"}),
+    );
+    ok(&s, "recycle", restore);
+    reopened.attach_known_collections().unwrap();
+    assert!(reopened
+        .media_by_id(m.id)
+        .unwrap()
+        .unwrap()
+        .artist_scope
+        .contains("historical_artist"));
+}

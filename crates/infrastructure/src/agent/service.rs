@@ -166,6 +166,9 @@ impl AgentService {
                 ))?
             };
         }
+        if operation == "recycle" {
+            return super::recycle::dispatch(self, args!(super::recycle::Command));
+        }
         if operation == "dataset" {
             let command: crate::datasets::Command =
                 serde_json::from_value(input).map_err(|_| {
@@ -349,6 +352,7 @@ impl AgentService {
                 super::composite::dispatch(self, &mut repo, operation, input)
             }
             "download_submit"
+            | "download_refresh"
             | "download_query_submit"
             | "download_pixiv_submit"
             | "download_control"

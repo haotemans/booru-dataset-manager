@@ -1,4 +1,5 @@
 //! Queue adapter around the same ingestion use case used by the desktop.
+mod refresh;
 use super::{
     jobs::now,
     service::{AgentService, ServiceReply},
@@ -63,6 +64,9 @@ pub(super) fn dispatch(
     }
     if !service.settings.writes {
         return Err(fail("Restart with --allow-writes"));
+    }
+    if operation == "download_refresh" {
+        return refresh::submit(service, repo, input);
     }
     if matches!(
         operation,
@@ -203,14 +207,9 @@ pub(super) fn dispatch(
         if let Some(reply) = replay(&tx, request, &fingerprint)? {
             return Ok(reply);
         }
-        storage(tx.execute(
-            "INSERT INTO ingest_jobs(collection_id,metadata) VALUES(?1,'{}')",
-            [collection],
-        ))?;
-        let id = tx.last_insert_rowid();
         let job = IngestJob {
             pixiv_max_works,
-            id,
+            id: 0,
             collection_id: collection,
             tag,
             root: service.settings.library_root.clone(),
@@ -227,14 +226,7 @@ pub(super) fn dispatch(
             error: None,
             failed_posts: Vec::new(),
         };
-        storage(tx.execute(
-            "UPDATE ingest_jobs SET metadata=?2 WHERE id=?1",
-            params![id, serde_json::to_string(&job).unwrap()],
-        ))?;
-        storage(tx.execute(
-            "INSERT INTO agent_downloads VALUES(?1,?2,?3,'queued',0)",
-            params![id, request, fingerprint],
-        ))?;
+        let id = enqueue(&tx, job, request, &fingerprint)?;
         if pipeline {
             storage(tx.execute(
                 "INSERT INTO agent_pipelines(download_id,options,baseline) VALUES(?1,?2,(SELECT coalesce(max(id),0) FROM media))",
@@ -242,10 +234,6 @@ pub(super) fn dispatch(
             ))?;
         }
         storage(tx.commit())?;
-        repo.audit(
-            "agent_job_event",
-            &json!({"download_id":id,"state":"queued"}).to_string(),
-        )?;
         return Ok(ServiceReply::success(
             json!({"download_id":id,"collection_id":collection,"state":"queued","next":{"operation":"jobs_tick","hint":"Daemon runs the queued downloader."}}),
         ));
@@ -259,6 +247,37 @@ pub(super) fn dispatch(
     }
 
     Err(fail("Unknown download operation"))
+}
+
+/// Queue state, scope snapshot and audit commit together. No network work here.
+fn enqueue(
+    tx: &rusqlite::Transaction<'_>,
+    mut job: IngestJob,
+    request: &str,
+    fingerprint: &str,
+) -> Result<i64, IngestError> {
+    storage(tx.execute(
+        "INSERT INTO ingest_jobs(collection_id,metadata) VALUES(?1,'{}')",
+        [job.collection_id],
+    ))?;
+    job.id = tx.last_insert_rowid();
+    storage(tx.execute(
+        "UPDATE ingest_jobs SET metadata=?2 WHERE id=?1",
+        params![job.id, storage(serde_json::to_string(&job))?],
+    ))?;
+    storage(tx.execute(
+        "INSERT INTO agent_downloads(id,request_id,fingerprint,state,expires) VALUES(?1,?2,?3,'queued',0)",
+        params![job.id, request, fingerprint],
+    ))?;
+    let mut event = json!({"download_id":job.id,"state":"queued"});
+    if let Some(window) = &job.progress.refresh {
+        event["refresh"] = json!(window);
+    }
+    storage(tx.execute(
+        "INSERT INTO audit_log(action,metadata) VALUES('agent_job_event',?1)",
+        [event.to_string()],
+    ))?;
+    Ok(job.id)
 }
 
 fn replay(

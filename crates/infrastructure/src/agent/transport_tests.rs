@@ -38,6 +38,7 @@ fn mcp_lists_complete_typed_payloads_and_keeps_legacy_entry() {
         "bdm_aesthetic_scan",
         "bdm_job",
         "bdm_download",
+        "bdm_recycle",
         "bdm_delete_rejected",
         "bdm_delete_media",
         "bdm_overwrite_media",
