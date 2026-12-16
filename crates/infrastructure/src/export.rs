@@ -8,6 +8,17 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+const WAIT_SPACE: &str = "磁盘空间预留不足，请释放空间或等待其他任务完成后再继续导出。";
+
+fn budget<T>(result: std::io::Result<T>) -> Result<T, IngestError> {
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::StorageFull => {
+            Err(IngestError::StorageDetails(WAIT_SPACE.into()))
+        }
+        other => storage(other),
+    }
+}
+
 mod annotations;
 mod guard;
 mod report;
@@ -222,7 +233,13 @@ pub fn run(
         Ok(())
     })();
     if let Err(error) = &result {
-        job.state = "failed".into();
+        job.state = if matches!(error, IngestError::StorageDetails(reason) if reason == WAIT_SPACE)
+        {
+            "paused"
+        } else {
+            "failed"
+        }
+        .into();
         job.error = Some(error.to_string());
     }
     repo.save_workflow(job)?;
@@ -575,7 +592,8 @@ fn write_managed_pair(
         }
     }
     let mut next = manifest.clone();
-    if text_path.exists() {
+    let write_text = !storage(text_path.try_exists())?;
+    if !write_text {
         let actual = file_sha(&text_path)?;
         next["text_preserved"] = true.into();
         let kind = prior_manifest
@@ -585,27 +603,54 @@ fn write_managed_pair(
             .unwrap_or("unknown");
         next["text_kind"] = kind.into();
         next["text_sha256"] = actual.into();
-    } else {
-        if content.trim().is_empty() {
-            return Err(IngestError::Integrity);
-        }
+    } else if content.trim().is_empty() {
+        return Err(IngestError::Integrity);
+    }
+    let write_image = existing_sha.as_deref() != Some(expected_image_sha);
+    let receipt = (prior_manifest.as_ref() != Some(&next))
+        .then(|| storage(serde_json::to_vec(&next)))
+        .transpose()?;
+    let intent_bytes = prior_manifest
+        .as_ref()
+        .map(|previous| {
+            storage(serde_json::to_vec(
+                &serde_json::json!({"previous":previous,"next":next}),
+            ))
+        })
+        .transpose()?;
+
+    // Admission precedes any new image, TXT, update intent or receipt. Retain
+    // the old image's allocation until cleanup; never anticipate its deletion.
+    let lease = budget(crate::volume_budget::reserve_files(
+        root,
+        &metadata_dir,
+        &[
+            if write_text { content.len() as u64 } else { 0 },
+            if write_image {
+                image_bytes.len() as u64
+            } else {
+                0
+            },
+            receipt.as_ref().map_or(0, |bytes| bytes.len() as u64),
+            intent_bytes.as_ref().map_or(0, |bytes| bytes.len() as u64),
+        ],
+    ))?;
+    if write_text {
         let mut temp = storage(tempfile::NamedTempFile::new_in(root))?;
         storage(temp.write_all(content.as_bytes()))?;
         storage(temp.as_file().sync_all())?;
+        budget(lease.check(root))?;
         storage(temp.persist_noclobber(&text_path).map_err(|e| e.error))?;
     }
-    if let Some(previous) = &prior_manifest {
-        atomic_write(
-            &intent,
-            &storage(serde_json::to_vec(
-                &serde_json::json!({"previous":previous,"next":next}),
-            ))?,
-        )?;
+    if let Some(bytes) = intent_bytes {
+        budget(lease.check(root))?;
+        atomic_write(&intent, &bytes)?;
     }
-    if existing_sha.as_deref() != Some(expected_image_sha) {
+    if write_image {
         let mut temp = storage(tempfile::NamedTempFile::new_in(root))?;
         storage(temp.write_all(image_bytes))?;
         storage(temp.as_file().sync_all())?;
+        budget(lease.check(root))?;
         if existing_sha.is_some() {
             if file_sha(&image_path)?.as_str()
                 != existing_sha.as_deref().ok_or(IngestError::Integrity)?
@@ -617,9 +662,10 @@ fn write_managed_pair(
             storage(temp.persist_noclobber(&image_path).map_err(|e| e.error))?;
         }
     }
+    budget(lease.check(root))?;
     cleanup_export_images(root, base, prior_manifest.as_ref(), &next)?;
-    if prior_manifest.as_ref() != Some(&next) {
-        atomic_write(manifest_path, &storage(serde_json::to_vec(&next))?)?;
+    if let Some(bytes) = receipt {
+        atomic_write(manifest_path, &bytes)?;
     }
     if intent.is_file() {
         storage(fs::remove_file(intent))?;

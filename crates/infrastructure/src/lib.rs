@@ -17,6 +17,7 @@ pub mod modelscope;
 pub mod pixiv;
 pub mod providers;
 pub mod visual;
+pub mod volume_budget;
 #[cfg(test)]
 mod workflow_tests;
 pub mod workflows;
