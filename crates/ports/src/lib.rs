@@ -28,6 +28,16 @@ pub enum IngestError {
     RateLimited(u64),
     #[error("图片存储操作失败，请检查目录权限及剩余空间。")]
     Storage,
+    #[error("磁盘空间不足，请释放目标盘空间并检查任务状态。")]
+    DiskFull,
+    /// Intentionally public validation feedback. Never reinterpret diagnostics as JSON.
+    /// Only server-owned strings may identify the error or describe a request.
+    #[error("{code}: {message}")]
+    Feedback {
+        code: &'static str,
+        message: &'static str,
+        next: Option<String>,
+    },
     #[error("数据库暂时被其他任务占用，已保留进度，请继续任务重试。")]
     DatabaseBusy,
     #[error("存储操作失败（{0}），已保留进度。")]

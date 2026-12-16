@@ -65,7 +65,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         ]
         .contains(&key.as_str())
         {
-            return Err(format!("Unknown option: {key}").into());
+            return Err("Unknown option; use bdm --help".into());
         }
         let value = args.next().ok_or("Missing option value")?;
         if flags.insert(key, value).is_some() {

@@ -30,8 +30,8 @@ CREATE TABLE IF NOT EXISTS agent_upload_intent(
 CREATE TABLE IF NOT EXISTS agent_screen_cache(key TEXT PRIMARY KEY,result TEXT NOT NULL);
 ";
 
-fn fail(reason: &str) -> IngestError {
-    IngestError::StorageDetails(json!({"code":"pipeline_error","message":reason}).to_string())
+fn fail(reason: &'static str) -> IngestError {
+    super::contract::feedback("pipeline_error", reason, None)
 }
 
 fn lock(service: &AgentService) -> Result<std::fs::File, IngestError> {
@@ -254,10 +254,11 @@ fn advance(
     };
     if let Err(err) = result {
         let message = match err {
-            IngestError::StorageDetails(s) => serde_json::from_str::<Value>(&s)
-                .ok()
-                .filter(|v| v["code"] == "pipeline_error")
-                .and_then(|v| v["message"].as_str().map(str::to_owned)),
+            IngestError::Feedback {
+                code: "pipeline_error" | "permission_denied",
+                message,
+                ..
+            } => Some(message.to_owned()),
             _ => None,
         }
         .unwrap_or_else(|| "Preparation failed; inspect the local catalog and retry".to_string());
@@ -516,6 +517,24 @@ mod tests {
         let blocked = scan.check(&s, &f.repo, m.id, None).unwrap();
         assert_eq!(blocked["reason"], "upload_limit");
         assert!(scan.client.is_none());
+        db.execute(
+            "UPDATE agent_pipelines SET uploads=0 WHERE download_id=?1",
+            [id],
+        )
+        .unwrap();
+        let denied = scan.check(&s, &f.repo, m.id, None).unwrap_err();
+        assert_eq!(
+            super::super::contract::public_error(&denied)["code"],
+            "permission_denied"
+        );
+        assert!(scan.client.is_none());
+        assert_eq!(db.query_row("SELECT uploads+(SELECT count(*) FROM agent_upload_intent WHERE run=?1) FROM agent_pipelines WHERE download_id=?1",[id],|r|r.get::<_,i64>(0)).unwrap(),0);
+        let result = s.execute(
+            "aesthetic_scan",
+            json!({"media_ids":[m.id],"allow_google_upload":true}),
+        );
+        assert!(result.is_error);
+        assert_eq!(result.metadata["error_kind"], "permission_denied");
     }
 
     #[test]

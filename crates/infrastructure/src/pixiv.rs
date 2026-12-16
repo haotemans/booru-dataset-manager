@@ -2,7 +2,7 @@
 use bdm_domain::{
     catalog::SourceTag,
     ingest::{IngestJob, SourcePost},
-    sources::SourceProvider,
+    sources::{SourceItemKey, SourceProvider},
 };
 use bdm_ports::{CatalogError, IngestError, MediaProvider};
 use reqwest::{
@@ -22,7 +22,7 @@ use std::{
 };
 
 const ORIGIN: &str = "https://www.pixiv.net";
-const PAGE_FACTOR: i64 = 10_000;
+const PAGE_FACTOR: i64 = SourceItemKey::PIXIV_PAGE_STRIDE;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 pub struct PixivProvider {
@@ -251,9 +251,11 @@ impl PixivProvider {
             .enumerate()
             .rev()
             .map(|(index, page)| {
-                let page_id = id * PAGE_FACTOR + index as i64;
+                let key =
+                    SourceItemKey::pixiv_page(id, index).ok_or(CatalogError::InvalidResponse)?;
+                let page_id = key.post_id();
                 let original = page.urls.original.ok_or(CatalogError::InvalidResponse)?;
-                let (_, ext) = original_url(&original, page_id)?;
+                let (_, ext, _) = original_url(&original, page_id)?;
                 Ok(SourcePost {
                     provider: SourceProvider::Pixiv,
                     id: page_id,
@@ -277,7 +279,10 @@ impl PixivProvider {
     }
 }
 
-fn original_url(raw: &str, page_id: i64) -> Result<(Url, String), IngestError> {
+fn original_url(raw: &str, page_id: i64) -> Result<(Url, String, i64), IngestError> {
+    let (work_id, page_index) = SourceItemKey::from_post_id(SourceProvider::Pixiv, page_id)
+        .and_then(SourceItemKey::work_page)
+        .ok_or(IngestError::InvalidUrl)?;
     let url = Url::parse(raw).map_err(|_| IngestError::InvalidUrl)?;
     let (stem, ext) = url
         .path()
@@ -286,7 +291,7 @@ fn original_url(raw: &str, page_id: i64) -> Result<(Url, String), IngestError> {
         .and_then(|name| name.rsplit_once('.'))
         .ok_or(IngestError::InvalidUrl)?;
     let (artwork, page) = stem.rsplit_once("_p").ok_or(IngestError::InvalidUrl)?;
-    let expected_artwork = (page_id / PAGE_FACTOR).to_string();
+    let expected_artwork = work_id.to_string();
     // Pixiv publishes both historic ID-only names and newer ID-digest names.
     let artwork_matches = artwork == expected_artwork
         || artwork.split_once('-').is_some_and(|(id, digest)| {
@@ -303,12 +308,12 @@ fn original_url(raw: &str, page_id: i64) -> Result<(Url, String), IngestError> {
         || url.fragment().is_some()
         || !url.path().starts_with("/img-original/img/")
         || !artwork_matches
-        || page != (page_id % PAGE_FACTOR).to_string()
+        || page != page_index.to_string()
     {
         return Err(IngestError::InvalidUrl);
     }
     let ext = ext.to_ascii_lowercase();
-    Ok((url, ext))
+    Ok((url, ext, work_id))
 }
 
 fn network(error: reqwest::Error) -> IngestError {
@@ -375,7 +380,7 @@ impl MediaProvider for PixivProvider {
         if post.provider != SourceProvider::Pixiv {
             return Err(IngestError::InvalidUrl);
         }
-        let (url, ext) = original_url(
+        let (url, ext, work_id) = original_url(
             post.file_url.as_deref().ok_or(IngestError::InvalidUrl)?,
             post.id,
         )?;
@@ -385,10 +390,7 @@ impl MediaProvider for PixivProvider {
         let response = status(
             self.client
                 .get(url)
-                .header(
-                    REFERER,
-                    format!("{ORIGIN}/artworks/{}", post.id / PAGE_FACTOR),
-                )
+                .header(REFERER, format!("{ORIGIN}/artworks/{work_id}"))
                 .send()
                 .map_err(network)?,
         )?;
@@ -450,6 +452,11 @@ mod tests {
             "png"
         );
         assert!(original_url(original, 123 * PAGE_FACTOR + 1).is_err());
+        assert_eq!(
+            original_url(original, 123 * PAGE_FACTOR + 2).unwrap().2,
+            123
+        );
+        assert!(original_url(&original.replace("123_p2", "0_p2"), 2).is_err());
         let with_digest = original.replace("123_p2", "123-868c126d5cd6603cb1c1e292f80922e6_p2");
         assert!(original_url(&with_digest, 123 * PAGE_FACTOR + 2).is_ok());
         assert!(original_url(&with_digest, 12 * PAGE_FACTOR + 2).is_err());

@@ -1,5 +1,7 @@
 //! Local stdio MCP adapter. The client supplies the vision/reasoning model.
+mod collection_scope;
 mod composite;
+pub mod contract;
 mod control_params;
 pub(crate) mod downloads;
 pub mod jobs;
@@ -8,6 +10,7 @@ mod params;
 mod pipeline;
 mod preview;
 pub mod service;
+pub mod source_use;
 mod state;
 mod tools;
 pub use service::{AgentService, ServiceReply};
@@ -112,7 +115,7 @@ impl AgentServer {
                 if settings.writes {
                     let _ = repo.audit(
                         "agent_tool_error",
-                        &json!({"error":error.to_string()}).to_string(),
+                        &json!({"error_kind":contract::ErrorKind::classify(error)}).to_string(),
                     );
                 }
             }
@@ -178,7 +181,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Check 1..20 IDs with local gates and reusable Gemini scores. Cache only by default. Set allow_google_upload=true only with authorization to send these originals to Google, which may charge. No annotation or deletion."
+        description = "Check 1..20 IDs with local gates and reusable Gemini scores. Cache only by default. allow_google_upload requests screening, not permission. Each new upload requires a trusted single-use host approval; Google may charge. No annotation or deletion."
     )]
     async fn bdm_aesthetic_scan(
         &self,
@@ -218,7 +221,7 @@ impl AgentServer {
             .await
     }
     #[tool(
-        description = "Plan, submit, inspect or control durable jobs. Each operation has its exact typed input in this schema. Read policy; plan/submit use media_ids OR an exact collection. Resume requested outputs only by default. jobs_tick processes queued work including explicitly authorized screening."
+        description = "Plan, submit, inspect or control durable jobs. Each operation has its exact typed input in this schema. Read policy; plan/submit use media_ids, collection_id or a unique exact collection tag, never combined. Resume requested outputs only by default. jobs_tick processes queued work including explicitly authorized screening."
     )]
     async fn bdm_job(&self, Parameters(args): Parameters<JobRequest>) -> CallToolResult {
         let request = json!(args);
@@ -377,7 +380,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Page artist/character/query collections and image counts. Optional collection is a name substring; continue with next_after_id.",
+        description = "Page artist/character/query collections and image counts. Filter by collection (name substring) or collection_id; continue with next_after_id.",
         annotations(read_only_hint = true)
     )]
     async fn bdm_collections(&self, Parameters(args): Parameters<ListArgs>) -> CallToolResult {
@@ -388,7 +391,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Page through images by collection tag. Returns IDs, current hashes, dimensions, annotation and agent review states.",
+        description = "Page through images by collection_id or unique exact collection tag. Returns IDs, current hashes, dimensions, annotation and agent review states.",
         annotations(read_only_hint = true)
     )]
     async fn bdm_list_media(&self, Parameters(args): Parameters<ListArgs>) -> CallToolResult {
@@ -518,7 +521,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Import 1..=64 local .png/.jpg/.jpeg/.webp image files from absolute paths outside library_root into a target collection (by collection_id or collection tag), deduplicating exact MD5 matches. Inspect imported images with bdm_view_image before cropping, assessing, or annotating."
+        description = "Import 1..=64 local .png/.jpg/.jpeg/.webp image files from absolute paths outside library_root into a target collection (by collection_id or collection tag), keeping source files. For existing collection_id use dry_run=true first, then pass expected_plan_sha256 to detect changed inputs. Inspect imported images with bdm_view_image before cropping, assessing, or annotating."
     )]
     async fn bdm_import_local(
         &self,
