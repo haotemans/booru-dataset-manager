@@ -1,5 +1,6 @@
 use crate::catalog::SqliteCatalog;
 use bdm_domain::ingest::{valid_minimum_short_side, IngestJob, SourcePost, StoredMedia};
+use bdm_domain::media::{BlobId, MediaId};
 use bdm_ports::{IngestError, IngestRepository, MediaProvider};
 use image::ImageReader;
 use md5::Md5;
@@ -12,6 +13,8 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
+
+mod source_identity;
 
 pub(crate) fn storage<T, E: std::fmt::Debug + 'static>(
     result: Result<T, E>,
@@ -388,13 +391,12 @@ impl SqliteCatalog {
 
     fn commit_media(&mut self, media: &StoredMedia) -> Result<(), IngestError> {
         let metadata = storage(serde_json::to_string(media))?;
-        let source = storage(serde_json::to_string(&media.post))?;
         let tx = storage(
             self.connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
         )?;
-        storage(tx.execute(
-            "INSERT OR IGNORE INTO media(md5,metadata,keep) VALUES(?1,?2,?3)",
+        let inserted = storage(tx.execute(
+            "INSERT INTO media(md5,metadata,keep) VALUES(?1,?2,?3) ON CONFLICT(md5) DO NOTHING",
             params![media.post.md5, metadata, media.keep],
         ))?;
         let id: i64 = storage(tx.query_row(
@@ -405,12 +407,16 @@ impl SqliteCatalog {
         let mut persisted = media.clone();
         persisted.id = id;
         // The original media metadata remains immutable when adding source provenance.
-        if media.id == 0 {
+        if inserted == 1 {
             storage(tx.execute(
                 "UPDATE media SET metadata=?2 WHERE id=?1",
                 params![id, storage(serde_json::to_string(&persisted))?],
             ))?;
         } else {
+            // A raced insert or a stale journal must not replace an existing row.
+            if media.id != id {
+                return Err(IngestError::Integrity);
+            }
             let json: String =
                 storage(
                     tx.query_row("SELECT metadata FROM media WHERE id=?1", [id], |r| r.get(0)),
@@ -419,12 +425,7 @@ impl SqliteCatalog {
             persisted.artist_scope.extend(original.artist_scope);
             storage(tx.execute("UPDATE media SET metadata=json_set(metadata,'$.artist_scope',json(?2)) WHERE id=?1",params![id,storage(serde_json::to_string(&persisted.artist_scope))?]))?;
         }
-        if media.post.id > 0 {
-            storage(tx.execute(
-                "INSERT OR IGNORE INTO media_sources(post_id,media_id,metadata,provider) VALUES(?1,?2,?3,?4)",
-                params![media.post.id, id, source, media.post.provider.key()],
-            ))?;
-        }
+        source_identity::bind(&tx, MediaId(id), &media.post)?;
         for collection in &media.collections {
             storage(tx.execute(
                 "INSERT OR IGNORE INTO collection_media VALUES(?1,?2)",
@@ -698,7 +699,7 @@ impl IngestRepository for SqliteCatalog {
     fn has_source(&mut self, post: &SourcePost, collection: i64) -> Result<bool, IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
-        self.has_source_locked(post, collection)
+        Ok(self.has_source_locked(post, collection)?.is_some())
     }
 
     fn import(
@@ -748,12 +749,11 @@ impl SqliteCatalog {
         &mut self,
         post: &SourcePost,
         collection: i64,
-    ) -> Result<bool, IngestError> {
-        let existing: Option<(i64,String)> = storage(self.connection.query_row("SELECT m.id,s.metadata FROM media m JOIN media_sources s ON s.media_id=m.id WHERE s.post_id=?1 AND s.provider=?2", params![post.id,post.provider.key()], |row| Ok((row.get(0)?,row.get(1)?))).optional())?;
-        let Some((id, source)) = existing else {
-            return Ok(false);
+    ) -> Result<Option<MediaId>, IngestError> {
+        let key = post.source_key().ok_or(IngestError::InvalidMedia)?;
+        let Some((MediaId(id), source)) = self.source_binding(key)? else {
+            return Ok(None);
         };
-        let source: SourcePost = storage(serde_json::from_str(&source))?;
         if source.md5 != post.md5 && !pixiv_without_source_md5(post) {
             return Err(IngestError::Integrity);
         }
@@ -793,7 +793,7 @@ impl SqliteCatalog {
         if tags_missing || media.artist_scope != old_scope {
             self.finish_import_tags(&media)?;
         }
-        Ok(true)
+        Ok(Some(MediaId(id)))
     }
 }
 
@@ -956,6 +956,8 @@ impl SqliteCatalog {
         }
         let mut verified_post = post.clone();
         verified_post.md5 = md5;
+        // Some providers omit size. Persist the observed source length before normalization.
+        verified_post.file_size = bytes.len() as u64;
         let (_, imported) = self.stage_and_commit_bytes(
             Some(staging),
             bytes,
@@ -1043,14 +1045,11 @@ impl SqliteCatalog {
         durable_write(&staging.path().join("original.txt"), b"")?;
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
-        if post.id > 0 && self.has_source_locked(post, collection)? {
-            let id: i64 = storage(self.connection.query_row(
-                "SELECT media_id FROM media_sources WHERE post_id=?1 AND provider=?2",
-                params![post.id, post.provider.key()],
-                |r| r.get(0),
-            ))?;
-            let media = self.media_by_id(id)?.ok_or(IngestError::Storage)?;
-            return Ok((media, false));
+        if post.id != 0 {
+            if let Some(MediaId(id)) = self.has_source_locked(post, collection)? {
+                let media = self.media_by_id(id)?.ok_or(IngestError::Storage)?;
+                return Ok((media, false));
+            }
         }
         let existing: Option<(i64, String)> = storage(
             self.connection
@@ -1064,12 +1063,16 @@ impl SqliteCatalog {
         if let Some((existing_id, json)) = existing {
             let mut media: StoredMedia = storage(serde_json::from_str(&json))?;
             media.id = existing_id;
-            let expected_source = if media.source_sha256.is_empty() {
-                media.sha256.as_str()
+            let incoming = BlobId::from_sha256_hex(&source_sha256, bytes.len() as u64)
+                .ok_or(IngestError::Integrity)?;
+            let matches = if media.post.file_size == 0 {
+                // Pre-v2 records sometimes lack length. Preserve their digest-only
+                // lookup, but never substitute an edit for a missing original.
+                media.source_digest() == Some(source_sha256.as_str())
             } else {
-                media.source_sha256.as_str()
+                media.source_blob_id() == Some(incoming)
             };
-            if source_sha256 != expected_source {
+            if !matches {
                 return Err(IngestError::Integrity);
             }
             if preserve_existing_post {
