@@ -1,3 +1,5 @@
+mod publication;
+
 use crate::catalog::SqliteCatalog;
 use bdm_domain::ingest::{valid_minimum_short_side, IngestJob, SourcePost, StoredMedia};
 use bdm_ports::{IngestError, IngestRepository, MediaProvider};
@@ -12,6 +14,14 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
+
+/// Distinct from a successful import: held rows remain pending and continue
+/// to block relocation and complete backups until reconciled.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ImportRecovery {
+    pub recovered: usize,
+    pub held: usize,
+}
 
 pub(crate) fn storage<T, E: std::fmt::Debug + 'static>(
     result: Result<T, E>,
@@ -106,7 +116,7 @@ pub(crate) fn validate(
 
 fn durable_write(path: &Path, bytes: &[u8]) -> Result<(), IngestError> {
     use std::io::Write;
-    let mut file = storage(fs::File::create(path))?;
+    let mut file = storage(fs::File::create_new(path))?;
     storage(file.write_all(bytes))?;
     storage(file.sync_all())
 }
@@ -386,17 +396,36 @@ impl SqliteCatalog {
         })
     }
 
-    fn commit_media(&mut self, media: &StoredMedia) -> Result<(), IngestError> {
+    fn commit_media(
+        &mut self,
+        media: &StoredMedia,
+        journal: Option<&str>,
+        staging: Option<&Path>,
+    ) -> Result<(), IngestError> {
         let metadata = storage(serde_json::to_string(media))?;
         let source = storage(serde_json::to_string(&media.post))?;
         let tx = storage(
             self.connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
         )?;
-        storage(tx.execute(
+        if let Some(token) = journal {
+            if storage(tx.execute(
+                "DELETE FROM import_journal WHERE md5=?1 AND metadata=?2",
+                params![media.post.md5, token],
+            ))? != 1
+            {
+                return Err(IngestError::Integrity);
+            }
+            publication::finish(media, staging, token)?;
+        }
+        let inserted = storage(tx.execute(
             "INSERT OR IGNORE INTO media(md5,metadata,keep) VALUES(?1,?2,?3)",
             params![media.post.md5, metadata, media.keep],
         ))?;
+        if media.id == 0 && inserted == 0 {
+            // A stale import must never replace an existing catalog row.
+            return Err(IngestError::Integrity);
+        }
         let id: i64 = storage(tx.query_row(
             "SELECT id FROM media WHERE md5=?1",
             [&media.post.md5],
@@ -416,6 +445,9 @@ impl SqliteCatalog {
                     tx.query_row("SELECT metadata FROM media WHERE id=?1", [id], |r| r.get(0)),
                 )?;
             let original: StoredMedia = storage(serde_json::from_str(&json))?;
+            if original.path != media.path || original.sha256 != media.sha256 {
+                return Err(IngestError::Integrity);
+            }
             persisted.artist_scope.extend(original.artist_scope);
             storage(tx.execute("UPDATE media SET metadata=json_set(metadata,'$.artist_scope',json(?2)) WHERE id=?1",params![id,storage(serde_json::to_string(&persisted.artist_scope))?]))?;
         }
@@ -424,6 +456,14 @@ impl SqliteCatalog {
                 "INSERT OR IGNORE INTO media_sources(post_id,media_id,metadata,provider) VALUES(?1,?2,?3,?4)",
                 params![media.post.id, id, source, media.post.provider.key()],
             ))?;
+            let linked: i64 = storage(tx.query_row(
+                "SELECT media_id FROM media_sources WHERE post_id=?1 AND provider=?2",
+                params![media.post.id, media.post.provider.key()],
+                |r| r.get(0),
+            ))?;
+            if linked != id {
+                return Err(IngestError::Integrity);
+            }
         }
         for collection in &media.collections {
             storage(tx.execute(
@@ -436,41 +476,40 @@ impl SqliteCatalog {
             "INSERT OR IGNORE INTO analysis_jobs(media_id) VALUES(?1)",
             [id],
         ))?;
-        storage(tx.execute("DELETE FROM import_journal WHERE md5=?1", [&media.post.md5]))?;
         storage(tx.commit())
     }
 
     /// Complete promoted imports; preserve damaged/uncommitted files for recovery.
     pub fn recover_imports(&mut self) -> Result<(), IngestError> {
+        let report = self.recover_imports_report()?;
+        if report.held != 0 {
+            return Err(IngestError::Integrity);
+        }
+        Ok(())
+    }
+
+    /// A disconnected volume or changed package must not prevent unrelated
+    /// verified packages from recovering. Actual database errors still fail.
+    pub fn recover_imports_report(&mut self) -> Result<ImportRecovery, IngestError> {
+        let mut report = ImportRecovery::default();
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
-        let pending: Vec<String> = {
+        let pending: Vec<(String, String)> = {
             let mut query = storage(
                 self.connection
-                    .prepare("SELECT metadata FROM import_journal"),
+                    .prepare("SELECT md5, metadata FROM import_journal ORDER BY md5"),
             )?;
             storage(
                 query
-                    .query_map([], |row| row.get(0))
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
                     .and_then(|rows| rows.collect()),
             )?
         };
-        for metadata in pending {
-            let media: StoredMedia = storage(serde_json::from_str(&metadata))?;
-            if media.path.exists() {
-                let bytes = storage(fs::read(&media.path))?;
-                if format!("{:x}", Sha256::digest(&bytes)) != media.sha256
-                    || validate(&bytes, &media.post, media.minimum_short_side).is_err()
-                    || !media.thumbnail.exists()
-                {
-                    return Err(IngestError::Integrity);
-                }
-                self.commit_media(&media)?;
-            } else {
-                storage(
-                    self.connection
-                        .execute("DELETE FROM import_journal WHERE md5=?1", [&media.post.md5]),
-                )?;
+        for (md5, token) in pending {
+            match self.replay_import(&md5, &token) {
+                Ok(()) => report.recovered += 1,
+                Err(IngestError::Integrity) => report.held += 1,
+                Err(error) => return Err(error),
             }
         }
         // A previous process's running job requires an explicit resume action.
@@ -480,7 +519,7 @@ impl SqliteCatalog {
                 self.save_job(&job)?;
             }
         }
-        Ok(())
+        Ok(report)
     }
 
     pub fn attach_known_collections(&mut self) -> Result<(), IngestError> {
@@ -939,12 +978,19 @@ impl SqliteCatalog {
             return Ok(false);
         }
         storage(fs::create_dir_all(root.join("originals")))?;
-        let staging = storage(tempfile::Builder::new().prefix(".import-").tempdir_in(root))?;
+        let staging = storage(
+            tempfile::Builder::new()
+                .prefix(".import-")
+                .tempdir_in(storage(std::path::absolute(root))?),
+        )?;
         let filename = format!("original.{}", post.file_ext);
         let original = staging.path().join(&filename);
         provider.download(post, &original, cancel)?;
         if cancel.load(Ordering::Relaxed) {
             return Err(IngestError::Cancelled);
+        }
+        if !publication::present(&original, false)? {
+            return Err(IngestError::Integrity);
         }
         let bytes = read_capped_bytes(&original)?;
         if post.file_size != 0 && bytes.len() as u64 != post.file_size {
@@ -983,11 +1029,16 @@ impl SqliteCatalog {
         keep: bool,
         preserve_existing_post: bool,
     ) -> Result<(StoredMedia, bool), IngestError> {
+        let root = storage(std::path::absolute(root))?;
         storage(fs::create_dir_all(root.join("originals")))?;
         let wrote_original = existing_staging.is_some();
         let staging = match existing_staging {
             Some(dir) => dir,
-            None => storage(tempfile::Builder::new().prefix(".import-").tempdir_in(root))?,
+            None => storage(
+                tempfile::Builder::new()
+                    .prefix(".import-")
+                    .tempdir_in(&root),
+            )?,
         };
         let filename = format!("original.{}", post.file_ext);
         let original = staging.path().join(&filename);
@@ -1005,27 +1056,41 @@ impl SqliteCatalog {
                 .write_to(&mut encoded, format)
                 .map_err(|_| IngestError::InvalidMedia)?;
             let stored_bytes = encoded.into_inner();
-            durable_write(&original, &stored_bytes)?;
+            if wrote_original {
+                // Never truncate the provider's file in place. A different
+                // name could reference that inode even in a private stage.
+                use std::io::Write;
+                let mut temp = storage(tempfile::NamedTempFile::new_in(staging.path()))?;
+                storage(temp.write_all(&stored_bytes))?;
+                storage(temp.as_file().sync_all())?;
+                storage(temp.persist(&original))?;
+            } else {
+                durable_write(&original, &stored_bytes)?;
+            }
             (flattened, stored_bytes)
         } else {
             if !wrote_original {
                 durable_write(&original, &bytes)?;
+            } else {
+                // A provider may have completed its write without flushing to disk.
+                storage(
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(&original)
+                        .and_then(|f| f.sync_all()),
+                )?;
             }
             (decoded, bytes.clone())
         };
         // Prepare files privately before locking promotion/commit against dedup deletion.
+        let mut preview = storage(fs::File::create_new(staging.path().join("preview.png")))?;
         storage(
             stored_image
                 .thumbnail(384, 384)
-                .save_with_format(staging.path().join("preview.png"), image::ImageFormat::Png),
+                .write_to(&mut preview, image::ImageFormat::Png),
         )?;
-        storage(
-            fs::OpenOptions::new()
-                .write(true)
-                .open(staging.path().join("preview.png")),
-        )?
-        .sync_all()
-        .map_err(|_| IngestError::Storage)?;
+        storage(preview.sync_all())?;
+        drop(preview);
         // The working file already is the full download unless normalization changed it.
         if bytes != stored_bytes {
             durable_write(
@@ -1093,7 +1158,7 @@ impl SqliteCatalog {
                 .artist_scope
                 .extend(self.artist_scope_for_collection(collection)?);
             media.collections = self.associations(post, collection, &media.artist_scope)?;
-            self.commit_media(&media)?;
+            self.commit_media(&media, None, None)?;
             let current = self.media_by_id(media.id)?.ok_or(IngestError::Storage)?;
             self.finish_import_tags(&current)?;
             return Ok((current, false));
@@ -1114,15 +1179,7 @@ impl SqliteCatalog {
             flatten_transparency,
             edit: None,
         };
-        if directory.exists() {
-            return Err(IngestError::Storage);
-        }
-        storage(self.connection.execute(
-            "INSERT INTO import_journal(md5,metadata) VALUES(?1,?2)",
-            params![post.md5, storage(serde_json::to_string(&media))?],
-        ))?;
-        storage(fs::rename(staging.path(), &directory))?;
-        self.commit_media(&media)?;
+        self.publish_import(&media, staging)?;
         let json: String = storage(self.connection.query_row(
             "SELECT metadata FROM media WHERE md5=?1",
             [&post.md5],
