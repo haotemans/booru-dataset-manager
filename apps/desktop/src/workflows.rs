@@ -15,6 +15,8 @@ use std::{
     },
 };
 
+mod download_history;
+
 enum Event {
     Job(Box<WorkflowJob>),
     Rules(TagRules),
@@ -825,6 +827,7 @@ impl ExportCheck {
 
 #[derive(Default)]
 pub struct WorkflowSettings {
+    download_history: download_history::DownloadHistory,
     export_check: Option<ExportCheck>,
     pub overwrite_optimized: bool,
     pub optimize_hint: String,
@@ -1861,6 +1864,11 @@ impl BdmApp {
     }
 
     pub fn workflow_history(&mut self, ui: &mut egui::Ui) {
+        // Entering the demo keeps the live catalog in memory; never expose
+        // its download queries as demo content.
+        if !self.demo || self.is_capture() {
+            self.workflows.download_history.show(ui, &self.ingest.jobs);
+        }
         let jobs: Vec<_> = self
             .workflows
             .jobs

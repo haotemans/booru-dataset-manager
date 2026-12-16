@@ -478,7 +478,9 @@ impl BdmApp {
             self.library = crate::model::Library::demo();
             self.capture_board();
         }
-        let task_status = std::env::args().any(|arg| arg == "--capture-task-status");
+        let download_history = std::env::args().any(|arg| arg == "--capture-download-history");
+        let task_status =
+            download_history || std::env::args().any(|arg| arg == "--capture-task-status");
         let training_idle = std::env::args().any(|arg| arg == "--capture-training-idle");
         let training_crop =
             training_idle || std::env::args().any(|arg| arg == "--capture-training-crop");
@@ -568,6 +570,9 @@ impl BdmApp {
                     ..Default::default()
                 })
                 .collect();
+        }
+        if download_history && self.capture_step == 0 && self.capture_frames == 0 {
+            self.capture_download_history();
         }
         if self.capture_step == 0
             && self.capture_frames == 0
@@ -713,6 +718,8 @@ impl BdmApp {
                                 } else {
                                     "agent-review"
                                 }
+                            } else if download_history {
+                                "download-history"
                             } else if training_crop {
                                 "training-crop"
                             } else if source_settings {
