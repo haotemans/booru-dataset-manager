@@ -1,4 +1,7 @@
-use crate::{catalog::SqliteCatalog, ingest::storage};
+use crate::{
+    catalog::SqliteCatalog,
+    ingest::{publication::present, storage},
+};
 use bdm_domain::{
     editing::{CropRect, EditRecord, MaskRegion},
     ingest::StoredMedia,
@@ -2729,9 +2732,13 @@ impl SqliteCatalog {
                 "存在未完成的修复日志，请先恢复或重启后再试。".into(),
             ));
         }
-        if media.sha256 != expected_sha256 || hash(&media.path)? != expected_sha256 {
+        if media.sha256 != expected_sha256
+            || !present(&media.path, false)?
+            || hash(&media.path)? != expected_sha256
+        {
             return Err(IngestError::Integrity);
         }
+        verify_preserved_originals(&media)?;
         let downloaded = directory.join(format!("downloaded-original.{}", media.post.file_ext));
         if media.edit.is_none() && !downloaded.is_file() {
             return Err(IngestError::InvalidMedia);
@@ -2835,10 +2842,17 @@ impl SqliteCatalog {
                 "存在未完成的修复日志，请先恢复或重启后再试。".into(),
             ));
         }
-        if media.sha256 != expected_sha256 || hash(&media.path)? != expected_sha256 {
+        if media.sha256 != expected_sha256
+            || !present(&media.path, false)?
+            || hash(&media.path)? != expected_sha256
+        {
             return Err(IngestError::Integrity);
         }
+        verify_preserved_originals(&media)?;
         let target_path = directory.join(format!("original.{file_ext}"));
+        if target_path != media.path && present(&target_path, false)? {
+            return Err(IngestError::Integrity);
+        }
         let previous = media.clone();
         media.path = target_path;
         media.sha256 = new_sha256.clone();
@@ -2908,6 +2922,34 @@ fn persist_atomic(directory: &Path, target: &Path, bytes: &[u8]) -> Result<(), I
             .persist(target)
             .map_err(|e| e.error),
     )?;
+    Ok(())
+}
+
+/// A recovery archive can disappear after successful cleanup but before its
+/// journal row is removed. Never delete a replacement based on its name alone.
+pub(crate) fn verify_preserved_originals(media: &StoredMedia) -> Result<(), IngestError> {
+    let directory = media.path.parent().ok_or(IngestError::Integrity)?;
+    if !present(directory, true)? {
+        return Err(IngestError::Integrity);
+    }
+    let downloaded = directory.join(format!("downloaded-original.{}", media.post.file_ext));
+    if present(&downloaded, false)? && media.source_digest() != Some(hash(&downloaded)?.as_str()) {
+        return Err(IngestError::Integrity);
+    }
+    if let Some(archive) = media
+        .edit
+        .as_ref()
+        .and_then(|edit| edit.source_archive.as_ref())
+    {
+        if archive.path.parent() != Some(directory)
+            || archive.path == media.path
+            || (archive.path != downloaded
+                && present(&archive.path, false)?
+                && hash(&archive.path)? != archive.sha256)
+        {
+            return Err(IngestError::Integrity);
+        }
+    }
     Ok(())
 }
 

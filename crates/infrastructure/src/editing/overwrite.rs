@@ -101,15 +101,30 @@ impl SqliteCatalog {
         {
             return Err(IngestError::Integrity);
         }
+        verify_preserved_originals(&previous)?;
+        let moved = previous.path != media.path;
+        if moved && present(&previous.path, false)? && hash(&previous.path)? != previous.sha256 {
+            return Err(IngestError::Integrity);
+        }
         if let Some(bytes) = &image {
             if format!("{:x}", Sha256::digest(bytes)) != media.sha256 {
                 return Err(IngestError::Integrity);
             }
-            if !media.path.is_file() || hash(&media.path)? != media.sha256 {
-                persist_atomic(directory, &media.path, bytes)?;
+            // Replay may see the old image, the already published result or
+            // a vacant target. A different file belongs to neither side.
+            if present(&media.path, false)? {
+                let current = hash(&media.path)?;
+                if current != media.sha256 {
+                    if moved || current != previous.sha256 {
+                        return Err(IngestError::Integrity);
+                    }
+                    persist_atomic(directory, &media.path, bytes)?;
+                }
+            } else {
+                publish_new(&media.path, bytes)?;
             }
         }
-        if hash(&media.path)? != media.sha256 {
+        if !present(&media.path, false)? || hash(&media.path)? != media.sha256 {
             return Err(IngestError::Integrity);
         }
         persist_atomic(directory, &media.thumbnail, &thumbnail)?;
@@ -127,7 +142,10 @@ impl SqliteCatalog {
             if mask.is_file() {
                 storage(fs::remove_file(mask))?;
             }
-            if previous.path != media.path && previous.path.is_file() {
+            if moved && present(&previous.path, false)? {
+                if hash(&previous.path)? != previous.sha256 {
+                    return Err(IngestError::Integrity);
+                }
                 storage(fs::remove_file(&previous.path))?;
             }
         }

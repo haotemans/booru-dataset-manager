@@ -18,7 +18,7 @@ enum Journal {
 
 // Reject directory junctions as well as ordinary symlinks. A missing volume
 // is not evidence that a pending import can be discarded.
-pub(super) fn present(path: &Path, directory: bool) -> Result<bool, IngestError> {
+pub(crate) fn present(path: &Path, directory: bool) -> Result<bool, IngestError> {
     let metadata = match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         result => storage(result)?,

@@ -90,3 +90,13 @@ and sidecar materialization for held images. This preserves manual file
 changes for reconciliation instead of replacing them during startup.
 Normal backfill resumes after restore. The offline relocation script
 requires all holds to be restored before making a staging copy.
+
+## V4：外部文件冲突与恢复
+
+- 覆盖时变更图片格式，若新扩展名的目标已被占用，拒绝提交，不把该路径自动视为当前图片所有。重放已提交的覆盖日志时，只接受同一路径的旧内容、已写入的目标内容或空缺位置；跨格式清理旧图前再次比对旧 SHA-256。
+- 固化编辑、覆盖、物理删除和解除删除挂起时，现存下载原件及编辑源档案必须与记录的摘要一致。物理删除及解除挂起还会核对现存的 `original.raw_tags.txt` 与原始来源文本。摘要核验使用流式顺序读取，不下载文件，不另存原图、不改数据库结构。
+- 如果冲突发生在覆盖意图提交后，自动恢复可能暂时阻止图库打开。停止其他写入，先保全图库、数据库及相关文件，在副本上核对新旧内容。将确认来自外部的冲突文件另存到媒体目录以外的安全位置，保留日志，再重试打开。不要删除日志或覆盖冲突文件来强制恢复。
+- 检查针对操作前或恢复时已经发生的内容替换，不能完全排除外部程序在最后一次核验与文件操作之间抢写，也不提供已确认物理删除的撤销功能。
+- 复现命令（临时合成图库）：`cargo test --offline --locked -p bdm-infrastructure --lib -- editing::tests::changed_files:: editing::overwrite:: held_deletion_safety`。
+
+文件边界：V4-06 负责编辑与删除保护；`ingest/publication.rs` 仅将既有路径检查 `present` 扩为 crate 内可见，直接复用文件类型与平台链接检查，不改变导入行为。
