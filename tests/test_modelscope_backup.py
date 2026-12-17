@@ -1,5 +1,6 @@
 import json
 import os
+from contextlib import closing
 from importlib.util import find_spec
 from pathlib import Path
 import sqlite3
@@ -164,6 +165,42 @@ class ModelScopeBackupTests(unittest.TestCase):
 
     def write(self):
         return backup.write_backup(self.data, [self.default_library, self.custom_library], self.remote)
+
+    def test_pending_overwrite_blocks_backup_and_legacy_restore(self):
+        # This table is created lazily in editing/overwrite.rs; finishing a
+        # successful overwrite leaves it empty, not absent.
+        self.db.execute("""CREATE TABLE overwrite_journal(
+            media_id INTEGER PRIMARY KEY REFERENCES media(id),
+            previous TEXT NOT NULL, image BLOB, thumbnail BLOB NOT NULL)""")
+        version = self.write()
+        latest = self.remote.files[backup.LATEST]
+        self.remote.uploads.clear()
+        pending = "INSERT INTO overwrite_journal SELECT id,metadata,NULL,x'01' FROM media"
+        with self.db:
+            self.db.execute(pending)
+        with self.assertRaisesRegex(backup.BackupError, 'overwrite_journal'):
+            self.write()
+        self.assertEqual(self.remote.uploads, [])
+        self.assertEqual(self.remote.files[backup.LATEST], latest)
+        self.assertEqual(self.db.execute("SELECT thumbnail FROM overwrite_journal").fetchone(), (b'\x01',))
+
+        # A legacy backup may be internally consistent but carry a pending
+        # overwrite whose previous.path still points at another machine.
+        key = f'backups/{version}/backup.json'
+        manifest = json.loads(self.remote.files[key])
+        files = manifest['files']
+        catalog = self.root / 'legacy.sqlite3'
+        catalog.write_bytes(self.remote.files[backup.object_key(files[backup.DATABASE])])
+        with closing(sqlite3.connect(catalog)) as db, db:
+            db.execute(pending)
+        files[backup.DATABASE] = backup.file_info(catalog)
+        self.remote.files[backup.object_key(files[backup.DATABASE])] = catalog.read_bytes()
+        self.remote.files[key] = json.dumps(manifest).encode()
+        target = self.root / 'legacy-restore'
+        with self.assertRaisesRegex(backup.BackupError, 'overwrite_journal'):
+            backup.restore(target, self.remote, version)
+        self.assertFalse(target.exists())
+        self.assertFalse(list(self.root.glob('.modelscope-restore-*')))
 
     def test_restore_clears_exact_schedule_schema_and_leaves_live_catalog_intact(self):
         schema = PROJECT / 'crates/infrastructure/src/agent/downloads/schema.sql'

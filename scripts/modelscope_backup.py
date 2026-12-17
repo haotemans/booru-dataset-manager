@@ -277,15 +277,21 @@ def suspend_recycle_guards_on_copy(db):
     recycle_objects(db)
 
 
+def require_settled_journals(db):
+    # A committed overwrite may still need its old absolute path and staged
+    # bytes. Only BDM may finish it; rebasing the catalog cannot replay it.
+    for table in ('import_journal', 'deletion_journal', 'overwrite_journal'):
+        if db.execute('SELECT 1 FROM sqlite_master WHERE name=? COLLATE NOCASE', (table,)).fetchone():
+            if db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone():
+                raise BackupError(f'Recover the pending {table} in BDM before transferring the catalog.')
+
+
 def catalog_version(db):
     if db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
         raise BackupError('SQLite integrity check failed.')
     if db.execute('PRAGMA foreign_key_check').fetchone():
         raise BackupError('SQLite foreign key check failed.')
-    for table in ('import_journal', 'deletion_journal'):
-        if db.execute('SELECT 1 FROM sqlite_master WHERE name=?', (table,)).fetchone():
-            if db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone():
-                raise BackupError(f'Recover the pending {table} in BDM before backing up.')
+    require_settled_journals(db)
     return db.execute('PRAGMA user_version').fetchone()[0]
 
 
