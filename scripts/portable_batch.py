@@ -44,6 +44,28 @@ OTHER_TABLES = {
 }
 SAFE_TABLES = OTHER_TABLES | MEDIA_TABLES.keys()
 
+# V3 local checkpoints and host receipts are accepted only with the exact
+# shipped table definitions. A portable job must not carry another machine's
+# recovery cursor or dispatch history.
+V3_LOCAL_TABLES = {
+    "desktop_artifact_cursor": """CREATE TABLE desktop_artifact_cursor (
+        id INTEGER PRIMARY KEY CHECK(id=1), event_id INTEGER NOT NULL CHECK(event_id>=0))""",
+    "desktop_repair_cursor": """CREATE TABLE desktop_repair_cursor (
+        id INTEGER PRIMARY KEY CHECK(id=1), audit_id INTEGER NOT NULL CHECK(audit_id>=0))""",
+    "agent_vision_attempts": """CREATE TABLE agent_vision_attempts(
+        request_id TEXT PRIMARY KEY NOT NULL, job_id INTEGER NOT NULL REFERENCES agent_jobs(id),
+        work_id INTEGER NOT NULL, generation INTEGER NOT NULL, stage TEXT NOT NULL,
+        requested_model TEXT NOT NULL, task TEXT NOT NULL, prompt_version TEXT NOT NULL,
+        preview_bytes INTEGER NOT NULL, preparation_ms INTEGER NOT NULL, ready_wait_ms INTEGER NOT NULL,
+        started_at INTEGER NOT NULL, state TEXT NOT NULL, outcome TEXT,
+        UNIQUE(job_id,work_id,stage,generation))""",
+}
+
+
+def normalized_ddl(sql):
+    return "".join(sql.lower().split())
+
+
 # Pin precisely the extension DDL shipped by catalog/changes_v1.sql. In
 # particular, a trigger must never become trusted by matching a name alone.
 EVENT_SIGNATURE = "1871b968eec7522ab3711fa1d6e0125d3d7ba1f6e6d7ba541d9a36effd9b4c27"
@@ -59,8 +81,15 @@ def tables(db):
     rows = [row for row in rows if row not in pinned]
     if any(kind not in ("table", "index") or table not in SAFE_TABLES
            or (kind == "table" and not sql.lstrip().upper().startswith("CREATE TABLE "))
-           for kind, _, table, sql in rows):
+           for kind, _, table, sql in rows
+           if table not in V3_LOCAL_TABLES):
         raise BackupError("Unknown BDM catalog structure. Use the matching app version.")
+    for kind, name, table, sql in rows:
+        if table in V3_LOCAL_TABLES and not (
+            kind == "table" and name == table
+            and normalized_ddl(sql) == normalized_ddl(V3_LOCAL_TABLES[table])
+        ):
+            raise BackupError("Unknown V3 local checkpoint structure.")
     return {name for kind, name, _, _ in rows + pinned if kind == "table"}
 
 
@@ -99,6 +128,12 @@ def select_batch(db, job):
         (job,),
     ).fetchone():
         raise BackupError("Finish or reconcile the in-flight step before exporting.")
+    if "agent_vision_attempts" in present and db.execute(
+        "SELECT 1 FROM agent_vision_attempts WHERE job_id=? "
+        "AND state IN ('prepared','sent','unconfirmed','host_timeout') LIMIT 1",
+        (job,),
+    ).fetchone():
+        raise BackupError("Reconcile unresolved visual dispatches before transferring this batch.")
     db.execute("CREATE TEMP TABLE keep_media (id INTEGER PRIMARY KEY)")
     db.execute("CREATE TEMP TABLE keep_runs (id INTEGER PRIMARY KEY)")
     db.execute("INSERT INTO keep_media SELECT DISTINCT media_id FROM agent_work WHERE job_id=?", (job,))
@@ -123,7 +158,7 @@ def prune_snapshot(db, job, present, state):
             db.execute(f"DELETE FROM {table} WHERE NOT ({condition})", args)
 
     for table in (REFRESH_SCHEDULE_TABLE, "agent_claims", "agent_daemon", "agent_screen_cache",
-                  "agent_upload_intent", "api_rate_state", "agent_receipts"):
+                  "agent_upload_intent", "api_rate_state", "agent_receipts", *V3_LOCAL_TABLES):
         keep(table, "0")
     for table, column in MEDIA_TABLES.items():
         keep(table, f"{column} IN keep_media")
