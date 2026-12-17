@@ -546,3 +546,31 @@ fn v318_wrong_review_image_cannot_pass_aesthetic_floor() {
     assert_eq!(plan.summary().planned, 0);
     assert_eq!(plan.summary().excluded["missing_aesthetic"], 1);
 }
+
+#[test]
+fn unreviewed_final_tags_bound_to_current_frame_can_export() {
+    let (mut f, s) = batch_fixture(1);
+    f.repo
+        .connection
+        .execute("UPDATE text_artifacts SET reviewed=0 WHERE media_id=1", [])
+        .unwrap();
+    let media = f.repo.media_by_id(1).unwrap().unwrap();
+    f.repo
+        .save_annotation_details(
+            media.id,
+            &AnnotationDetails {
+                tags_image_sha256: Some(media.sha256),
+                tags_content_sha256: Some(hash("colorful, gradient").to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let plan = s
+        .inspect_batches(&f.repo, true, 128, MissingScore::Exclude)
+        .unwrap();
+    assert_eq!(plan.summary().planned, 1);
+    assert!(plan
+        .export(&mut f.repo, &AtomicBool::new(false), |_, _| {})
+        .unwrap()
+        .is_file());
+}

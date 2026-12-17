@@ -88,6 +88,11 @@ pub(super) fn checked_details(
         && details.schema_version.is_empty()
         && details.aesthetics.is_none()
         && details.training.is_none()
+        // A tag-only final submit is nonempty evidence, even without vision
+        // regions, training captions or an overall annotation image hash.
+        && details.tags_image_sha256.is_none()
+        && details.tags_content_sha256.is_none()
+        && details.projected_caption_sha256.is_none()
     {
         return Ok(None);
     }
