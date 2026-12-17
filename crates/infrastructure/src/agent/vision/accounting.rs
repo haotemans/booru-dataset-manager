@@ -117,5 +117,152 @@ pub(crate) fn usage(db: &rusqlite::Connection, job: i64) -> Result<Value, Ingest
             .collect(),
     );
     report["ungrouped_reports"] = json!(omitted);
+    if let Some(dispatches) = dispatches(db, job)? {
+        report["dispatches"] = dispatches;
+    }
     Ok(report)
+}
+
+#[derive(Default)]
+struct Attempts {
+    attempts: u64,
+    dispatched: u64,
+    unconfirmed: u64,
+    accepted: u64,
+    partial: u64,
+    rejected: u64,
+    host_failed: u64,
+    timeouts: u64,
+    preview_bytes: u64,
+    preparation_ms: u64,
+    ready_wait_ms: u64,
+    response_ms: Counter,
+    write_ms: Counter,
+    usage: Metrics,
+}
+
+impl Attempts {
+    fn add(&mut self, state: &str, outcome: &Value, timing: [u64; 3]) {
+        self.attempts += 1;
+        if state != "prepared" {
+            self.dispatched += 1;
+            self.preview_bytes += timing[0];
+        }
+        self.preparation_ms += timing[1];
+        self.ready_wait_ms += timing[2];
+        self.response_ms.add(&outcome["response_ms"]);
+        self.write_ms.add(&outcome["write_ms"]);
+        match state {
+            "accepted" => self.accepted += 1,
+            "partial" => self.partial += 1,
+            "rejected" => self.rejected += 1,
+            "host_failed" | "host_timeout" => self.host_failed += 1,
+            _ => self.unconfirmed += 1,
+        }
+        if state == "host_timeout" || outcome["outcome"] == "deadline" {
+            self.timeouts += 1;
+        }
+        if outcome["usage"].is_object() {
+            self.usage.add(&outcome["usage"]);
+        }
+    }
+
+    fn report(&self) -> Value {
+        json!({"attempts":self.attempts,"dispatched":self.dispatched,
+               "unconfirmed":self.unconfirmed,"accepted":self.accepted,"partial":self.partial,
+               "rejected":self.rejected,"host_failed":self.host_failed,"timeouts":self.timeouts,
+               "preview_bytes":self.preview_bytes,"preparation_ms":self.preparation_ms,
+               "ready_wait_ms":self.ready_wait_ms,"response_ms":self.response_ms.total(),
+               "write_ms":self.write_ms.total(),"metrics":self.usage.report()})
+    }
+}
+
+fn dispatches(db: &rusqlite::Connection, job: i64) -> Result<Option<Value>, IngestError> {
+    // Historical catalogs opened read-only do not yet contain this additive table.
+    let installed:bool=storage(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='agent_vision_attempts' AND type='table')",
+        [],|r|r.get(0)))?;
+    if !installed {
+        return Ok(None);
+    }
+    let mut q = storage(db.prepare(
+        "SELECT work_id,stage,requested_model,task,prompt_version,state,outcome,
+                preview_bytes,preparation_ms,ready_wait_ms,request_id,started_at
+         FROM agent_vision_attempts WHERE job_id=?1 ORDER BY work_id,stage,generation DESC",
+    ))?;
+    let mut rows = storage(q.query([job]))?;
+    let mut total = Attempts::default();
+    let mut groups = BTreeMap::new();
+    let mut omitted = 0;
+    let mut pending = Vec::new();
+    let mut previous = None;
+    while let Some(row) = storage(rows.next())? {
+        let work: i64 = storage(row.get(0))?;
+        let stage: String = storage(row.get(1))?;
+        let model: String = storage(row.get(2))?;
+        let task: String = storage(row.get(3))?;
+        let prompt: String = storage(row.get(4))?;
+        let state: String = storage(row.get(5))?;
+        let raw: Option<String> = storage(row.get(6))?;
+        let outcome: Value = storage(serde_json::from_str(raw.as_deref().unwrap_or("null")))?;
+        let timing = [
+            storage(row.get(7))?,
+            storage(row.get(8))?,
+            storage(row.get(9))?,
+        ];
+        let current = (work, stage.clone());
+        if previous.as_ref() != Some(&current)
+            && pending.len() < 64
+            && matches!(
+                state.as_str(),
+                "sent" | "prepared" | "unconfirmed" | "host_timeout"
+            )
+        {
+            pending.push(json!({"work_id":work,"stage":stage,"state":state,
+                     "request_id":storage(row.get::<_,String>(10))?,"started_at":storage(row.get::<_,i64>(11))?,
+                     "reason":outcome["outcome"]}));
+        }
+        previous = Some(current);
+        total.add(&state, &outcome, timing);
+        let actual = |key: &str| outcome["usage"][key].as_str().map(String::from);
+        let key = (
+            stage,
+            model,
+            task,
+            prompt,
+            actual("model"),
+            actual("model_version"),
+        );
+        if groups.len() >= MAX_GROUPS && !groups.contains_key(&key) {
+            omitted += 1;
+        } else {
+            groups
+                .entry(key)
+                .or_insert_with(Attempts::default)
+                .add(&state, &outcome, timing);
+        }
+    }
+    if total.attempts == 0 {
+        return Ok(None);
+    }
+    let mut result = total.report();
+    result["source"] = json!("vision_run_journal_includes_successful_receipts_do_not_add");
+    result["ungrouped_attempts"] = json!(omitted);
+    result["pending_sample"] = json!(pending);
+    result["by_stage"] = Value::Array(
+        groups
+            .into_iter()
+            .map(|((stage, model, task, prompt, actual, version), a)| {
+                let mut row = a.report();
+                row["stage"] = json!(stage);
+                row["requested_model"] = json!(model);
+                row["task"] = json!(task);
+                row["prompt_version"] = json!(prompt);
+                row["model"] = json!(actual);
+                row["model_version"] = json!(version);
+                row
+            })
+            .collect(),
+    );
+    Ok(Some(result))
 }

@@ -214,11 +214,21 @@ impl Context<'_> {
             route["analysis_seed"] = json!(self.seed(task));
             routes.insert(task, route);
         }
-        json!({"schema":SCHEMA,"prefix_sha256":prefix(),"stage":self.stage,"routes":routes,
+        let mut result = json!({"schema":SCHEMA,"prefix_sha256":prefix(),"stage":self.stage,"routes":routes,
             "requested_outputs":self.plan["outputs"],"current_sha256":self.media.sha256,
             "crop":self.media.edit.as_ref().map(|e| json!({"parent_sha256":e.parent_sha256,
                 "output_sha256":e.output_sha256,"rect":e.crop})),
-            "annotation_revision":self.revision})
+            "annotation_revision":self.revision});
+        // A possible joint assessment + annotation uses the same inspected
+        // pixels but includes the annotation revision in its dependency keys.
+        if self.plan["mode"] == "curate" && matches!(self.stage, "triage" | "final") {
+            let annotation = Context {
+                stage: "annotation",
+                ..*self
+            };
+            result["joint_annotation_routes"] = annotation.view()["routes"].take();
+        }
+        result
     }
 
     /// Validate before the side-effect intent. The original envelope is already
@@ -248,18 +258,31 @@ impl Context<'_> {
             return Err(invalid());
         }
         let seed = if let Some(covered) = &usage.covered_tasks {
-            if !covered.contains(&usage.task)
-                || covered
-                    .iter()
-                    .any(|task| !task.applies(self.stage, self.plan))
-            {
+            if !covered.contains(&usage.task) {
                 return Err(invalid());
             }
-            if covered.len() > 1 {
-                digest(&json!(covered
-                    .iter()
-                    .map(|task| self.seed(*task))
-                    .collect::<Vec<_>>()))
+            let joint = usage.task == Task::Screening
+                && self.plan["mode"] == "curate"
+                && payload["decision"] == "keep"
+                && payload["crop_candidate"] != true;
+            let mut seeds = Vec::new();
+            for task in covered {
+                if task.applies(self.stage, self.plan) {
+                    seeds.push(self.seed(*task));
+                } else if joint && *task != Task::Review && task.applies("annotation", self.plan) {
+                    seeds.push(
+                        Context {
+                            stage: "annotation",
+                            ..*self
+                        }
+                        .seed(*task),
+                    );
+                } else {
+                    return Err(invalid());
+                }
+            }
+            if seeds.len() > 1 {
+                digest(&json!(seeds))
             } else {
                 self.seed(usage.task)
             }
@@ -297,6 +320,7 @@ pub struct HostUsage {
 }
 
 mod accounting;
+pub(super) mod dispatch;
 pub(super) use accounting::usage;
 
 #[cfg(test)]

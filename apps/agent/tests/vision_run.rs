@@ -116,8 +116,18 @@ impl Drop for Host {
 }
 impl Host {
     fn start(f: &Fixture, budget: usize, workers: usize) -> Self {
-        let mut child = f
-            .cmd(budget, workers)
+        Self::configured(f, budget, workers, json!({}))
+    }
+    fn configured(f: &Fixture, budget: usize, workers: usize, overrides: Value) -> Self {
+        let mut command = f.cmd(budget, workers);
+        let path = f.root.path().join("config.json");
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(overrides.as_object().unwrap().clone());
+        std::fs::write(path, config.to_string()).unwrap();
+        let mut child = command
             .arg("--allow-writes")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -162,7 +172,7 @@ impl Host {
         );
         assert_eq!(prefix, policy["prefix_sha256"]);
         assert!(policy["work_annotate"].is_object());
-        host.send(json!({"prefix_sha256":prefix,"available_models":["test-host"]}));
+        host.send(json!({"prefix_sha256":prefix,"available_models":["test-host"],"joint_finish":policy["joint_finish"]}));
         host
     }
     fn get(&self, event: &str) -> Value {
@@ -352,4 +362,166 @@ fn crop_recommendation_stops_before_any_automatic_edit_or_annotation() {
         view["vision_context"]["current_sha256"]
     );
     assert!(status["items"][0]["owner"].is_null());
+}
+
+fn joint_answer(frame: &Value) -> Value {
+    let mut answer = Host::answer(
+        frame,
+        json!({"decision":"keep","style":"flat",
+        "reason":"synthetic","retained_elements":[]}),
+    );
+    answer["annotation"] = Host::caption(frame)["payload"].clone();
+    answer["input_tokens"] = json!(200);
+    answer["cached_input_tokens"] = json!(25);
+    answer["cost_microusd"] = json!(7);
+    answer
+}
+
+#[test]
+fn joint_finish_saves_two_stages_for_one_inspected_image_and_one_charge() {
+    let f = Fixture::new("curate", 1, 1);
+    let mut host = Host::configured(&f, 1, 1, json!({"joint_finish":true}));
+    let frame = host.get("infer");
+    assert_eq!(frame["joint_annotation_tasks"], json!(["caption"]));
+    assert_eq!(frame["joint_finish"], true);
+    host.send(joint_answer(&frame));
+    let receipt = host.get("receipt");
+    assert_eq!(receipt["stage"], "completed");
+    assert_eq!(receipt["assessment_saved"], true);
+    assert_eq!(receipt["annotation_attempted"], true);
+    assert_eq!(
+        receipt["host_usage"]["covered_tasks"],
+        json!(["screening", "aesthetic", "watermark", "caption"])
+    );
+    assert_eq!(host.finish(true)["dispatched"], 1);
+    let status = f.status();
+    let usage = &status["host_usage"];
+    assert_eq!(usage["reports"], 1);
+    assert_eq!(usage["cost_microusd"], 7);
+    let journal = &usage["dispatches"];
+    assert_eq!(journal["accepted"], 1);
+    assert_eq!(
+        journal["preview_bytes"],
+        frame["display_preview"]["byte_length"]
+    );
+    assert_eq!(journal["metrics"]["cache_hit_rate"], 1.0);
+    assert_eq!(journal["by_stage"][0]["model_version"], "fixture-1");
+    assert_eq!(journal["by_stage"][0]["metrics"]["input_tokens"], 200);
+    let read = f
+        .service
+        .execute("view", json!({"media_id":frame["media_id"]}));
+    assert!(read.metadata["text"].to_string().contains("A solid square"));
+}
+
+#[test]
+fn joint_host_cannot_bypass_crop_or_inject_authority() {
+    for defect in [
+        "pending_crop",
+        "unapproved",
+        "child_overwrite",
+        "child_cost",
+        "reject",
+    ] {
+        let f = Fixture::new("curate", 1, 1);
+        let mut host = Host::configured(&f, 1, 1, json!({"joint_finish":defect!="unapproved"}));
+        let frame = host.get("infer");
+        let mut answer = joint_answer(&frame);
+        match defect {
+            "pending_crop" => answer["payload"]["crop_candidate"] = json!(true),
+            "child_overwrite" => answer["annotation"]["overwrite"] = json!(true),
+            "child_cost" => answer["annotation"]["host_usage"] = json!({}),
+            "reject" => answer["payload"]["decision"] = json!("reject"),
+            _ => {}
+        }
+        host.send(answer);
+        assert_eq!(host.finish(false)["rejected_responses"], 1);
+        let status = f.status();
+        assert_eq!(status["counts"]["triage"], 1);
+        assert_eq!(status["host_usage"]["reports"], 0);
+        assert_eq!(status["host_usage"]["dispatches"]["rejected"], 1);
+        assert_eq!(
+            status["host_usage"]["dispatches"]["metrics"]["cost_microusd"],
+            7
+        );
+    }
+}
+
+#[test]
+fn failed_host_usage_distinguishes_partial_reports_from_unknown_and_receipts() {
+    let f = Fixture::new("annotate", 2, 2);
+    let mut host = Host::start(&f, 2, 2);
+    let a = host.get("infer");
+    let b = host.get("infer");
+    host.send(
+        json!({"request_id":a["request_id"],"error":"timeout","usage":{
+        "model":"test-host","model_version":"fixture-1","input_tokens":42,"cost_microusd":13}}),
+    );
+    host.send(json!({"request_id":b["request_id"],"error":"denied"}));
+    assert_eq!(host.finish(false)["host_failures"], 2);
+    let status = f.status();
+    assert_eq!(status["host_usage"]["reports"], 0);
+    let d = &status["host_usage"]["dispatches"];
+    assert_eq!(d["host_failed"], 2);
+    assert_eq!(d["timeouts"], 1);
+    assert_eq!(d["dispatched"], 2);
+    assert_eq!(d["metrics"]["input_tokens"], 42);
+    assert_eq!(d["metrics"]["cost_microusd"], 13);
+    assert_eq!(d["metrics"]["cost_reports"], 1);
+    assert!(d["metrics"]["output_tokens"].is_null());
+    assert!(d["metrics"]["cache_hit_rate"].is_null());
+    assert_eq!(d["by_stage"].as_array().unwrap().len(), 2);
+    assert!(d["by_stage"][0]["model"].is_null());
+}
+
+#[test]
+fn abrupt_exit_keeps_dispatch_and_requires_exact_reconciliation_before_retry() {
+    let f = Fixture::new("annotate", 1, 1);
+    let mut host = Host::start(&f, 1, 1);
+    let frame = host.get("infer");
+    drop(host); // Actual process kill, no summary and no final receipt.
+    let status = f.status();
+    let d = &status["host_usage"]["dispatches"];
+    assert_eq!(d["attempts"], 1);
+    assert_eq!(d["unconfirmed"], 1);
+    assert_eq!(d["pending_sample"][0]["request_id"], frame["request_id"]);
+    assert!(d["metrics"]["input_tokens"].is_null());
+    assert!(d["metrics"]["cost_microusd"].is_null());
+    assert!(!d.to_string().contains("lease_token"));
+    for action in ["pause", "resume"] {
+        assert!(
+            !f.service
+                .execute("job_control", json!({"job_id":f.job,"action":action}))
+                .is_error
+        );
+    }
+    let mut blocked = Host::configured(
+        &f,
+        1,
+        1,
+        json!({"run_id":"second",
+        "retry_unconfirmed_request_ids":["0".repeat(64)]}),
+    );
+    assert_eq!(
+        blocked.finish(false)["reason"],
+        "unconfirmed_dispatch_requires_review"
+    );
+    assert_eq!(f.status()["host_usage"]["dispatches"]["attempts"], 1);
+    let mut restored = Host::configured(
+        &f,
+        1,
+        1,
+        json!({"run_id":"third",
+        "retry_unconfirmed_request_ids":[frame["request_id"]]}),
+    );
+    let retry = restored.get("infer");
+    assert_ne!(retry["request_id"], frame["request_id"]);
+    restored.send(Host::caption(&retry));
+    assert_eq!(restored.get("receipt")["stage"], "completed");
+    assert_eq!(restored.finish(true)["completed_items"], 1);
+    let status = f.status();
+    let d = &status["host_usage"]["dispatches"];
+    assert_eq!(d["attempts"], 2);
+    assert_eq!(d["unconfirmed"], 1);
+    assert_eq!(d["accepted"], 1);
+    assert_eq!(d["pending_sample"], json!([]));
 }

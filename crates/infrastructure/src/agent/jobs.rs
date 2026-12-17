@@ -32,6 +32,13 @@ CREATE INDEX IF NOT EXISTS agent_recovery ON agent_work(job_id) WHERE stage='rec
 CREATE INDEX IF NOT EXISTS agent_busy_deadline ON agent_work(expires) WHERE busy=1;
 CREATE INDEX IF NOT EXISTS agent_work_ready ON agent_work(job_id,stage,id);
 CREATE TABLE IF NOT EXISTS agent_receipts(work_id INTEGER NOT NULL,request_id TEXT NOT NULL,fingerprint TEXT NOT NULL,response TEXT,state TEXT NOT NULL,lease_proof TEXT NOT NULL,PRIMARY KEY(work_id,request_id));
+CREATE TABLE IF NOT EXISTS agent_vision_attempts(
+ request_id TEXT PRIMARY KEY NOT NULL, job_id INTEGER NOT NULL REFERENCES agent_jobs(id),
+ work_id INTEGER NOT NULL, generation INTEGER NOT NULL, stage TEXT NOT NULL,
+ requested_model TEXT NOT NULL, task TEXT NOT NULL, prompt_version TEXT NOT NULL,
+ preview_bytes INTEGER NOT NULL, preparation_ms INTEGER NOT NULL, ready_wait_ms INTEGER NOT NULL,
+ started_at INTEGER NOT NULL, state TEXT NOT NULL, outcome TEXT,
+ UNIQUE(job_id,work_id,stage,generation));
 CREATE TABLE IF NOT EXISTS agent_claims(request_id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,response TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS agent_handoffs(job_id INTEGER PRIMARY KEY REFERENCES agent_jobs(id), human INTEGER NOT NULL CHECK(human IN (0,1)));
 CREATE TABLE IF NOT EXISTS agent_daemon(id INTEGER PRIMARY KEY CHECK(id=1),pid INTEGER,heartbeat INTEGER NOT NULL DEFAULT 0,stop INTEGER NOT NULL DEFAULT 0);

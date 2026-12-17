@@ -11,7 +11,7 @@ use std::{
 };
 
 const MAX_REPLY: u64 = 2 * 1024 * 1024;
-type Frame = (Vec<u8>, Option<ServiceImage>);
+pub(super) type Frame = (Vec<u8>, Option<ServiceImage>);
 
 pub(super) struct Pipe {
     incoming: Receiver<Vec<u8>>,
@@ -65,10 +65,10 @@ impl Pipe {
     }
 
     pub(super) fn read<T: DeserializeOwned>(&self, timeout: Duration) -> Result<T, &'static str> {
-        let bytes = self
-            .incoming
-            .recv_timeout(timeout)
-            .map_err(|_| "host_timeout_or_disconnect")?;
+        let bytes = self.incoming.recv_timeout(timeout).map_err(|e| match e {
+            std::sync::mpsc::RecvTimeoutError::Timeout => "host_timeout",
+            std::sync::mpsc::RecvTimeoutError::Disconnected => "host_disconnected",
+        })?;
         serde_json::from_slice(&bytes).map_err(|_| "invalid_host_response")
     }
 
@@ -77,7 +77,14 @@ impl Pipe {
         header: Value,
         image: Option<ServiceImage>,
     ) -> Result<(), &'static str> {
-        let mut header = serde_json::to_vec(&header).map_err(|_| "invalid_header")?;
+        self.write_encoded(Self::encode(header, image)?.1)
+    }
+
+    pub(super) fn encode(
+        value: Value,
+        image: Option<ServiceImage>,
+    ) -> Result<(Value, Frame), &'static str> {
+        let mut header = serde_json::to_vec(&value).map_err(|_| "invalid_header")?;
         header.push(b'\n');
         if header.len() as u64 > MAX_REPLY
             || image
@@ -86,8 +93,12 @@ impl Pipe {
         {
             return Err("frame_too_large");
         }
+        Ok((value, (header, image)))
+    }
+
+    pub(super) fn write_encoded(&self, frame: Frame) -> Result<(), &'static str> {
         self.outgoing
-            .try_send((header, image))
+            .try_send(frame)
             .map_err(|_| "pipe_write_error")?;
         self.written
             .recv_timeout(Duration::from_secs(30))

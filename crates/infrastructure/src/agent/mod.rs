@@ -23,6 +23,7 @@ pub use edit_pair::isolated_edit_output;
 pub use service::{AgentService, ServiceReply};
 pub use state::{snapshot, AgentSnapshot, CatalogObserver};
 pub use tools::DeletionReview;
+pub use vision::dispatch::{VisionOutcome, VisionTelemetry};
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
