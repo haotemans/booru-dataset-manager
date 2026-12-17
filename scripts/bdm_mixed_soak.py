@@ -25,6 +25,7 @@ from bdm_daemon_soak import emit, proc_sample
 
 
 MODEL = "offline_mixed_fixture"
+CAPTION = "A flat patterned square."
 
 
 def fixture(serial):
@@ -32,7 +33,7 @@ def fixture(serial):
         body = kind + data
         return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
 
-    color = hashlib.sha256(str(serial).encode()).digest()[:3]
+    color = (serial * 0x9E3779 & 0xFFFFFF).to_bytes(3, "big")
     row = b"\0" + b"\xe0" * (32 * 3) + color * 960 + b"\xe0" * (32 * 3)
     return (b"\x89PNG\r\n\x1a\n" +
             chunk(b"IHDR", struct.pack(">IIBBBBB", 1024, 1024, 8, 2, 0, 0, 0)) +
@@ -81,7 +82,7 @@ def handle(cli, root, media, serial, *, generate_tags):
     require(result["applied"] and image_hash(saved_file) == result["display_preview"]["sha256"],
             "Saved crop inspection failed")
     finish = {"assessment": dict(report, crop_outcome="applied"),
-              "annotation": {"caption": "A flat patterned square.", "model": MODEL,
+              "annotation": {"caption": CAPTION, "model": MODEL,
                              "reason": "Scripted fixture"}}
     if generate_tags:
         finish["annotation"]["tags"] = ["abstract", "gradient"]
@@ -109,6 +110,53 @@ def export_recipe(cli, root, ids, serial):
     require(len(list(output.glob("part-*"))) == required_parts, "Missing verified export shards")
     return len(ids)
 
+
+def verify_changes(cli, cursor, media_id):
+    """Drain only this cycle's committed prefix. Jobs alone do not prove delivery."""
+    expected = {("media", "update"), ("annotation", "insert"), ("review", "update")}
+    target = None
+    pages = 0
+    while target is None or cursor < target:
+        changed = cli("changes", {"after": cursor, "limit": 128})
+        if target is None:
+            target = changed["head"]
+        require(not changed["snapshot_required"] and changed["events"], "Missing event prefix")
+        for event in changed["events"]:
+            require(event["id"] == cursor + 1, "Non-contiguous events")
+            if event["id"] > target:
+                break
+            cursor = event["id"]
+            if event["entity_id"] == media_id:
+                expected.discard((event["topic"], event["operation"]))
+        pages += 1
+    require(not expected, "Missing committed media, review or annotation event")
+    return cursor, pages
+
+
+def verify_persisted(check, count):
+    """One terminal job, lease-free work item and current caption per cropped image."""
+    totals = check.execute(
+        "SELECT (SELECT count(*) FROM agent_jobs), (SELECT count(*) FROM agent_work), "
+        "(SELECT count(*) FROM audit_log WHERE action='agent_crop'), "
+        "(SELECT count(*) FROM text_artifacts WHERE kind='caption')"
+    ).fetchone()
+    require(totals == (count,) * len(totals), "Unexpected job, work, crop or caption count")
+    caption_sha = hashlib.sha256(CAPTION.encode()).hexdigest()
+    finalized = check.execute("""
+        SELECT count(DISTINCT w.media_id) FROM agent_work w
+        JOIN agent_jobs j ON j.id=w.job_id
+        JOIN media m ON m.id=w.media_id
+        JOIN agent_reviews r ON r.media_id=m.id
+        JOIN text_artifacts t ON t.media_id=m.id
+        WHERE w.stage='completed' AND j.state='completed'
+          AND w.lease IS NULL AND NOT w.busy AND w.owner=?
+          AND m.keep=1 AND w.sha=json_extract(m.metadata,'$.sha256')
+          AND r.decision='keep' AND r.image_sha256=w.sha
+          AND t.kind='caption' AND t.is_current=1 AND t.state='complete'
+          AND t.content=? AND t.sha256=?
+        """, (MODEL, CAPTION, caption_sha)).fetchone()[0]
+    require(finalized == count, "Missing current caption, review, lease release or terminal job")
+    return finalized
 
 
 def measure(exe, root, args, cores):
@@ -166,6 +214,7 @@ def measure(exe, root, args, cores):
                     cycle = time.monotonic()
                     serial = counters["crops"] + 1
                     pending = pool.submit(ingest, serial + 1)
+                    processed_id = media["id"]
                     production_seconds = handle(cli, root, media, serial, generate_tags=args.export_every > 0)
                     if args.export_every:
                         export_ids.append(media["id"])
@@ -176,10 +225,8 @@ def measure(exe, root, args, cores):
                     media = pending.result(timeout=35)
                     counters["generated_images"] += 1
                     counters["crops"] += 1
-                    changed = cli("changes", {"after": cursor, "limit": 128})
-                    require(changed["events"], "Committed changes not visible")
-                    cursor = changed["next_cursor"]
-                    counters["event_pages"] += 1
+                    cursor, pages = verify_changes(cli, cursor, processed_id)
+                    counters["event_pages"] += pages
                     state = cli("status")["daemon"] or {}
                     require(child.poll() is None and state["pid"] == child.pid and
                             state["owner_locked"] and state["alive"], "Daemon restarted or lost ownership")
@@ -202,8 +249,7 @@ def measure(exe, root, args, cores):
             with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as check:
                 require(check.execute("PRAGMA quick_check").fetchall() == [("ok",)], "SQLite integrity")
                 require(not check.execute("PRAGMA foreign_key_check").fetchall(), "SQLite foreign keys")
-                count = check.execute("SELECT count(*) FROM audit_log WHERE action='agent_crop'").fetchone()[0]
-                require(count == counters["crops"], "Unexpected number of crop commits")
+                counters["verified_jobs"] = verify_persisted(check, counters["crops"])
             cpu = 100 * (latest["cpu_seconds"] - baseline["cpu_seconds"]) / elapsed
             emit("summary", workload="synthetic_cli_ingest_crop_annotate_event_replay",
                  seconds=elapsed, daemon_cpu_percent_one_core=cpu,

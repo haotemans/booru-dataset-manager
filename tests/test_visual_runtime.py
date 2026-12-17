@@ -46,7 +46,8 @@ class Runtime(unittest.TestCase):
         self.assertEqual(rows[-1]["kind"], "summary")
         self.assertGreaterEqual(rows[-1]["seconds"], 1)
         self.assertGreaterEqual(rows[-1]["crops"], 1)
-        self.assertEqual(rows[-1]["crops"], rows[-1]["event_pages"])
+        self.assertEqual(rows[-1]["crops"], rows[-1]["verified_jobs"])
+        self.assertGreaterEqual(rows[-1]["event_pages"], rows[-1]["crops"])
         self.assertEqual(rows[-1]["generated_images"], rows[-1]["crops"] + 1)
 
     def test_assessment_and_reopened_queue_score_the_same_effective_decision(self):
