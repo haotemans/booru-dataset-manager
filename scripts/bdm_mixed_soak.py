@@ -200,7 +200,7 @@ def measure(exe, root, args, cores):
                     break
                 require(child.poll() is None and time.monotonic() - ready < 20, "Daemon not ready")
                 time.sleep(0.1)
-            emit("ready", seconds=time.monotonic() - ready)
+            emit("ready", seconds=time.monotonic() - ready, daemon_pid=child.pid)
             media = ingest(1)
             begin = time.monotonic()
             baseline = proc_sample(child.pid, db)
@@ -240,22 +240,31 @@ def measure(exe, root, args, cores):
                     max_wal = max(max_wal, latest["wal_bytes"])
                     rss_sum += latest["rss_kib"]
                     elapsed = time.monotonic() - begin
-                    emit("sample", elapsed_seconds=elapsed, production_seconds=production_seconds,
+                    emit("sample", daemon_pid=child.pid, elapsed_seconds=elapsed, production_seconds=production_seconds,
                          **latest, **counters)
                     if elapsed >= args.seconds:
                         break
             stop_start = time.monotonic()
             require(cli("daemon_stop", {"expected_pid": child.pid}, write=True)["stop_requested"],
                     "Daemon stop not accepted")
-            require(child.wait(timeout=10) == 0, "Daemon clean shutdown failed")
+            exit_code = child.wait(timeout=10)
+            require(exit_code == 0, "Daemon clean shutdown failed")
             stop = time.monotonic() - stop_start
             with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as check:
-                require(check.execute("PRAGMA quick_check").fetchall() == [("ok",)], "SQLite integrity")
-                require(not check.execute("PRAGMA foreign_key_check").fetchall(), "SQLite foreign keys")
+                quick = check.execute("PRAGMA quick_check").fetchall()
+                require(quick == [("ok",)], "SQLite integrity")
+                foreign = check.execute("PRAGMA foreign_key_check").fetchall()
+                require(not foreign, "SQLite foreign keys")
+                leases = check.execute(
+                    "SELECT count(*) FROM agent_work WHERE lease IS NOT NULL OR busy"
+                ).fetchone()[0]
+                require(leases == 0, "Outstanding work lease")
                 counters["verified_jobs"] = verify_persisted(check, counters["crops"])
             cpu = 100 * (latest["cpu_seconds"] - baseline["cpu_seconds"]) / elapsed
             emit("summary", workload="synthetic_cli_ingest_crop_annotate_event_replay",
-                 seconds=elapsed, daemon_cpu_percent_one_core=cpu,
+                 seconds=elapsed, daemon_pid=child.pid, daemon_exit=exit_code,
+                 quick_check=quick[0][0], foreign_key_errors=len(foreign), outstanding_leases=leases,
+                 daemon_cpu_percent_one_core=cpu,
                  daemon_cpu_percent_affinity=cpu / len(cores),
                  daemon_rss_mean_kib=rss_sum / counters["crops"],
                  daemon_rss_peak_kib=max_rss, daemon_descriptors_max=max_fd,
@@ -283,7 +292,8 @@ def main():
     resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
     exe = args.bdm.resolve(strict=True)
     emit("configuration", cores=cores, process_as_limit_bytes=limit, binary_sha256=image_hash(exe),
-         planned_seconds=args.seconds, workload="generated_png_and_scripted_judgment", network=False)
+         planned_seconds=args.seconds, interval=args.interval, export_every=args.export_every,
+         workload="generated_png_and_scripted_judgment", network=False)
     with tempfile.TemporaryDirectory(prefix="bdm-mixed-") as temp:
         measure(exe, Path(temp).resolve(), args, cores)
 

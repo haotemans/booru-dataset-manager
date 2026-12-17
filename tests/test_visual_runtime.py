@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 from scripts.bdm_core_smoke import png
+from scripts.bdm_verify_mixed_soak import verify
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
@@ -51,6 +52,24 @@ class Runtime(unittest.TestCase):
         self.assertEqual(rows[-1]["generated_images"], rows[-1]["crops"] + 1)
         self.assertEqual(rows[-1]["exports"], rows[-1]["crops"])
         self.assertEqual(rows[-1]["exported_images"], rows[-1]["crops"])
+        digest = rows[0]["binary_sha256"]
+        receipt = result.stdout.splitlines()
+        self.assertEqual(verify(receipt, 1, digest, 1)["verified_jobs"], rows[-1]["crops"])
+        for position, key, invalid in (
+            (0, "binary_sha256", "0" * 64), (0, "export_every", 0), (0, "planned_seconds", 7200),
+            (2, "elapsed_seconds", 0), (2, "daemon_pid", -1), (2, "exports", 0),
+            (-1, "outstanding_leases", 1), (-1, "quick_check", "broken"),
+            (-1, "foreign_key_errors", 1), (-1, "daemon_exit", 1),
+            (-1, "verified_jobs", 0), (-1, "exported_images", 0),
+        ):
+            with self.subTest(key=key):
+                tampered = receipt.copy()
+                tampered[position] = json.dumps({**rows[position], key: invalid})
+                with self.assertRaises(ValueError):
+                    verify(tampered, 1, digest, 1)
+        for broken in (receipt[:-1], receipt + receipt):
+            with self.assertRaises(ValueError):
+                verify(broken, 1, digest, 1)
 
     def test_assessment_and_reopened_queue_score_the_same_effective_decision(self):
         images = self.root / "samples"

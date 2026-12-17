@@ -569,6 +569,69 @@ fn file_check_is_bounded_and_late_replies_do_not_cross_paths() {
     assert!(!f.app.agent_sync.checks.interrupted);
 }
 
+// The template is synthetic metadata pointing to ONE local fixture, not a
+// collection of decoded images. Populate only fresh temporary databases.
+fn seed_controller(f: &Fixture, db: &rusqlite::Connection, count: usize) {
+    assert!(count >= 2);
+    let template = serde_json::json!({
+        "id": 0, "path": f.media.path, "thumbnail": "fixture-thumb.png", "sha256": "0".repeat(64),
+        "collections": [], "keep": false, "post": {
+            "id": 1, "file_size": 1024, "image_width": 1024, "image_height": 1024,
+            "tag_string": "artist sky", "tag_string_artist": "artist", "tag_string_character": "",
+            "rating": "g", "is_deleted": false
+        }
+    })
+    .to_string();
+    db.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<?2)
+        INSERT INTO media(id,md5,metadata) SELECT i,printf('%032x',i),?1 FROM n",
+        rusqlite::params![template, count],
+    )
+    .unwrap();
+}
+
+// Keep the one-million delta assertions below independent of this optional
+// timing probe. Sizes run sequentially; the previous temporary DB is dropped.
+#[test]
+#[ignore = "V4 controller projection timings; requires >=2 GiB free temporary space"]
+fn controller_projection_matrix() {
+    for count in [1_000, 10_000, 50_000, 100_000, 500_000, 1_000_000] {
+        let mut f = fixture();
+        let db = f.connection();
+        seed_controller(&f, &db, count);
+        f.app.dialog = None;
+        f.app.gallery = true;
+        f.app.prefs.page_size = 50;
+        let pages = count / 50;
+        for round in 0..=20 {
+            f.app.page_number = 0;
+            let before = Instant::now();
+            f.app.reload_media().unwrap();
+            let projection_us = before.elapsed().as_micros();
+            assert_eq!(f.app.ingest.pages.as_ref().unwrap().active.len(), count);
+            assert_eq!(f.app.ingest.stored.len(), 50);
+            let rank = match round % 4 {
+                0 => pages - 1,
+                1 => pages / 2,
+                2 => pages / 4,
+                _ => 1,
+            };
+            f.app.page_number = rank;
+            let before = Instant::now();
+            let (scope, total, page, cards) = f.app.database_window(&f.ctx).unwrap().unwrap();
+            let page_us = before.elapsed().as_micros();
+            assert_eq!((scope, total, page, cards.len()), (count, count, rank, 50));
+            assert_eq!(cards[0].id, count - rank * 50);
+            assert_eq!(cards[49].id, count - rank * 50 - 49);
+            assert!(f.app.ingest.stored.len() <= crate::gallery::paged::LIMIT);
+            println!(
+                "projection rows={count} round={round} projection_us={projection_us} page={rank} page_us={page_us} cached={}",
+                f.app.ingest.stored.len()
+            );
+        }
+    }
+}
+
 // Synthetic metadata shares a single real file path; this measures controller
 // synchronization only, not decoding/rendering one million images.
 #[test]
@@ -587,21 +650,7 @@ fn million_row_desktop_delta() {
     }
     let mut f = fixture();
     let db = f.connection();
-    let template = serde_json::json!({
-        "id": 0, "path": f.media.path, "thumbnail": "fixture-thumb.png", "sha256": "0".repeat(64),
-        "collections": [], "keep": false, "post": {
-            "id": 1, "file_size": 1024, "image_width": 1024, "image_height": 1024,
-            "tag_string": "artist sky", "tag_string_artist": "artist", "tag_string_character": "",
-            "rating": "g", "is_deleted": false
-        }
-    })
-    .to_string();
-    db.execute(
-        "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<1000000)
-        INSERT INTO media(id,md5,metadata) SELECT i,printf('%032x',i),?1 FROM n",
-        [template],
-    )
-    .unwrap();
+    seed_controller(&f, &db, 1_000_000);
     db.execute(
         "INSERT INTO text_artifacts(media_id,kind,content,sha256,provenance,state)
         SELECT id,'tags','seed','hash','manual','complete' FROM media WHERE id>999000",
