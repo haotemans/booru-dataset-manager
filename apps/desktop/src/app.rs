@@ -809,6 +809,28 @@ impl BdmApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     return;
                 }
+                if board {
+                    let screen = ctx.screen_rect();
+                    let monitor = ctx
+                        .input(|input| input.viewport().monitor_size.map(|size| [size.x, size.y]));
+                    let name = if self.capture_step == 0 {
+                        "agent-board.png"
+                    } else {
+                        "agent-review.png"
+                    };
+                    crate::diagnostics::event(format!(
+                        "gui_capture_geometry={}",
+                        serde_json::json!({
+                            "name": name,
+                            "render_size_px": image.size,
+                            "screen_size_points": [screen.width(), screen.height()],
+                            "monitor_size_points": monitor,
+                            "native_pixels_per_point": ctx.native_pixels_per_point(),
+                            "effective_pixels_per_point": ctx.pixels_per_point(),
+                            "app_zoom_factor": ctx.zoom_factor(),
+                        })
+                    ));
+                }
                 self.capture_step += 1;
                 self.capture_frames = 0;
                 self.capture_waiting = false;
