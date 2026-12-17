@@ -41,23 +41,29 @@ fn profile(db: &Connection, id: i64) -> Result<Value> {
     Ok(json!({"artist_id":id,"display_name":name,"aliases":aliases,"revision":revision}))
 }
 
-fn accounts(db: &Connection, id: i64) -> Result<Vec<Account>> {
+// v7's UNIQUE(provider,source_tag_id) keeps the join one-to-one. Preserve
+// accounts without artist collections and validate the original TEXT keys:
+// SQLite's integer cast alone would also accept malformed IDs.
+fn bindings(db: &Connection, id: i64) -> Result<Vec<(Account, Option<i64>)>> {
     let mut q = storage(db.prepare(
-        "SELECT provider,account_id FROM bdm_artist_accounts
-         WHERE artist_id=?1 ORDER BY provider,account_id LIMIT ?2",
+        "SELECT a.provider,a.account_id,c.id FROM bdm_artist_accounts a
+         LEFT JOIN collections c ON c.provider=a.provider
+           AND c.source_tag_id=CAST(a.account_id AS INTEGER) AND c.category=1
+           AND a.provider NOT IN ('local','x')
+         WHERE a.artist_id=?1 ORDER BY a.provider,a.account_id LIMIT ?2",
     ))?;
     let rows = storage(q.query_map(params![id, MAX_ACCOUNTS + 1], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?))
     }))?;
-    let mut keys = Vec::new();
+    let mut result = Vec::new();
     for row in rows {
-        let (provider, value) = storage(row)?;
-        if keys.len() == MAX_ACCOUNTS {
+        let (provider, value, source) = storage(row)?;
+        if result.len() == MAX_ACCOUNTS {
             return Err(incompatible());
         }
-        keys.push(Account::decode(&provider, value)?);
+        result.push((Account::decode(&provider, value)?, source));
     }
-    Ok(keys)
+    Ok(result)
 }
 
 // Each collection contributes at most PAGE+1 sorted candidates even if it
@@ -75,26 +81,23 @@ fn works(
     if profile(db, id)?["revision"] != revision {
         return Err(conflict());
     }
-    let keys = if let Some(account) = filter {
+    let sources = if let Some(account) = filter {
         if owner(db, &account)? != Some(id) {
             return Err(conflict());
         }
-        vec![account]
+        let source = collection(db, &account)?;
+        vec![(account, source)]
     } else {
-        accounts(db, id)?
+        bindings(db, id)?
     };
     let mut matches: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
     let mut q = storage(db.prepare(
         "SELECT media_id FROM collection_media
          WHERE collection_id=?1 AND media_id>?2 ORDER BY media_id LIMIT ?3",
     ))?;
-    for key in keys {
-        if let Some(source) = collection(db, &key)? {
-            for row in
-                storage(q.query_map(params![source, after, PAGE + 1], |r| r.get::<_, i64>(0)))?
-            {
-                matches.entry(storage(row)?).or_default().push(source);
-            }
+    for source in sources.into_iter().filter_map(|(_, source)| source) {
+        for row in storage(q.query_map(params![source, after, PAGE + 1], |r| r.get::<_, i64>(0)))? {
+            matches.entry(storage(row)?).or_default().push(source);
         }
     }
     let next = if matches.len() > PAGE {
@@ -164,11 +167,11 @@ pub(super) fn read(db: &Connection, cmd: Query, ready: bool) -> Result<Value> {
         _ if !ready => Err(missing()),
         Query::Get { artist_id } => {
             let mut output = profile(db, artist_id)?;
-            let mut bindings = Vec::new();
-            for key in accounts(db, artist_id)? {
-                bindings.push(json!({"account":key,"collection_id":collection(db,&key)?}));
-            }
-            output["bindings"] = json!(bindings);
+            output["bindings"] = Value::Array(
+                bindings(db, artist_id)?.into_iter()
+                    .map(|(account, collection_id)| json!({"account":account,"collection_id":collection_id}))
+                    .collect(),
+            );
             Ok(output)
         }
         Query::Works {

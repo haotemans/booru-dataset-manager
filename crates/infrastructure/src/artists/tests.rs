@@ -374,3 +374,123 @@ fn full_registry_rejects_more_bindings_and_oversized_metadata_without_drift() {
     assert_eq!(get(&mut repo, id), before);
     assert!(repo.artist(Query::Lookup { account: key("65") }).unwrap()["artist_id"].is_null());
 }
+
+#[test]
+fn binding_lookup_is_one_indexed_statement_for_a_full_profile() {
+    use std::cell::RefCell;
+    thread_local! {
+        static TRACE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+    let mut repo = SqliteCatalog::in_memory().unwrap();
+    let id = create(&mut repo, key("1"));
+    for n in 2..=64 {
+        bind_to(&mut repo, id, n - 1, key(&n.to_string())).unwrap();
+    }
+    repo.connection
+        .execute_batch(
+            "WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<10000)
+         INSERT INTO collections(provider,source_tag_id,category,tag,remote_post_count)
+         SELECT 'pixiv',n,1,'artist-'||n,0 FROM ids",
+        )
+        .unwrap();
+    let mut counts = Vec::new();
+    for detail in [true, false] {
+        let query = || {
+            if detail {
+                Query::Get { artist_id: id }
+            } else {
+                Query::Works {
+                    artist_id: id,
+                    expected_revision: 64,
+                    after_media_id: 0,
+                    account: None,
+                }
+            }
+        };
+        repo.connection.trace(Some(|sql| {
+            if sql.contains("FROM bdm_artist_accounts") || sql.contains("FROM collections ") {
+                TRACE.with(|calls| calls.borrow_mut().push(sql.to_owned()));
+            }
+        }));
+        let out = repo.artist(query()).unwrap();
+        repo.connection.trace(None);
+        let calls = TRACE.with(|calls| calls.take());
+        if detail {
+            let mut ids: Vec<_> = (1..=64).collect();
+            ids.sort_by_key(i32::to_string);
+            let expected: Vec<_> = ids
+                .into_iter()
+                .map(|n| json!({"account": key(&n.to_string()), "collection_id": n}))
+                .collect();
+            assert_eq!(out["bindings"], json!(expected));
+        } else {
+            assert_eq!(out["items"], json!([]));
+        }
+        let steps = repo
+            .connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", calls[0]))
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        println!(
+            "detail={detail} binding statements={} plan={steps:?}",
+            calls.len()
+        );
+        if std::env::var_os("BDM_ARTIST_BENCH").is_some() {
+            let mut us = Vec::new();
+            for _ in 0..200 {
+                let start = std::time::Instant::now();
+                let next = repo.artist(query()).unwrap();
+                us.push(start.elapsed().as_micros());
+                assert_eq!(next, out);
+            }
+            println!("detail={detail} warmed_us={us:?}");
+        }
+        counts.push(calls.len());
+        assert!(steps.iter().all(|s| s.starts_with("SEARCH ")), "{steps:?}");
+    }
+    assert_eq!(counts, [1, 1]);
+}
+
+#[test]
+fn joined_bindings_preserve_unknown_collections_and_validate_stored_keys() {
+    let mut repo = SqliteCatalog::in_memory().unwrap();
+    let id = create(&mut repo, key("42"));
+    let tag = Account::DanbooruTagId("42".into());
+    let local = Account::LocalId("42".into());
+    let x = Account::XUserId(u64::MAX.to_string());
+    bind_to(&mut repo, id, 1, tag.clone()).unwrap();
+    bind_to(&mut repo, id, 2, local.clone()).unwrap();
+    bind_to(&mut repo, id, 3, x.clone()).unwrap();
+    repo.connection
+        .execute_batch(
+            "INSERT INTO collections(provider,source_tag_id,category,tag,remote_post_count)
+         VALUES ('danbooru',42,4,'character',0), ('pixiv',42,1,'artist',0)",
+        )
+        .unwrap();
+    assert_eq!(
+        get(&mut repo, id)["bindings"],
+        json!([
+            {"account":tag,"collection_id":null},
+            {"account":local,"collection_id":null},
+            {"account":key("42"),"collection_id":2},
+            {"account":x,"collection_id":null}
+        ])
+    );
+    // CAST('042' AS INTEGER) = 42, but this isn't a canonical account ID.
+    repo.connection
+        .execute(
+            "UPDATE bdm_artist_accounts SET account_id='042' WHERE provider='pixiv'",
+            [],
+        )
+        .unwrap();
+    assert!(matches!(
+        repo.artist(Query::Get { artist_id: id }),
+        Err(IngestError::Feedback {
+            code: "artist_schema_mismatch",
+            ..
+        })
+    ));
+}
