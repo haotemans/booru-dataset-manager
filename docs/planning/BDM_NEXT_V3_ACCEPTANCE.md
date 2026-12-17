@@ -16,7 +16,7 @@
 |---|---|---|---|
 | V301 | 部分完成 | G：100 万行已迁移库首次控制器投影 1,190 ms。未从空缓存计时到窗口首次可操作；初次旧库修复仍需流式遍历。 | `4defa32` `946eecf` |
 | V302 | 部分完成 | G：同进程再次投影 1,013 ms；不是退出应用后的热启动。S：侧车增量恢复通过。 | `4defa32` `f031802` |
-| V303 | 已实现且合成测试通过 | G：100 万 ID 建紧凑排序表；首次只取 50 条详情。没有为每张图加载完整元数据，但仍持有全量 ID；作业及候选仍有全读路径。 | `4defa32` |
+| V303 | 已实现且合成测试通过 | G：100 万 ID 建紧凑排序表；首次只取 50 条详情。没有为每张图加载完整元数据，但仍持有全量 ID；后续普通打开延迟加载候选，作业取最近 64 条及最早未完任务以后的记录，非固定上限；此变化未计入前次性能数字。 | `4defa32` `e9371be` |
 | V304 | 部分完成 | G：测试进程结束前 RSS 45,960 KiB、峰值 52,716 KiB；不含原生窗口、纹理、真实缩略图集。 | `4defa32` |
 | V305 | 已实现且合成测试通过 | G：两次各跳转 0、10000、19999、83、0 页；页号 19999 取 50 张为 3.278 / 3.409 ms，详情缓存最多观察到 200。 | `4defa32` |
 | V306 | 部分完成 | G：513 行跨 10 页留选，冻结 ID 后新增第 514 张不进旧范围。全选仍展开为 ID 集；未做百万选择后的全部操作耗时测试。 | `4defa32` |
@@ -29,7 +29,7 @@
 | V313 | 已实现且合成测试通过 | R：另跑默认忽略的 1,001 源文件用例，实导 1,000 个合成图文件、8 片，5.12 s，非真实插画吞吐。 | `f5108ff` |
 | V314 | 部分完成 | P：100 万行真实 SQLite 分组和 7,813 个有界子集，13.425 s；不包含百万原图哈希、全部标注预检和文件复制。 | `f5108ff` |
 | V315 | 已实现且合成测试通过 | R：跨批 1→129→末项，过滤中间图后两端仍同分区；覆盖重复候选、原图摘要、显式边，后续增加历史编辑关联。 | `f5108ff` `d9a0a8c` |
-| V316 | 已实现且合成测试通过 | R：暂停后改变 keep 或修改已发布 TXT、索引，拒绝冲突且不生成成功清单。 | `f5108ff` |
+| V316 | 已实现且合成测试通过 | R：暂停后改变 keep 或修改已发布 TXT、索引，拒绝冲突且不生成成功清单；后续增加额外文件和收尾期间并发提交保护。 | `f5108ff` `7428f44` |
 | V317 | 已实现且合成测试通过 | X：16 张导入、过滤 1 张，首片出现后 SIGKILL 实际 CLI。错误关联拒绝；原计划重启，首片 inode 和 mtime 不变，15 张唯一且哈希匹配，拒绝覆盖完成包。 | `14dfb4e` `d9a0a8c` |
 | V318 | 已实现且合成测试通过 | R：85/100 的最终精品评分在门槛 85、86 取不同结果；缺失与未到阈值分列。后续增加错误画面评分的拒绝测试。 | `f5108ff` `d9a0a8c` |
 | V319 | 等待外部环境 | H：实际本地宿主回调可运行，未取得经授权 Hydrogen 实例、供应商计费或图片外发凭证。未测推理吞吐。 | `0dade9c` `a2a1ead` |
@@ -42,14 +42,14 @@
 | V326 | 等待外部环境 | A：身份与服装按实例绑定的回归可执行，无真实身份、人数、属性串绑或服装识别准确率。 | `0ad85de` |
 | V327 | 部分完成 | A：旧画面绑定失效，裁后用最终图重新提交；无自动判定部分可见实例属性的真实视觉结果。 | `47809e4` `0ad85de` |
 | V328 | 已实现且合成测试通过 | A：嵌套原生裁剪回溯到源坐标，验证对齐偏移、像素一致、未知旧历史不推断；编辑模块 16 通过，2 忽略。 | `47809e4` |
-| V329 | 部分完成 | A：无窗口 egui 拖动、交换、锁定，以及拒绝旧修订写入有测试。没有真实外部宿主局部重分析闭环。 | `0ad85de` |
+| V329 | 部分完成 | A：无窗口 egui 拖动、交换和锁定。全图查看后，可通过独立 MCP 的 instance_patch 修订一个已存在且未锁的框；需匹配当前 SHA 和修订。没有真实外部宿主局部重分析。 | `0ad85de` `b9fed02` |
 | V330 | 部分完成 | E：候选按索引或邻接键分段读取，结合尺寸、画师/角色或相似信号及像素差异。分组限当页，不代表全库已自动识别。 | `16af3b8` |
 | V331 | 部分完成 | E：每批 1–8 个独立审核方向，组合审核过的 BBox 和长指令；非模型自动生成、反向推理或语义正确性证明。 | `16af3b8` `753c1de` |
 | V332 | 已实现且合成测试通过 | E：CLI 有向对预检 + stdio MCP 审核和写入，核对包、重放和文件；不保证真实图片配准与精确 Mask。 | `16af3b8` |
 | V333 | 部分完成 | A：已有外部输入的 16 格及不规则区域可校验、带整图输出；不能推断已完成从像素自动识别表情和安全拆分。 | `54f5aaf` |
 | V334 | 部分完成 | A：回归包含键盘审核、失败不前进和末项确认。未完成所有指定键位与真实单手长时间操作验收。 | `4defa32` `0ad85de` |
 | V335 | 部分完成 | R、A：预留写入空间、按需统计剩余容量、DB/WAL 和预览缓存；原图数字来自元数据，不是实际文件占用。未完成全部分类和长期维护验证。 | `2055afb` `e850730` `6a2e1b1` |
-| V336 | 部分完成 | M：默认短测验证真实守护进程和脚本裁剪、标注、事件、最终数据库，不是 30 分钟运行；需以独立连续日志结案。 | `93a79c9` `f984ca2` |
+| V336 | 部分完成 | M：16.071 s 混合短测，10 个终态任务、5 次配方导出、10 张图；不是连续 30 分钟验收。 | `f984ca2` `cc178ae` `8849081` |
 | V337 | 未完成 | M：无本轮连续 7,200 秒混合负载终态回执；V2 单类任务不替代。 | `f984ca2` |
 | V338 | 未完成 | M：无本轮连续 28,800 秒混合负载终态回执；多段不合计。 | `f984ca2` |
 | V339 | 部分完成 | D：GUI 复用只读请求和预览摘要校验；有隔离转发测试入口，未使用真实 SSH 账户或异机服务。 | `011e3cd` |
@@ -63,11 +63,11 @@
 - **S**：`cargo test --locked -p bdm-infrastructure --lib desktop_` 在 `00d0776` 通过 5 项，含增量侧车和游标缺口；`cargo test --locked -p bdm-infrastructure --lib repair_cursor_retries`。故障注入使裁剪写库失败，暂时移走素材目录，旧实现跳过日志。修复后冷、热打开均只恢复一次。没有全量监听外部绕过 BDM 的磁盘编辑。
 - **R**：`cargo test --locked -p bdm-infrastructure --lib gallery_recipe -- --nocapture` 在 `00d0776` 通过 10 项、2 项默认忽略；另跑 `cargo test --locked -p bdm-infrastructure --lib v313_thousand_files -- --ignored --nocapture`。后续模块日志含 12 项基础设施用例、2 项桌面配方用例，不能和前轮重复计数。详见[配方和输出布局](../data/DATASET_RECIPE_V1.md)。
 - **P**：在 `00d0776` 用 `cargo test --locked -p bdm-infrastructure --lib v314_million_graph_with_filtered_rows -- --ignored --nocapture` 通过 1 项。按 1、255、256、257、513、1,000、10,000、100,000、1,000,000 顺序增加合成记录；对应分组与切片毫秒 0.421、13.646、2.642、3.173、4.937、9.689、151.402、1,111.875、13,425.396。整个用例 42.97 s，子进程组最大单进程 RSS 166,628 KiB（Linux `RUSAGE_CHILDREN`），非合计峰值。选出 999,999 行后复查被过滤的连接点。
-- **X**：`cargo build --locked -p bdm-agent` 后设 `BDM_TEST_BIN="$PWD/target/debug/bdm"`（使用自定义 target 时改为对应程序），`export BDM_TEST_BIN`，再执行 `python3 -m unittest discover -s tests -p 'test_*runtime.py' -v`。在 `14dfb4e` 独立构建的 Linux CLI 上 9 项通过，23.527 s；包括 `test_recipe_runtime.py`、H、T 的 20 张默认档、E 和 M 短测。仅测试创建的临时库曾人工填入确定性已审标签；不修改生产库。
+- **X**：`cargo build --locked -p bdm-agent` 后设 `BDM_TEST_BIN="$PWD/target/debug/bdm"`（使用自定义 target 时改为对应程序），`export BDM_TEST_BIN`，再执行 `python3 -m unittest discover -s tests -p 'test_*runtime.py' -v`。在 `14dfb4e` 独立构建的 Linux CLI 上 9 项通过，23.527 s；包括 `test_recipe_runtime.py`、H、T 的 20 张默认档、E 和 M 短测。`6a2e1b1` 增加动态可用空间后，旧测试直接比较空间值，1 项失败。改为独立校验空间与完整冻结计划，用 `45978f4` 的脚本和 `6a2e1b1` 程序复跑 9/9 通过（27.500 s，含显式导出）。仅测试创建的临时库填入确定性已审标签；不修改生产库。
 - **H**：[视觉执行边界](../integrations/VISION_RUN.md)；`cargo test --locked -p bdm-agent --test vision_run`，模块日志 10 项通过；X 中 3 个 Python 回调试验通过。测试中批准前用相同 Job ID 副本替换图库，旧适配器进入回调 1 次；修复后拒绝，工作代次保持 0。供应商授权、实际模型版本及费用必须由宿主提供。
 - **T**：`BDM_TRIAL_SYNTHETIC_SIZE=1000 python3 -m unittest discover -s tests -p 'test_trial_runtime.py' -v`。在 `946eecf` 构建的 CLI 上以 20 / 100 / 1,000 三档合成纯色 PNG 跑通，新增 20 / 80 / 900，预检分别为 3.283 / 5.105 / 65.580 s，测试宿主回执 20 / 80 / 900；1 项通过，共 324.962 s。仅模拟结构化特殊用途判断，无外部推理。人工基准与预测分离：`python3 -m unittest discover -s tests -p 'test_bdm_visual_eval.py' -v` 在 `bbc1725` 通过 10 项；空观察不能视为成功。
-- **A**：`cargo test --locked -p bdm-infrastructure --lib agent::tests::training::`、`cargo test --locked -p bdm-infrastructure --lib editing::tests::`、`cargo test --locked -p bdm-desktop media_review::`。核对模块日志：16 格与不规则格、旧画面/已锁实例、嵌套裁剪分别有通过记录；无窗口审核 19 项通过。局部语义正确性仍需独立真实图片验证。
-- **E**：`cargo test --locked -p bdm-infrastructure --lib agent::edit_pair::`；X 中 `test_edit_pair_runtime.py` 通过。[差分证据与重放](../data/EDIT_PAIR_V1.md)使用真实文件 IO，但所有视觉判断均是夹具。
-- **M**：`python3 scripts/bdm_mixed_soak.py --bdm "$BDM_TEST_BIN" --seconds 1800 --interval 10 --export-every 4`；其他时长单独替换秒数。仅在连续进程、正常结束、终态校验、时间达标且导出计数大于 0 时认定对应混合测试完成。早期 `14dfb4e` 默认短测通过，但显式添加导出参数后在标注阶段失败，不能将默认短测推广到完整负载。
+- **A**：`cargo test --locked -p bdm-infrastructure --lib agent::tests::training::`、`cargo test --locked -p bdm-infrastructure --lib editing::tests::`、`cargo test --locked -p bdm-desktop media_review::`。核对模块日志：标注 11 项通过，含 16 格与不规则格、旧画面/已锁实例以及只修改一个实例；无窗口审核 19 项通过；嵌套裁剪在独立编辑模块通过。局部语义正确性仍需独立真实图片验证。
+- **E**：`cargo test --locked -p bdm-infrastructure --lib agent::edit_pair::`；X 中 `test_edit_pair_runtime.py` 通过，后续模块日志中含三角组与稀疏翻页在内 15 项通过。[差分证据与重放](../data/EDIT_PAIR_V1.md)使用真实文件 IO，但所有视觉判断均是夹具。
+- **M**：`python3 scripts/bdm_mixed_soak.py --bdm "$BDM_TEST_BIN" --seconds 1800 --interval 10 --export-every 4`；其他时长单独替换秒数。仅在连续进程、正常结束、终态校验、时间达标且导出计数大于 0 时认定对应混合测试完成。早期 `14dfb4e` 默认短测通过，但显式添加导出参数后在标注阶段失败。补齐夹具词汇与标签证据后，独立重跑 `6a2e1b1`（Linux 程序 SHA-256 `68478b66bb7c42aa3006d968a426481c5a19f83dfbf82139e5311f4bbc53ed63`），参数改为 `--seconds 16 --interval 1 --export-every 2`。实测生成 11 张 PNG（含 1 张预备图），10 次裁剪、10 个事件页、10 个已核对的终态作业、导出 5 包共 10 张。仅守护进程峰值 20,240 KiB，CPU 单核 0.498% / 4 核 0.124%，关停 0.675 s；不含 CLI、GUI 或模型的负载。
 - **D**：[只读远程模式](../integrations/REMOTE_READ.md)。`cargo test --locked -p bdm-desktop pages::remote::` 和 `cargo test --locked -p bdm-agent --test remote` 区分本地协议与真正联网。
 - **W**：`cargo test --locked -p bdm-desktop renderer::`；验收时从与目标提交匹配的 GitHub Actions `build-windows` 下载校验后的程序，查 `windows_gui` 步骤原始 outcome、`capture.complete`、`desktop.log` 的实际适配器、两张非空且不同的截图，单独记录 RDP 与 DPI 人工结果。此处不预报 CI 结果。
