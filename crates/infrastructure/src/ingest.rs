@@ -1098,7 +1098,7 @@ impl SqliteCatalog {
             flatten_transparency,
             cancel,
             provider,
-            training_master::enabled(),
+            false, // No durable per-task permission to discard source bytes yet.
         )
     }
 
@@ -1215,7 +1215,12 @@ impl SqliteCatalog {
             None => validate(&bytes, post, minimum_short_side)?,
         };
         let source_sha256 = format!("{:x}", Sha256::digest(&bytes));
-        let master = if build_master && wrote_original && !streamed && post.source_key().is_some() {
+        let master = if cfg!(test)
+            && build_master
+            && wrote_original
+            && !streamed
+            && post.source_key().is_some()
+        {
             training_master::prepare(&bytes, post, &decoded, minimum_short_side)?
         } else {
             None

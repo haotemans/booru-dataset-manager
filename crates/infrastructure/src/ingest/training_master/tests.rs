@@ -261,3 +261,50 @@ fn post_promotion_sql_failure_recovers_the_same_master_without_a_raw_archive() {
     assert!(media.training_master.is_some());
     assert_eq!(std::fs::read(media.path).unwrap(), published);
 }
+
+#[test]
+fn registered_master_with_an_aliased_file_or_directory_cannot_reuse() {
+    let mut f = fixture(2690, 1640);
+    let root = f.directory.path().join("library");
+    assert!(f
+        .repo
+        .import_post_with_master(
+            &f.post,
+            &root,
+            f.collection,
+            1,
+            false,
+            &AtomicBool::new(false),
+            &f.provider,
+            true,
+        )
+        .unwrap());
+    let media = f.repo.list_media().unwrap().remove(0);
+    assert!(f.repo.has_source(&f.post, f.collection).unwrap());
+    let link = f.directory.path().join("other-name.png");
+    std::fs::hard_link(&media.path, &link).unwrap();
+    assert!(matches!(
+        f.repo.has_source(&f.post, f.collection),
+        Err(IngestError::Integrity)
+    ));
+    std::fs::remove_file(link).unwrap();
+
+    #[cfg(unix)]
+    {
+        let original_directory = media.path.parent().unwrap();
+        let moved = f.directory.path().join("outside");
+        std::fs::rename(original_directory, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, original_directory).unwrap();
+        assert!(matches!(
+            f.repo.has_source(&f.post, f.collection),
+            Err(IngestError::Integrity)
+        ));
+        assert_eq!(
+            format!(
+                "{:x}",
+                Sha256::digest(std::fs::read(moved.join("original.png")).unwrap())
+            ),
+            media.sha256,
+        );
+    }
+}

@@ -1,4 +1,4 @@
-//! Bounded, opt-in preparation of a single working master for a newly fetched PNG.
+//! Bounded preparation of a single PNG working master in isolated fixture runs.
 //! The raw source is never inferred from its resized working pixels.
 use super::{storage, IngestError, SourcePost, StoredMedia};
 use bdm_domain::ingest::TrainingMaster;
@@ -12,10 +12,6 @@ const PIXELS: u64 = 2048 * 2048;
 const MAX_PILOT_DECODED: usize = 96 * 1024 * 1024;
 // The vertical pass stores one RGBA32F pixel for each input-x/output-y pair.
 const MAX_PILOT_SCRATCH: u64 = 192 * 1024 * 1024;
-
-pub(super) fn enabled() -> bool {
-    std::env::var_os("BDM_EXPERIMENTAL_DOWNLOAD_MASTER").is_some_and(|value| value == "1")
-}
 
 fn size(width: u32, height: u32) -> Option<[u32; 2]> {
     let count = u64::from(width) * u64::from(height);
@@ -111,7 +107,9 @@ pub(super) fn verify(media: &StoredMedia, path: &Path) -> Result<(), IngestError
         .training_master
         .as_ref()
         .ok_or(IngestError::Integrity)?;
-    if media.edit.is_some()
+    let directory = path.parent().ok_or(IngestError::Integrity)?;
+    if !super::publication::present(directory, true)?
+        || media.edit.is_some()
         || media.post.file_ext != "png"
         || master.transform != METHOD
         || master.sha256 != media.sha256
@@ -119,12 +117,14 @@ pub(super) fn verify(media: &StoredMedia, path: &Path) -> Result<(), IngestError
         || media.source_sha256.len() != 64
         || !media.source_sha256.bytes().all(|b| b.is_ascii_hexdigit())
         || size(media.post.image_width, media.post.image_height) != Some(master.dimensions)
-        || !super::publication::present(path, false)?
+        || !super::present_local_input(path)?
     {
         return Err(IngestError::Integrity);
     }
     let data = super::read_capped_bytes(path)?;
-    if data.len() as u64 >= media.post.file_size
+    if !super::publication::present(directory, true)?
+        || !super::present_local_input(path)?
+        || data.len() as u64 >= media.post.file_size
         || format!("{:x}", Sha256::digest(&data)) != master.sha256
         || super::import_dimensions(&data, ImageFormat::Png)?
             != (master.dimensions[0], master.dimensions[1])
