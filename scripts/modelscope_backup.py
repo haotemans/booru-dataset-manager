@@ -28,6 +28,12 @@ REMOTE_PREFIX = 'bdm'
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / 'config' / 'modelscope.json'
 HASH = re.compile(r'[0-9a-f]{64}')
 BACKUP_ID = re.compile(r'[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}')
+# Manifests must be portable even when created or inspected on POSIX. Match
+# Windows devices before the first extension, including superscript aliases.
+WINDOWS_DEVICES = frozenset({
+    'CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$',
+    *(prefix + digit for prefix in ('COM', 'LPT') for digit in '123456789¹²³'),
+})
 # The exact schema shipped as agent/recycle/guard.sql. Prefix matching alone
 # must never trust a trigger when preparing a catalog for publication.
 RECYCLE_SIGNATURE = '9773733cec02ad31ff6fcca12df6cc615f32d09cb71578fa2929849dca32a875'
@@ -271,15 +277,21 @@ def suspend_recycle_guards_on_copy(db):
     recycle_objects(db)
 
 
+def require_settled_journals(db):
+    # A committed overwrite may still need its old absolute path and staged
+    # bytes. Only BDM may finish it; rebasing the catalog cannot replay it.
+    for table in ('import_journal', 'deletion_journal', 'overwrite_journal'):
+        if db.execute('SELECT 1 FROM sqlite_master WHERE name=? COLLATE NOCASE', (table,)).fetchone():
+            if db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone():
+                raise BackupError(f'Recover the pending {table} in BDM before transferring the catalog.')
+
+
 def catalog_version(db):
     if db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
         raise BackupError('SQLite integrity check failed.')
     if db.execute('PRAGMA foreign_key_check').fetchone():
         raise BackupError('SQLite foreign key check failed.')
-    for table in ('import_journal', 'deletion_journal'):
-        if db.execute('SELECT 1 FROM sqlite_master WHERE name=?', (table,)).fetchone():
-            if db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone():
-                raise BackupError(f'Recover the pending {table} in BDM before backing up.')
+    require_settled_journals(db)
     return db.execute('PRAGMA user_version').fetchone()[0]
 
 
@@ -504,7 +516,8 @@ def validated_entries(manifest, backup_id):
         if name != DATABASE and (len(parts) < 2 or parts[0] not in libraries):
             raise BackupError(f'Unexpected path in backup: {name}')
         for part in parts:
-            if (not part or part[-1] in ' .' or PureWindowsPath(part).is_reserved()
+            if (not part or part[-1] in ' .'
+                    or part.partition('.')[0].rstrip(' ').upper() in WINDOWS_DEVICES
                     or re.search(r'[\\/:*?"<>|\x00-\x1f]', part)):
                 raise BackupError(f'Unsafe path in backup: {name}')
         if name.casefold() in seen or not HASH.fullmatch(info['sha256']) or info['size'] < 0:

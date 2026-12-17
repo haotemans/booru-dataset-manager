@@ -61,6 +61,15 @@ V3_LOCAL_TABLES = {
         UNIQUE(job_id,work_id,stage,generation))""",
 }
 
+# Overwrite recovery leaves an empty table. Accept only the Rust schema,
+# never prune this journal: catalog_version blocks a pending entry first.
+PINNED_TABLES = {
+    **V3_LOCAL_TABLES,
+    "overwrite_journal": """CREATE TABLE overwrite_journal(
+        media_id INTEGER PRIMARY KEY REFERENCES media(id),
+        previous TEXT NOT NULL, image BLOB, thumbnail BLOB NOT NULL)""",
+}
+
 
 def normalized_ddl(sql):
     return "".join(sql.lower().split())
@@ -82,12 +91,12 @@ def tables(db):
     if any(kind not in ("table", "index") or table not in SAFE_TABLES
            or (kind == "table" and not sql.lstrip().upper().startswith("CREATE TABLE "))
            for kind, _, table, sql in rows
-           if table not in V3_LOCAL_TABLES):
+           if table not in PINNED_TABLES):
         raise BackupError("Unknown BDM catalog structure. Use the matching app version.")
     for kind, name, table, sql in rows:
-        if table in V3_LOCAL_TABLES and not (
+        if table in PINNED_TABLES and not (
             kind == "table" and name == table
-            and normalized_ddl(sql) == normalized_ddl(V3_LOCAL_TABLES[table])
+            and normalized_ddl(sql) == normalized_ddl(PINNED_TABLES[table])
         ):
             raise BackupError("Unknown V3 local checkpoint structure.")
     return {name for kind, name, _, _ in rows + pinned if kind == "table"}
