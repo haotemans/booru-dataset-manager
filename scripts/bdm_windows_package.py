@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import subprocess
 
@@ -63,15 +64,39 @@ def provenance(env):
     }
 
 
-def checksums(root):
-    paths = set()
-    for path in root.rglob("*"):
-        if path.is_symlink():
-            raise ValueError("Unexpected symlink")
-        if not path.is_dir():
-            paths.add(path.relative_to(root).as_posix())
-    if paths != {*PAYLOAD, "SHA256SUMS"}:
+def check_layout(root):
+    # Inspect the two allowlisted directories only. Never follow a link to
+    # discover its children or open even the manifest before this check.
+    def inspect(path):
+        info = path.lstat()
+        if (stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ValueError("Unexpected package link or reparse point")
+        return info
+
+    missing = {*PAYLOAD, "SHA256SUMS", "scripts"}
+    for directory in (root, root / "scripts"):
+        if directory != root and "scripts" in missing:
+            raise ValueError("Missing package scripts directory")
+        if not stat.S_ISDIR(inspect(directory).st_mode):
+            raise ValueError("Missing or unexpected package directory")
+        for path in directory.iterdir():
+            name = path.relative_to(root).as_posix()
+            if name not in missing:
+                raise ValueError("Missing or unexpected package files")
+            missing.remove(name)
+            if name != "scripts":
+                info = inspect(path)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError("Expected a regular package file without hard links")
+    if missing:
         raise ValueError("Missing or unexpected package files")
+
+
+def checksums(root, expected_digest=None):
+    check_layout(root)
+    if expected_digest is not None and sha256(root / "SHA256SUMS") != expected_digest:
+        raise ValueError("Downloaded checksums differ from the pre-upload digest")
     for name in EXES:
         require_x64(root / name)
     return "".join(f"{sha256(root / name)}  {name}\n" for name in PAYLOAD)
@@ -95,9 +120,9 @@ def stage(source, root, build):
 
 def verify(root, build, expected_digest):
     manifest = root / "SHA256SUMS"
-    if not re.fullmatch("[a-f0-9]{64}", expected_digest) or sha256(manifest) != expected_digest:
+    if not re.fullmatch("[a-f0-9]{64}", expected_digest):
         raise ValueError("Downloaded checksums differ from the pre-upload digest")
-    if checksums(root).encode("ascii") != manifest.read_bytes():
+    if checksums(root, expected_digest).encode("ascii") != manifest.read_bytes():
         raise ValueError("Payload checksum mismatch")
     if json.loads((root / "BUILD.json").read_bytes()) != build:
         raise ValueError("Artifact belongs to a different commit, run or attempt")
