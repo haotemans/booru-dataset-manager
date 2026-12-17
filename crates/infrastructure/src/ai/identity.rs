@@ -1,7 +1,7 @@
 use bdm_domain::tags::{NormalizedTags, TagRules};
 use std::collections::BTreeSet;
 
-const FORBIDDEN_QUALITY_TAGS: &[&str] = &[
+pub(crate) const FORBIDDEN_QUALITY_TAGS: &[&str] = &[
     "masterpiece",
     "best_quality",
     "high_quality",
@@ -36,7 +36,8 @@ pub(super) fn generic_metadata_prior(
     raw.split_whitespace()
         .map(|tag| rules.canonical(tag))
         .filter(|tag| {
-            ordinary.contains(tag)
+            rules.categories.get(tag) == Some(&0)
+                && ordinary.contains(tag)
                 && !FORBIDDEN_QUALITY_TAGS.contains(&tag.as_str())
                 && seen.insert(tag.clone())
         })
@@ -46,7 +47,7 @@ pub(super) fn generic_metadata_prior(
 }
 
 /// The model cannot designate new identity tags or reclassify unknown tags.
-/// Only tags already verified as Danbooru general (category 0) are accepted,
+/// Only source-verified general or explicitly confirmed local visual terms are accepted,
 /// and all returned training/display tags use spaces instead of underscores.
 pub(crate) fn verified_visual_tags(tags: &[String], rules: &TagRules) -> Vec<String> {
     let mut seen = BTreeSet::new();
@@ -103,6 +104,9 @@ pub(super) fn check_visual_tag_with_source(
         Some(0) => Err("protected_tag"),
         Some(1 | 3 | 4) => Err("identity_merged_locally"),
         Some(_) => Err("not_general_category"),
+        None if candidate == canonical && rules.allows_private_visual(&canonical) => {
+            Ok(canonical.replace('_', " "))
+        }
         None if source_general.contains(canonical.as_str())
             && !rules.protected.contains(&canonical) =>
         {
@@ -231,7 +235,8 @@ mod tests {
             rules.categories.insert(name.into(), category);
         }
         rules.protected.insert("protected_x".into());
-        let raw = "artist_x character_x franchise_x 1girl blue_hair smile protected_x masterpiece";
+        rules.private_visual.insert("private_lighting".into());
+        let raw = "artist_x character_x franchise_x 1girl blue_hair smile protected_x masterpiece private_lighting";
         let normalized = bdm_domain::tags::normalize(raw, "artist_x", "character_x", &rules);
         assert_eq!(
             generic_metadata_prior(raw, &normalized, &rules),

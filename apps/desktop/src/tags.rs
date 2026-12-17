@@ -44,6 +44,7 @@ impl TagSummary {
                     Some(3) => "作品",
                     Some(5) => "元数据",
                     Some(0) => "通用",
+                    _ if app.workflows.rules.allows_private_visual(&tag) => "私人视觉词",
                     _ if app.demo => "通用",
                     _ => "未解析",
                 };
@@ -58,6 +59,16 @@ impl TagSummary {
                 )
             })
             .collect();
+        for tag in &app.workflows.rules.private_visual {
+            if app.workflows.rules.allows_private_visual(tag) {
+                rows.entry(tag.clone()).or_insert_with(|| TagRow {
+                    tag: tag.clone(),
+                    count: 0,
+                    kind: "私人视觉词",
+                    search: tag.to_lowercase(),
+                });
+            }
+        }
         for (collections, kind) in [
             (&app.library.artists, "画师"),
             (&app.library.characters, "角色"),
@@ -91,6 +102,8 @@ impl TagSummary {
 
 #[derive(Default)]
 pub struct TagPageState {
+    private_input: String,
+    private_status: Option<String>,
     summary: Option<Arc<TagSummary>>,
     filtered_summary: Option<Arc<TagSummary>>,
     filtered: Vec<usize>,
@@ -130,8 +143,8 @@ impl TagPageState {
             .filter(|(_, row)| {
                 row.search.contains(&query)
                     && match tab {
-                        1 => row.kind == "通用",
-                        2 => row.kind != "通用",
+                        1 => matches!(row.kind, "通用" | "私人视觉词"),
+                        2 => !matches!(row.kind, "通用" | "私人视觉词"),
                         3 => row.kind == "未解析",
                         _ => true,
                     }
@@ -206,6 +219,34 @@ impl BdmApp {
                     self.workflows.error = Some(e);
                 }
             }
+            egui::CollapsingHeader::new("私人视觉词")
+                .show(ui, |ui| {
+                    ui.label("仅确认画面中可观察到的普通用词，不用于画师或角色身份。移除词条不会更改已有标注。");
+                    let can_edit = !self.workflow_active() && !self.ingest_active();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.tags.private_input)
+                            .desired_width(180.0).hint_text("输入本地标签"));
+                        for (label, approved) in [("确认添加", true), ("移除词条", false)] {
+                            if ui.add_enabled(can_edit && !self.tags.private_input.trim().is_empty(),
+                                egui::Button::new(label)).clicked() {
+                                let result = self.workflow_repo().and_then(|mut repo|
+                                    repo.set_private_visual_tag(&self.tags.private_input, approved)
+                                        .map_err(|e| e.to_string()));
+                                match result {
+                                    Ok(rules) => {
+                                        self.workflows.rules = rules;
+                                        self.tags.invalidate();
+                                        self.tags.private_status = Some(if approved {"词条已确认"} else {"词条已移除或原本不存在"}.into());
+                                    }
+                                    Err(error) => self.tags.private_status = Some(error),
+                                }
+                            }
+                        }
+                    });
+                    if let Some(status) = &self.tags.private_status {
+                        ui.label(status);
+                    }
+                });
             if let Some(error) = &self.workflows.error {
                 ui.colored_label(AMBER, error);
             }
@@ -418,10 +459,16 @@ impl BdmApp {
                                     icon(
                                         ui,
                                         icon_rect,
-                                        if kind == "通用" { "tag" } else { "lock" },
+                                        if matches!(kind, "通用" | "私人视觉词") {
+                                            "tag"
+                                        } else {
+                                            "lock"
+                                        },
                                         MUTED,
                                     );
-                                    response.on_hover_text(if kind == "通用" {
+                                    response.on_hover_text(if kind == "私人视觉词" {
+                                        "本图库人工确认的视觉词"
+                                    } else if kind == "通用" {
                                         "通用标签"
                                     } else {
                                         "名称与术语本地保留"
@@ -460,6 +507,26 @@ fn table_cell(ui: &mut egui::Ui, text: &str, width: f32, color: egui::Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_visual_dictionary_is_searchable_without_matching_images() {
+        let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
+        app.workflows
+            .rules
+            .private_visual
+            .insert("纸纹_雾光".into());
+        let summary = Arc::new(TagSummary::build(&app));
+        let mut state = TagPageState::default();
+        assert!(state.filter(&summary, "雾光", 1));
+        assert_eq!(state.filtered.len(), 1);
+        let row = &summary.rows[state.filtered[0]];
+        assert_eq!(
+            (row.tag.as_str(), row.kind, row.count),
+            ("纸纹_雾光", "私人视觉词", 0)
+        );
+        assert!(state.filter(&summary, "雾光", 2));
+        assert!(state.filtered.is_empty());
+    }
 
     #[test]
     fn artist_page_query_collections_do_not_become_artist_tags() {

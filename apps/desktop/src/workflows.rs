@@ -1075,7 +1075,9 @@ impl BdmApp {
                 .as_deref()
                 .is_some_and(|kind| kind.starts_with("dedup"))
     }
-    fn workflow_repo(&self) -> Result<bdm_infrastructure::catalog::SqliteCatalog, String> {
+    pub(crate) fn workflow_repo(
+        &self,
+    ) -> Result<bdm_infrastructure::catalog::SqliteCatalog, String> {
         let path = self.catalog.path.as_deref().ok_or("本地数据库未打开。")?;
         if path.is_file() {
             bdm_infrastructure::catalog::SqliteCatalog::connect_existing(path, false)
@@ -2559,7 +2561,9 @@ impl BdmApp {
                         Ok(())
                     })?;
                     for name in names {
-                        if rules.resolved_aliases.contains(&name) {
+                        if rules.resolved_aliases.contains(&name)
+                            || rules.private_visual.contains(&name)
+                        {
                             continue;
                         }
                         if let Some(canonical) =

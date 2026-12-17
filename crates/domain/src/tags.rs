@@ -50,9 +50,35 @@ pub struct TagRules {
     pub discovered_characters: BTreeSet<String>,
     /// Explicit local corrections of mistaken source artist identities.
     pub excluded_artists: BTreeSet<String>,
+    /// User-confirmed local visual terms. Loaded separately from the public
+    /// rule cache: catalog refreshes and stale rule writers cannot edit them.
+    #[serde(skip)]
+    pub private_visual: BTreeSet<String>,
 }
 
 impl TagRules {
+    /// Unknown ordinary visual terms may be approved locally, but public
+    /// aliases, known identities and protected names never acquire this grant.
+    pub fn allows_private_visual(&self, key: &str) -> bool {
+        self.private_visual.contains(key) && self.available_for_private_visual(key)
+    }
+
+    pub fn available_for_private_visual(&self, key: &str) -> bool {
+        !self.categories.contains_key(key)
+            && !self.aliases.contains_key(key)
+            && !self.protected.contains(key)
+            && !self
+                .protected
+                .iter()
+                .any(|name| self.aliases.contains_key(name) && self.canonical(name) == key)
+            && !self.excluded_artists.contains(key)
+            && !self.discovered_characters.contains(key)
+            && !self
+                .characters
+                .iter()
+                .any(|r| r.base == key || r.variant == key)
+    }
+
     pub fn is_excluded_artist(&self, name: &str) -> bool {
         let name = name.trim();
         let name = name
@@ -801,7 +827,9 @@ fn normalize_with_redundant(
             result.characters.push(tag.clone());
             result.tags.push(tag);
         } else {
-            if rules.categories.get(&tag) == Some(&0) && !protected_names.contains(&tag) {
+            if (rules.categories.get(&tag) == Some(&0) || rules.allows_private_visual(&tag))
+                && !protected_names.contains(&tag)
+            {
                 result.ordinary.push(tag.clone());
             } else {
                 result.protected.push(tag.clone());

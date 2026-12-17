@@ -2923,3 +2923,30 @@ fn agent_character_review_blocks_ambiguous_keep_until_overridden_and_supports_de
 
 mod curation;
 mod training;
+
+#[test]
+fn human_confirmed_private_visual_tag_reaches_sidecar_without_changing_source() {
+    let (mut f, settings, media) = fixture();
+    f.repo.set_private_visual_tag("纸纹 雾光", true).unwrap();
+    view(&mut f.repo, &settings, media.id);
+    let mut args = annotation_args(&media);
+    args.tags = Some(vec!["scenery".into(), "纸纹 雾光".into(), "未知词".into()]);
+    let response = payload(&tools::annotate(&mut f.repo, &settings, args).unwrap());
+    assert_eq!(
+        response["verification"]["sidecars_match"], true,
+        "{response}"
+    );
+    assert_eq!(response["tag_rejections"][0]["code"], "unknown_category");
+    let saved = fs::read_to_string(media.path.with_extension("tags.txt")).unwrap();
+    assert!(
+        saved.contains("纸纹 雾光") && !saved.contains("未知词"),
+        "{saved}"
+    );
+    let fresh = f.repo.media_by_id(media.id).unwrap().unwrap();
+    assert_eq!(fresh.post.tag_string, media.post.tag_string);
+    f.repo.set_private_visual_tag("纸纹 雾光", false).unwrap();
+    assert_eq!(
+        fs::read_to_string(media.path.with_extension("tags.txt")).unwrap(),
+        saved
+    );
+}

@@ -1,3 +1,4 @@
+mod private_visual;
 use crate::{catalog::SqliteCatalog, ingest::storage};
 use bdm_domain::{
     dedup::DuplicateCandidate,
@@ -300,7 +301,9 @@ impl SqliteCatalog {
             [],
             |row| row.get(0),
         ))?;
-        storage(serde_json::from_str(&json))
+        let mut rules: TagRules = storage(serde_json::from_str(&json))?;
+        private_visual::load(&self.connection, &mut rules)?;
+        Ok(rules)
     }
     pub fn save_tag_rules(&mut self, rules: &TagRules) -> Result<(), IngestError> {
         rules

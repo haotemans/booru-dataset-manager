@@ -1040,7 +1040,9 @@ pub fn run(
                                         continue;
                                     }
                                     let canonical = rules.canonical(&name);
-                                    if !rules.categories.contains_key(&canonical) {
+                                    if !rules.categories.contains_key(&canonical)
+                                        && !rules.private_visual.contains(&canonical)
+                                    {
                                         unknown.insert(canonical);
                                     }
                                 }
