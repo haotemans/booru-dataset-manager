@@ -358,6 +358,46 @@ fn local_image_preview_cancel_and_confirm_bind_the_selected_dataset_and_caption(
     );
 }
 
+#[test]
+fn local_image_preview_projects_large_transparent_input_without_resizing_or_registering() {
+    let ctx = egui::Context::default();
+    crate::theme::setup(&ctx);
+    let mut f = Fixture::new().unwrap();
+    let set = f.create().unwrap();
+    f.app.prefs.minimum_short_side = 1;
+    let path = f.scope.catalog.with_file_name("large transparent.png");
+    image::RgbaImage::from_pixel(4096, 1100, image::Rgba([64, 14, 233, 9]))
+        .save(&path)
+        .unwrap();
+    let input = std::fs::read(&path).unwrap();
+    let originals = f.scope.library.join("originals");
+    let managed = || std::fs::read_dir(&originals).unwrap().count();
+    let before = managed();
+    click(&mut f, &ctx, "本地导入");
+    click(&mut f, &ctx, "粘贴图片绝对路径");
+    frame(
+        &mut f,
+        &ctx,
+        vec![egui::Event::Paste(path.to_string_lossy().into_owned())],
+    );
+    click(&mut f, &ctx, "预检");
+    let labels = frame(&mut f, &ctx, vec![]);
+    assert!(
+        labels.iter().any(|(s, _)| s == "源图尺寸 4096 × 1100 px"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().any(|(s, _)| {
+            s.contains("等比尺寸参考 3951 × 1061 px") && s.contains("本次不按预算缩小原件")
+        }),
+        "{labels:?}"
+    );
+    click(&mut f, &ctx, "取消");
+    assert_eq!(members(&f, set), (1, vec![]));
+    assert_eq!(std::fs::read(&path).unwrap(), input);
+    assert_eq!(managed(), before);
+}
+
 // Both the success and error screens have a return button. Verify the actual
 // committed worker receipt, not the presence of a shared navigation control.
 fn assert_intake_receipt(f: &mut Fixture, ctx: &egui::Context) {

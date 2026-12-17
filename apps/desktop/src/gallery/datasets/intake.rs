@@ -224,6 +224,18 @@ impl Editor {
                 plan.source_bytes(),
                 plan.reservation_bytes()
             ));
+            let [width, height] = plan.source_dimensions();
+            ui.label(format!("源图尺寸 {width} × {height} px"));
+            if let Some([width, height]) =
+                bdm_domain::training::master_downscale_projection([width, height])
+            {
+                ui.colored_label(
+                    MUTED,
+                    format!(
+                        "超出 2048² 像素预算 · 等比尺寸参考 {width} × {height} px（本次不按预算缩小原件）"
+                    ),
+                );
+            }
             if moving {
                 ui.colored_label(DANGER,"完成入集后，所选图文将从原路径移到同一源盘的恢复目录；不自动删除或释放源盘空间。");
             } else {

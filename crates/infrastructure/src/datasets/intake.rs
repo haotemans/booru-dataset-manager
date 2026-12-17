@@ -38,6 +38,9 @@ impl Review {
     pub fn source_bytes(&self) -> u64 {
         self.bytes
     }
+    pub fn source_dimensions(&self) -> [u32; 2] {
+        self.dimensions
+    }
     /// Source + optional normalized working copy + preview/sidecars.
     /// An admission estimate, not allocated bytes or a quota on other writers.
     pub fn reservation_bytes(&self) -> u64 {
