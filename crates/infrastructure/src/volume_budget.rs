@@ -11,6 +11,8 @@ use std::{
 /// Keep enough space for recovery metadata, not a guarantee against other writers.
 pub const RECOVERY_FLOOR: u64 = 64 << 20;
 const MAX_SLOTS: u32 = 128;
+const LEDGER_ID: u32 = 0x4244_4D56;
+const LEDGER_VERSION: i64 = 1;
 
 #[cfg(unix)]
 fn directory(path: &Path) -> io::Result<File> {
@@ -147,14 +149,20 @@ impl VolumeLease {
         .map_err(Error::other)?;
         let current: bool = db
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM claims
-                  WHERE slot=?1 AND generation=?2 AND bytes=?3 AND volume=?4 AND lock_id=?5)",
+                // An upgraded/replaced ledger can retain V1-shaped rows. Check
+                // format and ownership in one SQLite read snapshot.
+                "SELECT (SELECT application_id FROM pragma_application_id)=?6
+                    AND (SELECT user_version FROM pragma_user_version)=?7
+                    AND EXISTS(SELECT 1 FROM claims
+                      WHERE slot=?1 AND generation=?2 AND bytes=?3 AND volume=?4 AND lock_id=?5)",
                 params![
                     self.slot,
                     self.generation,
                     self.admitted_bytes,
                     identity(&self.target)?.0.to_string(),
-                    lock_key(&self.lock)?
+                    lock_key(&self.lock)?,
+                    LEDGER_ID,
+                    LEDGER_VERSION
                 ],
                 |row| row.get(0),
             )
@@ -252,7 +260,7 @@ fn reserve_at(
             )
             .map_err(Error::other)?;
         }
-        (0x4244_4D56, 1) => (),
+        (LEDGER_ID, LEDGER_VERSION) => (),
         _ => return Err(invalid()),
     }
 

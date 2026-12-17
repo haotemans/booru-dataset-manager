@@ -1111,10 +1111,12 @@ fn network_download_overlaps_dual_signal_dedup_and_preserves_source_reuse() {
             Ok(Vec::new())
         }
         fn download(&self, _: &SourcePost, path: &Path, _: &AtomicBool) -> Result<(), IngestError> {
-            self.ready.send(()).unwrap();
-            self.proceed
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .unwrap();
+            self.ready.send(()).map_err(|_| IngestError::Cancelled)?;
+            // The coordinator releases the simulated response only after all
+            // three scans and the explicit pair decision. Their runtime is
+            // not a network deadline. If the coordinator panics, dropping the
+            // release sender wakes this worker without writing any bytes.
+            self.proceed.recv().map_err(|_| IngestError::Cancelled)?;
             std::fs::write(path, &self.bytes).map_err(|_| IngestError::Storage)
         }
     }
@@ -1134,11 +1136,11 @@ fn network_download_overlaps_dual_signal_dedup_and_preserves_source_reuse() {
             &AtomicBool::new(false),
             &provider,
         );
-        done.send(result).unwrap();
+        let _ = done.send(result); // The coordinator may already have failed.
     });
     started
         .recv_timeout(std::time::Duration::from_secs(5))
-        .unwrap();
+        .expect("import worker did not reach the simulated download");
     // Startup recovery + resume must never turn an old running scan into a deletion.
     let db = f.directory.path().join("catalog.sqlite3");
     for kind in ["dedup-auto", "dedup", "agent-dedup"] {
@@ -1207,7 +1209,7 @@ fn network_download_overlaps_dual_signal_dedup_and_preserves_source_reuse() {
     release.send(()).unwrap();
     assert!(completed
         .recv_timeout(std::time::Duration::from_secs(10))
-        .unwrap()
+        .expect("import worker did not report after the simulated download was released")
         .unwrap());
     importer.join().unwrap();
     // The old source remains attached as provenance, not proof of identical

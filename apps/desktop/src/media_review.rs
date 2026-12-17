@@ -2459,7 +2459,7 @@ mod tests {
             frame(&ctx, &mut app, size, Vec::new());
             assert!(matches!(app.dialog, Some(Dialog::Media(3))));
             assert_eq!(app.image_editor.regions.len(), 1);
-            // Only deliberate on-screen navigation can discard the active region.
+            // Even an explicit next-image click cannot silently discard a hand-drawn region.
             let next = app.media_review.next_button.unwrap().center();
             for pressed in [true, false] {
                 frame(
@@ -2478,6 +2478,38 @@ mod tests {
                 );
             }
             frame(&ctx, &mut app, size, Vec::new());
+            assert!(matches!(app.dialog, Some(Dialog::Media(3))));
+            assert_eq!(app.image_editor.regions.len(), 1);
+            // Escape from the discard prompt means keep editing, not return to the gallery.
+            key(&ctx, &mut app, egui::Key::Escape);
+            assert!(matches!(app.dialog, Some(Dialog::Media(3))));
+            assert_eq!(app.image_editor.regions.len(), 1);
+            frame(&ctx, &mut app, size, Vec::new());
+            let next = app.media_review.next_button.unwrap().center();
+            let click = |app: &mut BdmApp, pos| {
+                for pressed in [true, false] {
+                    frame(
+                        &ctx,
+                        app,
+                        size,
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
+                }
+            };
+            click(&mut app, next);
+            for _ in 0..3 {
+                frame(&ctx, &mut app, size, Vec::new());
+            }
+            let discard = app.image_editor.discard_button.unwrap().center();
+            click(&mut app, discard);
             assert!(matches!(app.dialog, Some(Dialog::Media(2))));
             assert!(app.image_editor.regions.is_empty());
             assert!(app.open_original(2).is_err()); // Synthetic capture must never launch the OS viewer.

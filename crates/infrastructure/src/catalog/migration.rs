@@ -35,9 +35,19 @@ impl Migration {
 static PLAN: LazyLock<Vec<Migration>> =
     LazyLock::new(|| SCRIPTS.iter().copied().map(Migration::new).collect());
 
+// Preserve transient contention separately from an unsupported or damaged schema.
+fn schema_read_error(error: rusqlite::Error) -> CatalogError {
+    match error.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+            CatalogError::DatabaseBusy
+        }
+        _ => CatalogError::Schema,
+    }
+}
+
 fn version(db: &Connection) -> Result<i64, CatalogError> {
     db.pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(|_| CatalogError::Schema)
+        .map_err(schema_read_error)
 }
 
 // Refuse even to acquire a write reservation on an unknown schema. The plan
@@ -52,20 +62,20 @@ pub(super) fn preflight(db: &Connection) -> Result<(), CatalogError> {
 fn verify(db: &Connection, applied: &[Migration]) -> Result<(), CatalogError> {
     let mut stmt = db
         .prepare("SELECT version, checksum FROM schema_migrations ORDER BY version")
-        .map_err(|_| CatalogError::Schema)?;
-    let mut rows = stmt.query([]).map_err(|_| CatalogError::Schema)?;
+        .map_err(schema_read_error)?;
+    let mut rows = stmt.query([]).map_err(schema_read_error)?;
     for (index, step) in applied.iter().enumerate() {
         let row = rows
             .next()
-            .map_err(|_| CatalogError::Schema)?
+            .map_err(schema_read_error)?
             .ok_or(CatalogError::Schema)?;
-        if row.get::<_, i64>(0).map_err(|_| CatalogError::Schema)? != index as i64 + 1
-            || row.get::<_, String>(1).map_err(|_| CatalogError::Schema)? != step.checksum
+        if row.get::<_, i64>(0).map_err(schema_read_error)? != index as i64 + 1
+            || row.get::<_, String>(1).map_err(schema_read_error)? != step.checksum
         {
             return Err(CatalogError::Schema);
         }
     }
-    if rows.next().map_err(|_| CatalogError::Schema)?.is_some() {
+    if rows.next().map_err(schema_read_error)?.is_some() {
         return Err(CatalogError::Schema);
     }
     Ok(())

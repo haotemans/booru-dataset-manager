@@ -58,7 +58,13 @@ struct Receipt {
 
 type Result<T> = std::result::Result<T, &'static str>;
 
+const BUSY_NOTICE: &str =
+    "图库或空间预留账本正被其他任务占用。请核对当前结果，稍后重新预检；不会自动重试。";
+
 fn friendly(error: IngestError) -> &'static str {
+    if matches!(error, IngestError::DatabaseBusy) {
+        return BUSY_NOTICE;
+    }
     if let IngestError::Feedback { code, .. } = error {
         return match code {
             "dataset_conflict" => "训练集已被修改。请刷新并重新核对，不会自动重试。",

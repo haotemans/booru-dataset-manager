@@ -453,10 +453,8 @@ impl Runner<'_> {
                     "no_ready_work"
                 });
             }
-            let oldest = pending.values().map(|(t, _)| t.elapsed()).max().unwrap();
-            let response: Response = self
-                .pipe
-                .read(deadline.checked_sub(oldest).ok_or("host_timeout")?)?;
+            let oldest = pending.values().map(|(t, _)| *t).min().unwrap();
+            let response: Response = self.pipe.read_until(oldest + deadline)?;
             let id = match &response {
                 Response::Executed(a) => &a.request_id,
                 Response::Failed(f) => &f.request_id,
@@ -608,13 +606,13 @@ pub(super) fn run(
         return Err("A running, Agent-owned curate or annotate job is required".into());
     }
     let policy = service.policy().metadata;
-    let pipe = Pipe::new();
+    let pipe = Pipe::new(config.workers);
     if pipe.write(json!({"event":"policy","schema":"bdm-vision-host-v1",
         "instructions":policy["instructions"],"prefix_sha256":policy["vision_agent"]["prefix_sha256"],
         "joint_finish":config.joint_finish,
         "work_assess":operation_schema("work_assess"),"work_annotate":operation_schema("work_annotate")
     }),None).is_err() {return Ok(false);}
-    let host: Hello = pipe.read(Duration::from_secs(30))?;
+    let host: Hello = pipe.read_until(Instant::now() + Duration::from_secs(30))?;
     if host.prefix_sha256 != policy["vision_agent"]["prefix_sha256"]
         || !(1..=32).contains(&host.available_models.len())
         || host

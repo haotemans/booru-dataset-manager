@@ -168,6 +168,7 @@ fn links(value: &str) -> Result<Vec<[i64; 2]>, String> {
 
 fn report(e: IngestError) -> String {
     match e {
+        IngestError::DatabaseBusy => super::BUSY_NOTICE.into(),
         IngestError::StorageDetails(reason) if reason.len() < 420 => reason,
         IngestError::Integrity => "校验未通过。请检查原图、文本、配方选区或目录是否已变化。".into(),
         _ => "请核对当前图库、已有空目录、文本及可用空间。".into(),

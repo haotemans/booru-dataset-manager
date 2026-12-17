@@ -155,7 +155,7 @@ fn watch_and_mcp_replay_only_committed_pages_and_resume_across_clients() {
     // collection creation and the queued download transaction.
     for event in events {
         let next = watch.read();
-        assert_eq!(next["events"], json!([event]));
+        assert_eq!(next["events"], json!([event]), "watch returned: {next}");
         assert_eq!(next["next_cursor"], event["id"]);
     }
     drop(watch);

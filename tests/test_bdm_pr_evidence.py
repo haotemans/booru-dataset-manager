@@ -84,6 +84,16 @@ class Evidence(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(audit.Blocked):
                 audit.inspect(self.pr, {**self.run, key: change}, self.jobs, self.artifacts, **self.args)
 
+    def test_dispatch_only_soak_skip_is_neither_failure_nor_acceptance(self):
+        job = dict(name="v5-mixed-soak-7200", run_id=91, status="completed", conclusion="skipped")
+        self.jobs["jobs"].append(job)
+        self.assertEqual(self.check()["scope"], "ci_metadata_only")
+        for changes in [dict(name="unexpected-job"), dict(run_id=92), dict(status="in_progress"),
+                        dict(conclusion="failure"), dict(conclusion="cancelled"), dict(conclusion="success")]:
+            with self.subTest(changes=changes), self.assertRaises(audit.Blocked):
+                jobs = {"jobs": [*self.jobs["jobs"][:-1], {**job, **changes}]}
+                audit.inspect(self.pr, self.run, jobs, self.artifacts, **self.args)
+
     def test_partial_repeated_or_failed_job_rejected(self):
         for jobs in [dict(jobs=self.jobs["jobs"][:-1]), {**self.jobs, "total_count": 7},
                      dict(jobs=[self.win, *self.jobs["jobs"]])]:
