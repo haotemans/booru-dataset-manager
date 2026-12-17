@@ -498,6 +498,7 @@ impl BatchProposal {
         drop(index);
         drop(self.selected);
         drop(self.fingerprints);
+        let revision = catalog_revision(repo)?;
         let current = self.request.inspect_verified(
             repo,
             self.summary.all_kept,
@@ -511,9 +512,43 @@ impl BatchProposal {
         let receipt = json!({"schema":"bdm-global-package-v1","summary":self.summary,"recipe":current.request.recipe,
             "parts":parts,"plan_sha256":format!("{:x}",Sha256::digest(&header)),
             "part_layout":"part-{ordinal:06}/images + snapshot/recipe-{receipt_sha256}.json"});
-        publish(&manifest, &storage(serde_json::to_vec_pretty(&receipt))?)?;
+        let receipt = storage(serde_json::to_vec_pretty(&receipt))?;
+        publish_verified(repo, &current, revision, &manifest, &receipt)?;
         Ok(manifest)
     }
+}
+
+pub(super) fn catalog_revision(repo: &SqliteCatalog) -> Result<(i64, u64)> {
+    let external = storage(
+        repo.connection
+            .pragma_query_value(None, "data_version", |r| r.get(0)),
+    )?;
+    Ok((external, repo.connection.total_changes()))
+}
+
+pub(super) fn publish_verified(
+    repo: &SqliteCatalog,
+    proposal: &BatchProposal,
+    revision: (i64, u64),
+    manifest: &Path,
+    receipt: &[u8],
+) -> Result<()> {
+    // Hold a writer reservation only for the small final receipt. Preflight
+    // and full-file checks never hold the SQLite write lock. This also guards
+    // edges appended to the edit audit while part verification was in flight.
+    let tx = storage(rusqlite::Transaction::new_unchecked(
+        &repo.connection,
+        rusqlite::TransactionBehavior::Immediate,
+    ))?;
+    if catalog_revision(repo)? != revision {
+        return Err(problem(
+            "最终校验期间图库有新提交。已校验分片保留，请重新预检续传。",
+        ));
+    }
+    proposal.current(repo)?;
+    publish(manifest, receipt)?;
+    drop(tx);
+    Ok(())
 }
 
 fn write_part(
@@ -605,6 +640,12 @@ fn verify_part(
         &bytes,
     )?;
     let images = dir.join("images");
+    // Every expected top-level name is checked below. Refuse any unexpected
+    // companion image/sidecar even when the frozen snapshot alone is intact.
+    let expected = part.asset_count * 2 + 2; // each pair, index, .bdm-manifests
+    if storage(fs::read_dir(&images))?.take(expected + 1).count() != expected {
+        return Err(conflict());
+    }
     if super::super::file_sha(&images.join("annotations.jsonl"))? != part.index_sha256
         || super::super::file_sha(&images.join(".bdm-manifests/annotations-index.json"))?
             != part.index_receipt_sha256

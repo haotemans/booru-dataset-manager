@@ -574,3 +574,38 @@ fn unreviewed_final_tags_bound_to_current_frame_can_export() {
         .unwrap()
         .is_file());
 }
+
+#[test]
+fn v316_external_catalog_change_fences_the_final_manifest() {
+    let (f, s) = batch_fixture(3);
+    let plan = s
+        .inspect_batches(&f.repo, true, 2, MissingScore::Exclude)
+        .unwrap();
+    let revision = batches::catalog_revision(&f.repo).unwrap();
+    let db = f.directory.path().join("catalog.sqlite3");
+    let writer = SqliteCatalog::connect_existing(&db, false).unwrap();
+    writer
+        .connection
+        .execute("INSERT INTO duplicate_candidates VALUES(1,3,'{}')", [])
+        .unwrap();
+    let manifest = plan.request().output.join("manifest.json");
+    assert!(batches::publish_verified(&f.repo, &plan, revision, &manifest, b"{}").is_err());
+    assert!(!manifest.exists());
+}
+
+#[test]
+fn v316_unexpected_image_in_part_blocks_completion() {
+    let (mut f, s) = batch_fixture(2);
+    let output = s.output.clone();
+    let plan = s
+        .inspect_batches(&f.repo, true, 1, MissingScore::Exclude)
+        .unwrap();
+    let result = plan.export(&mut f.repo, &AtomicBool::new(false), |n, _| {
+        if n == 1 {
+            let images = output.join("part-000000/images");
+            fs::copy(images.join("media_1.png"), images.join("unexpected.png")).unwrap();
+        }
+    });
+    assert!(result.is_err());
+    assert!(!output.join("manifest.json").exists());
+}

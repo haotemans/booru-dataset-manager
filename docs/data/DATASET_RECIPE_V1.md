@@ -164,13 +164,16 @@ part contains `part.json`, `images/`, and `snapshot/` as above. Treat only
 the root **manifest.json** as a completion marker. Follow its `parts` array,
 using `ordinal` to find each directory and `receipt_sha256` to find each
 recipe receipt. Use the sample's frozen assignment and text, never a new
-per-directory split. A completed root cannot be overwritten or resumed.
+per-directory split. Do not discover training files by wildcard; use the
+receipt's exact list. A completed root cannot be overwritten or resumed.
 
 **本批结束后暂停** stops at a part boundary. After a pause or crash, reselect
 the same scope and original recipe, including links, seed, batch size, score
 policy, and output path. Re-run preflight and **确认续传并冻结**. Committed
 parts are verified before reuse; changed sources, evidence, cohort assignments
-or outputs block completion. After a crash, an unpublished `.bdm-part-*`
+or outputs block completion. A concurrent catalog commit during final
+verification may require a fresh confirmation of the same unchanged plan.
+After a crash, an unpublished `.bdm-part-*`
 directory may remain. It is never included or deleted automatically. Inspect
 unexpected files rather than treating them as export data. To abandon an
 interrupted export, retain it for inspection and use a new empty directory.
