@@ -180,8 +180,11 @@ interrupted export, retain it for inspection and use a new empty directory.
 
 ### 预检训练桶分布（只读）
 
-在 CLI 的 `gallery_recipe` 或 MCP 的 `bdm_gallery_recipe` 调用中使用现有
-`action: "inspect"`。`training_bucket_projection` 对 768、1024、1536、2048
+在 CLI 的 `gallery_recipe` 或 MCP 的 `bdm_gallery_recipe` 调用中使用
+`action: "inspect"`，并在请求顶层添加 `"include_training_buckets": true`。
+`bdm schema gallery_recipe` 可查看请求 Schema。该字段默认为 `false`，默认预检
+响应不变，导出会忽略该字段。可选的响应 `training_bucket_projection` 对
+768、1024、1536、2048
 四个**备选**训练分辨率分别统计。它使用通过预检的工作图在图库登记的当前尺寸
 （已编辑时取编辑尺寸），套用现有 no-upscale、32 像素对齐的训练器算法，
 不解码、裁剪、缩放、复制图片，也不重新选择构图。

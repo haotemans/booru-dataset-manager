@@ -768,7 +768,7 @@ fn bucket_projection_counts_only_final_split_members_across_parts_without_rewrit
     f.repo.set_media_keep(3, false).unwrap();
     let out = s.output.clone();
     let preflight = s
-        .inspect_batches(&f.repo, true, 1, MissingScore::Exclude)
+        .inspect_batches_with_training_buckets(&f.repo, true, 1, MissingScore::Exclude)
         .unwrap();
     let expected_split = preflight
         .selected
@@ -778,7 +778,7 @@ fn bucket_projection_counts_only_final_split_members_across_parts_without_rewrit
         .split
         .partition;
     assert_eq!(preflight.summary().planned, 2);
-    for t in preflight.training_buckets() {
+    for t in preflight.training_buckets().unwrap() {
         // The 16x16 source is still exported at native size, but never upscaled
         // just to fill a training bucket. The non-kept row must not be counted.
         assert_eq!(t.unbucketed, 1);

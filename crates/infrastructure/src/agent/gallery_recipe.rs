@@ -39,6 +39,10 @@ pub(super) struct Request {
     missing_score: Option<String>,
     #[serde(default)]
     related: Vec<[i64; 2]>,
+    /// Inspect only: opt in to advisory training-bin counts. Defaults to false;
+    /// export ignores this option, and it does not change the selection SHA.
+    #[serde(default)]
+    include_training_buckets: bool,
     /// Required for export, copied from the reviewed inspect result.
     #[serde(default)]
     expected_selection_sha256: Option<String>,
@@ -115,12 +119,21 @@ pub(super) fn run(service: &AgentService, request: Request) -> Result<ServiceRep
     if !request.all_kept {
         selection.resolve_ids(&repo, request.media_ids)?;
     }
-    let planned =
-        selection.inspect_batches(&repo, request.all_kept, request.batch_size, missing)?;
+    let planned = if !export && request.include_training_buckets {
+        selection.inspect_batches_with_training_buckets(
+            &repo,
+            request.all_kept,
+            request.batch_size,
+            missing,
+        )?
+    } else {
+        selection.inspect_batches(&repo, request.all_kept, request.batch_size, missing)?
+    };
     let mut summary = storage(serde_json::to_value(planned.summary()))?;
     summary["available_bytes_at_preflight"] = json!(planned.available_bytes());
-    summary["training_bucket_projection"] =
-        storage(serde_json::to_value(planned.training_buckets()))?;
+    if let Some(buckets) = planned.training_buckets() {
+        summary["training_bucket_projection"] = storage(serde_json::to_value(buckets))?;
+    }
     if !export {
         return Ok(ServiceReply::success(summary));
     }
@@ -178,7 +191,35 @@ mod tests {
         let preview = readonly.execute("gallery_recipe", input.clone());
         assert!(!preview.is_error, "{}", preview.metadata);
         assert_eq!(preview.metadata["planned"], 1);
-        let tiers = preview.metadata["training_bucket_projection"]
+        assert!(preview.metadata.get("training_bucket_projection").is_none());
+        assert!(output.read_dir().unwrap().next().is_none());
+        let server = AgentServer::open(
+            &root.join("catalog.sqlite3"),
+            root,
+            &root.join("library"),
+            true,
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let call = |parameters: Value| {
+            rt.block_on(
+                server.bdm_gallery_recipe(Parameters(serde_json::from_value(parameters).unwrap())),
+            )
+        };
+        let mut projected_input = input.clone();
+        projected_input["include_training_buckets"] = json!(true);
+        let projected = call(projected_input);
+        assert_ne!(projected.is_error, Some(true), "{:?}", projected.content);
+        let projected: Value =
+            serde_json::from_str(&projected.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(
+            projected["selection_sha256"],
+            preview.metadata["selection_sha256"]
+        );
+        let tiers = projected["training_bucket_projection"]
             .as_array()
             .expect("tier projections");
         assert_eq!(tiers.len(), 4);
@@ -196,28 +237,20 @@ mod tests {
         input["action"] = json!("export");
         input["expected_selection_sha256"] = json!("0".repeat(64));
         assert!(readonly.execute("gallery_recipe", input.clone()).is_error);
-        let server = AgentServer::open(
-            &root.join("catalog.sqlite3"),
-            root,
-            &root.join("library"),
-            true,
-        )
-        .unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let call = |parameters: Value| {
-            rt.block_on(
-                server.bdm_gallery_recipe(Parameters(serde_json::from_value(parameters).unwrap())),
-            )
-        };
+        // Clients may reuse the inspect parameters for export. The extra field
+        // must not trigger another projection or alter legacy receipts.
+        input["include_training_buckets"] = json!(true);
         let changed = call(input.clone());
         assert_eq!(changed.is_error, Some(true));
         assert!(output.read_dir().unwrap().next().is_none());
         input["expected_selection_sha256"] = preview.metadata["selection_sha256"].clone();
         let result = call(input);
         assert_ne!(result.is_error, Some(true), "{:?}", result.content);
+        let delivered: Value =
+            serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+        assert!(delivered["summary"]
+            .get("training_bucket_projection")
+            .is_none());
         assert!(output.join("manifest.json").is_file());
         assert!(output.join("part-000000").is_dir());
     }
