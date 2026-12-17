@@ -185,6 +185,46 @@ mod tests {
     }
 
     #[test]
+    fn boot_defers_pair_details_and_old_receipts_but_keeps_offscreen_work() {
+        let mut f = PipelineFixture::new();
+        let mut repo = f.app.workflow_repo().unwrap();
+        let db = rusqlite::Connection::open(f.app.catalog.path.as_ref().unwrap()).unwrap();
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<300)
+             INSERT INTO media(id,md5,metadata) SELECT i,printf('%032x',i),m.metadata FROM n CROSS JOIN media m WHERE m.id=1;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100)
+             INSERT INTO workflow_jobs(id,kind,metadata)
+             SELECT i,'optimize',json_object('id',i,'kind','optimize','state',CASE WHEN i=12 THEN 'paused' ELSE 'completed' END,'ids',json_array(i)) FROM n;"
+        ).unwrap();
+        repo.save_candidate(&DuplicateCandidate {
+            first: 1,
+            second: 2,
+            phash_distance: Some(3),
+            cosine: None,
+            model_version: None,
+            state: "pending".into(),
+        })
+        .unwrap();
+        f.app.reload_media().unwrap();
+        assert!(f.app.workflows.candidates.is_empty());
+        assert!(f.app.workflows.deferred_pairs && f.app.workflows.older_records);
+        assert!(!f.app.ingest.stored.contains_key(&12));
+        assert_eq!(f.app.actionable_workflows()[0].id, 12);
+        assert_eq!(f.app.workflows.jobs.len(), 89);
+        f.app.load_duplicate_review().unwrap();
+        assert_eq!(f.app.pending_similarity_pairs().len(), 1);
+        assert!(!f.app.workflows.deferred_pairs);
+        f.app.load_task_history().unwrap();
+        assert_eq!(f.app.workflows.jobs.len(), 100);
+        assert!(!f.app.workflows.older_records);
+        db.execute("UPDATE workflow_jobs SET metadata=json_set(metadata,'$.state','completed') WHERE id=12", []).unwrap();
+        f.app.reload_media().unwrap();
+        assert_eq!(f.app.workflows.jobs.len(), 64);
+        assert!(f.app.actionable_workflows().is_empty());
+        assert_eq!(repo.list_workflows().unwrap().len(), 100);
+    }
+
+    #[test]
     fn metadata_walk_spans_pages_but_not_recycled_or_later_media() {
         let f = PipelineFixture::new();
         let mut repo = f.app.workflow_repo().unwrap();
@@ -897,6 +937,8 @@ pub struct WorkflowSettings {
     pub annotation_details: BTreeMap<usize, bdm_infrastructure::ai::AnnotationDetails>,
     pub rules: TagRules,
     pub candidates: Vec<DuplicateCandidate>,
+    pub(crate) deferred_pairs: bool,
+    pub(crate) older_records: bool,
     pub profile: usize,
     pub error: Option<String>,
     pub relationship_summary: Option<String>,
@@ -1048,6 +1090,30 @@ impl BdmApp {
         }
         crate::paths::project_root().join("models/dinov3")
     }
+    pub(crate) fn load_duplicate_review(&mut self) -> Result<(), String> {
+        if self.workflows.deferred_pairs && !self.demo && !self.is_capture() {
+            let pairs = self
+                .pager_repo()?
+                .list_candidates()
+                .map_err(|e| e.to_string())?;
+            self.check_catalog_identity()?;
+            self.workflows.candidates = pairs;
+            self.workflows.deferred_pairs = false;
+        }
+        Ok(())
+    }
+
+    fn load_task_history(&mut self) -> Result<(), String> {
+        let repo = self.pager_repo()?;
+        let jobs = repo.list_jobs().map_err(|e| e.to_string())?;
+        let workflows = repo.list_workflows().map_err(|e| e.to_string())?;
+        self.check_catalog_identity()?;
+        self.ingest.jobs = jobs;
+        self.workflows.jobs = workflows;
+        self.workflows.older_records = false;
+        Ok(())
+    }
+
     pub fn reload_workflow_data(&mut self) -> Result<(), String> {
         let repo = self.workflow_repo()?;
         self.workflows.jobs = repo.list_workflows().map_err(|e| e.to_string())?;
@@ -1056,7 +1122,9 @@ impl BdmApp {
             self.tags.invalidate();
             self.workflows.rules = rules;
         }
-        self.workflows.candidates = repo.list_candidates().map_err(|e| e.to_string())?;
+        if !self.workflows.deferred_pairs {
+            self.workflows.candidates = repo.list_candidates().map_err(|e| e.to_string())?;
+        }
         if self.ingest.pages.is_some() {
             let keys: Vec<_> = self.ingest.stored.keys().copied().collect();
             for chunk in keys.chunks(256) {
@@ -1680,6 +1748,15 @@ impl BdmApp {
     }
 
     pub fn workflow_status(&mut self, ui: &mut egui::Ui) {
+        if self.workflows.deferred_pairs
+            && !self.demo
+            && !self.is_capture()
+            && ui.button("载入相似图审核记录").clicked()
+        {
+            if let Err(error) = self.load_duplicate_review() {
+                self.workflows.error = Some(error);
+            }
+        }
         if let Some(error) = &self.workflows.error {
             ui.add(egui::Label::new(RichText::new(error).color(AMBER)).wrap());
         }
@@ -1860,6 +1937,15 @@ impl BdmApp {
                         self.open_pair_review(&pairs[0]);
                     }
                 });
+                let ids = pairs
+                    .iter()
+                    .take(3)
+                    .flat_map(|pair| [pair.first as usize, pair.second as usize])
+                    .collect::<Vec<_>>();
+                if let Err(error) = self.cache_rows(&ids) {
+                    ui.colored_label(DANGER, error);
+                    return;
+                }
                 let width = ((ui.available_width() - 36.0) / 6.0).min(120.0);
                 ui.horizontal(|ui| {
                     for pair in pairs.iter().take(3) {
@@ -1885,13 +1971,21 @@ impl BdmApp {
     }
 
     pub(crate) fn actionable_workflows(&self) -> Vec<WorkflowJob> {
+        if self
+            .workflows
+            .jobs
+            .iter()
+            .all(|j| j.dismissed || j.state == "completed")
+        {
+            return Vec::new();
+        }
         let valid: BTreeSet<_> = self
             .library
             .media
             .iter()
             .map(|media| media.id as i64)
             .collect();
-        let mut jobs = self.workflows.jobs.clone();
+        let mut jobs = self.workflows.jobs.iter().collect::<Vec<_>>();
         jobs.sort_by_key(|job| std::cmp::Reverse(job.id));
         let mut covered: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
         let mut kinds = BTreeSet::new();
@@ -1919,7 +2013,10 @@ impl BdmApp {
                 .chain(&job.deferred)
                 .chain(&job.recovery)
                 .any(|id| {
-                    valid.contains(id)
+                    self.ingest
+                        .pages
+                        .as_ref()
+                        .map_or_else(|| valid.contains(id), |p| p.has(*id as usize))
                         && !job.accepted.contains(id)
                         && !covered.get(&job.kind).is_some_and(|ids| ids.contains(id))
                 });
@@ -1929,14 +2026,27 @@ impl BdmApp {
                     && job.state == "running"))
                 && kinds.insert(job.kind.clone())
             {
-                visible.push(job);
+                visible.push(job.clone());
+                if visible.len() == 3 {
+                    break;
+                }
             }
         }
-        visible.truncate(3);
         visible
     }
 
     pub fn workflow_history(&mut self, ui: &mut egui::Ui) {
+        if !self.demo && !self.is_capture() && self.workflows.older_records {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("显示最近及未完成任务。");
+                if ui.button("载入全部历史记录").clicked() {
+                    if let Err(error) = self.load_task_history() {
+                        self.workflows.error = Some(error.clone());
+                        ui.colored_label(DANGER, error);
+                    }
+                }
+            });
+        }
         // Entering the demo keeps the live catalog in memory; never expose
         // its download queries as demo content.
         if !self.demo || self.is_capture() {
@@ -2573,6 +2683,16 @@ impl BdmApp {
                 self.workflows.candidate_page += 1;
             }
         });
+        let ids = candidates
+            .iter()
+            .skip(self.workflows.candidate_page * 5)
+            .take(5)
+            .flat_map(|pair| [pair.first as usize, pair.second as usize])
+            .collect::<Vec<_>>();
+        if let Err(error) = self.cache_rows(&ids) {
+            ui.colored_label(DANGER, error);
+            return;
+        }
         egui::ScrollArea::vertical()
             .id_salt(("similarity-candidate-pages", self.workflows.candidate_page))
             .max_height(250.0)

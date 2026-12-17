@@ -355,6 +355,7 @@ impl BdmApp {
         }
         if let Some(candidates) = delta.candidates {
             self.workflows.candidates = candidates;
+            self.workflows.deferred_pairs = false;
         }
         patch_jobs(&mut self.ingest.jobs, delta.downloads, |j| j.id);
         patch_jobs(&mut self.workflows.jobs, delta.jobs, |j| j.id);

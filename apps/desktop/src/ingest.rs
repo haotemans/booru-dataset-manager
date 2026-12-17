@@ -568,14 +568,20 @@ impl BdmApp {
         }
         let rows = repo.desktop_rows(&keys).map_err(|e| e.to_string())?;
         let records = bdm_ports::CollectionRepository::list(&repo).map_err(|e| e.to_string())?;
-        let jobs = repo.list_jobs().map_err(|e| e.to_string())?;
-        let workflows = repo.list_workflows().map_err(|e| e.to_string())?;
-        let candidates = repo.list_candidates().map_err(|e| e.to_string())?;
+        let activity = repo.gallery_activity().map_err(|e| e.to_string())?;
+        let defer_pairs = activity.has_candidates && self.dialog.is_none();
+        let candidates = if activity.has_candidates && !defer_pairs {
+            repo.list_candidates().map_err(|e| e.to_string())?
+        } else {
+            Vec::new()
+        };
         let rules = repo.tag_rules().map_err(|e| e.to_string())?;
         self.refresh_collection_records(records)
             .map_err(|e| e.to_string())?;
-        self.ingest.jobs = jobs;
-        self.workflows.jobs = workflows;
+        self.ingest.jobs = activity.downloads;
+        self.workflows.jobs = activity.workflows;
+        self.workflows.older_records = activity.older_records;
+        self.workflows.deferred_pairs = defer_pairs;
         self.workflows.rules = rules;
         self.workflows.candidates = candidates;
         self.workflows.artifacts.clear();

@@ -250,6 +250,12 @@ impl BdmApp {
     }
 
     pub fn open_action(&mut self, kind: &str) {
+        if kind == "去重" {
+            if let Err(error) = self.load_duplicate_review() {
+                self.form_error = error;
+                return;
+            }
+        }
         self.action_screened.clear();
         self.action_mode = if kind == "优化" { 2 } else { 0 };
         self.action_selected = false;

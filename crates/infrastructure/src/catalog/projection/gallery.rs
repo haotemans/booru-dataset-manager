@@ -39,7 +39,74 @@ fn generated(kind: &str) -> String {
     )
 }
 
+/// Dashboard bootstrap. History remains on disk; do not hydrate the
+/// duplicate-review table merely to decide if a review entry is available.
+pub struct GalleryActivity {
+    pub downloads: Vec<bdm_domain::ingest::IngestJob>,
+    pub workflows: Vec<crate::workflows::WorkflowJob>,
+    pub older_records: bool,
+    pub has_candidates: bool,
+}
+
+fn recent<T: serde::de::DeserializeOwned>(
+    db: &rusqlite::Connection,
+    table: &'static str,
+) -> Result<(Vec<T>, bool), IngestError> {
+    // Dashboard relevance uses completed workflows to supersede older
+    // unfinished ones. Keep the suffix from the oldest actionable job,
+    // including completed jobs in that interval, plus at least 64 recent rows.
+    let floor: i64 = storage(db.query_row(
+        &format!("SELECT coalesce((SELECT id FROM {table} ORDER BY id DESC LIMIT 1 OFFSET 63),0)"),
+        [],
+        |r| r.get(0),
+    ))?;
+    let first: Option<i64> = storage(db.query_row(
+        &format!(
+            "SELECT min(id) FROM {table} WHERE id<?1 AND
+        NOT coalesce(json_extract(metadata,'$.dismissed'),0)
+        AND json_extract(metadata,'$.state') IS NOT 'completed'"
+        ),
+        [floor],
+        |r| r.get(0),
+    ))?;
+    let start = first.unwrap_or(floor);
+    let older = storage(db.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id<?1)"),
+        [start],
+        |r| r.get(0),
+    ))?;
+    let mut stmt = storage(db.prepare(&format!(
+        "SELECT metadata FROM {table} WHERE id>=?1 ORDER BY id DESC"
+    )))?;
+    let mut rows = storage(stmt.query([start]))?;
+    let mut items = Vec::new();
+    while let Some(row) = storage(rows.next())? {
+        items.push(storage(serde_json::from_str(&storage(
+            row.get::<_, String>(0),
+        )?))?);
+    }
+    Ok((items, older))
+}
+
 impl SqliteCatalog {
+    pub fn gallery_activity(&self) -> Result<GalleryActivity, IngestError> {
+        let tx = storage(self.connection.unchecked_transaction())?;
+        let (downloads, older_downloads) = recent(&tx, "ingest_jobs")?;
+        let (workflows, older_workflows) = recent(&tx, "workflow_jobs")?;
+        let has_candidates = storage(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM duplicate_candidates)",
+            [],
+            |r| r.get(0),
+        ))?;
+        storage(tx.commit())?;
+        Ok(GalleryActivity {
+            downloads,
+            workflows,
+            older_records: older_downloads || older_workflows,
+            has_candidates,
+        })
+    }
+
     pub fn gallery_directory(&self) -> Result<Vec<usize>, IngestError> {
         let mut stmt = storage(self.connection.prepare(DIRECTORY))?;
         let mut rows = storage(stmt.query([]))?;

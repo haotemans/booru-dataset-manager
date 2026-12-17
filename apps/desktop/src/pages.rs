@@ -204,6 +204,7 @@ impl BdmApp {
                                 .any(|job| !job.dismissed && job.state != "completed")
                                 && !self.ingest_active()
                                 && self.actionable_workflows().is_empty()
+                                && !self.workflows.deferred_pairs
                                 && self.pending_similarity_pairs().is_empty()
                                 && !self.workflows.metadata_active
                                 && !self.workflow_active();
