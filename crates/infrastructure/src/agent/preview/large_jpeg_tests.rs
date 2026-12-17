@@ -100,7 +100,7 @@ fn solid_webp(size: u32) -> Vec<u8> {
 }
 
 #[test]
-fn oversized_webp_is_denied_before_pixel_allocation_but_normal_webp_works() {
+fn oversized_lossless_webp_is_denied_before_pixel_allocation_but_normal_webp_works() {
     let (f, settings, _) = fixture();
     let s = service(&f, true);
     let path = f.directory.path().join("solid.webp");

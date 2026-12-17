@@ -1,5 +1,6 @@
 pub(crate) mod large_jpeg;
 pub(crate) mod large_png;
+pub(crate) mod large_webp;
 pub(crate) mod publication;
 
 use crate::catalog::SqliteCatalog;
@@ -99,8 +100,8 @@ pub(crate) fn decode_static_image(
         image::ImageFormat::WebP => {
             let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
                 .map_err(|_| IngestError::InvalidMedia)?;
-            // Static WebP has no reduced decoder in the current codec. Fail
-            // closed before requesting an oversized native output buffer.
+            // This path requires full native pixels, not a scaled preview.
+            // Fail closed before requesting an oversized native buffer.
             use image::ImageDecoder;
             if decoder.has_animation()
                 || large_png::oversized(decoder.dimensions(), decoder.total_bytes())
@@ -1155,6 +1156,7 @@ impl SqliteCatalog {
                 large_png::import_preview(&bytes, dims, minimum_short_side, flatten_transparency)?
             }
             "jpg" | "jpeg" => large_jpeg::import_preview(&bytes, dims, minimum_short_side)?,
+            "webp" => large_webp::import_preview(&bytes, dims, minimum_short_side)?,
             _ => None,
         };
         let streamed = reduced.is_some();

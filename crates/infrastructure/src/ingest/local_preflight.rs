@@ -233,12 +233,17 @@ impl SqliteCatalog {
                 duplicate_of_index: None,
             };
             let source = read_capped_bytes(&item.path).and_then(|bytes| {
-                if let Ok(format @ (image::ImageFormat::Png | image::ImageFormat::Jpeg)) =
-                    image::guess_format(&bytes)
+                if let Ok(
+                    format @ (image::ImageFormat::Png
+                    | image::ImageFormat::Jpeg
+                    | image::ImageFormat::WebP),
+                ) = image::guess_format(&bytes)
                 {
                     let dims = import_dimensions(&bytes, format)?;
                     let reduced = if format == image::ImageFormat::Jpeg {
                         large_jpeg::import_preview(&bytes, dims, minimum_short_side)?
+                    } else if format == image::ImageFormat::WebP {
+                        large_webp::import_preview(&bytes, dims, minimum_short_side)?
                     } else {
                         large_png::import_preview(&bytes, dims, minimum_short_side, flatten)?
                     };

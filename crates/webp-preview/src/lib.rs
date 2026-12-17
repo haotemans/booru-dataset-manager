@@ -20,8 +20,8 @@ pub fn decode(
         || &bytes[8..16] != b"WEBPVP8 "
         || u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize != bytes.len() - 8
         || source.0.max(source.1) > 16383
-        || x % 2 != 0
-        || y % 2 != 0
+        || x & 1 != 0
+        || y & 1 != 0
         || x.checked_add(width)? > source.0
         || y.checked_add(height)? > source.1
         || w.min(h) == 0

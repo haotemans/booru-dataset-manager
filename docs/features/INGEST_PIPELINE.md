@@ -43,12 +43,19 @@ serializes the expensive reduced renderers.
   CMYK, lossless, incomplete JPEGs, high-resolution tiles and native JPEG edits beyond
   the full decode budget are **not** supported. A display image is not a crop source.
 - Reduced PNG/JPEG inputs are limited to 32,768 px per side and 320 million pixels.
-- WebP: ordinary static files remain supported. The current codec cannot downsample
-  during decode. Above budget, BDM refuses the import/view before allocating an
-  oversized output (no low-resolution fallback or claim of format parity).
+- WebP: ordinary static files remain on the existing decoder. Above budget,
+  only a single opaque lossy VP8 chunk in a simple RIFF WebP is admitted (at
+  most 16,383 px per side). The bundled libwebp decoder writes directly into
+  a checked, downscaled RGB buffer. No animation, VP8X, ALPH or VP8L fallback
+  is attempted above budget: codecs with full-canvas workspaces are refused.
+  Exact native crops are decoded separately, never from the preview. Their
+  temporary RGB buffer including a chroma border must fit 64 MiB. Detail
+  tiles with an odd origin use this same unscaled limit so rounding cannot
+  silently shift the requested coordinates. Retain WEBP-NOTICE.txt when
+  redistributing the binaries.
 
-The CLI/MCP display transport reports `view_transform.decoder` as `full`, `png_rows`
-or `jpeg_scaled_idct`. See [preview caching and lease checks](../agent-control-plane.md#display-previews).
+The CLI/MCP display transport reports `view_transform.decoder` as `full`, `png_rows`,
+`webp_vp8_region` or `jpeg_scaled_idct`. See [preview caching and lease checks](../agent-control-plane.md#display-previews).
 These bounds are not guarantees for external programs, GPU tools, real-world color
 fidelity or the desktop original viewer. Reproduce isolated synthetic cases with:
 
@@ -56,4 +63,24 @@ fidelity or the desktop original viewer. Reproduce isolated synthetic cases with
 cargo test --locked -p bdm-infrastructure --lib agent::preview::
 cargo test --locked -p bdm-infrastructure --lib extreme_sequential_jpeg_10000_by_30300 -- --ignored --nocapture
 cargo test --locked -p bdm-infrastructure --lib extreme_portrait_10000_by_30300 -- --ignored --nocapture
+```
+
+### Reproducing the VP8 acceptance check
+
+Generate the synthetic 95 MP file separately, not inside the process whose RSS
+is measured. Example with Pillow (optional test tooling only; never point
+BDM_TEST_VP8 at production artwork). This check covers local dry-run and
+import, 1024/2048 views, warm memory hits, quality scanning, odd-origin native
+crop, commit and SHA-verified original restore. It does not test visual judgement.
+
+```sh
+export BDM_TEST_VP8="$(mktemp --suffix=.webp)"
+python3 - <<'PY'
+import os
+from PIL import Image
+im = Image.new("RGB", (10001, 9500), "black")
+im.paste((255, 255, 255), (0, 0, 10001, 4750))
+im.save(os.environ["BDM_TEST_VP8"], "WEBP", quality=92)
+PY
+cargo test --locked -p bdm-infrastructure --lib oversized_vp8_import_view_quality_native_and_restore -- --ignored --nocapture
 ```

@@ -1171,6 +1171,8 @@ pub fn crop_preview(
     }
     let streamed = if media.current_extension() == "png" {
         crate::ingest::large_png::native_crop(&media.path, media.dimensions(), crop, cancel)?
+    } else if media.current_extension() == "webp" {
+        crate::ingest::large_webp::native_crop(&media.path, media.dimensions(), crop)?
     } else {
         None
     };
@@ -2263,6 +2265,7 @@ impl SqliteCatalog {
             match media.post.file_ext.as_str() {
                 "png" => crate::ingest::large_png::import_preview(&bytes, dims, 1, false)?,
                 "jpg" | "jpeg" => crate::ingest::large_jpeg::import_preview(&bytes, dims, 1)?,
+                "webp" => crate::ingest::large_webp::import_preview(&bytes, dims, 1)?,
                 _ => None,
             }
         } else {
