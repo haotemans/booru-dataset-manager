@@ -1446,7 +1446,13 @@ pub(super) fn assess(
             |row| row.get::<_, String>(0)
         ))?);
     }
-    let transaction = storage(repo.connection.unchecked_transaction())?;
+    // Reserve before reading the review/deletion guards in this transaction.
+    // A deferred read-to-write upgrade can return BUSY immediately even with
+    // a busy timeout, when an independent worker already reserved the writer.
+    let transaction = storage(rusqlite::Transaction::new_unchecked(
+        &repo.connection,
+        rusqlite::TransactionBehavior::Immediate,
+    ))?;
     let prior = previous.as_ref().filter(|p| p["image_sha256"] == m.sha256);
     // A corrected structured verdict cannot be silently replaced via the legacy
     // endpoint. Recheck at the write boundary, not just before visual inference.

@@ -172,6 +172,8 @@ pub enum CatalogError {
     Credentials,
     #[error("本地数据库操作失败，请检查存储目录权限和可用空间后重启。")]
     Storage,
+    #[error("数据库正在使用，请稍后再试。")]
+    DatabaseBusy,
     #[error("数据库版本不兼容，请使用匹配版本的程序。")]
     Schema,
     #[error("删除范围已变化，请关闭后重新确认。")]
