@@ -100,7 +100,11 @@ fn valid_selection(app: &BdmApp, all_kept: bool) -> bool {
         && if all_kept {
             app.pending_deletion.is_empty()
         } else {
-            !app.selected_media.is_empty() && app.pending_deletion.is_disjoint(&app.selected_media)
+            !app.selected_media.is_empty()
+                && !app
+                    .pending_deletion
+                    .iter()
+                    .any(|id| app.selected_media.contains(id))
         }
 }
 fn still_selected(app: &BdmApp, selection: &Selection) -> bool {
