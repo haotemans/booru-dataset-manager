@@ -46,9 +46,10 @@ fn optional_png_pack_validates_each_size_and_decodes_all_entries() {
     verify(&pack(dir).unwrap().unwrap());
     std::fs::copy(dir.join("128.png"), dir.join("32.png")).unwrap();
     assert!(pack(dir).is_err());
-    if let Some(assets) =
-        pack(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("brand")).unwrap()
-    {
-        verify(&assets);
-    }
+}
+
+#[test]
+fn shipped_yuntuan_icons_decode_at_every_windows_size() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("brand");
+    verify(&pack(&dir).unwrap().expect("missing Yuntuan icon set"));
 }
