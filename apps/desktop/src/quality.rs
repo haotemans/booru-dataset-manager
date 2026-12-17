@@ -191,14 +191,9 @@ fn scan(
 ) -> Result<Report, String> {
     let repo = SqliteCatalog::connect_existing(path, true).map_err(|e| e.to_string())?;
     let rules = repo.tag_rules().map_err(|e| e.to_string())?;
-    let mut details = repo.list_annotation_details().map_err(|e| e.to_string())?;
-    let texts = repo.list_artifacts().map_err(|e| e.to_string())?;
-    let mut available = BTreeMap::new();
-    for t in texts {
-        if t.state == "complete" && !t.content.trim().is_empty() {
-            available.insert((t.media_id, t.kind), t.content);
-        }
-    }
+    // Hydrate only the frozen page. A small review selection must never
+    // materialize every source record, tag and caption in the library.
+    let page = repo.desktop_rows(ids).map_err(|e| e.to_string())?;
     let pairs = repo.list_candidates().map_err(|e| e.to_string())?;
     let duplicates: BTreeSet<_> = pairs
         .into_iter()
@@ -206,16 +201,19 @@ fn scan(
         .flat_map(|p| [p.first, p.second])
         .collect();
     let mut rows = Vec::new();
-    for m in repo.list_media().map_err(|e| e.to_string())? {
-        let id = m.id as usize;
-        if !ids.contains(&id) {
-            continue;
-        }
+    for (id, current) in page {
+        let current = current.ok_or("图库已变化，请刷新后重新检查。")?;
+        let m = current.stored;
         if !progress(rows.len()) {
             return Err("已停止检查".into());
         }
         let texts = ["caption", "tags"].map(|kind| {
-            let Some(value) = available.get(&(m.id, kind.to_owned())) else {
+            let Some(value) = current
+                .artifacts
+                .iter()
+                .find(|t| t.kind == kind && t.state == "complete" && !t.content.trim().is_empty())
+                .map(|t| &t.content)
+            else {
                 return false;
             };
             let filtered = if kind == "tags" {
@@ -227,8 +225,8 @@ fn scan(
         });
         let names = |s: &str| s.split_whitespace().map(str::to_lowercase).collect();
         let pixels = inspect(&m.path, &m.sha256, m.dimensions());
-        let aesthetics = details
-            .remove(&m.id)
+        let aesthetics = current
+            .details
             .filter(|d| {
                 matches!(pixels, Pixels::Good | Pixels::Flat)
                     && d.image_sha256.as_ref() == Some(&m.sha256)
@@ -430,7 +428,17 @@ pub(crate) struct Center {
 
 impl Center {
     fn start(app: &BdmApp, ctx: &egui::Context, mode: usize) -> Self {
-        let media = if app.gallery {
+        let media = if app.ingest.pages.is_some() {
+            let Some(ids) = app.displayed_ids() else {
+                return Self {
+                    error: Some("请等待图库筛选完成后再检查。".into()),
+                    ..Self::default()
+                };
+            };
+            ids.into_iter()
+                .filter_map(|id| app.review_media(id))
+                .collect()
+        } else if app.gallery {
             app.filtered_media()
         } else {
             app.library.media.iter().collect()
@@ -555,6 +563,12 @@ fn distribution(
 
 impl BdmApp {
     pub(crate) fn open_quality(&mut self, ctx: &egui::Context) {
+        if let Some(ids) = self.displayed_ids() {
+            if let Err(error) = self.cache_rows(&ids) {
+                self.form_error = error;
+                return;
+            }
+        }
         self.quality = Some(Center::start(self, ctx, 1));
     }
 
@@ -570,7 +584,11 @@ impl BdmApp {
             exit = icon_button(ui, "back", "返回", false).clicked();
             ui.heading("数据集质量中心");
             let scope = if self.ingest.pages.is_some() {
-                "已加载窗口（非全库）"
+                if self.gallery {
+                    "当前图库页"
+                } else {
+                    "最近入库页"
+                }
             } else if self.gallery {
                 "图库筛选结果"
             } else {
@@ -993,6 +1011,33 @@ impl BdmApp {
 mod tests {
     use super::*;
     use crate::model::{Page, Preferences};
+
+    #[test]
+    fn quality_page_ignores_unrelated_corrupt_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gallery.sqlite");
+        let _db = SqliteCatalog::open(&path).unwrap();
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let template = serde_json::json!({
+            "id": 0, "path": dir.path().join("missing.png"), "thumbnail": "thumb.png",
+            "sha256":"0".repeat(64), "collections":[], "keep":false, "post":{
+                "id":1, "file_size":1024, "image_width":1024, "image_height":1024,
+                "tag_string":"artist sky", "tag_string_artist":"artist",
+                "tag_string_character":"", "rating":"g","is_deleted":false
+            }
+        });
+        connection
+            .execute(
+                "INSERT INTO media(id,md5,metadata) VALUES(1,'valid',?1),(2,'other','broken')",
+                [template.to_string()],
+            )
+            .unwrap();
+        let report = scan(&path, &BTreeSet::from([1]), |_| true).unwrap();
+        assert_eq!(report.rows.len(), 1);
+        assert_eq!(report.rows[0].id, 1);
+        assert!(report.rows[0].pixels == Pixels::Missing);
+        assert!(scan(&path, &BTreeSet::from([2]), |_| true).is_err());
+    }
 
     #[test]
     fn unrated_is_distinct_from_zero_and_always_sorts_last() {

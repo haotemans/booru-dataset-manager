@@ -17,6 +17,47 @@ use std::{
 
 mod download_history;
 
+// Process full-library metadata jobs by keyset, not from incidental cached
+// pages or one enormous Vec<StoredMedia>. Freeze an upper bound so concurrent
+// ingestion cannot turn these jobs into an unbounded walk.
+fn walk_active(
+    repo: &mut bdm_infrastructure::catalog::SqliteCatalog,
+    last: usize,
+    mut visit: impl FnMut(
+        &mut bdm_infrastructure::catalog::SqliteCatalog,
+        &bdm_domain::ingest::StoredMedia,
+    ) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut cursor = 0;
+    while cursor < last as i64 {
+        let rows = repo
+            .media_page(None, cursor, 256)
+            .map_err(|e| e.to_string())?;
+        if rows.is_empty() {
+            break;
+        }
+        for media in rows {
+            cursor = media.id;
+            if cursor > last as i64 {
+                break;
+            }
+            visit(repo, &media)?;
+        }
+    }
+    Ok(())
+}
+
+fn normalize_active(
+    repo: &mut bdm_infrastructure::catalog::SqliteCatalog,
+    last: usize,
+) -> Result<(), String> {
+    walk_active(repo, last, |db, media| {
+        db.normalize_media(media)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+}
+
 enum Event {
     Job(Box<WorkflowJob>),
     Rules(TagRules),
@@ -141,6 +182,26 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.path).unwrap();
         }
+    }
+
+    #[test]
+    fn metadata_walk_spans_pages_but_not_recycled_or_later_media() {
+        let f = PipelineFixture::new();
+        let mut repo = f.app.workflow_repo().unwrap();
+        let db = rusqlite::Connection::open(f.app.catalog.path.as_ref().unwrap()).unwrap();
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<600)
+             INSERT INTO media(id,md5,metadata) SELECT i,printf('%032x',i),m.metadata
+             FROM n CROSS JOIN media m WHERE m.id=1;
+             INSERT INTO agent_reviews(media_id,image_sha256,decision,report) VALUES (302,'fixture','recycled','{}');"
+        ).unwrap();
+        let mut seen = Vec::new();
+        walk_active(&mut repo, 513, |_, media| {
+            seen.push(media.id);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, (1..=513).filter(|&id| id != 302).collect::<Vec<_>>());
     }
 
     #[test]
@@ -2266,6 +2327,12 @@ impl BdmApp {
         }
     }
 
+    fn upper_media_id(&self) -> usize {
+        self.ingest.pages.as_ref().map_or_else(
+            || self.library.media.last().map_or(0, |m| m.id),
+            |pages| pages.active.last().copied().unwrap_or_default(),
+        )
+    }
     pub(crate) fn save_relationships(&mut self, ctx: &egui::Context) {
         self.tags.invalidate();
         if self.demo || self.is_capture() || self.workflow_active() || self.ingest_active() {
@@ -2284,15 +2351,11 @@ impl BdmApp {
                 .map_err(|e| e.to_string())?;
             let (sender, receiver) = mpsc::channel();
             let repaint = ctx.clone();
+            let upper = self.upper_media_id();
             std::thread::Builder::new()
                 .name("local-tag-normalization".into())
                 .spawn(move || {
-                    let result = (|| {
-                        for media in repo.list_media().map_err(|e| e.to_string())? {
-                            repo.normalize_media(&media).map_err(|e| e.to_string())?;
-                        }
-                        Ok(())
-                    })();
+                    let result = normalize_active(&mut repo, upper);
                     let _ = sender.send(Event::Finished(result));
                     repaint.request_repaint();
                 })
@@ -2324,6 +2387,7 @@ impl BdmApp {
         let (sender, receiver) = mpsc::channel();
         let repaint = ctx.clone();
         let source_mode = self.prefs.download_source;
+        let upper = self.upper_media_id();
         std::thread::Builder::new()
             .name("character-relations".into())
             .spawn(move || {
@@ -2336,9 +2400,7 @@ impl BdmApp {
                     repo.discover_character_implications(&provider, None, false, false, true)
                         .map_err(|e| e.to_string())?;
                     let rules = repo.tag_rules().map_err(|e| e.to_string())?;
-                    for media in repo.list_media().map_err(|e| e.to_string())? {
-                        repo.normalize_media(&media).map_err(|e| e.to_string())?;
-                    }
+                    normalize_active(&mut repo, upper)?;
                     let _ = sender.send(Event::Rules(rules));
                     Ok(())
                 })();
@@ -2368,12 +2430,7 @@ impl BdmApp {
             rules.resolved_aliases.clear();
             rules.discovered_characters.clear();
         }
-        let names: BTreeSet<_> = self
-            .library
-            .media
-            .iter()
-            .flat_map(|m| m.tags.iter().cloned())
-            .collect();
+        let upper = self.upper_media_id();
         let (sender, receiver) = mpsc::channel();
         let repaint = ctx.clone();
         let source_mode = self.prefs.download_source;
@@ -2387,6 +2444,11 @@ impl BdmApp {
                         source_mode,
                     )
                     .map_err(|e| e.to_string())?;
+                    let mut names = BTreeSet::new();
+                    walk_active(&mut repo, upper, |_, media| {
+                        names.extend(media.post.tag_string.split_whitespace().map(str::to_owned));
+                        Ok(())
+                    })?;
                     for name in names {
                         if rules.resolved_aliases.contains(&name) {
                             continue;
@@ -2446,9 +2508,7 @@ impl BdmApp {
                         repo.save_tag_rules(&rules).map_err(|e| e.to_string())?;
                         std::thread::sleep(std::time::Duration::from_millis(250));
                     }
-                    for media in repo.list_media().map_err(|e| e.to_string())? {
-                        repo.normalize_media(&media).map_err(|e| e.to_string())?;
-                    }
+                    normalize_active(&mut repo, upper)?;
                     let _ = sender.send(Event::Rules(rules));
                     Ok(())
                 })();

@@ -338,6 +338,27 @@ impl BdmApp {
         Ok(false)
     }
 
+    /// Never let an incidental extra cached page expand a quality review.
+    pub(crate) fn displayed_ids(&self) -> Option<Vec<usize>> {
+        let p = self.ingest.pages.as_ref()?;
+        let size = self.prefs.page_size.clamp(1, 100);
+        if !self.gallery {
+            return Some(p.active.iter().rev().take(size).copied().collect());
+        }
+        let installed = p
+            .results
+            .as_ref()
+            .map(|entry| entry.0.clone())
+            .unwrap_or_default();
+        if installed != self.gallery_query() || p.pending.is_some() {
+            return None;
+        }
+        let page = self
+            .page_number
+            .min(p.len().div_ceil(size).saturating_sub(1));
+        Some(p.window_ids(page * size, size, self.sort == 1))
+    }
+
     pub(crate) fn ordered_gallery_ids(&self) -> Vec<usize> {
         if let Some(pages) = &self.ingest.pages {
             if self.gallery {

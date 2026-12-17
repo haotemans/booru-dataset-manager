@@ -569,14 +569,25 @@ impl BdmApp {
             self.gallery_window()
         };
         self.page_number = page;
+        let mut select_visible = self.ingest.pages.is_some()
+            && self.dialog.is_none()
+            && !ui.ctx().wants_keyboard_input()
+            && ui
+                .input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::A));
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("{total} / {scope_count}")).color(MUTED));
             if icon_button(ui, "check", "选择筛选结果", false).clicked() {
                 let ids = self.ordered_gallery_ids();
                 self.selected_media.extend(ids);
             }
-            if self.ingest.pages.is_some() && ui.button("选本页").clicked() {
-                self.selected_media.extend(visible.iter().map(|m| m.id));
+            if self.ingest.pages.is_some() {
+                if ui.button("选本页").clicked() {
+                    self.selected_media.extend(visible.iter().map(|m| m.id));
+                }
+                select_visible |= ui
+                    .button("选可见项")
+                    .on_hover_text("仅加入此刻可见的缩略图 · Ctrl + Shift + A")
+                    .clicked();
             }
             if !self.selected_media.is_empty() {
                 ui.colored_label(ACCENT, format!("已选 {}", self.selected_media.len()));
@@ -640,7 +651,9 @@ impl BdmApp {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 14.0;
                     for m in row {
-                        self.media_card(ui, m, width, width * 0.95);
+                        if self.media_card(ui, m, width, width * 0.95) && select_visible {
+                            self.selected_media.insert(m.id);
+                        }
                     }
                 });
                 ui.add_space(4.0);
@@ -665,7 +678,9 @@ impl BdmApp {
                     ui.vertical(|ui| {
                         ui.set_width(width);
                         for (m, h) in lane {
-                            self.media_card(ui, m, width, h);
+                            if self.media_card(ui, m, width, h) && select_visible {
+                                self.selected_media.insert(m.id);
+                            }
                             ui.add_space(4.0);
                         }
                     });
@@ -677,7 +692,8 @@ impl BdmApp {
         ui.horizontal(|ui| self.jump_id(ui));
     }
 
-    fn media_card(&mut self, ui: &mut egui::Ui, m: &Media, width: f32, height: f32) {
+    fn media_card(&mut self, ui: &mut egui::Ui, m: &Media, width: f32, height: f32) -> bool {
+        let mut on_screen = false;
         ui.allocate_ui_with_layout(
             vec2(width, 0.0),
             egui::Layout::top_down(egui::Align::LEFT),
@@ -703,6 +719,7 @@ impl BdmApp {
                             ui.set_width(width);
                             let (rect, response) =
                                 ui.allocate_exact_size(vec2(width, height), Sense::click());
+                            on_screen = ui.is_rect_visible(rect);
                             self.paint_media(ui, rect, m.id);
                             if response.hovered() || response.has_focus() {
                                 ui.painter().rect_stroke(
@@ -797,6 +814,7 @@ impl BdmApp {
                 });
             },
         );
+        on_screen
     }
 }
 

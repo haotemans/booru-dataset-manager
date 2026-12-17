@@ -950,3 +950,51 @@ fn manual_disk_check_streams_offscreen_files_without_expanding_the_cache() {
     assert_eq!(f.app.ingest.stored.len(), 50);
     assert!(!f.app.agent_sync.checks.interrupted);
 }
+
+#[test]
+fn keyboard_selection_freezes_only_visible_cards_and_preserves_prior_pages() {
+    let mut f = fixture();
+    f.app.dialog = None;
+    f.app.gallery = true;
+    f.app.prefs.page_size = 50;
+    let db = f.connection();
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<300)
+         INSERT INTO media(id,md5,metadata) SELECT i,printf('%032x',i),m.metadata
+         FROM n CROSS JOIN media m WHERE m.id=1;",
+    )
+    .unwrap();
+    f.app.reload_media().unwrap();
+    f.app.selected_media.insert(1);
+    crate::theme::setup(&f.ctx);
+    let modifiers = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+    for events in [
+        vec![],
+        vec![egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }],
+    ] {
+        let _ = f.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1080., 720.),
+                )),
+                events,
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| f.app.gallery_page(ui));
+            },
+        );
+    }
+    assert!(f.app.selected_media.contains(&1));
+    assert!(f.app.selected_media.contains(&300));
+    assert!(!f.app.selected_media.contains(&251));
+    assert!((2..51).contains(&f.app.selected_media.len()));
+}
