@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod recipe;
 pub(crate) mod subscriptions;
 
 const PAGE_SIZE: usize = 24;
@@ -26,6 +27,7 @@ fn board_columns(width: f32) -> usize {
 pub(crate) struct Board {
     data: Snapshot,
     subscriptions: Option<subscriptions::Panel>,
+    recipe: Option<recipe::Panel>,
     pinned: Option<i64>,
     pending: Option<Receiver<Result<Snapshot, String>>>,
     last: Option<Instant>,
@@ -421,6 +423,14 @@ impl BdmApp {
             return;
         };
         let live = !self.demo && !self.is_capture();
+        if let Some(panel) = &mut board.recipe {
+            if !live || panel.show(self, ui) {
+                board.recipe = None;
+                ui.ctx().request_repaint();
+            }
+            self.board = Some(board);
+            return;
+        }
         if let Some(panel) = &mut board.subscriptions {
             if !live || panel.show(self, ui) {
                 board.subscriptions = None;
@@ -444,6 +454,25 @@ impl BdmApp {
                     .on_hover_text("未检测到守护进程");
             }
             refresh = icon_button(ui, "refresh", "刷新任务", false).clicked();
+            if live
+                && ui
+                    .add_enabled(
+                        board.manual.is_none() && self.catalog.path.is_some(),
+                        egui::Button::new("筛选配方"),
+                    )
+                    .on_disabled_hover_text("请先打开图库，并完成或归还当前人工审核。")
+                    .clicked()
+            {
+                let download = board
+                    .data
+                    .selected
+                    .filter(|id| *id > 0 && board.error.is_none());
+                if let Some(recipe) = recipe::Panel::open(self, ui.ctx(), download) {
+                    board.recipe = Some(recipe);
+                } else {
+                    board.control_error = Some("图库文件不可用，无法打开筛选配方。".into());
+                }
+            }
             if live
                 && !crate::paths::viewing_received_catalog()
                 && ui

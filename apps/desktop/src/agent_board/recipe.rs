@@ -1,0 +1,233 @@
+//! Screen the recipe itself, never queue or advance a download.
+use super::{icon_button, panel, BdmApp, DANGER, MUTED};
+use bdm_infrastructure::agent::{AgentService, CatalogObserver};
+use eframe::egui;
+use serde_json::{json, Value};
+use std::{
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, TryRecvError},
+    time::SystemTime,
+};
+
+const MAX_RECIPE_BYTES: usize = 4096;
+
+#[derive(Clone)]
+struct Scope {
+    catalog: PathBuf,
+    identity: (u64, u64, SystemTime),
+    library: PathBuf,
+    project: PathBuf,
+}
+
+impl Scope {
+    fn matches(&self, app: &BdmApp) -> bool {
+        app.catalog.path.as_ref() == Some(&self.catalog)
+            && self.library == PathBuf::from(&app.prefs.root)
+    }
+
+    fn read(&self, request: Request) -> Result<String, String> {
+        let input = match &request {
+            Request::Defaults => json!({"action":"preview_recipe"}),
+            Request::Saved(id) => json!({"action":"status","download_id":id}),
+            Request::Validate(raw) => {
+                if raw.len() > MAX_RECIPE_BYTES {
+                    return Err("配方不得超过 4 KiB。".into());
+                }
+                let recipe: Value =
+                    serde_json::from_str(raw).map_err(|_| "请输入有效的配方 JSON。")?;
+                // A JSON null must not silently become preview_recipe's default.
+                if !recipe.is_object() {
+                    return Err("配方应为一个 JSON 对象。".into());
+                }
+                json!({"action":"preview_recipe","recipe":recipe})
+            }
+        };
+        let verify = || {
+            (CatalogObserver::file_identity(&self.catalog) == Some(self.identity))
+                .then_some(())
+                .ok_or("图库文件已更换，请重新打开配方。")
+        };
+        verify()?;
+        let service = AgentService::open(&self.catalog, &self.project, &self.library, false)
+            .map_err(|_| "无法读取配方，请检查图库目录和数据库权限。")?;
+        let reply = service.execute("pipeline", input);
+        verify()?;
+        if reply.is_error {
+            return Err(match request {
+                Request::Defaults => "无法读取默认筛选配方。",
+                Request::Saved(_) => "无法读取该批次保存的配方。",
+                Request::Validate(_) => {
+                    "不支持此配方。请检查版本、字段、短边（1–16384）和美学线（0–10）。"
+                }
+            }
+            .into());
+        }
+        let recipe = reply
+            .metadata
+            .get("recipe")
+            .filter(|recipe| recipe.is_object())
+            .ok_or("当前程序未返回可用的筛选配方。")?;
+        serde_json::to_string_pretty(recipe).map_err(|_| "无法格式化配方。".into())
+    }
+}
+
+enum Request {
+    Defaults,
+    Saved(i64),
+    Validate(String),
+}
+
+pub(super) struct Panel {
+    scope: Scope,
+    download: Option<i64>,
+    text: String,
+    validated: bool,
+    error: Option<String>,
+    pending: Option<Receiver<Result<String, String>>>,
+}
+
+impl Panel {
+    pub(super) fn open(app: &BdmApp, ctx: &egui::Context, download: Option<i64>) -> Option<Self> {
+        let catalog = app.catalog.path.clone()?;
+        let Some(identity) = CatalogObserver::file_identity(&catalog) else {
+            return None;
+        };
+        let scope = Scope {
+            catalog,
+            identity,
+            library: PathBuf::from(&app.prefs.root),
+            project: crate::paths::project_root(),
+        };
+        let mut panel = Self {
+            scope,
+            download,
+            text: String::new(),
+            validated: false,
+            error: None,
+            pending: None,
+        };
+        panel.start(ctx, download.map_or(Request::Defaults, Request::Saved));
+        Some(panel)
+    }
+
+    fn start(&mut self, ctx: &egui::Context, req: Request) {
+        self.validated = false;
+        self.error = None;
+        let (tx, rx) = mpsc::channel();
+        let scope = self.scope.clone();
+        let ctx = ctx.clone();
+        self.pending = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(scope.read(req));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll(&mut self) {
+        let Some(receiver) = &self.pending else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(Ok(text)) => {
+                self.text = text;
+                self.validated = true;
+            }
+            Ok(Err(error)) => self.error = Some(error),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => self.error = Some("读取中断，请重试。".into()),
+        }
+        self.pending = None;
+    }
+
+    pub(super) fn show(&mut self, app: &BdmApp, ui: &mut egui::Ui) -> bool {
+        if !self.scope.matches(app) {
+            return true;
+        }
+        self.poll();
+        let close = ui
+            .horizontal(|ui| {
+                let close = icon_button(ui, "back", "返回 Agent 工作台", false).clicked();
+                ui.heading("筛选配方");
+                close
+            })
+            .inner;
+        if close {
+            return true;
+        }
+        ui.add_space(6.0);
+        panel().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.colored_label(
+                MUTED,
+                "可粘贴、预检或复制 JSON。不改动现有任务，不下载或上传。",
+            );
+            let ready = self.pending.is_none();
+            let mut request = None;
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(ready, egui::Button::new("读入默认"))
+                    .clicked()
+                {
+                    request = Some(Request::Defaults);
+                }
+                if let Some(id) = self.download {
+                    if ui
+                        .add_enabled(ready, egui::Button::new(format!("读入批次 #{id}")))
+                        .on_hover_text("读入提交时冻结的阈值，不修改正在运行的任务。")
+                        .clicked()
+                    {
+                        request = Some(Request::Saved(id));
+                    }
+                }
+            });
+
+            if ui
+                .add_enabled(
+                    ready,
+                    egui::TextEdit::multiline(&mut self.text)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(420.0_f32.min(ui.available_width()))
+                        .desired_rows(6)
+                        .hint_text("粘贴筛选配方 JSON"),
+                )
+                .changed()
+            {
+                self.validated = false;
+                self.error = None;
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        ready && !self.text.trim().is_empty(),
+                        egui::Button::new("预检配方"),
+                    )
+                    .clicked()
+                {
+                    request = Some(Request::Validate(self.text.clone()));
+                }
+                if ui
+                    .add_enabled(ready && self.validated, egui::Button::new("复制配方"))
+                    .on_disabled_hover_text("请先预检当前编辑内容。")
+                    .clicked()
+                {
+                    ui.ctx().copy_text(self.text.clone());
+                }
+                if !ready {
+                    ui.spinner();
+                } else if self.validated {
+                    ui.colored_label(MUTED, "已验证");
+                }
+            });
+            if let Some(error) = &self.error {
+                ui.colored_label(DANGER, error);
+            }
+            if let Some(req) = request {
+                self.start(ui.ctx(), req);
+            }
+        });
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests;
