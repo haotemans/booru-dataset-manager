@@ -1531,6 +1531,9 @@ impl BdmApp {
         if let Some(index) = index {
             self.library.media[index].keep = keep;
         }
+        if let Some(pages) = &mut self.ingest.pages {
+            pages.set_keep(id, keep);
+        }
         self.log("INFO", "已修改图片审核状态。");
         true
     }

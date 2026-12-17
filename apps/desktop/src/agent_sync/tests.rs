@@ -998,3 +998,82 @@ fn keyboard_selection_freezes_only_visible_cards_and_preserves_prior_pages() {
     assert!(!f.app.selected_media.contains(&251));
     assert!((2..51).contains(&f.app.selected_media.len()));
 }
+
+#[test]
+fn paged_coverage_summary_persists_json_and_tracks_deltas() {
+    let mut f = fixture();
+    f.app.dialog = None;
+    f.app.prefs.page_size = 50;
+    let path = f.app.catalog.path.clone().unwrap();
+    let stats_path = crate::gallery::paged::stats_cache_path(&path);
+    let db = f.connection();
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<300)
+         INSERT INTO media(id,md5,metadata) SELECT i,printf('%032x',i),m.metadata
+         FROM n CROSS JOIN media m WHERE m.id=1;
+         UPDATE media SET keep=1 WHERE id<=40;
+         DELETE FROM text_artifacts;
+         INSERT INTO text_artifacts(media_id,kind,content,sha256,provenance,state)
+         SELECT id,'tags','norm','h','local-normalization-v1','complete'
+         FROM media WHERE id<=100;
+         UPDATE text_artifacts SET is_current=0 WHERE media_id<=60 AND kind='tags';
+         INSERT INTO text_artifacts(media_id,kind,content,sha256,provenance,state)
+         SELECT id,'tags','opt','h','mcp-test','complete'
+         FROM media WHERE id<=60;
+         INSERT INTO text_artifacts(media_id,kind,content,sha256,provenance,state)
+         SELECT id,'caption','cap','h','mcp-test','complete'
+         FROM media WHERE id BETWEEN 41 AND 120;",
+    )
+    .unwrap();
+    f.app.reload_media().unwrap();
+    assert_eq!(f.app.ingest.stored.len(), 50);
+    let pages = f.app.ingest.pages.as_ref().unwrap();
+    assert_eq!(pages.coverage(), [300, 60, 80, 20]);
+    assert_eq!(pages.pending_count(), 260);
+
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&stats_path).unwrap()).unwrap();
+    assert_eq!(saved["total"], 300);
+    assert_eq!(saved["pending"], 260);
+    assert_eq!(saved["raw_tags"], 300);
+    assert_eq!(saved["optimized_tags"], 60);
+    assert_eq!(saved["caption"], 80);
+    assert_eq!(saved["complete_all_three"], 20);
+
+    db.execute_batch(
+        "INSERT INTO text_artifacts(media_id,kind,content,sha256,provenance,state)
+         VALUES(5,'caption','cap5','h','mcp-test','complete');
+         UPDATE text_artifacts SET is_current=0 WHERE media_id=70 AND kind='tags';
+         INSERT INTO text_artifacts(media_id,kind,content,sha256,provenance,state)
+         VALUES(70,'tags','opt70','h','mcp-test','complete');
+         UPDATE media SET keep=1 WHERE id=200;
+         DELETE FROM media WHERE id=201;",
+    )
+    .unwrap();
+    f.tick();
+    f.app.flush_paged_stats(true);
+    let pages = f.app.ingest.pages.as_ref().unwrap();
+    assert_eq!(pages.coverage(), [299, 61, 81, 22]);
+    assert_eq!(pages.pending_count(), 258);
+
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&stats_path).unwrap()).unwrap();
+    assert_eq!(saved["total"], 299);
+    assert_eq!(saved["pending"], 258);
+    assert_eq!(saved["optimized_tags"], 61);
+    assert_eq!(saved["caption"], 81);
+    assert_eq!(saved["complete_all_three"], 22);
+
+    // Offline catch-up when annotations change while the desktop is closed.
+    db.execute_batch(
+        "INSERT INTO text_artifacts(media_id,kind,content,sha256,provenance,state)
+         VALUES(10,'caption','cap10','h','mcp-test','complete');",
+    )
+    .unwrap();
+    let mut reopened = BdmApp::from_preferences(crate::model::Preferences::default(), false, None);
+    reopened.prefs.page_size = 50;
+    reopened.open_catalog(&path);
+    let pages = reopened.ingest.pages.as_ref().unwrap();
+    assert_eq!(pages.coverage(), [299, 61, 82, 23]);
+    assert_eq!(pages.pending_count(), 258);
+}
