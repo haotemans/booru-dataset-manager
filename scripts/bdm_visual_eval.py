@@ -279,6 +279,9 @@ def load_inputs(root, gold_file, results):
             items = raw["images"] if "curation_queue" in raw else [raw]
             require(isinstance(items, list) and len(items) <= 24, "invalid queue page")
             for item in items:
+                if isinstance(item, dict) and "sample_kind" in item:
+                    require(item.pop("sample_kind") == next(iter(gold.values()))["sample_kind"],
+                            "observation and gold sample kinds differ")
                 digest, fields = observation(item)
                 require(digest in gold, "result outside gold set")
                 prior = observed.setdefault(digest, {})
@@ -343,7 +346,8 @@ def score_instances(gold, observed, counts):
                 errors.append("identity")
         if "tags" in expected or "variant_tag" in expected:
             counts["bindings"] += 1
-            variant_ok = "variant_tag" not in expected or actual.get("variant_tag") == expected["variant_tag"]
+            variant_ok = ("variant_tag" not in expected or
+                          ("variant_tag" in actual and actual["variant_tag"] == expected["variant_tag"]))
             if "variant_tag" in expected:
                 counts["variants"] += 1
                 counts["variant_hits"] += int(bool(actual) and identity_ok and variant_ok)
@@ -512,6 +516,54 @@ def score(root, gold_file, results):
     return report
 
 
+def edit_evaluation(args):
+    """Use a separate human review of published, directed edits, not the exporter's review."""
+    root = args.packages.resolve(strict=True)
+    samples, pairs, hashes, budget = {}, set(), [], [MAX_INPUT]
+    for path in root.iterdir():
+        if not re.fullmatch(r"edit-[0-9a-f]{64}", path.name):
+            continue
+        require(len(samples) < MAX_IMAGES and not path.is_symlink() and path.resolve().parent == root,
+                "too many or linked packages")
+        manifest = path / "edit_pairs.jsonl"
+        require(manifest.is_file() and not manifest.is_symlink(), "invalid manifest")
+        row, = rows(manifest, hashes, budget)
+        require(row["schema"] == "bdm-edit-pair-v1" and row["source"] == "source.png"
+                and row["target"] == "target.png", "unexpected package format")
+        item = dict(schema="bdm-blind-edit-v1", sample_kind=args.kind, package=path.name,
+                    manifest_sha256=hashes[-1])
+        for side in ("source", "target"):
+            digest = image_digest(path.resolve(), row[side])
+            require(digest == row[side+"_sha256"], "edit image changed")
+            item[side+"_sha256"] = digest
+        pair = item["source_sha256"], item["target_sha256"]
+        require(pair not in pairs and pair[0] != pair[1], "duplicate directed edit or identical images")
+        pairs.add(pair)
+        for field in ("instruction_short", "instruction_long"):
+            require(isinstance(row[field], str) and row[field].strip(), "empty instruction")
+            item[field] = row[field]
+        samples[path.name] = item
+    require(samples, "no published edit packages")
+    if args.action == "edit-blind":
+        with args.gold.open("x", encoding="utf-8") as out:
+            for key in sorted(samples):
+                print(json.dumps(dict(samples[key], instruction_correct=None), ensure_ascii=False), file=out)
+        return dict(prepared=len(samples), sample_kind=args.kind)
+    total, correct, reviewed = len(samples), 0, 0
+    for row in rows(args.gold, hashes, [MAX_INPUT]):
+        label_value = row.pop("instruction_correct")
+        require(row == samples.pop(row["package"], None), "duplicate, foreign or changed package")
+        require(label_value is None or type(label_value) is bool, "expected true, false or null")
+        if label_value is not None:
+            reviewed += 1
+            correct += int(label_value)
+    require(not samples, "missing package; leave unreviewed judgments null")
+    return dict(schema="bdm-edit-evaluation-v1", sample_kind=args.kind, directed_pairs=total,
+                unreviewed=total-reviewed, instruction_accuracy=rate(correct, reviewed),
+                wilson95=wilson95(correct, reviewed), gold_sha256=hashes[-1],
+                human_provenance_verified=False, host_execution_verified=False)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
@@ -523,21 +575,32 @@ def main():
         command.add_argument("--gold", type=Path, required=True, help="human labels JSONL")
     new.add_argument("--kind", choices=KINDS, required=True)
     evaluate.add_argument("--observations", type=Path, nargs="+", required=True)
+    for action in ("edit-blind", "edit-score"):
+        command = commands.add_parser(action)
+        command.add_argument("--packages", type=Path, required=True, help="root of published edit-*/ packages")
+        command.add_argument("--gold", type=Path, required=True, help="independent edit judgments JSONL")
+        command.add_argument("--kind", choices=KINDS, required=True)
     args = parser.parse_args()
     try:
-        root = args.images.resolve(strict=True)
-        if args.action == "prepare":
-            report = prepare(root, args.kind, args.gold)
-        elif args.action == "label":
-            report = label(root, args.gold, args.save_as)
+        if args.action.startswith("edit-"):
+            report = edit_evaluation(args)
         else:
-            report = score(root, args.gold, args.observations)
+            report = image_evaluation(args)
     except (KeyError, ValueError, OSError, AttributeError, TypeError, RecursionError) as error:
         message = str(error) if type(error) is ValueError else type(error).__name__
         print(json.dumps({"error": message}), file=sys.stderr)
         return 2
     print(json.dumps(report, sort_keys=True))
     return 0
+
+
+def image_evaluation(args):
+    root = args.images.resolve(strict=True)
+    if args.action == "prepare":
+        return prepare(root, args.kind, args.gold)
+    if args.action == "label":
+        return label(root, args.gold, args.save_as)
+    return score(root, args.gold, args.observations)
 
 
 if __name__ == "__main__":

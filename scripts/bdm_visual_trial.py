@@ -220,7 +220,7 @@ def report(args):
     if args.observations:
         with args.observations.open("x", encoding="utf-8") as out:
             for row in observed:
-                print(json.dumps(row), file=out)
+                print(json.dumps(dict(row, sample_kind=trial["sample_kind"])), file=out)
     annotations = health["structured_annotation_presence"]
     return dict(schema=SCHEMA, sample_kind=trial["sample_kind"], stage=trial["stage"],
                 job_id=trial["job_id"], plan_sha256=trial["plan_sha256"], input_images=count,
