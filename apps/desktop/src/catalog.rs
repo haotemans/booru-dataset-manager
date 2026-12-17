@@ -258,7 +258,7 @@ impl BdmApp {
             )?;
             map_step(
                 "materialize_artifacts",
-                repo.materialize_artifacts(),
+                repo.materialize_desktop_artifacts(),
                 &mut detail,
             )?;
             map_step("recover_workflows", repo.recover_workflows(), &mut detail)?;

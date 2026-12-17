@@ -728,16 +728,85 @@ impl SqliteCatalog {
     pub fn materialize_artifacts(&self) -> Result<(), IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        self.materialize_artifacts_locked(None)
+    }
+
+    /// V2 writers already emit durable changes in the database transaction
+    /// before they publish a staged sidecar. Replay affected IDs only after
+    /// the initial sweep; any event gap falls back to the streaming sweep.
+    pub fn materialize_desktop_artifacts(&self) -> Result<(), IngestError> {
+        let lock = self.media_lock.clone();
+        let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        storage(self.connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS desktop_artifact_cursor (
+               id INTEGER PRIMARY KEY CHECK(id=1), event_id INTEGER NOT NULL CHECK(event_id>=0));",
+        ))?;
+        let current = storage(
+            self.connection
+                .query_row(
+                    "SELECT event_id FROM desktop_artifact_cursor WHERE id=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional(),
+        )?;
+        let initial = self.changes_since(current.unwrap_or(0), 256)?;
+        let target = initial.head;
+        if current.is_none() || initial.snapshot_required {
+            self.materialize_artifacts_locked(None)?;
+        } else {
+            let mut page = initial;
+            loop {
+                if page.snapshot_required {
+                    self.materialize_artifacts_locked(None)?;
+                    break;
+                }
+                let mut affected = BTreeSet::new();
+                for event in page
+                    .events
+                    .into_iter()
+                    .take_while(|event| event.id <= target)
+                {
+                    if matches!(event.topic.as_str(), "annotation" | "media" | "review") {
+                        affected.insert(event.entity_id);
+                    }
+                }
+                for id in affected {
+                    self.materialize_artifacts_locked(Some(id))?;
+                }
+                if page.next_cursor >= target {
+                    break;
+                }
+                page = self.changes_since(page.next_cursor, 256)?;
+            }
+        }
+        // On partial failure the cursor is not advanced; writes are byte-checked
+        // before replay. Do not include events arriving beyond the pinned bound.
+        storage(self.connection.execute(
+            "INSERT INTO desktop_artifact_cursor VALUES(1,?1)
+             ON CONFLICT(id) DO UPDATE SET event_id=excluded.event_id
+             WHERE event_id IS NOT excluded.event_id",
+            [target],
+        ))?;
+        Ok(())
+    }
+
+    fn materialize_artifacts_locked(&self, id: Option<i64>) -> Result<(), IngestError> {
         // Stream only current, writable materializations. The former loop held
         // all media and all artifacts and searched the media list for each artifact.
-        let mut query = storage(self.connection.prepare(
-            "SELECT json_extract(m.metadata,'$.path'), a.kind, a.content
-             FROM text_artifacts a JOIN media m ON m.id=a.media_id
-             WHERE a.is_current=1
-               AND NOT EXISTS(SELECT 1 FROM deletion_journal d WHERE d.media_id=m.id)
-               AND NOT EXISTS(SELECT 1 FROM agent_reviews r WHERE r.media_id=m.id AND r.decision='recycled')",
-        ))?;
-        let rows = storage(query.query_map([], |row| {
+        let base = "SELECT json_extract(m.metadata,'$.path'), a.kind, a.content
+                    FROM text_artifacts a JOIN media m ON m.id=a.media_id
+                    WHERE a.is_current=1
+                      AND NOT EXISTS(SELECT 1 FROM deletion_journal d WHERE d.media_id=m.id)
+                      AND NOT EXISTS(SELECT 1 FROM agent_reviews r WHERE r.media_id=m.id AND r.decision='recycled')";
+        // Do not use an optional OR constraint: changed IDs need a point lookup.
+        let sql = if id.is_some() {
+            format!("{base} AND a.media_id=?1")
+        } else {
+            base.to_owned()
+        };
+        let mut query = storage(self.connection.prepare_cached(&sql))?;
+        let rows = storage(query.query_map(rusqlite::params_from_iter(id), |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
