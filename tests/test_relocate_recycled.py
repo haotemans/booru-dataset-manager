@@ -44,10 +44,51 @@ class HeldLibraryTests(unittest.TestCase):
             self.assertFalse(dst.with_name(dst.name + '.relocation-staging').exists())
             with closing(sqlite3.connect(db)) as connection, connection:
                 connection.execute("DELETE FROM overwrite_journal")
+            journal = original.with_name('.repair-journal.json')
+            journal.write_bytes(metadata.encode())
+            before = db.read_bytes()
+            result = subprocess.run([sys.executable, str(script), str(src), str(dst)],
+                                    text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('.repair-journal.json', result.stderr)
+            self.assertEqual(journal.read_bytes(), metadata.encode())
+            self.assertEqual(db.read_bytes(), before)
+            self.assertFalse(dst.exists())
+            self.assertFalse(dst.with_name(dst.name + '.relocation-staging').exists())
+            journal.unlink()
             result = subprocess.run([sys.executable, str(script), str(src), str(dst)],
                                     text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual((dst / 'library' / 'image.png').read_bytes(), original.read_bytes())
+
+    def test_dangling_repair_journal_is_not_an_idle_library(self):
+        with TemporaryDirectory() as root:
+            src = Path(root) / 'source'
+            dst = Path(root) / 'destination'
+            library = src / 'library'
+            library.mkdir(parents=True)
+            journal = library / '.repair-journal.json'
+            try:
+                journal.symlink_to('missing')
+            except NotImplementedError:
+                self.skipTest('This system does not implement symlinks')
+            except OSError as exc:
+                if getattr(exc, 'winerror', None) == 1314:
+                    self.skipTest('Windows symlink privilege unavailable')
+                raise
+            with closing(sqlite3.connect(src / 'catalog.sqlite3')) as connection:
+                connection.executescript("""
+                    CREATE TABLE import_journal(md5 TEXT PRIMARY KEY, metadata TEXT);
+                    CREATE TABLE deletion_journal(media_id INTEGER PRIMARY KEY, metadata TEXT);
+                """)
+            script = Path(__file__).resolve().parents[1] / 'scripts' / 'relocate_data.py'
+            result = subprocess.run([sys.executable, str(script), str(src), str(dst)],
+                                    text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('.repair-journal.json', result.stderr)
+            self.assertTrue(journal.is_symlink())
+            self.assertFalse(dst.exists())
+            self.assertFalse(dst.with_name(dst.name + '.relocation-staging').exists())
 
     def test_relocation_aborts_before_copying(self):
         with TemporaryDirectory() as root:

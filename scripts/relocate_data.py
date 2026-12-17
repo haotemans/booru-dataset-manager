@@ -7,6 +7,7 @@ import argparse
 from contextlib import closing
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -32,6 +33,18 @@ def require_relocatable(connection):
     require_settled_journals(connection)
 
 
+def require_no_repair_journals(root):
+    # An edit intent contains absolute paths and cannot be copied to a new
+    # root. Inspect directory entries, not exists(): a link may be dangling.
+    def fail(error):
+        raise error
+
+    for _, directories, files in os.walk(root, onerror=fail):
+        if any(name.casefold() == '.repair-journal.json'
+               for names in (directories, files) for name in names):
+            raise ValueError("resolve .repair-journal.json in BDM before relocating the library")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("source", type=Path)
@@ -47,6 +60,7 @@ def main():
     database = source / "catalog.sqlite3"
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
         require_relocatable(connection)
+        require_no_repair_journals(source)
         shutil.copytree(source, staging, ignore=shutil.ignore_patterns(
             "catalog.sqlite3", "catalog.sqlite3-wal", "catalog.sqlite3-shm"))
         with closing(sqlite3.connect(staging / "catalog.sqlite3")) as snapshot:
@@ -117,6 +131,10 @@ def main():
     if copied.execute("PRAGMA integrity_check").fetchone()[0] != "ok" or copied.execute("PRAGMA foreign_key_check").fetchall():
         raise ValueError("catalog integrity check failed")
     copied.close()
+    # A repair may start or finish during the copy. Never publish its
+    # temporary state, even when it has since disappeared from the source.
+    require_no_repair_journals(source)
+    require_no_repair_journals(staging)
     (staging / "relocation.json").write_text(json.dumps({
         "source": str(source), "destination": str(destination), "counts": counts,
         "verified_library_files": files, "state": "verified"
