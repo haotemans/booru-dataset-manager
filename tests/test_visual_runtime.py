@@ -1,15 +1,75 @@
 """Opt-in trusted BDM binary checks. No actual image judgments or external services."""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 
 from scripts.bdm_core_smoke import png
+from scripts.bdm_mixed_soak import CliFailure, publish_recipe
+from scripts.bdm_verify_mixed_soak import verify
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+
+
+class FailureEvidence(unittest.TestCase):
+    def test_diagnostic_uses_only_allowlisted_public_ids(self):
+        secret = "donotpublish_secret"
+        rejected = subprocess.CompletedProcess(
+            [], 2, json.dumps(dict(status="error", code=secret, error_kind=secret,
+                                   message="not for publication")), secret)
+        error = CliFailure("gallery_recipe", rejected)
+        self.assertEqual(error.fields, dict(operation="gallery_recipe", returncode=2))
+        self.assertNotIn(secret, str(error))
+        self.assertNotIn("not for publication", str(error))
+        for code in ("tool_failed", "recipe_final_revision_changed"):
+            recognized = subprocess.CompletedProcess(
+                [], 2, json.dumps(dict(status="error", code=code, error_kind="conflict")), "")
+            self.assertEqual(CliFailure("gallery_recipe", recognized).fields["code"], code)
+
+    def test_failed_publication_observes_commit_without_second_attempt(self):
+        with tempfile.TemporaryDirectory() as temp:
+            db = Path(temp).resolve() / "fixture.sqlite"
+            with closing(sqlite3.connect(db)) as writer:
+                writer.executescript("CREATE TABLE agent_daemon(id INTEGER, heartbeat INTEGER);"
+                                     "INSERT INTO agent_daemon VALUES(1,100);")
+                calls = []
+                failure = CliFailure("gallery_recipe", subprocess.CompletedProcess([], 2, "", ""))
+
+                def reject_once(operation, request, *, write):
+                    calls.append((operation, request, write))
+                    # A second connection commits while publish_recipe is in
+                    # flight. No sleeps, background process or production DB.
+                    writer.execute("UPDATE agent_daemon SET heartbeat=103")
+                    writer.commit()
+                    raise failure
+
+                context = {}
+                with self.assertRaises(CliFailure) as raised:
+                    publish_recipe(reject_once, {"action": "export"}, db, context)
+                self.assertIs(raised.exception, failure)
+                self.assertEqual(calls, [("gallery_recipe", {"action": "export"}, True)])
+                self.assertEqual(context, {"export_observation": {
+                    "catalog_changed_during_call": True,
+                    "daemon_heartbeat_changed_during_call": True,
+                }})
+
+    def test_unavailable_observer_does_not_create_catalog_or_mask_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            db = Path(temp).resolve() / "missing.sqlite"
+            context = {}
+
+            def reject(*args, **kwargs):
+                raise RuntimeError("original failure")
+
+            with self.assertRaisesRegex(RuntimeError, "original failure"):
+                publish_recipe(reject, {}, db, context)
+            self.assertEqual(context, {})
+            self.assertFalse(db.exists())
 
 
 @unittest.skipUnless(os.getenv("BDM_TEST_BIN"), "set BDM_TEST_BIN to a trusted BDM agent")
@@ -51,6 +111,69 @@ class Runtime(unittest.TestCase):
         self.assertEqual(rows[-1]["generated_images"], rows[-1]["crops"] + 1)
         self.assertEqual(rows[-1]["exports"], rows[-1]["crops"])
         self.assertEqual(rows[-1]["exported_images"], rows[-1]["crops"])
+        digest = rows[0]["binary_sha256"]
+        receipt = result.stdout.splitlines()
+        self.assertEqual(verify(receipt, 1, digest, 1)["verified_jobs"], rows[-1]["crops"])
+        for position, key, invalid in (
+            (0, "binary_sha256", "0" * 64), (0, "export_every", 0), (0, "planned_seconds", 7200),
+            (2, "elapsed_seconds", 0), (2, "daemon_pid", -1), (2, "exports", 0),
+            (-1, "outstanding_leases", 1), (-1, "quick_check", "broken"),
+            (-1, "foreign_key_errors", 1), (-1, "daemon_exit", 1),
+            (-1, "verified_jobs", 0), (-1, "exported_images", 0),
+        ):
+            with self.subTest(key=key):
+                tampered = receipt.copy()
+                tampered[position] = json.dumps({**rows[position], key: invalid})
+                with self.assertRaises(ValueError):
+                    verify(tampered, 1, digest, 1)
+        for broken in (receipt[:-1], receipt + receipt):
+            with self.assertRaises(ValueError):
+                verify(broken, 1, digest, 1)
+
+    @unittest.skipUnless(sys.platform == "linux", "daemon process sampler requires /proc")
+    def test_failed_export_emits_terminal_diagnostics_before_fixture_cleanup(self):
+        # Insert a conflicting file only in the synthetic export destination
+        # after inspection. The real CLI must refuse publication.
+        wrapper = self.root / "bdm-conflicting-destination"
+        wrapper.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, pathlib, sys, subprocess\n"
+            f"binary = {str(self.bdm)!r}\n"
+            "args = sys.argv[1:]\n"
+            "if args[0] != 'gallery_recipe':\n"
+            "    os.execv(binary, [binary, *args])\n"
+            "data = sys.stdin.buffer.read()\n"
+            "request = json.loads(data)\n"
+            "if request['action'] == 'export':\n"
+            "    (pathlib.Path(request['output']) / 'conflict').touch()\n"
+            "raise SystemExit(subprocess.run([binary, *args], input=data).returncode)\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o700)
+        result = subprocess.run([sys.executable, SCRIPTS / "bdm_mixed_soak.py", "--bdm", wrapper,
+                                 "--seconds", "1", "--interval", "1", "--export-every", "1"],
+                                cwd=self.root, capture_output=True, timeout=35)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        rows = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertNotIn("summary", [row["kind"] for row in rows])
+        end = rows[-1]
+        self.assertEqual(end["kind"], "failure")
+        self.assertEqual(end["stage"], "export_publish")
+        self.assertEqual(end["operation"], "gallery_recipe")
+        self.assertEqual((end["code"], end["error_kind"]), ("tool_failed", "storage"))
+        self.assertTrue(end["next_import_joined"])
+        self.assertEqual(end["cycle"], 1)
+        self.assertEqual(end["completed_exports"], 0)
+        self.assertFalse(end["export_state"]["plan"])
+        self.assertFalse(end["export_state"]["manifest"])
+        self.assertTrue(end["daemon_forced_stop"])
+        self.assertLess(end["daemon_exit"], 0)
+        self.assertIn("available_bytes", end["space_before_export"])
+        self.assertIn("available_inodes", end["space_after"])
+        self.assertNotIn(str(self.root).encode(), result.stdout)
+        self.assertEqual(result.stderr, b"")
+        with self.assertRaises(ValueError):
+            verify(result.stdout.splitlines(), 1, rows[0]["binary_sha256"], 1)
 
     def test_assessment_and_reopened_queue_score_the_same_effective_decision(self):
         images = self.root / "samples"

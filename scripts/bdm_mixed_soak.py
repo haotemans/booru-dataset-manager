@@ -12,7 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import resource
+import re
 import sqlite3
 import struct
 import subprocess
@@ -21,11 +21,33 @@ import tempfile
 import time
 import zlib
 
-from bdm_daemon_soak import emit, proc_sample
+if sys.platform == "linux":
+    import resource
+
+if __package__:
+    from .bdm_daemon_soak import emit, proc_sample
+else:
+    from bdm_daemon_soak import emit, proc_sample
 
 
 MODEL = "offline_mixed_fixture"
 CAPTION = "A flat patterned square."
+# Fixed protocol identifiers only. Neither a free-form error message nor an
+# identifier-shaped string supplied by a child process belongs in the receipt.
+PUBLIC_FAILURES = {
+    "code": frozenset({
+        "tool_failed", "invalid_arguments", "plan_changed", "read_only",
+        "stale_image", "annotation_conflict", "lease_lost", "media_leased",
+        "recovery_required", "invalid_transition", "idempotency_conflict",
+        "stale_annotation_details", "permission_denied", "confirmation_required",
+        "recipe_final_revision_changed",
+    }),
+    "error_kind": frozenset({
+        "permission_denied", "authentication", "invalid_request", "conflict", "disk_full",
+        "network", "timeout", "rate_limited", "cancelled", "database_busy",
+        "incompatible_schema", "integrity", "analysis", "storage",
+    }),
+}
 
 
 def fixture(serial):
@@ -43,6 +65,99 @@ def fixture(serial):
 def require(value, message):
     if not value:
         raise RuntimeError(message)
+
+
+class CliFailure(RuntimeError):
+    def __init__(self, operation, result):
+        self.fields = dict(operation=operation, returncode=result.returncode)
+        try:
+            reply = json.loads(result.stdout) if len(result.stdout) <= 16384 else None
+        except (ValueError, RecursionError):
+            reply = None
+        if isinstance(reply, dict) and reply.get("status") == "error":
+            for key, allowed in PUBLIC_FAILURES.items():
+                value = reply.get(key)
+                if isinstance(value, str) and value in allowed:
+                    self.fields[key] = value
+        super().__init__(f"{operation}: CLI exited {result.returncode}, "
+                         f"{self.fields.get('code', 'no_public_error_code')}/"
+                         f"{self.fields.get('error_kind', 'unknown_error_kind')}")
+
+
+class CliTimeout(RuntimeError):
+    def __init__(self, operation):
+        self.fields = dict(operation=operation, error_kind="timeout")
+        super().__init__(f"{operation}: CLI timed out")
+
+
+def space_sample(path):
+    try:
+        fs = os.statvfs(path)
+        return dict(available_bytes=fs.f_bavail * fs.f_frsize, available_inodes=fs.f_favail)
+    except OSError:
+        return None
+
+
+def export_observation(db):
+    """Sample on the same read-only connection; not an internal export fence."""
+    try:
+        return sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.05)
+    except sqlite3.Error:
+        return None
+
+
+def catalog_signals(observer):
+    if observer is not None:
+        try:
+            # Exhaust both cursors; don't hold any read lock across publication.
+            (version,), = observer.execute("PRAGMA data_version").fetchall()
+            heartbeat = observer.execute("SELECT heartbeat FROM agent_daemon WHERE id=1").fetchall()
+            return version, heartbeat
+        except (sqlite3.Error, ValueError):
+            pass  # Bounded diagnostics must not alter the original failure.
+    return None
+
+
+def publish_recipe(cli, request, db, context):
+    observer = export_observation(db)
+    try:
+        before = catalog_signals(observer)
+        return cli("gallery_recipe", request, write=True)
+    except Exception:
+        after = catalog_signals(observer)
+        # These are whole-call observations, not an assertion of why the CLI
+        # refused publication or when, within the call, the commit occurred.
+        if before is not None and after is not None:
+            context["export_observation"] = {
+                "catalog_changed_during_call": before[0] != after[0],
+                "daemon_heartbeat_changed_during_call": before[1] != after[1],
+            }
+        raise
+    finally:
+        if observer is not None:
+            observer.close()
+
+
+def failure_receipt(root, started, context, error):
+    path = context.pop("export_path", None)
+    details = dict(failure_type=type(error).__name__, space_after=space_sample(root))
+    if isinstance(error, (CliFailure, CliTimeout)):
+        details.update(error.fields)
+    if isinstance(error, OSError):
+        details["errno"] = error.errno
+    if path is not None:
+        # Only the synthetic destination; never enumerate the user's library,
+        # include absolute paths, or save raw CLI output/diagnostics.
+        try:
+            details["export_state"] = dict(
+                plan=(path / "plan.json").is_file(),
+                manifest=(path / "manifest.json").is_file(),
+                parts=sum(entry.is_dir() and re.fullmatch(r"part-\d{6}", entry.name) is not None
+                          for entry in path.iterdir()),
+            )
+        except OSError as inspection:
+            details["export_state_errno"] = inspection.errno
+    emit("failure", elapsed_seconds=time.monotonic() - started, **{**context, **details})
 
 
 def image_hash(path):
@@ -93,21 +208,29 @@ def handle(cli, root, media, serial, *, generate_tags):
     return time.monotonic() - mark
 
 
-def export_recipe(cli, root, ids, serial):
+def export_recipe(cli, root, ids, serial, context):
     output = root / f"training-{serial:05}"
+    context.update(stage="export_prepare", export_path=output, export_members=len(ids),
+                   space_before_export=space_sample(root))
     output.mkdir()
     request = {"action": "inspect", "media_ids": ids, "batch_size": 2, "output": str(output),
                "recipe": {"schema": "bdm-dataset-recipe-v1", "name": "synthetic mixed soak",
                           "version": 1, "seed": 42, "validation_basis_points": 200,
                           "caption_basis_points": {"tags_only": 10000}}}
+    context["stage"] = "export_inspect"
     preview = cli("gallery_recipe", request)
     require(preview["planned"] == len(ids), "Recipe preflight lost known approved fixture IDs")
-    delivered = cli("gallery_recipe", dict(request, action="export",
-                    expected_selection_sha256=preview["selection_sha256"]), write=True)
+    context["stage"] = "export_publish"
+    delivered = publish_recipe(cli, dict(request, action="export",
+                               expected_selection_sha256=preview["selection_sha256"]),
+                               root / "db.sqlite3", context)
+    context["stage"] = "export_verify"
     require(Path(delivered["manifest"]) == output / "manifest.json", "Unexpected recipe manifest")
     require((output / "manifest.json").is_file(), "Export did not publish its final manifest")
     required_parts = (len(ids) + 1) // 2
     require(len(list(output.glob("part-*"))) == required_parts, "Missing verified export shards")
+    for key in ("space_before_export", "export_path", "export_members"):
+        del context[key]
     return len(ids)
 
 
@@ -159,7 +282,7 @@ def verify_persisted(check, count):
     return finalized
 
 
-def measure(exe, root, args, cores):
+def measure(exe, root, args, cores, context):
     db = root / "db.sqlite3"
     library = root / "library"
     library.mkdir()
@@ -173,9 +296,13 @@ def measure(exe, root, args, cores):
             command.append("--allow-writes")
         if output is not None:
             command += ["--output", output]
-        result = subprocess.run(command, input=json.dumps(data or {}), capture_output=True,
-                                timeout=30, **params)
-        require(result.returncode == 0, f"{operation}: {result.stdout[:320]} {result.stderr[:320]}")
+        try:
+            result = subprocess.run(command, input=json.dumps(data or {}), capture_output=True,
+                                    timeout=30, **params)
+        except subprocess.TimeoutExpired:
+            raise CliTimeout(operation) from None
+        if result.returncode != 0:
+            raise CliFailure(operation, result)
         return json.loads(result.stdout)
 
     def ingest(serial):
@@ -190,8 +317,9 @@ def measure(exe, root, args, cores):
         return report["items"][0]
 
     require(cli("init", write=True)["initialized"], "Initialization failed")
+    context["stage"] = "daemon_ready"
     with subprocess.Popen([exe, "daemon-serve", *common, "--allow-writes"],
-                          stdout=subprocess.DEVNULL, **params) as child:
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **params) as child:
         try:
             ready = time.monotonic()
             while True:
@@ -200,7 +328,8 @@ def measure(exe, root, args, cores):
                     break
                 require(child.poll() is None and time.monotonic() - ready < 20, "Daemon not ready")
                 time.sleep(0.1)
-            emit("ready", seconds=time.monotonic() - ready)
+            emit("ready", seconds=time.monotonic() - ready, daemon_pid=child.pid)
+            context.update(stage="first_ingest", daemon_pid=child.pid)
             media = ingest(1)
             begin = time.monotonic()
             baseline = proc_sample(child.pid, db)
@@ -216,23 +345,31 @@ def measure(exe, root, args, cores):
                 while True:
                     cycle = time.monotonic()
                     serial = counters["crops"] + 1
+                    context.update(stage="produce", cycle=serial,
+                                   completed_crops=counters["crops"], completed_exports=counters["exports"],
+                                   next_import_joined=False)
                     pending = pool.submit(ingest, serial + 1)
                     processed_id = media["id"]
                     production_seconds = handle(cli, root, media, serial, generate_tags=args.export_every > 0)
+                    context["stage"] = "join_next_import"
                     media = pending.result(timeout=35)
+                    # The async import overlaps production, never publication.
+                    context["next_import_joined"] = True
                     if args.export_every:
                         export_ids.append(processed_id)
                         if len(export_ids) == args.export_every:
-                            counters["exported_images"] += export_recipe(cli, root, export_ids, serial)
+                            counters["exported_images"] += export_recipe(cli, root, export_ids, serial, context)
                             counters["exports"] += 1
                             export_ids.clear()
                     counters["generated_images"] += 1
                     counters["crops"] += 1
+                    context["stage"] = "verify_events"
                     cursor, pages = verify_changes(cli, cursor, processed_id)
                     counters["event_pages"] += pages
                     state = cli("status")["daemon"] or {}
                     require(child.poll() is None and state["pid"] == child.pid and
                             state["owner_locked"] and state["alive"], "Daemon restarted or lost ownership")
+                    context["stage"] = "sample"
                     time.sleep(max(0, min(cycle + args.interval, begin + args.seconds) - time.monotonic()))
                     latest = proc_sample(child.pid, db)
                     max_rss = max(max_rss, latest["high_water_kib"])
@@ -240,31 +377,44 @@ def measure(exe, root, args, cores):
                     max_wal = max(max_wal, latest["wal_bytes"])
                     rss_sum += latest["rss_kib"]
                     elapsed = time.monotonic() - begin
-                    emit("sample", elapsed_seconds=elapsed, production_seconds=production_seconds,
+                    emit("sample", daemon_pid=child.pid, elapsed_seconds=elapsed, production_seconds=production_seconds,
                          **latest, **counters)
                     if elapsed >= args.seconds:
                         break
+            context["stage"] = "shutdown"
             stop_start = time.monotonic()
             require(cli("daemon_stop", {"expected_pid": child.pid}, write=True)["stop_requested"],
                     "Daemon stop not accepted")
-            require(child.wait(timeout=10) == 0, "Daemon clean shutdown failed")
+            exit_code = child.wait(timeout=10)
+            require(exit_code == 0, "Daemon clean shutdown failed")
             stop = time.monotonic() - stop_start
+            context["stage"] = "verify_sqlite"
             with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as check:
-                require(check.execute("PRAGMA quick_check").fetchall() == [("ok",)], "SQLite integrity")
-                require(not check.execute("PRAGMA foreign_key_check").fetchall(), "SQLite foreign keys")
+                quick = check.execute("PRAGMA quick_check").fetchall()
+                require(quick == [("ok",)], "SQLite integrity")
+                foreign = check.execute("PRAGMA foreign_key_check").fetchall()
+                require(not foreign, "SQLite foreign keys")
+                leases = check.execute(
+                    "SELECT count(*) FROM agent_work WHERE lease IS NOT NULL OR busy"
+                ).fetchone()[0]
+                require(leases == 0, "Outstanding work lease")
                 counters["verified_jobs"] = verify_persisted(check, counters["crops"])
             cpu = 100 * (latest["cpu_seconds"] - baseline["cpu_seconds"]) / elapsed
             emit("summary", workload="synthetic_cli_ingest_crop_annotate_event_replay",
-                 seconds=elapsed, daemon_cpu_percent_one_core=cpu,
+                 seconds=elapsed, daemon_pid=child.pid, daemon_exit=exit_code,
+                 quick_check=quick[0][0], foreign_key_errors=len(foreign), outstanding_leases=leases,
+                 daemon_cpu_percent_one_core=cpu,
                  daemon_cpu_percent_affinity=cpu / len(cores),
                  daemon_rss_mean_kib=rss_sum / counters["crops"],
                  daemon_rss_peak_kib=max_rss, daemon_descriptors_max=max_fd,
                  daemon_rss_delta_kib=latest["rss_kib"] - baseline["rss_kib"],
                  wal_max_bytes=max_wal, stop_seconds=stop, **counters)
         finally:
-            if child.poll() is None:
+            context["daemon_forced_stop"] = child.poll() is None
+            if context["daemon_forced_stop"]:
                 child.kill()
                 child.wait(timeout=10)
+            context["daemon_exit"] = child.returncode
 
 
 def main():
@@ -283,9 +433,19 @@ def main():
     resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
     exe = args.bdm.resolve(strict=True)
     emit("configuration", cores=cores, process_as_limit_bytes=limit, binary_sha256=image_hash(exe),
-         planned_seconds=args.seconds, workload="generated_png_and_scripted_judgment", network=False)
+         planned_seconds=args.seconds, interval=args.interval, export_every=args.export_every,
+         workload="generated_png_and_scripted_judgment", network=False)
     with tempfile.TemporaryDirectory(prefix="bdm-mixed-") as temp:
-        measure(exe, Path(temp).resolve(), args, cores)
+        root = Path(temp).resolve()
+        context = dict(stage="init", completed_crops=0, completed_exports=0)
+        started = time.monotonic()
+        try:
+            measure(exe, root, args, cores, context)
+        except Exception as error:
+            failure_receipt(root, started, context, error)
+            # No raw traceback or subprocess output in the captured receipt.
+            # Incomplete or failed runs still return nonzero and never verify.
+            raise SystemExit(1) from None
 
 
 if __name__ == "__main__":
