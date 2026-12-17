@@ -1,0 +1,10 @@
+[package]
+name = "bdm-webp-preview"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+libwebp-sys = { version = "=0.14.5", default-features = false, features = ["std"] }
