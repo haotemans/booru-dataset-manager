@@ -81,6 +81,7 @@ mod tests {
             training: None,
         }
     }
+    mod changed_files;
     #[test]
     fn repeated_crops_keep_one_original_and_one_current_image_and_restore_full_download() {
         for (extension, format) in [("png", ImageFormat::Png), ("jpg", ImageFormat::Jpeg)] {
