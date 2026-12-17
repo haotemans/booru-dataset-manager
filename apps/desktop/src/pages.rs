@@ -1,3 +1,5 @@
+pub(crate) mod remote;
+pub(crate) mod storage;
 use crate::{
     app::{BdmApp, Dialog},
     model::*,
@@ -8,10 +10,29 @@ use eframe::egui::{self, vec2, Color32, RichText, Sense};
 
 impl BdmApp {
     pub fn dashboard(&mut self, ui: &mut egui::Ui) {
+        let paged = self.ingest.pages.is_some();
+        let count = self
+            .ingest
+            .pages
+            .as_ref()
+            .map_or(self.library.media.len(), |p| p.active.len());
+        if let Some(pages) = &self.ingest.pages {
+            let recent = pages
+                .active
+                .iter()
+                .rev()
+                .take(6)
+                .copied()
+                .collect::<Vec<_>>();
+            if let Err(err) = self.cache_rows(&recent) {
+                ui.colored_label(DANGER, err);
+                return;
+            }
+        }
         let pending = self.library.media.iter().filter(|m| !m.keep).count();
         ui.columns(4, |cols| {
             let values = [
-                self.library.media.len(),
+                count,
                 self.library.artists.len(),
                 self.library.characters.len(),
                 pending,
@@ -20,7 +41,14 @@ impl BdmApp {
                 ("图片", "image"),
                 ("画师", "artist"),
                 ("角色", "character"),
-                ("待审核", "logs"),
+                (
+                    if paged {
+                        "窗口待审核"
+                    } else {
+                        "待审核"
+                    },
+                    "logs",
+                ),
             ]
             .iter()
             .enumerate()
@@ -176,6 +204,7 @@ impl BdmApp {
                                 .any(|job| !job.dismissed && job.state != "completed")
                                 && !self.ingest_active()
                                 && self.actionable_workflows().is_empty()
+                                && !self.workflows.deferred_pairs
                                 && self.pending_similarity_pairs().is_empty()
                                 && !self.workflows.metadata_active
                                 && !self.workflow_active();
@@ -199,7 +228,15 @@ impl BdmApp {
                                     }
                                 });
                             ui.add_space(24.0);
-                            section(ui, "标注覆盖", "");
+                            section(
+                                ui,
+                                if paged {
+                                    "标注覆盖 · 当前窗口"
+                                } else {
+                                    "标注覆盖"
+                                },
+                                "",
+                            );
                             ui.add_space(16.0);
                             let counts = self.library.coverage();
                             let total = self.library.media.len();
@@ -381,6 +418,12 @@ impl BdmApp {
             egui::Layout::top_down(egui::Align::LEFT),
             |ui| {
                 ui.set_width(max_width);
+                if !self.demo && !self.is_capture() {
+                    self.storage.card(ui, self.catalog.path.as_deref(), &self.prefs.root);
+                    ui.add_space(12.0);
+                    self.remote.card(ui);
+                    ui.add_space(12.0);
+                }
                 self.modelscope_settings_card(ui);
                 ui.add_space(12.0);
                 self.gelbooru_settings_card(ui);

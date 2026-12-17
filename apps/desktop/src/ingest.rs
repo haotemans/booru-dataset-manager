@@ -453,6 +453,7 @@ fn download_action(managed: bool, local_active: bool, state: &str) -> Option<&'s
 
 #[derive(Default)]
 pub struct IngestSettings {
+    pub(crate) pages: Option<crate::gallery::paged::Pages>,
     #[cfg(test)]
     pub(crate) reveal_original_setting: bool,
     #[cfg(test)]
@@ -547,54 +548,73 @@ impl BdmApp {
         let rejected = bdm_infrastructure::agent::snapshot(&path)
             .map_err(|e| e.to_string())?
             .rejected;
-        let recycled = repo.recycled_media_ids().map_err(|e| e.to_string())?;
-        let mut stored = repo.list_media().map_err(|e| e.to_string())?;
-        stored.retain(|item| !recycled.contains(&(item.id as usize)));
+        use crate::gallery::paged::{Pages, LIMIT};
+        let ids = repo.gallery_directory().map_err(|e| e.to_string())?;
+        let paged = ids.len() > LIMIT;
+        let mut keys: BTreeSet<_> = ids
+            .iter()
+            .rev()
+            .copied()
+            .take(if paged {
+                self.prefs.page_size.clamp(1, 100)
+            } else {
+                LIMIT
+            })
+            .collect();
+        if let Some(crate::app::Dialog::Media(id)) = self.dialog {
+            if ids.binary_search(&id).is_ok() {
+                keys.insert(id);
+            }
+        }
+        let rows = repo.desktop_rows(&keys).map_err(|e| e.to_string())?;
         let records = bdm_ports::CollectionRepository::list(&repo).map_err(|e| e.to_string())?;
+        let activity = repo.gallery_activity().map_err(|e| e.to_string())?;
+        let defer_pairs = activity.has_candidates && self.dialog.is_none();
+        let candidates = if activity.has_candidates && !defer_pairs {
+            repo.list_candidates().map_err(|e| e.to_string())?
+        } else {
+            Vec::new()
+        };
+        let rules = repo.tag_rules().map_err(|e| e.to_string())?;
         self.refresh_collection_records(records)
             .map_err(|e| e.to_string())?;
-        self.ingest.jobs = repo.list_jobs().map_err(|e| e.to_string())?;
-        self.ingest.source_providers = repo.media_source_providers().map_err(|e| e.to_string())?;
-        self.library.media = stored.iter().map(|item| self.media_row(item)).collect();
-        let stored: BTreeMap<usize, StoredMedia> =
-            stored.into_iter().map(|m| (m.id as usize, m)).collect();
-        if self.ingest.stored != stored {
-            let invalid: Vec<_> = self
-                .ingest
-                .stored
-                .iter()
-                .filter(|(id, old)| {
-                    stored.get(id).is_none_or(|new| {
-                        new.thumbnail != old.thumbnail
-                            || new.sha256 != old.sha256
-                            || new.path != old.path
-                            || new.edit != old.edit
-                    })
-                })
-                .map(|(id, _)| *id)
-                .collect();
-            for id in invalid {
+        self.ingest.jobs = activity.downloads;
+        self.workflows.jobs = activity.workflows;
+        self.workflows.older_records = activity.older_records;
+        self.workflows.deferred_pairs = defer_pairs;
+        self.workflows.rules = rules;
+        self.workflows.candidates = candidates;
+        self.workflows.artifacts.clear();
+        self.workflows.annotation_details.clear();
+        self.ingest.source_providers.clear();
+        self.ingest.collection_summaries.clear();
+        self.tags.invalidate();
+        let previous = std::mem::take(&mut self.ingest.stored);
+        self.library.media.clear();
+        let exists = |id: &usize| ids.binary_search(id).is_ok();
+        self.selected_media.retain(exists);
+        self.pending_deletion
+            .retain(|id| exists(id) && previous.contains_key(id));
+        self.review_order.retain(exists);
+        self.action_snapshot.retain(exists);
+        if matches!(self.dialog,Some(crate::app::Dialog::Media(id)) if !exists(&id)) {
+            self.dialog = None;
+        }
+        self.ingest.pages = paged.then(|| Pages::from_ids(ids));
+        self.cache_projection(rows);
+        for (id, old) in previous {
+            if self.ingest.stored.get(&id).is_none_or(|new| {
+                new.thumbnail != old.thumbnail
+                    || new.sha256 != old.sha256
+                    || new.path != old.path
+                    || new.edit != old.edit
+            }) {
                 self.pending_deletion.remove(&id);
                 self.invalidate_review_texture(id);
             }
-            self.tags.invalidate();
-            self.ingest.stored = stored;
+        }
+        if !paged {
             self.rebuild_collection_summaries();
-        }
-        let valid: BTreeSet<_> = self.ingest.stored.keys().copied().collect();
-        self.selected_media.retain(|id| valid.contains(id));
-        self.pending_deletion.retain(|id| valid.contains(id));
-        self.review_order.retain(|id| valid.contains(id));
-        self.action_snapshot.retain(|id| valid.contains(id));
-        if matches!(self.dialog,Some(crate::app::Dialog::Media(id)) if !valid.contains(&id)) {
-            self.dialog = None;
-        }
-        self.reload_workflow_data()?;
-        for id in recycled {
-            self.ingest.source_providers.remove(&id);
-            self.workflows.artifacts.remove(&(id, "tags".into()));
-            self.workflows.artifacts.remove(&(id, "caption".into()));
-            self.workflows.annotation_details.remove(&id);
         }
         if identity != bdm_infrastructure::agent::CatalogObserver::file_identity(&path) {
             self.reset_catalog_projection();

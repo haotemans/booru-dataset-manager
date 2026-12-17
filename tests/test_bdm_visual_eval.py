@@ -1,4 +1,5 @@
 """Exercise the public offline QA CLI. All image bytes and judgments are synthetic."""
+import hashlib
 import json
 from pathlib import Path
 import struct
@@ -56,6 +57,86 @@ class Evaluation(unittest.TestCase):
 
     def score(self, *args, fail=False):
         return self.cli("score", "--observations", self.results, *args, fail=fail)
+
+    def test_intervals_confidence_and_sample_kinds(self):
+        rows = self.prepare(2)
+        for row in rows:
+            row.update(decision="keep", groups=["ordinary_illustration"], watermark=False)
+        write(self.gold, rows)
+        results = [dict(image_sha256=row["image_sha256"], decision="reject", confidence=1.0,
+                        watermark=False, sample_kind="synthetic") for row in rows]
+        write(self.results, results)
+        report = self.score()
+        self.assertEqual(report["v3_groups"]["ordinary_illustration"]["missing"], 98)
+        self.assertEqual(report["wilson95"]["premium_recall"][0], 0)
+        self.assertAlmostEqual(report["wilson95"]["premium_recall"][1], 0.657619772, places=7)
+        self.assertEqual(report["wilson95"]["watermark_accuracy"][1], 1)
+        self.assertIsNone(report["wilson95"]["person_recall"])
+        diagnostic = report["confidence_diagnostic"]
+        self.assertFalse(diagnostic["automatic_policy_change"])
+        self.assertEqual(diagnostic["bins"][0]["bin_lower"], .9)
+        self.assertEqual(diagnostic["bins"][0]["agreement"]["rate"], 0)
+        for bad in [dict(sample_kind="authorized_test_images"), dict(confidence=1.01),
+                    dict(confidence=True), dict(decision=None)]:
+            write(self.results, [{**results[0], **bad}])
+            self.score(fail=True)
+
+    def test_swapped_variants_and_crop_quality(self):
+        row, = self.prepare()
+        sha, crop = row["image_sha256"], "a"*64
+        left = dict(bbox_1000_xyxy=[0, 0, 500, 1000], character_tag="base",
+                    variant_tag="rain", tags=["hood"])
+        right = dict(bbox_1000_xyxy=[500, 0, 1000, 1000], character_tag="base",
+                     variant_tag="formal", tags=["tie"])
+        row.update(instances=[left, right], accepted_crop_sha256=[sha, crop],
+                   improved_crop_sha256=[crop])
+        write(self.gold, [row])
+        result = dict(image_sha256=sha, instances=[
+            dict(left, tags=["tie"], variant_tag="formal"),
+            dict(right, tags=["hood"], variant_tag="rain")], crop_sha256=sha)
+        write(self.results, [result])
+        rates = self.score()["rates"]
+        for key in ("person_count_accuracy", "identity_accuracy", "instance_attribute_omission",
+                    "suspected_attribute_transfer", "crop_acceptance"):
+            self.assertEqual(rates[key]["rate"], 1)
+        self.assertEqual(rates["variant_accuracy"]["rate"], 0)
+        self.assertEqual(rates["crop_improvement"]["rate"], 0)
+        write(self.results, [dict(result, crop_sha256=crop)])
+        self.assertEqual(self.score()["rates"]["crop_improvement"]["rate"], 1)
+        write(self.gold, [dict(row, improved_crop_sha256=[sha])])
+        self.score(fail=True)
+
+    def test_independent_edit_judgment_requires_unchanged_images_and_instructions(self):
+        package = self.images / ("edit-" + "a"*64)
+        package.mkdir()
+        row = dict(schema="bdm-edit-pair-v1", instruction_short="Tint.", instruction_long="Add tint.",
+                   review=dict(model="private-model", reviewer="previous"))
+        for index, side in enumerate(("source", "target")):
+            row[side] = side+".png"
+            (package / row[side]).write_bytes(sample(index))
+            row[side+"_sha256"] = hashlib.sha256(sample(index)).hexdigest()
+        manifest = package / "edit_pairs.jsonl"
+        write(manifest, [row])
+
+        def run(command, fail=False):
+            proc = subprocess.run([sys.executable, SCRIPT, command, "--kind", "synthetic",
+                                   "--gold", self.gold, "--packages", self.images],
+                                  capture_output=True, timeout=15)
+            self.assertEqual(proc.returncode, 2 if fail else 0, proc.stderr)
+            return json.loads(proc.stderr if fail else proc.stdout)
+
+        self.assertEqual(run("edit-blind")["prepared"], 1)
+        self.assertNotIn(b"private-model", self.gold.read_bytes())
+        run("edit-blind", fail=True)
+        self.assertIsNone(run("edit-score")["instruction_accuracy"]["rate"])
+        entry, = read(self.gold)
+        write(self.gold, [dict(entry, instruction_correct=True)])
+        self.assertEqual(run("edit-score")["instruction_accuracy"]["numerator"], 1)
+        write(manifest, [dict(row, instruction_long="Changed.")])
+        run("edit-score", fail=True)
+        write(manifest, [row])
+        (package / "source.png").write_bytes(sample(3))
+        run("edit-score", fail=True)
 
     def test_label_keeps_previous_gold_and_cannot_retarget_images(self):
         rows = self.prepare(2)

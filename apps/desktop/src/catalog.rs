@@ -240,7 +240,11 @@ impl BdmApp {
         }
         let result = bdm_infrastructure::catalog::SqliteCatalog::open(path).and_then(|mut repo| {
             map_step("recover_imports", repo.recover_imports(), &mut detail)?;
-            map_step("recover_repairs", repo.recover_repairs(), &mut detail)?;
+            map_step(
+                "recover_repairs",
+                repo.recover_desktop_repairs(),
+                &mut detail,
+            )?;
             map_step("recover_deletions", repo.recover_deletions(), &mut detail)?;
             map_step(
                 "attach_known_collections",
@@ -254,7 +258,7 @@ impl BdmApp {
             )?;
             map_step(
                 "materialize_artifacts",
-                repo.materialize_artifacts(),
+                repo.materialize_desktop_artifacts(),
                 &mut detail,
             )?;
             map_step("recover_workflows", repo.recover_workflows(), &mut detail)?;

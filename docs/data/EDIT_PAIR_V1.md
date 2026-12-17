@@ -1,6 +1,12 @@
-# 关联图片 → 单条编辑训练数据
+# 关联图片 → 单条与批量编辑训练数据
 
-`bdm edit_pair` 与 stdio MCP 的 `bdm_edit_pair` 调用同一处理器。仅处理明确指定、有权导出的一个有向对。不会枚举同组组合，不更改原图、当前裁剪、审核、去重和标注；反向操作须倒换 ID、SHA、重新看图并独立写指令。此工具不代替外部视觉判断。
+`bdm edit_pair` 与 stdio MCP 的 `bdm_edit_pair` 调用同一处理器。仅导出明确指定、有权处理且通过独立语义审核的有向对。不会枚举同组组合，不更改原图、当前裁剪、审核、去重和标注；反向操作须倒换 ID、SHA、重新看图并独立写指令。此工具不代替外部视觉判断。
+
+## 自动发现候选组（只读）
+
+`bdm edit_pair ... --input discover.json` 或 `bdm_edit_pair` 接收 `{"action":"discover","source":"indexed","limit":4}`。默认按已建的相似候选复合主键遍历，接受 pending / rejected（驳回的是重复假设）。未建相似索引时可改用 `source:"neighbors"` 检查相邻导入记录，不要求 ID 连续。两种操作都使用键集分页，每次最多消费 128 行，限制实际像素探测次数 1–8。把非空 `next_after` 原样放入同一 source 的下一次请求的 `after`；空组也要看游标。到 null 后本轮结束。并发新增的旧键要在下一轮从头发现。
+
+限定不同 SHA、相同当前尺寸及可用审核状态，要求 pHash 距离 ≤8、有版本的余弦相似度 ≥0.95，或共同画师加共同角色/相近同站作品编号之一，再按下文的两图像素、几何、租约及文件版本条件核验。两图需通过独立局部变化和背景稳定性检查。只有提示信息，不自动执行去重、推理或导出。每页按已验证的边构造无环连通组，`representative_id` 仅是稳定的本页最小 ID；**不能拿本页分组做全局训练划分**。对 `groups[].proposals[].inspect` 逐对取图独立复核，`skipped` 中的失败需解决原因后重查。未建关联且不相邻、图像有明显位移、跨页连续关系等情况不会自动汇成完整作品组。
 
 ## 可选：从一组已知关联图中抽取待查看的候选
 
@@ -57,6 +63,24 @@ bdm edit_pair ... --input inspect.json --output /data/review/comparison.png
 `changed_regions` 为共同裁剪结果上归一化到 0–1000 的半开 xyxy，起点向下、终点向上取整。允许 1–16 个互异区域，每个应有变化支持，并共同覆盖所有受支持变化。可声明 1–8 个变化类型（20 种候选，见 schema）。构图与语义是否正确仍须人工或视觉宿主核对。
 
 导出写入 `store/edit-<摘要>/source.png`、`target.png` 和 `edit_pairs.jsonl`，输入重读且比对版本，原生裁后像素无放大。检查回执 `manifest_sha256` 与清单中两个输出 SHA；清单还记录来源图哈希、批注和审核摘要、几何、变化指标、区域及宿主声明。先预留磁盘、同步暂存文件，再用不可覆盖的目录提升；同名包不会改写。若异常中断，仅采用清单和两图校验全部通过的正式包，不要把 `.bdm-pair-*` 暂存目录当成数据。明确的版本冲突请重新检查，不能复用旧审核。分割训练/验证集时把源、目标和其他关联图作为同一组。
+
+## 批量发布与恢复
+
+同一命令/工具，需启用写入。把上面各条通过审核的 `export` 输入去掉 `action` 和 `store` 放入 `items`，外层为 `{"action":"export_batch","store":"/data/edit-exports","items":[…]}`。每次 1–8 个不同方向，逐对串行处理。重复有向 ID、缺少明确审核等结构错误会拒绝整批。运行期逐项复查图片、审核、预览及计划；部分失败退出 2（MCP isError），读取 `completed`、`failed` 和原始 `index`，已成功项不会回滚。`completed[].instruction_grounded` 是把审核过的区域 `<box>…</box>` 和长指令组合而成，只在批量回执里返回，不改变原有 `edit_pairs.jsonl` 格式，不新增未经核实的描述。
+
+原请求重放会重新计算证据，按当前原图再编码，逐个校验已存在的两图和清单，匹配才记为 `reused` 并审计；`published` 只计新增包。需要重新编码所需的临时空间。损坏、缺件、附加文件、链接及证据冲突均不覆盖；改动来源或审核后先重新查看，不可将旧指令自动套用到新版本。普通单条 `export` 仍拒绝重名。训练集划分要全局关联所有来源和已导出的有向对。
+
+### 本地送审收件箱（可选，无网络及模型调用）
+
+使用可信 `bdm`，另建一个空的私有送审目录和一个独立的导出父目录；全部路径均为绝对路径。下例中两步之间**必须实际看图并独立复核语义**。
+
+```sh
+python scripts/bdm_edit_review.py prepare --bdm /opt/bdm --catalog /data/catalog.sqlite3 --project-root /data --library-root /data/library --queue /data/review-01 --source indexed --limit 4
+# 人工或获准宿主完成 /data/review-01/review.json 中的审核，再执行：
+python scripts/bdm_edit_review.py publish --bdm /opt/bdm --catalog /data/catalog.sqlite3 --project-root /data --library-root /data/library --queue /data/review-01 --store /data/edit-exports --allow-writes
+```
+
+`prepare` 只读图库，自动发现一页并逐对保存三联 PNG 和 `review.json`。按每行 `preview` 文件实际查看；不适合或无法确认的设 `decision:"skip"`。通过的设 `decision:"approved"`，并按单条示例填写 `review`，不要更改其余证据。存在 pending 项会拒绝发布。预览损坏请在新的空目录重做；发布中断可复用原送审目录。下一页在新目录加 `--after A B`，A、B 来自 `next_after`。反向需用相同页起点、新目录和 `--reverse` 重新出图。脚本不发送素材、不会自行批准任何候选；外部调用需要另行授权。
 
 ## 边界与复验
 

@@ -136,7 +136,7 @@ pub(super) struct Input {
     pub(super) annotation_sha256: Option<String>,
 }
 
-fn check_managed_roots(repo: &SqliteCatalog, root: &Path) -> Result<(), IngestError> {
+pub(super) fn check_managed_roots(repo: &SqliteCatalog, root: &Path) -> Result<(), IngestError> {
     // Every registered original directory matters, even for a single selected
     // item. Only stream paths: loading full metadata and associations here
     // defeats bounded-memory selection from a large library.

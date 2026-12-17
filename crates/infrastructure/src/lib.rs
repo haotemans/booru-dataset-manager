@@ -16,6 +16,7 @@ pub mod ingest;
 pub mod modelscope;
 pub mod pixiv;
 pub mod providers;
+pub mod remote;
 pub mod visual;
 pub mod volume_budget;
 #[cfg(test)]

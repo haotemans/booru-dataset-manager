@@ -35,6 +35,23 @@ class Runtime(unittest.TestCase):
         self.assertGreaterEqual(rows[-1]["rss_hwm_kib"], max(
             row["rss_kib"] for row in rows if row["kind"] == "sample"))
 
+    @unittest.skipUnless(sys.platform == "linux", "daemon process sampler requires /proc")
+    def test_mixed_soak_uses_public_cli_and_verifies_effects(self):
+        result = subprocess.run([sys.executable, SCRIPTS / "bdm_mixed_soak.py", "--bdm", self.bdm,
+                                 "--seconds", "1", "--interval", "1", "--export-every", "1"],
+                                cwd=self.root, capture_output=True, timeout=35)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertFalse(rows[0]["network"])
+        self.assertEqual(rows[-1]["kind"], "summary")
+        self.assertGreaterEqual(rows[-1]["seconds"], 1)
+        self.assertGreaterEqual(rows[-1]["crops"], 1)
+        self.assertEqual(rows[-1]["crops"], rows[-1]["verified_jobs"])
+        self.assertGreaterEqual(rows[-1]["event_pages"], rows[-1]["crops"])
+        self.assertEqual(rows[-1]["generated_images"], rows[-1]["crops"] + 1)
+        self.assertEqual(rows[-1]["exports"], rows[-1]["crops"])
+        self.assertEqual(rows[-1]["exported_images"], rows[-1]["crops"])
+
     def test_assessment_and_reopened_queue_score_the_same_effective_decision(self):
         images = self.root / "samples"
         library = self.root / "library"

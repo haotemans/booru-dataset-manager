@@ -17,8 +17,13 @@ SCRIPTS = (
     "scripts/modelscope_mcp.py",
     "scripts/pixel_art_publish.py",
     "scripts/portable_batch.py",
+    "scripts/bdm_visual_eval.py",
+    "scripts/bdm_visual_trial.py",
+    "scripts/bdm_vision_host.py",
+    "scripts/bdm_edit_review.py",
 )
-PAYLOAD = (*EXES, *SCRIPTS, "portable.flag", "BUILD.json")
+NOTICES = ("WEBP-NOTICE.txt",)
+PAYLOAD = (*EXES, *SCRIPTS, *NOTICES, "portable.flag", "BUILD.json")
 
 
 def sha256(path):
@@ -75,7 +80,7 @@ def checksums(root):
 def stage(source, root, build):
     root.mkdir()  # Never mix the release with a stale package.
     (root / "scripts").mkdir()
-    for name in (*EXES, *SCRIPTS):
+    for name in (*EXES, *SCRIPTS, *NOTICES):
         path = source / "target/release" / name if name in EXES else source / name
         if path.resolve(strict=True) != source.resolve() / path.relative_to(source):
             raise ValueError(f"Unexpected package input link: {name}")

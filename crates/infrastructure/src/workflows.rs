@@ -728,37 +728,105 @@ impl SqliteCatalog {
     pub fn materialize_artifacts(&self) -> Result<(), IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
-        let media = self.list_media()?;
-        // Never overwrite a manual sidecar while a logical hold is active.
-        // Keep the legacy deletion recovery queue independent of recycle holds.
-        let mut query = storage(self.connection.prepare(
-            "SELECT media_id FROM deletion_journal
-             UNION SELECT media_id FROM agent_reviews WHERE decision='recycled'
-             ORDER BY media_id",
+        self.materialize_artifacts_locked(None)
+    }
+
+    /// V2 writers already emit durable changes in the database transaction
+    /// before they publish a staged sidecar. Replay affected IDs only after
+    /// the initial sweep; any event gap falls back to the streaming sweep.
+    pub fn materialize_desktop_artifacts(&self) -> Result<(), IngestError> {
+        let lock = self.media_lock.clone();
+        let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        storage(self.connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS desktop_artifact_cursor (
+               id INTEGER PRIMARY KEY CHECK(id=1), event_id INTEGER NOT NULL CHECK(event_id>=0));",
         ))?;
-        let held: Vec<i64> = storage(
-            query
-                .query_map([], |r| r.get(0))
-                .and_then(|rows| rows.collect()),
+        let current = storage(
+            self.connection
+                .query_row(
+                    "SELECT event_id FROM desktop_artifact_cursor WHERE id=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional(),
         )?;
-        for artifact in self.list_artifacts()? {
-            if held.binary_search(&artifact.media_id).is_ok() {
-                continue;
-            }
-            if let Some(item) = media.iter().find(|m| m.id == artifact.media_id) {
-                let path = item.path.with_extension(if artifact.kind == "tags" {
-                    "tags.txt"
-                } else {
-                    "txt"
-                });
-                if fs::read_to_string(&path).ok().as_deref() != Some(&artifact.content) {
-                    let mut temp = storage(tempfile::NamedTempFile::new_in(
-                        path.parent().ok_or(IngestError::Storage)?,
-                    ))?;
-                    storage(temp.write_all(artifact.content.as_bytes()))?;
-                    storage(temp.as_file().sync_all())?;
-                    storage(temp.persist(path))?;
+        let initial = self.changes_since(current.unwrap_or(0), 256)?;
+        let target = initial.head;
+        if current.is_none() || initial.snapshot_required {
+            self.materialize_artifacts_locked(None)?;
+        } else {
+            let mut page = initial;
+            loop {
+                if page.snapshot_required {
+                    self.materialize_artifacts_locked(None)?;
+                    break;
                 }
+                let mut affected = BTreeSet::new();
+                for event in page
+                    .events
+                    .into_iter()
+                    .take_while(|event| event.id <= target)
+                {
+                    if matches!(event.topic.as_str(), "annotation" | "media" | "review") {
+                        affected.insert(event.entity_id);
+                    }
+                }
+                for id in affected {
+                    self.materialize_artifacts_locked(Some(id))?;
+                }
+                if page.next_cursor >= target {
+                    break;
+                }
+                page = self.changes_since(page.next_cursor, 256)?;
+            }
+        }
+        // On partial failure the cursor is not advanced; writes are byte-checked
+        // before replay. Do not include events arriving beyond the pinned bound.
+        storage(self.connection.execute(
+            "INSERT INTO desktop_artifact_cursor VALUES(1,?1)
+             ON CONFLICT(id) DO UPDATE SET event_id=excluded.event_id
+             WHERE event_id IS NOT excluded.event_id",
+            [target],
+        ))?;
+        Ok(())
+    }
+
+    fn materialize_artifacts_locked(&self, id: Option<i64>) -> Result<(), IngestError> {
+        // Stream only current, writable materializations. The former loop held
+        // all media and all artifacts and searched the media list for each artifact.
+        let base = "SELECT json_extract(m.metadata,'$.path'), a.kind, a.content
+                    FROM text_artifacts a JOIN media m ON m.id=a.media_id
+                    WHERE a.is_current=1
+                      AND NOT EXISTS(SELECT 1 FROM deletion_journal d WHERE d.media_id=m.id)
+                      AND NOT EXISTS(SELECT 1 FROM agent_reviews r WHERE r.media_id=m.id AND r.decision='recycled')";
+        // Do not use an optional OR constraint: changed IDs need a point lookup.
+        let sql = if id.is_some() {
+            format!("{base} AND a.media_id=?1")
+        } else {
+            base.to_owned()
+        };
+        let mut query = storage(self.connection.prepare_cached(&sql))?;
+        let rows = storage(query.query_map(rusqlite::params_from_iter(id), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        }))?;
+        for row in rows {
+            let (file, kind, content) = storage(row)?;
+            let path = std::path::PathBuf::from(file).with_extension(if kind == "tags" {
+                "tags.txt"
+            } else {
+                "txt"
+            });
+            if fs::read_to_string(&path).ok().as_deref() != Some(&content) {
+                let mut temp = storage(tempfile::NamedTempFile::new_in(
+                    path.parent().ok_or(IngestError::Storage)?,
+                ))?;
+                storage(temp.write_all(content.as_bytes()))?;
+                storage(temp.as_file().sync_all())?;
+                storage(temp.persist(path))?;
             }
         }
         Ok(())

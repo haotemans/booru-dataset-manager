@@ -1,7 +1,8 @@
 //! Bounded, display-only encoded previews. No library files are written here.
 //! The optional disk tier never persists a native crop or an inspection receipt.
 pub(super) mod composition;
-mod disk;
+pub(super) mod disk;
+mod sheet_hint;
 use super::{
     service::{ServiceImage, ServiceReply},
     Settings,
@@ -46,6 +47,8 @@ pub struct PreviewOptions {
 mod large_jpeg_tests;
 #[cfg(test)]
 mod large_png_tests;
+#[cfg(test)]
+mod large_webp_tests;
 #[cfg(test)]
 mod persistent_tests;
 
@@ -236,7 +239,7 @@ pub(super) fn prepare_view(
     dims: (u32, u32),
     selection: bdm_domain::editing::CropRect,
 ) -> Result<Prepared, IngestError> {
-    use crate::ingest::{large_jpeg, large_png, read_capped_bytes, storage};
+    use crate::ingest::{large_jpeg, large_png, large_webp, read_capped_bytes, storage};
     use image::{ImageDecoder, ImageReader};
     use std::io::Seek;
 
@@ -268,10 +271,11 @@ pub(super) fn prepare_view(
         let full_decode_bytes = decoder.total_bytes();
         let reduced = large_png::oversized(dims, full_decode_bytes);
         if reduced
-            && !(format == ImageFormat::Png || (format == ImageFormat::Jpeg && native == dims))
+            && !(matches!(format, ImageFormat::Png | ImageFormat::WebP)
+                || (format == ImageFormat::Jpeg && native == dims))
         {
             return Err(super::contract::feedback("preview_decode_limit",
-                "Over-budget images require a static non-interlaced PNG or whole-view sequential JPEG. No reduced WebP, JPEG tiles or native JPEG crops.", None));
+                "Over-budget images require static non-interlaced PNG, simple opaque lossy WebP or whole-view sequential JPEG. No JPEG tiles or native JPEG crops.", None));
         }
         let orientation = decoder
             .orientation()
@@ -283,6 +287,14 @@ pub(super) fn prepare_view(
             if format == ImageFormat::Jpeg {
                 let bytes = read_capped_bytes(path)?;
                 (large_jpeg::render(&bytes, dims, edge)?, "jpeg_scaled_idct")
+            } else if format == ImageFormat::WebP {
+                let bytes = read_capped_bytes(path)?;
+                let display = large_webp::render(&bytes, dims, selection, edge).map_err(|e| match e {
+                    IngestError::InvalidMedia => super::contract::feedback("preview_decode_limit",
+                        "Require an intact simple opaque VP8 WebP; odd-origin tiles must fit a 64 MiB unscaled RGB buffer.", None),
+                    other => other,
+                })?;
+                (display, "webp_vp8_region")
             } else {
                 storage(file.rewind())?;
                 (
@@ -388,7 +400,7 @@ fn prepare_sized(
             stats: cache.stats,
         });
     }
-    let (image, facts) = load()?;
+    let (image, mut facts) = load()?;
     let native = native_override.unwrap_or_else(|| image.dimensions());
     let edge = u32::from(options.max_edge);
     let display = if image.width() > edge || image.height() > edge {
@@ -397,6 +409,11 @@ fn prepare_sized(
         image
     };
     let dimensions = display.dimensions();
+    if native_override.is_some() && facts.get("source_dimensions") == Some(&json!(native)) {
+        if let Some(candidate) = sheet_hint::detect(&display) {
+            facts["grid_candidate"] = candidate;
+        }
+    }
     let mut buffer = std::io::Cursor::new(Vec::new());
     let mime_type = match options.format {
         PreviewFormat::Png => {

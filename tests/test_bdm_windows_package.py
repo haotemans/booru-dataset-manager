@@ -46,6 +46,7 @@ class PackageTests(unittest.TestCase):
             (source / "target/release" / name).write_bytes(header + name.encode())
         for name in package.SCRIPTS:
             (source / name).write_text("# script")
+        (source / "WEBP-NOTICE.txt").write_text("Fixture license notice")
         (source / ".env").write_text("not part of the package")
         self.build = {"commit": "a" * 40, "run_id": 123, "attempt": 1}
         self.digest = package.stage(source, source / "stage", self.build)
@@ -59,7 +60,11 @@ class PackageTests(unittest.TestCase):
         self.verify()
         self.assertFalse((self.copy / ".env").exists())
         self.assertEqual(json.loads((self.copy / "BUILD.json").read_bytes()), self.build)
-        self.assertEqual(len((self.copy / "SHA256SUMS").read_text().splitlines()), 9)
+        self.assertEqual(len((self.copy / "SHA256SUMS").read_text().splitlines()), 14)
+        self.assertEqual((self.copy / "WEBP-NOTICE.txt").read_text(), "Fixture license notice")
+        for name in ("bdm_visual_eval.py", "bdm_visual_trial.py",
+                     "bdm_vision_host.py", "bdm_edit_review.py"):
+            self.assertTrue((self.copy / "scripts" / name).is_file())
         self.assertTrue((self.copy / "scripts" / "portable_batch.py").is_file())
 
     def test_wrong_attempt_rejected_even_for_same_commit(self):

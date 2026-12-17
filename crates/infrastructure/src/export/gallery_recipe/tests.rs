@@ -149,3 +149,463 @@ fn foreign_outputs_missing_scores_and_unsupported_captions_are_never_promoted() 
     assert_eq!(fs::read(manual).unwrap(), b"human");
     assert!(f.repo.list_workflows().unwrap().is_empty());
 }
+
+fn batch_fixture(n: i64) -> (Fixture, Selection) {
+    let (mut f, mut s) = gallery();
+    let mut m = f.repo.media_by_id(1).unwrap().unwrap();
+    f.repo.review_artifact(1, "tags").unwrap();
+    let tx = f.repo.connection.transaction().unwrap();
+    for i in 2..=n {
+        m.id = i;
+        m.post.id = i;
+        m.path = s.library.join(format!("source_{i}.png"));
+        let img = image::RgbImage::from_pixel(16, 16, image::Rgb([0, i as u8, (i >> 8) as u8]));
+        img.save(&m.path).unwrap();
+        let bytes = fs::read(&m.path).unwrap();
+        m.sha256 = format!("{:x}", Sha256::digest(&bytes));
+        m.source_sha256 = m.sha256.clone();
+        m.post.md5 = format!("{:x}", md5::Md5::digest(&bytes));
+        m.post.file_size = bytes.len() as u64;
+        m.post.image_width = 16;
+        m.post.image_height = 16;
+        let tags = "colorful, gradient";
+        fs::write(m.path.with_extension("tags.txt"), tags).unwrap();
+        tx.execute(
+            "INSERT INTO media(id,md5,metadata,keep) VALUES(?1,?2,?3,1)",
+            rusqlite::params![i, &m.post.md5, serde_json::to_string(&m).unwrap()],
+        )
+        .unwrap();
+        tx.execute("INSERT INTO text_artifacts(media_id,kind,content,sha256,provenance,state,reviewed) VALUES(?1,'tags',?2,?3,'test','complete',1)",rusqlite::params![i,tags,hash(tags).to_string()]).unwrap();
+    }
+    tx.commit().unwrap();
+    s.images.clear();
+    s.recipe.validation_basis_points = 5000;
+    (f, s)
+}
+
+#[test]
+fn v318_final_curated_score_used_without_synthesizing_missing_ratings() {
+    let (f, mut s) = batch_fixture(2);
+    s.recipe.minimum_quality_score = Some(85);
+    let report = json!({"media_id":1,"expected_sha256":f.repo.media_by_id(1).unwrap().unwrap().sha256,"model":"synthetic","stage":"final","decision":"keep","curation_route":{"policy":"curation_v1","queue":"premium"},
+      "curation":{"scores":{"aesthetics":85,"technical_quality":56}}});
+    f.repo.connection.execute("INSERT INTO agent_reviews(media_id,image_sha256,decision,report) SELECT id,json_extract(metadata,'$.sha256'),'keep',?1 FROM media WHERE id=1",[report.to_string()]).unwrap();
+    let plan = s
+        .inspect_batches(&f.repo, true, 128, MissingScore::AwaitReview)
+        .unwrap();
+    assert_eq!(plan.summary().planned, 1);
+    assert_eq!(plan.summary().excluded["awaiting_aesthetic"], 1);
+    let mut s = Selection {
+        images: BTreeMap::new(),
+        recipe: plan.request().recipe.clone(),
+        output: plan.request().output.clone(),
+        library: plan.request().library.clone(),
+        related: vec![],
+    };
+    s.recipe.minimum_quality_score = Some(86);
+    let plan = s
+        .inspect_batches(&f.repo, true, 128, MissingScore::KeepHumanReviewed)
+        .unwrap();
+    assert_eq!(plan.summary().planned, 1);
+    assert_eq!(plan.summary().excluded["below_floor"], 1);
+}
+
+fn execute_batch(n: i64) {
+    let (mut f, mut s) = batch_fixture(n);
+    let output = s.output.clone();
+    let mut planned = n as usize;
+    if n >= 257 {
+        // A filtered-out bridge is in neither exported part.
+        s.related = vec![[1, 129], [129, n]];
+        f.repo.set_media_keep(129, false).unwrap();
+        planned -= 1;
+    }
+    let p = s
+        .inspect_batches(&f.repo, true, 128, MissingScore::Exclude)
+        .unwrap();
+    let expected = p.summary().selection_sha256;
+    assert_eq!(p.summary().planned, planned);
+    let pause = AtomicBool::new(false);
+    let manifest = if n >= 257 {
+        let s = Selection {
+            images: BTreeMap::new(),
+            recipe: p.request().recipe.clone(),
+            output: output.clone(),
+            library: p.request().library.clone(),
+            related: p.request().related.clone(),
+        };
+        assert!(p
+            .export(&mut f.repo, &pause, |_, _| pause
+                .store(true, std::sync::atomic::Ordering::Relaxed))
+            .is_err());
+        assert!(!output.join("manifest.json").exists());
+        let receipt = output.join("part-000000/part.json");
+        let prior = identity(&receipt).unwrap();
+        let path = f.directory.path().join("catalog.sqlite3");
+        f.repo = SqliteCatalog::connect_existing(&path, false).unwrap();
+        let resumed = s
+            .inspect_batches(&f.repo, true, 128, MissingScore::Exclude)
+            .unwrap();
+        assert!(resumed.is_resume());
+        assert_eq!(resumed.summary().selection_sha256, expected);
+        let path = resumed
+            .export(&mut f.repo, &AtomicBool::new(false), |_, _| {})
+            .unwrap();
+        assert_eq!(identity(&receipt).unwrap(), prior);
+        path
+    } else {
+        p.export(&mut f.repo, &pause, |_, _| {}).unwrap()
+    };
+    let manifest: Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+    let mut ids = BTreeSet::new();
+    let mut linked = Vec::new();
+    for part in manifest["parts"].as_array().unwrap() {
+        let ordinal = part["ordinal"].as_u64().unwrap();
+        let dir = output.join(format!("part-{ordinal:06}"));
+        let receipt = dir.join(format!(
+            "snapshot/recipe-{}.json",
+            part["receipt_sha256"].as_str().unwrap()
+        ));
+        let data: Value = serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
+        for sample in data["samples"].as_array().unwrap() {
+            let a = &sample["assignment"];
+            let id = a["asset_id"].as_i64().unwrap();
+            assert!(ids.insert(id));
+            assert_eq!(
+                super::super::file_sha(&dir.join("images").join(sample["image"].as_str().unwrap()))
+                    .unwrap(),
+                a["image_sha256"]
+            );
+            if n >= 257 && (id == 1 || id == n) {
+                assert_eq!(a["cohort_id"], 1);
+                linked.push(a["partition"].clone());
+            }
+        }
+    }
+    assert_eq!(ids.len(), planned);
+    if n >= 257 {
+        assert_eq!(linked.len(), 2);
+        assert_eq!(linked[0], linked[1]);
+    }
+    println!(
+        "batch_export source={n} verified={planned} parts={} fingerprint={expected}",
+        manifest["parts"].as_array().unwrap().len()
+    );
+}
+
+#[test]
+fn v312_v315_v317_filtered_bridge_and_verified_resume() {
+    execute_batch(258);
+}
+
+#[test]
+#[ignore = "creates and verifies 1000 independent PNG files with complete snapshots"]
+fn v313_thousand_files() {
+    execute_batch(1001);
+}
+
+#[test]
+fn v316_changed_catalog_and_tampered_part_cannot_finish() {
+    let (mut f, s) = batch_fixture(3);
+    let p = s
+        .inspect_batches(&f.repo, true, 1, MissingScore::Exclude)
+        .unwrap();
+    let output = p.request().output.clone();
+    let request = || Selection {
+        images: BTreeMap::new(),
+        recipe: p.request().recipe.clone(),
+        output: output.clone(),
+        library: p.request().library.clone(),
+        related: vec![],
+    };
+    let (s, s2) = (request(), request());
+    let pause = AtomicBool::new(false);
+    assert!(p
+        .export(&mut f.repo, &pause, |_, _| pause
+            .store(true, std::sync::atomic::Ordering::Relaxed))
+        .is_err());
+    f.repo.set_media_keep(3, false).unwrap();
+    assert!(s
+        .inspect_batches(&f.repo, true, 1, MissingScore::Exclude)
+        .is_err());
+    f.repo.set_media_keep(3, true).unwrap();
+    let p = s2
+        .inspect_batches(&f.repo, true, 1, MissingScore::Exclude)
+        .unwrap();
+    fs::write(
+        output.join("part-000000/images/media_1.txt"),
+        "human change",
+    )
+    .unwrap();
+    assert!(p
+        .export(&mut f.repo, &AtomicBool::new(false), |_, _| {})
+        .is_err());
+    assert!(!output.join("manifest.json").exists());
+}
+
+#[test]
+#[ignore = "real SQLite catalog graph, metadata only; no million-file copy"]
+fn v314_million_graph_with_filtered_rows() {
+    let (f, mut s) = batch_fixture(1);
+    let mut start = 2;
+    // Deliberately synthetic metadata: this exercises exactly the indexed
+    // global planning step, not file validation or real visual assessment.
+    for n in [1, 255, 256, 257, 513, 1000, 10_000, 100_000, 1_000_000] {
+        if n >= start {
+            let tx = f.repo.connection.unchecked_transaction().unwrap();
+            tx.execute(
+                "WITH RECURSIVE cnt(i) AS (SELECT ?1 UNION ALL SELECT i+1 FROM cnt WHERE i<?2)
+             INSERT INTO media(id,md5,metadata,keep)
+             SELECT i,printf('%032x',i),json_object('sha256',printf('%064x',i)),1 FROM cnt",
+                rusqlite::params![start, n],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO text_artifacts(media_id,kind,content,sha256,provenance,state,reviewed)
+               SELECT id,'tags','tag','x','test','complete',1 FROM media WHERE id>=?1",
+                [start],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            start = n + 1;
+        }
+        s.related = if n >= 257 {
+            vec![[1, 129], [129, n]]
+        } else {
+            vec![]
+        };
+        let t = std::time::Instant::now();
+        let graph = batches::graph(&f.repo, &s, true).unwrap();
+        assert_eq!(graph.selected.len(), n as usize);
+        let mut total = 0;
+        for group in graph.selected.chunks(128) {
+            let records = batches::subset(&s, group);
+            assert_eq!(records.images.len(), group.len());
+            total += records.images.len();
+        }
+        assert_eq!(total, n as usize);
+        if n >= 257 {
+            assert_eq!(graph.selected.last().unwrap().split.cohort_id, 1);
+        }
+        println!(
+            "synthetic_sqlite_partition n={n} batches={} elapsed_ms={:.3}",
+            graph.selected.len().div_ceil(128),
+            t.elapsed().as_secs_f64() * 1000.
+        );
+    }
+    f.repo
+        .connection
+        .execute("UPDATE media SET keep=0 WHERE id=129", [])
+        .unwrap();
+    let graph = batches::graph(&f.repo, &s, true).unwrap();
+    assert_eq!(graph.selected.len(), 999_999);
+    assert_eq!(graph.selected.last().unwrap().split.cohort_id, 1);
+}
+
+#[test]
+fn v315_unselected_duplicate_and_derivative_chains_stay_together() {
+    let (f, mut s) = batch_fixture(4);
+    f.repo
+        .connection
+        .execute("INSERT INTO duplicate_candidates VALUES(1,2,'{}')", [])
+        .unwrap();
+    f.repo.connection.execute("UPDATE media SET metadata=json_set(metadata,'$.source_sha256',(SELECT json_extract(metadata,'$.sha256') FROM media WHERE id=2)) WHERE id=3",[]).unwrap();
+    s.related = vec![[3, 4]];
+    s.resolve_ids(&f.repo, [1, 4]).unwrap();
+    let graph = batches::graph(&f.repo, &s, false).unwrap();
+    assert_eq!(graph.selected[0].split.cohort_id, 1);
+    assert_eq!(graph.selected[1].split.cohort_id, 1);
+}
+
+#[test]
+fn all_kept_counts_unapproved_tags_without_including_or_blocking_them() {
+    let (f, s) = batch_fixture(4);
+    f.repo
+        .connection
+        .execute("UPDATE text_artifacts SET reviewed=0 WHERE media_id=2", [])
+        .unwrap();
+    f.repo
+        .connection
+        .execute(
+            "UPDATE text_artifacts SET state='pending' WHERE media_id=3",
+            [],
+        )
+        .unwrap();
+    let plan = s
+        .inspect_batches(&f.repo, true, 128, MissingScore::Exclude)
+        .unwrap();
+    assert_eq!(plan.summary().planned, 2);
+    assert_eq!(plan.summary().excluded["unreviewed_tags"], 1);
+    assert_eq!(plan.summary().excluded["missing_tags"], 1);
+}
+
+#[test]
+fn changed_completed_part_blocks_final_publication() {
+    let (mut f, s) = batch_fixture(3);
+    let output = s.output.clone();
+    let plan = s
+        .inspect_batches(&f.repo, true, 1, MissingScore::Exclude)
+        .unwrap();
+    let result = plan.export(&mut f.repo, &AtomicBool::new(false), |n, _| {
+        if n == 2 {
+            fs::write(
+                output.join("part-000000/images/annotations.jsonl"),
+                "changed",
+            )
+            .unwrap();
+        }
+    });
+    assert!(result.is_err());
+    assert!(!output.join("manifest.json").exists());
+}
+
+// Abrupt process exit deliberately skips TempDir, SQLite, and lock destructors.
+// The parent, not the interrupted worker, owns the synthetic fixture's lifetime.
+#[test]
+fn v317_reopen_after_abrupt_worker_exit() {
+    const CHILD: &str = "BDM_TEST_RECIPE_CHILD_STDIN";
+    if std::env::var_os(CHILD).is_some() {
+        let (root, recipe): (PathBuf, Recipe) = serde_json::from_reader(std::io::stdin()).unwrap();
+        assert!(root.starts_with(std::env::temp_dir()));
+        let mut repo =
+            SqliteCatalog::connect_existing(&root.join("catalog.sqlite3"), false).unwrap();
+        let request = Selection {
+            recipe,
+            images: BTreeMap::new(),
+            library: root.join("library"),
+            output: root.join("训练配方"),
+            related: vec![],
+        };
+        let plan = request
+            .inspect_batches(&repo, true, 1, MissingScore::Exclude)
+            .unwrap();
+        let _ = plan.export(&mut repo, &AtomicBool::new(false), |_, _| {
+            std::process::exit(73)
+        });
+        panic!("child did not publish its first part");
+    }
+    let (mut f, s) = batch_fixture(3);
+    let mut process = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "export::gallery_recipe::tests::v317_reopen_after_abrupt_worker_exit",
+        ])
+        .env(CHILD, "1")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(
+        process.stdin.take().unwrap(),
+        &(f.directory.path(), &s.recipe),
+    )
+    .unwrap();
+    assert_eq!(process.wait().unwrap().code(), Some(73));
+    assert!(!s.output.join("manifest.json").exists());
+    let receipt = s.output.join("part-000000/part.json");
+    let prior = identity(&receipt).unwrap();
+    let plan = s
+        .inspect_batches(&f.repo, true, 1, MissingScore::Exclude)
+        .unwrap();
+    assert!(plan.is_resume());
+    let path = plan
+        .export(&mut f.repo, &AtomicBool::new(false), |_, _| {})
+        .unwrap();
+    assert!(path.is_file());
+    assert_eq!(identity(&receipt).unwrap(), prior);
+}
+
+#[test]
+fn v315_audited_edit_pairs_include_historical_bridges() {
+    let (f, mut s) = batch_fixture(4);
+    for (action, ids) in [("edit_pair_export", [1, 80]), ("edit_pair_reuse", [80, 4])] {
+        f.repo
+            .connection
+            .execute(
+                "INSERT INTO audit_log(action,metadata) VALUES(?1,?2)",
+                rusqlite::params![action, json!({"media_ids":ids}).to_string()],
+            )
+            .unwrap();
+    }
+    s.resolve_ids(&f.repo, [1, 4]).unwrap();
+    let graph = batches::graph(&f.repo, &s, false).unwrap();
+    assert_eq!(graph.selected.len(), 2);
+    assert_eq!(graph.selected[0].split.cohort_id, 1);
+    assert_eq!(graph.selected[1].split.cohort_id, 1);
+}
+
+#[test]
+fn v318_wrong_review_image_cannot_pass_aesthetic_floor() {
+    let (f, mut s) = batch_fixture(1);
+    s.recipe.minimum_quality_score = Some(85);
+    let report = json!({"media_id":1,"expected_sha256":"0".repeat(64),"stage":"final","decision":"keep",
+        "curation_route":{"policy":"curation_v1","queue":"premium"},"curation":{"scores":{"aesthetics":100}}});
+    f.repo.connection.execute("INSERT INTO agent_reviews(media_id,image_sha256,decision,report) SELECT id,json_extract(metadata,'$.sha256'),'keep',?1 FROM media WHERE id=1",[report.to_string()]).unwrap();
+    let plan = s
+        .inspect_batches(&f.repo, true, 128, MissingScore::Exclude)
+        .unwrap();
+    assert_eq!(plan.summary().planned, 0);
+    assert_eq!(plan.summary().excluded["missing_aesthetic"], 1);
+}
+
+#[test]
+fn unreviewed_final_tags_bound_to_current_frame_can_export() {
+    let (mut f, s) = batch_fixture(1);
+    f.repo
+        .connection
+        .execute("UPDATE text_artifacts SET reviewed=0 WHERE media_id=1", [])
+        .unwrap();
+    let media = f.repo.media_by_id(1).unwrap().unwrap();
+    f.repo
+        .save_annotation_details(
+            media.id,
+            &AnnotationDetails {
+                tags_image_sha256: Some(media.sha256),
+                tags_content_sha256: Some(hash("colorful, gradient").to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let plan = s
+        .inspect_batches(&f.repo, true, 128, MissingScore::Exclude)
+        .unwrap();
+    assert_eq!(plan.summary().planned, 1);
+    assert!(plan
+        .export(&mut f.repo, &AtomicBool::new(false), |_, _| {})
+        .unwrap()
+        .is_file());
+}
+
+#[test]
+fn v316_external_catalog_change_fences_the_final_manifest() {
+    let (f, s) = batch_fixture(3);
+    let plan = s
+        .inspect_batches(&f.repo, true, 2, MissingScore::Exclude)
+        .unwrap();
+    let revision = batches::catalog_revision(&f.repo).unwrap();
+    let db = f.directory.path().join("catalog.sqlite3");
+    let writer = SqliteCatalog::connect_existing(&db, false).unwrap();
+    writer
+        .connection
+        .execute("INSERT INTO duplicate_candidates VALUES(1,3,'{}')", [])
+        .unwrap();
+    let manifest = plan.request().output.join("manifest.json");
+    assert!(batches::publish_verified(&f.repo, &plan, revision, &manifest, b"{}").is_err());
+    assert!(!manifest.exists());
+}
+
+#[test]
+fn v316_unexpected_image_in_part_blocks_completion() {
+    let (mut f, s) = batch_fixture(2);
+    let output = s.output.clone();
+    let plan = s
+        .inspect_batches(&f.repo, true, 1, MissingScore::Exclude)
+        .unwrap();
+    let result = plan.export(&mut f.repo, &AtomicBool::new(false), |n, _| {
+        if n == 1 {
+            let images = output.join("part-000000/images");
+            fs::copy(images.join("media_1.png"), images.join("unexpected.png")).unwrap();
+        }
+    });
+    assert!(result.is_err());
+    assert!(!output.join("manifest.json").exists());
+}

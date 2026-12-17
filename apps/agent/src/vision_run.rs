@@ -1,7 +1,9 @@
 //! Opt-in local host bridge. The host controls actual model execution;
 //! only BDM can hold the lease, choose the operation or submit a write.
 mod pipe;
-use bdm_infrastructure::agent::{operation_schema, AgentService, ServiceReply};
+use bdm_infrastructure::agent::{
+    operation_schema, AgentService, ServiceReply, VisionOutcome, VisionTelemetry,
+};
 use pipe::Pipe;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -21,6 +23,10 @@ struct Config {
     max_calls: usize,
     workers: usize,
     timeout_seconds: u64,
+    #[serde(default)]
+    joint_finish: bool,
+    #[serde(default)]
+    retry_unconfirmed_request_ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -28,6 +34,8 @@ struct Config {
 struct Hello {
     prefix_sha256: String,
     available_models: Vec<String>,
+    #[serde(default)]
+    joint_finish: bool,
 }
 
 #[derive(Deserialize)]
@@ -43,6 +51,7 @@ struct Answer {
     elapsed_ms: Option<u32>,
     cost_microusd: Option<u32>,
     payload: Value,
+    annotation: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -57,6 +66,7 @@ enum Response {
 struct Failure {
     request_id: String,
     error: FailureKind,
+    usage: Option<VisionTelemetry>,
 }
 
 #[derive(Deserialize)]
@@ -84,10 +94,49 @@ struct Work {
     model: String,
     task: &'static str,
     covered: Vec<String>,
+    joint: Vec<String>,
+}
+
+impl Answer {
+    fn telemetry(&self) -> VisionTelemetry {
+        VisionTelemetry {
+            model: Some(self.model.clone()),
+            model_version: Some(self.model_version.clone()),
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cached_input_tokens: self.cached_input_tokens,
+            elapsed_ms: self.elapsed_ms,
+            cost_microusd: self.cost_microusd,
+        }
+    }
+}
+
+fn inject_model(payload: &mut Value, model: &str) -> Result<(), &'static str> {
+    let payload = payload.as_object_mut().ok_or("invalid_payload")?;
+    // The actual host may never supply application-owned authority, usage
+    // fields or a next-item claim inside either child of a compound request.
+    for key in [
+        "model",
+        "host_usage",
+        "stage",
+        "media_id",
+        "expected_sha256",
+        "expected_annotation_revision",
+        "overwrite",
+        "require_final_assessment",
+        "review_reasons",
+        "next_owner",
+    ] {
+        if payload.contains_key(key) {
+            return Err("reserved_payload_field");
+        }
+    }
+    payload.insert("model".into(), json!(model));
+    Ok(())
 }
 
 impl Work {
-    fn commit(self, service: &AgentService, mut reply: Answer) -> Result<Value, &'static str> {
+    fn commit(mut self, service: &AgentService, mut reply: Answer) -> Result<Value, &'static str> {
         if reply.inspected_preview_sha256 != self.preview_sha
             || reply.model != self.model
             || reply.model.eq_ignore_ascii_case("unknown")
@@ -95,51 +144,62 @@ impl Work {
         {
             return Err("inspection_or_model_mismatch");
         }
-        let payload = reply.payload.as_object_mut().ok_or("invalid_payload")?;
-        // Do not let a host provide standalone-only flags, the write envelope
-        // or usage fields independently of the checked model response.
-        for key in [
-            "model",
-            "host_usage",
-            "stage",
-            "media_id",
-            "expected_sha256",
-            "expected_annotation_revision",
-            "overwrite",
-            "require_final_assessment",
-            "review_reasons",
-        ] {
-            if payload.contains_key(key) {
-                return Err("reserved_payload_field");
-            }
+        inject_model(&mut reply.payload, &reply.model)?;
+        let combine = !self.joint.is_empty()
+            && reply.payload["decision"] == "keep"
+            && reply.payload["crop_candidate"] != true;
+        if combine != reply.annotation.is_some() {
+            return Err("invalid_joint_annotation");
         }
-        payload.insert("model".into(), json!(reply.model));
-        payload.insert(
-            "host_usage".into(),
-            json!({
-                "task": self.task,"model_version":reply.model_version, "covered_tasks":self.covered,
-                "input_tokens":reply.input_tokens,"output_tokens":reply.output_tokens,
-                "cached_input_tokens":reply.cached_input_tokens,
-                "cost_microusd":reply.cost_microusd,"elapsed_ms":reply.elapsed_ms
-            }),
-        );
+        if let Some(annotation) = &mut reply.annotation {
+            inject_model(annotation, &reply.model)?;
+            self.covered.extend(self.joint);
+        }
+        reply.payload["host_usage"] = json!({
+            "task":self.task,"model_version":reply.model_version,"covered_tasks":self.covered,
+            "input_tokens":reply.input_tokens,"output_tokens":reply.output_tokens,
+            "cached_input_tokens":reply.cached_input_tokens,"cost_microusd":reply.cost_microusd,
+            "elapsed_ms":reply.elapsed_ms
+        });
         let mut input = self.envelope.clone();
         input["request_id"] = json!(self.request_id);
-        input["payload"] = reply.payload;
-        let saved = service.execute(self.operation, input);
+        let op = if let Some(annotation) = reply.annotation {
+            // Billing belongs to the assessment child ONCE, even if validation
+            // defers the image or the annotation requires a correction.
+            input["payload"] = json!({"assessment":reply.payload,"annotation":annotation});
+            "work_finish"
+        } else {
+            input["payload"] = reply.payload;
+            self.operation
+        };
+        let mut saved = service.execute(op, input);
         if saved.is_error {
-            return Err("service_rejected_result");
+            return Err(if saved.metadata["assessment_saved"] == true {
+                "assessment_saved_annotation_rejected"
+            } else {
+                "service_rejected_result"
+            });
+        }
+        if combine {
+            saved.metadata["host_usage"] = saved.metadata["assessment"]["host_usage"].take();
+            for key in ["saved", "preserved"] {
+                saved.metadata[key] = saved.metadata["annotation"][key].clone();
+            }
         }
         let next = &saved.metadata["next_stage"];
-        if next == "annotation" || next == "crop" {
-            // Never apply a crop or assume the next stage has inspected the
-            // image. A new lease must receive its own complete preview.
-            if service.execute("work_release", self.envelope).is_error {
-                return Err("write_saved_check_job_status");
-            }
+        if (next == "annotation" || next == "crop")
+            && service.execute("work_release", self.envelope).is_error
+        {
+            return Err("write_saved_check_job_status");
         }
         Ok(saved.metadata)
     }
+}
+
+struct Ready {
+    view: ServiceReply,
+    prepared_ms: u64,
+    ready_at: Instant,
 }
 
 #[derive(Default)]
@@ -200,13 +260,14 @@ impl Runner<'_> {
         &self,
         sequence: usize,
         stats: &mut Counters,
-    ) -> Result<Option<ServiceReply>, &'static str> {
+    ) -> Result<Option<Ready>, &'static str> {
         let start = Instant::now();
         let view = self.service.execute("work_next",json!({
             "job_id":self.config.job_id,"owner":"bdm-vision-run",
             "request_id":format!("vision:{}:{}:{sequence}",self.config.job_id,self.config.run_id)
         }));
-        stats.prepared_ms += start.elapsed().as_millis();
+        let prepared_ms = start.elapsed().as_millis() as u64;
+        stats.prepared_ms += u128::from(prepared_ms);
         if view.metadata["claim"]["replayed"] == true || view.metadata["replayed"] == true {
             return Err("run_id_reused");
         }
@@ -220,10 +281,15 @@ impl Runner<'_> {
         if view.metadata["items"].as_array().is_some_and(Vec::is_empty) {
             return Ok(None);
         }
-        Ok(Some(view))
+        Ok(Some(Ready {
+            view,
+            prepared_ms,
+            ready_at: Instant::now(),
+        }))
     }
 
-    fn offer(&self, view: &mut ServiceReply, stats: &mut Counters) -> Result<Work, &'static str> {
+    fn offer(&self, ready: &mut Ready, stats: &mut Counters) -> Result<Work, &'static str> {
+        let view = &mut ready.view;
         let m = &view.metadata;
         let envelope = m["work"].clone();
         let context = &m["vision_context"];
@@ -235,6 +301,23 @@ impl Runner<'_> {
             .filter(|key| *key != "review")
             .cloned()
             .collect();
+        let mut joint = Vec::new();
+        if self.config.joint_finish && self.host.joint_finish && operation == "work_assess" {
+            let candidate =
+                json!({"stage":"annotation","routes":context["joint_annotation_routes"]});
+            if self
+                .route(&candidate)
+                .is_ok_and(|(_, _, chosen)| chosen == model)
+            {
+                joint = candidate["routes"]
+                    .as_object()
+                    .ok_or("missing_route")?
+                    .keys()
+                    .filter(|k| *k != "review")
+                    .cloned()
+                    .collect();
+            }
+        }
         let image = view.image.take().ok_or("missing_preview")?;
         let preview_sha = format!("{:x}", Sha256::digest(&image.bytes));
         if context["prefix_sha256"] != self.host.prefix_sha256
@@ -256,6 +339,7 @@ impl Runner<'_> {
                     envelope["lease_token"], // inside the digest only; bind across independent catalogs
                     context,
                     preview_sha,
+                    joint,
                     model
                 ])
                 .to_string()
@@ -272,13 +356,33 @@ impl Runner<'_> {
         }
         let header = json!({"event":"infer","request_id":request_id,"operation":operation,
             "task":task,"covered_tasks":covered,"model":model,"vision_context":context,
+            "joint_finish":!joint.is_empty(),"joint_annotation_tasks":joint,
             "job_id":self.config.job_id,"work_id":envelope["work_id"],"generation":envelope["generation"],
             "media_id":m["id"],"dimensions":m["dimensions"],"view_transform":m["view_transform"],
             "display_preview":m["display_preview"],"display_dimensions":m["display_dimensions"],
             "tag_vocabulary":m["tag_vocabulary"],"characters":m["characters"],
             "character_hierarchy":m["character_hierarchy"],"illustration_filter":m["illustration_filter"],
             "remaining_calls_after_dispatch":self.config.max_calls-stats.offered-1});
-        self.pipe.write(header, Some(image))?;
+        // The intent must commit before the host sees even the first byte.
+        let retry = &self.config.retry_unconfirmed_request_ids;
+        let frame = Pipe::encode(header, Some(image))?;
+        if !self
+            .service
+            .prepare_vision_attempt(
+                &envelope,
+                &frame.0,
+                ready.prepared_ms,
+                ready.ready_at.elapsed().as_millis() as u64,
+                retry,
+            )
+            .map_err(|_| "dispatch_journal_failed")?
+        {
+            return Err("unconfirmed_dispatch_requires_review");
+        }
+        self.pipe.write_encoded(frame.1)?;
+        self.service
+            .mark_vision_sent(&request_id)
+            .map_err(|_| "dispatch_confirmation_failed")?;
         stats.offered += 1;
         Ok(Work {
             envelope,
@@ -288,12 +392,13 @@ impl Runner<'_> {
             model,
             task,
             covered,
+            joint,
         })
     }
 
     fn pump(&self, stats: &mut Counters) -> Result<&'static str, &'static str> {
         let mut pending = BTreeMap::new();
-        let mut ready: Option<ServiceReply> = None;
+        let mut ready: Option<Ready> = None;
         let mut sequence = 0;
         let deadline = Duration::from_secs(self.config.timeout_seconds);
         let cap = self.plan["vision_agent"]["max_in_flight"]
@@ -328,7 +433,10 @@ impl Runner<'_> {
                         stats.in_flight_peak = stats.in_flight_peak.max(pending.len());
                         ready = None;
                     }
-                    Err("pipe_write_error") => return Err("pipe_write_error"),
+                    Err(e @ ("pipe_write_error" | "dispatch_confirmation_failed")) => {
+                        ready = None; // Possibly sent. Do not release to a new claimant.
+                        return Err(e);
+                    }
                     Err(e) => {
                         stop = Some(e);
                         break;
@@ -356,25 +464,62 @@ impl Runner<'_> {
             let (sent, work) = pending.remove(id).ok_or("unknown_or_duplicate_response")?;
             // Drain requests that were already dispatched on an ordinary
             // workflow stop. Never infer automatically after a host error.
+            let response_ms = sent.elapsed().as_millis() as u64;
+            let journal_id = id.clone();
+            let record = |state, usage, write_ms| {
+                self.service
+                    .record_vision_outcome(&journal_id, state, usage, response_ms, write_ms)
+                    .map_err(|_| "dispatch_journal_failed")
+            };
             let answer = match response {
                 Response::Executed(a) => a,
                 Response::Failed(f) => {
                     stats.host_failed += 1;
-                    stop = Some(match f.error {
-                        FailureKind::Unavailable => "host_unavailable",
-                        FailureKind::Timeout => "host_timeout",
-                        FailureKind::Denied => "host_denied",
-                        FailureKind::InvalidOutput => "host_invalid_output",
-                    });
+                    let (reason, state) = match f.error {
+                        FailureKind::Unavailable => {
+                            ("host_unavailable", VisionOutcome::HostUnavailable)
+                        }
+                        FailureKind::Timeout => ("host_timeout", VisionOutcome::HostTimeout),
+                        FailureKind::Denied => ("host_denied", VisionOutcome::HostDenied),
+                        FailureKind::InvalidOutput => {
+                            ("host_invalid_output", VisionOutcome::HostInvalidOutput)
+                        }
+                    };
+                    record(state, f.usage, None)?;
+                    stop = Some(reason);
                     continue;
                 }
             };
             let operation = work.operation;
             let request_id = work.request_id.clone();
-            let result = match work.commit(self.service, answer) {
-                Ok(saved) => saved,
+            let combined = answer.annotation.is_some();
+            let reported = answer.telemetry();
+            let start = Instant::now();
+            let result = work.commit(self.service, answer);
+            let write_ms = Some(start.elapsed().as_millis() as u64);
+            let result = match result {
+                Ok(saved) => {
+                    let state = if (operation == "work_annotate" || combined)
+                        && saved["next_stage"] == "annotation"
+                    {
+                        VisionOutcome::Partial
+                    } else {
+                        VisionOutcome::Accepted
+                    };
+                    record(state, Some(reported), write_ms)?;
+                    saved
+                }
                 Err(e) => {
                     stats.rejected += 1;
+                    let state = if matches!(
+                        e,
+                        "assessment_saved_annotation_rejected" | "write_saved_check_job_status"
+                    ) {
+                        VisionOutcome::Partial
+                    } else {
+                        VisionOutcome::Rejected
+                    };
+                    record(state, Some(reported), write_ms)?;
                     stop = Some(e);
                     continue;
                 }
@@ -386,11 +531,12 @@ impl Runner<'_> {
             }
             self.pipe.write(
                 json!({"event":"receipt","request_id":request_id,"work_id":result["work_id"],
-                "stage":result["next_stage"],"host_usage":result["host_usage"],
+                "stage":result["next_stage"],"joint_finish":combined,
+                "assessment_saved":result["assessment_saved"],"annotation_attempted":result["annotation_attempted"],"host_usage":result["host_usage"],
                 "saved":result["saved"],"preserved":result["preserved"]}),
                 None,
             )?;
-            if operation == "work_annotate" && result["next_stage"] == "annotation" {
+            if (operation == "work_annotate" || combined) && result["next_stage"] == "annotation" {
                 stop = Some("annotation_correction_required");
             }
             if result["next_stage"] == "crop" {
@@ -399,7 +545,23 @@ impl Runner<'_> {
         })();
         // No automatic retries. A disconnected host may already have spent
         // budget; only an undispatched ready item can be released safely.
-        if let Some(view) = ready.filter(|_| result != Err("pipe_write_error")) {
+        for (id, (sent, _)) in pending {
+            let state = match result {
+                Err("host_timeout") => VisionOutcome::Deadline,
+                Err("host_disconnected" | "pipe_write_error") => VisionOutcome::Disconnected,
+                _ => VisionOutcome::ProtocolError,
+            };
+            // Failure to update is conservative: the existing 'sent' row is
+            // already an unresolved, retry-blocking attempt.
+            let _ = self.service.record_vision_outcome(
+                &id,
+                state,
+                None,
+                sent.elapsed().as_millis() as u64,
+                None,
+            );
+        }
+        if let Some(Ready { view, .. }) = ready {
             self.service
                 .execute("work_release", view.metadata["work"].clone());
         }
@@ -423,6 +585,11 @@ pub(super) fn run(
             .run_id
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+        || config.retry_unconfirmed_request_ids.len() > 64
+        || config
+            .retry_unconfirmed_request_ids
+            .iter()
+            .any(|id| id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()))
         || !(1..=10_000).contains(&config.max_calls)
         || !(1..=8).contains(&config.workers)
         || !(1..=300).contains(&config.timeout_seconds)
@@ -444,6 +611,7 @@ pub(super) fn run(
     let pipe = Pipe::new();
     if pipe.write(json!({"event":"policy","schema":"bdm-vision-host-v1",
         "instructions":policy["instructions"],"prefix_sha256":policy["vision_agent"]["prefix_sha256"],
+        "joint_finish":config.joint_finish,
         "work_assess":operation_schema("work_assess"),"work_annotate":operation_schema("work_annotate")
     }),None).is_err() {return Ok(false);}
     let host: Hello = pipe.read(Duration::from_secs(30))?;

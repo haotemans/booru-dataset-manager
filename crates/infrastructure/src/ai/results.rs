@@ -236,10 +236,13 @@ impl Guard {
                 )
                 .optional(),
             )?;
-            details.training = existing
+            let live = existing
                 .and_then(|raw| serde_json::from_str::<AnnotationDetails>(&raw).ok())
                 .filter(|saved| saved.image_sha256.as_ref() == Some(&current.sha256))
-                .and_then(|saved| saved.training);
+                .unwrap_or_default();
+            details.training = live.training;
+            details.locked_instances = live.locked_instances;
+            details.manual_region_revision = live.manual_region_revision;
             let [caption, tags] = versions.as_slice() else {
                 return Err(IngestError::InvalidMedia);
             };

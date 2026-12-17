@@ -122,6 +122,11 @@ macro_rules! annotation_args {
 annotation_args!(AnnotationArgs {
     pub media_id: i64,
     pub expected_sha256: String,
+    /// Standalone focused recheck: one complete replacement for an existing unlocked instance.
+    /// Inspect the full current view first, then a detail tile if needed. Requires
+    /// overwrite, expected_annotation_revision and no other annotation outputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_patch: Option<crate::ai::SubjectInstance>,
     /// Echo the latest full view's annotation_revision for standalone training replacement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_annotation_revision: Option<String>,

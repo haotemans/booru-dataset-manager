@@ -165,6 +165,16 @@ impl BdmApp {
         }
         ui.label("保留原件、来源和标注。可从总览的回收站恢复为待定。");
         let busy = self.media_review.recycle.busy();
+        let ids = self
+            .pending_deletion
+            .iter()
+            .filter(|id| !self.media_review.recycle.skip.contains(id))
+            .copied()
+            .take(64)
+            .collect::<Vec<_>>();
+        if let Err(error) = self.cache_rows(&ids) {
+            self.media_review.recycle.error = Some(error);
+        }
         let current = self.hold_scope();
         if self
             .media_review
@@ -176,13 +186,6 @@ impl BdmApp {
             self.media_review.recycle.preview = None;
             self.media_review.recycle.error = Some("清单已变化，请重新预检。".into());
         }
-        let ids = self
-            .pending_deletion
-            .iter()
-            .filter(|id| !self.media_review.recycle.skip.contains(id))
-            .copied()
-            .take(64)
-            .collect::<Vec<_>>();
         ui.label(
             RichText::new(format!(
                 "本批 {} 张  /  待核对 {} 张 · 每批最多 64 张",

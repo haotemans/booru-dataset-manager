@@ -9,6 +9,7 @@ bdm-domain = { path = "../domain" }
 bdm-ports = { path = "../ports" }
 bdm-config = { path = "../config" }
 bdm-application = { path = "../application" }
+bdm-webp-preview = { path = "../webp-preview" }
 base64 = "0.22"
 thiserror.workspace = true
 serde.workspace = true

@@ -1,4 +1,5 @@
-//! Read-only final-image training details. The existing TXT approval is separate.
+//! Final-image training details. The existing TXT approval is separate.
+pub(super) mod editor;
 use super::{egui, RichText, ACCENT, INK, MUTED};
 use bdm_infrastructure::ai::{SubjectInstance, TrainingAnnotation};
 

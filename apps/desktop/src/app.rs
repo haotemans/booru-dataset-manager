@@ -57,6 +57,8 @@ pub struct BdmApp {
     pub danbooru: crate::sources::DanbooruSettings,
     pub gelbooru: crate::gelbooru_settings::GelbooruSettings,
     pub modelscope: crate::modelscope_settings::ModelScopeSettings,
+    pub(crate) remote: crate::pages::remote::Panel,
+    pub(crate) storage: crate::pages::storage::Panel,
     pub catalog: crate::catalog::CatalogSettings,
     pub ingest: crate::ingest::IngestSettings,
     pub workflows: crate::workflows::WorkflowSettings,
@@ -166,6 +168,8 @@ impl BdmApp {
             danbooru,
             gelbooru,
             modelscope: crate::modelscope_settings::ModelScopeSettings::default(),
+            remote: Default::default(),
+            storage: Default::default(),
             catalog: crate::catalog::CatalogSettings::default(),
             ingest: crate::ingest::IngestSettings::default(),
             workflows: crate::workflows::WorkflowSettings::default(),
@@ -210,6 +214,7 @@ impl BdmApp {
         self.tags.invalidate();
         self.pending_deletion.clear();
         self.review_order.clear();
+        self.ingest.pages = None;
         self.demo = !self.demo;
         self.library = if self.demo {
             Library::demo()
@@ -245,11 +250,42 @@ impl BdmApp {
     }
 
     pub fn open_action(&mut self, kind: &str) {
+        if kind == "去重" {
+            if let Err(error) = self.load_duplicate_review() {
+                self.form_error = error;
+                return;
+            }
+        }
         self.action_screened.clear();
         self.action_mode = if kind == "优化" { 2 } else { 0 };
         self.action_selected = false;
         self.workflows.optimize_hint.clear();
-        self.action_snapshot = if self.gallery {
+        self.action_snapshot = if let Some(pages) = &self.ingest.pages {
+            let scope = if self.gallery {
+                self.context.map(|id| BTreeSet::from([id]))
+            } else if !self.selected.is_empty() {
+                Some(self.selected.clone())
+            } else {
+                Some(
+                    self.library
+                        .collections(self.prefs.page)
+                        .iter()
+                        .map(|c| c.id)
+                        .collect(),
+                )
+            };
+            if let Some(scope) = scope {
+                match self.scoped_gallery_ids(&scope) {
+                    Ok(ids) => ids,
+                    Err(e) => {
+                        self.form_error = e;
+                        return;
+                    }
+                }
+            } else {
+                pages.active.clone()
+            }
+        } else if self.gallery {
             self.scope_media().iter().map(|m| m.id).collect()
         } else if !self.selected.is_empty() {
             self.associated_media(self.prefs.page, &self.selected)

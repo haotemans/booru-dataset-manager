@@ -7,6 +7,7 @@ pub mod contract;
 mod control_params;
 pub(crate) mod downloads;
 mod edit_pair;
+mod gallery_recipe;
 mod health;
 pub mod jobs;
 pub mod monitor;
@@ -17,12 +18,14 @@ pub(crate) mod recycle;
 pub mod service;
 pub mod source_use;
 mod state;
+pub mod storage;
 mod tools;
 mod vision;
 pub use edit_pair::isolated_edit_output;
 pub use service::{AgentService, ServiceReply};
 pub use state::{snapshot, AgentSnapshot, CatalogObserver};
 pub use tools::DeletionReview;
+pub use vision::dispatch::{VisionOutcome, VisionTelemetry};
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -221,6 +224,7 @@ fn operation_tool(operation: &str) -> &'static str {
         | "download_status"
         | "download_control" => "bdm_download",
         "edit_pair" => "bdm_edit_pair",
+        "gallery_recipe" => "bdm_gallery_recipe",
         "recycle" => "bdm_recycle",
         "delete_rejected" => "bdm_delete_rejected",
         "delete_media" => "bdm_delete_media",
@@ -489,6 +493,17 @@ impl AgentServer {
     }
 
     #[tool(
+        description = "Inspect or export a resumable training recipe with global partitioning. Export requires the reviewed selection SHA and an isolated destination."
+    )]
+    async fn bdm_gallery_recipe(
+        &self,
+        Parameters(args): Parameters<gallery_recipe::Request>,
+    ) -> CallToolResult {
+        self.execute_operation("gallery_recipe".into(), json!(args))
+            .await
+    }
+
+    #[tool(
         description = "Page artist/character/query collections and image counts. Filter by collection (name substring) or collection_id; continue with next_after_id.",
         annotations(read_only_hint = true)
     )]
@@ -591,7 +606,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Inspect one related ordered edit pair (left source, middle target, right absolute RGB difference). Inspect the real preview before describing changes. Only explicitly requested exports with host-reviewed semantics, unchanged evidence, eligible images and --allow-writes can publish a fresh package. Never modifies either image."
+        description = "Discover bounded candidates, inspect an ordered pair (source, target, absolute RGB difference), or publish/resume individually reviewed batch directions. Check actual previews before assigning semantic changes. Publication requires unchanged evidence, eligible images and --allow-writes. Never modifies source images."
     )]
     async fn bdm_edit_pair(
         &self,

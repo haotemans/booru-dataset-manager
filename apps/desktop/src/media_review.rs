@@ -18,6 +18,7 @@ pub struct ReviewState {
     pub refine_hint: String,
     pub(crate) sidebar: bool,
     pub(crate) show_annotation_boxes: bool,
+    region_editor: Option<training::editor::Editor>,
     canvas_id: Option<usize>,
     pub(crate) view: CanvasView,
     pub(crate) redownload: Option<(usize, Receiver<Result<StoredMedia, String>>)>,
@@ -52,6 +53,7 @@ impl Default for ReviewState {
             refine_hint: String::new(),
             sidebar: false,
             show_annotation_boxes: false,
+            region_editor: None,
             canvas_id: None,
             view: CanvasView::default(),
             redownload: None,
@@ -80,6 +82,7 @@ impl Default for ReviewState {
 
 impl ReviewState {
     pub(crate) fn reset_canvas(&mut self) {
+        self.region_editor = None;
         self.canvas_id = None;
     }
 }
@@ -229,6 +232,12 @@ impl BdmApp {
             if self.prefs.auto_load_review_original {
                 self.load_review_original(ctx, id);
             }
+        }
+        if let Some(mut editor) = self.media_review.region_editor.take() {
+            if editor.show(self, ctx, &media) {
+                self.media_review.region_editor = Some(editor);
+            }
+            return false;
         }
         let screen = crate::window_chrome::content_rect(ctx);
         self.image_editor.reset(id);
@@ -1055,7 +1064,14 @@ impl BdmApp {
                     }
                 }
                 let mut show_boxes = self.media_review.show_annotation_boxes;
+                let mut edit_regions = false;
                 if let Some(data) = training {
+                    if !self.demo && !self.is_capture() && !self.image_editor.visible {
+                        edit_regions = ui.button("编辑人物区域与服装").clicked();
+                        if let Some(d) = details.filter(|d| !d.locked_instances.is_empty()) {
+                            ui.label(format!("人工锁定：{}", d.locked_instances.join("、")));
+                        }
+                    }
                     training::section(ui, data, &mut show_boxes);
                 }
                 if let Some(details) = details {
@@ -1104,6 +1120,16 @@ impl BdmApp {
                                     }
                                 }
                             });
+                    }
+                }
+                if edit_regions {
+                    match training::editor::Editor::open(self, id) {
+                        Ok(editor) => {
+                            self.media_review.region_editor = Some(editor);
+                            self.load_review_original(ui.ctx(), id);
+                            self.form_error.clear();
+                        }
+                        Err(e) => self.form_error = e,
                     }
                 }
                 self.media_review.show_annotation_boxes = show_boxes;

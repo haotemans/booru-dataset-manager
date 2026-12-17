@@ -572,7 +572,7 @@ fn file_check_is_bounded_and_late_replies_do_not_cross_paths() {
 // Synthetic metadata shares a single real file path; this measures controller
 // synchronization only, not decoding/rendering one million images.
 #[test]
-#[ignore = "1M synthetic rows; needs >=2 GiB RAM and free temporary space"]
+#[ignore = "1M synthetic rows; needs >=2 GiB free temporary space"]
 fn million_row_desktop_delta() {
     #[cfg(target_os = "linux")]
     fn cpu_ns() -> u64 {
@@ -608,13 +608,34 @@ fn million_row_desktop_delta() {
         [],
     )
     .unwrap();
-    let start = Instant::now();
-    f.app.reload_media().unwrap();
-    assert_eq!(f.app.library.media.len(), 1_000_000);
-    println!(
-        "initial metadata rebuild ms={}",
-        start.elapsed().as_millis()
-    );
+    f.app.dialog = None;
+    f.app.gallery = true;
+    f.app.prefs.page_size = 50;
+    for run in ["initial", "repeat"] {
+        let start = Instant::now();
+        f.app.reload_media().unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(f.app.ingest.pages.as_ref().unwrap().active.len(), 1_000_000);
+        assert_eq!(f.app.library.media.len(), 50);
+        assert_eq!(f.app.ingest.stored.len(), 50);
+        println!("{run} controller projection ms={} (existing migrated DB; no renderer or startup recovery)", elapsed.as_millis());
+        for rank in [0, 10_000, 19_999, 83, 0] {
+            let before = Instant::now();
+            f.app.page_number = rank;
+            let (scope, total, page, cards) = f.app.database_window(&f.ctx).unwrap().unwrap();
+            assert_eq!(
+                (scope, total, page, cards.len()),
+                (1_000_000, 1_000_000, rank, 50)
+            );
+            assert_eq!(cards[0].id, 1_000_000 - rank * 50);
+            assert!(f.app.ingest.stored.len() <= crate::gallery::paged::LIMIT);
+            println!(
+                "{run} rank_page={rank} us={} cached={}",
+                before.elapsed().as_micros(),
+                f.app.ingest.stored.len()
+            );
+        }
+    }
     let start = Instant::now();
     while f.app.agent_sync.checks.pending() {
         f.app.poll_agent_changes(&f.ctx);
@@ -651,11 +672,18 @@ fn million_row_desktop_delta() {
             }
             times.push(start.elapsed().as_micros());
             cpu.push(cpu_ns().saturating_sub(before) / 1000);
-            for id in 1_000_001 - count..=1_000_000 {
-                assert_eq!(
-                    f.app.workflows.artifacts[&(id, "tags".into())].content,
-                    label
-                );
+            // Validate every row via the browsing path, including offscreen
+            // changes that must not have grown the cache during replay.
+            let ids = (1_000_001 - count..=1_000_000).collect::<Vec<_>>();
+            for chunk in ids.chunks(100) {
+                assert!(f.app.ingest.stored.len() <= crate::gallery::paged::LIMIT);
+                f.app.cache_rows(chunk).unwrap();
+                for &id in chunk {
+                    assert_eq!(
+                        f.app.workflows.artifacts[&(id, "tags".into())].content,
+                        label
+                    );
+                }
             }
         }
         assert_eq!(f.app.agent_sync.snapshots, snapshots);
@@ -820,4 +848,153 @@ fn human_review_clicks_preflight_quarantine_and_restore_without_snapshot_or_file
     assert_eq!(f.app.ingest.stored[&id], f.media);
     assert_eq!(f.app.agent_sync.snapshots, 1);
     assert_eq!(contents(), before);
+}
+
+#[test]
+fn paged_gallery_random_jumps_selection_and_filter_replay() {
+    let mut f = fixture();
+    f.app.dialog = None;
+    f.app.gallery = true;
+    f.app.prefs.page_size = 50;
+    let db = f.connection();
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<513)
+         INSERT INTO media(id,md5,metadata) SELECT i,printf('%032x',i),m.metadata
+         FROM n CROSS JOIN media m WHERE m.id=1;",
+    )
+    .unwrap();
+    f.app.reload_media().unwrap();
+    assert!(f.app.ingest.collection_summaries.is_empty());
+    f.app.collection_window(&[1]).unwrap();
+    assert_eq!(f.app.ingest.collection_summaries[&1], (1, Some(1)));
+    for page in [10, 3, 5, 4, 7, 6, 9, 2, 1, 0] {
+        f.app.page_number = page;
+        let (scope, total, actual, cards) = f.app.database_window(&f.ctx).unwrap().unwrap();
+        assert_eq!((scope, total, actual), (513, 513, page));
+        assert_eq!(cards[0].id, 513 - page * 50);
+        assert!(f.app.ingest.stored.len() <= crate::gallery::paged::LIMIT);
+        f.app.selected_media.insert(cards[0].id);
+    }
+    assert_eq!(f.app.selected_media.len(), 10);
+    assert_eq!(f.app.ordered_gallery_ids().len(), 513);
+    let frozen = f.app.ordered_gallery_ids();
+    db.execute_batch(
+        "INSERT INTO media(id,md5,metadata) SELECT 514,'extra',metadata FROM media WHERE id=1;
+                       UPDATE media SET keep=1 WHERE id IN (1,64,401);",
+    )
+    .unwrap();
+    f.tick();
+    assert!(!frozen.contains(&514));
+    assert_eq!(f.app.ordered_gallery_ids()[0], 514);
+    f.app.review_filter = 1;
+    f.app.query = "no_match".into();
+    assert!(f.app.database_window(&f.ctx).unwrap().is_none());
+    f.app.query = "blue".into();
+    f.app.sort = 2;
+    assert!(f.app.database_window(&f.ctx).unwrap().is_none());
+    db.execute_batch(
+        "UPDATE media SET keep=0 WHERE id=401;
+        UPDATE media SET metadata=json_set(metadata,'$.post.image_width',3000) WHERE id=1;",
+    )
+    .unwrap();
+    f.tick();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while f.app.database_window(&f.ctx).unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(f.app.ordered_gallery_ids(), [1, 64]);
+    db.execute_batch("UPDATE media SET keep=1, metadata=json_set(metadata,'$.post.image_width',4000) WHERE id=401;
+        DELETE FROM media WHERE id=64;").unwrap();
+    f.tick();
+    assert_eq!(f.app.ordered_gallery_ids(), [401, 1]);
+    assert_eq!(f.app.ingest.pages.as_ref().unwrap().active.len(), 513);
+    f.app.context = Some(1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while f.app.database_window(&f.ctx).unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(f.app.ordered_gallery_ids(), [1]);
+    db.execute_batch("INSERT INTO collection_media VALUES(1,401);")
+        .unwrap();
+    f.tick();
+    let (scope, total, _, _) = f.app.database_window(&f.ctx).unwrap().unwrap();
+    assert_eq!((scope, total), (2, 2));
+    assert_eq!(f.app.ordered_gallery_ids(), [401, 1]);
+}
+
+#[test]
+fn manual_disk_check_streams_offscreen_files_without_expanding_the_cache() {
+    let mut f = fixture();
+    let db = f.connection();
+    f.app.dialog = None;
+    f.app.prefs.page_size = 50;
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<600)
+         INSERT INTO media(id,md5,metadata) SELECT i,printf('%032x',i),m.metadata
+         FROM n CROSS JOIN media m WHERE m.id=1;
+         UPDATE media SET metadata=json_set(metadata, '$.path', 'missing-v301-file.png') WHERE id=10;"
+    ).unwrap();
+    f.app.reload_media().unwrap();
+    assert!(!f.app.ingest.stored.contains_key(&10));
+    f.app.check_originals();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while f.app.agent_sync.checks.pending() {
+        f.app.poll_agent_changes(&f.ctx);
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert_eq!(f.app.ingest.missing_originals, 1);
+    assert_eq!(f.app.agent_sync.checks.dispatched, 600);
+    assert_eq!(f.app.ingest.stored.len(), 50);
+    assert!(!f.app.agent_sync.checks.interrupted);
+}
+
+#[test]
+fn keyboard_selection_freezes_only_visible_cards_and_preserves_prior_pages() {
+    let mut f = fixture();
+    f.app.dialog = None;
+    f.app.gallery = true;
+    f.app.prefs.page_size = 50;
+    let db = f.connection();
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<300)
+         INSERT INTO media(id,md5,metadata) SELECT i,printf('%032x',i),m.metadata
+         FROM n CROSS JOIN media m WHERE m.id=1;",
+    )
+    .unwrap();
+    f.app.reload_media().unwrap();
+    f.app.selected_media.insert(1);
+    crate::theme::setup(&f.ctx);
+    let modifiers = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+    for events in [
+        vec![],
+        vec![egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }],
+    ] {
+        let _ = f.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1080., 720.),
+                )),
+                events,
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| f.app.gallery_page(ui));
+            },
+        );
+    }
+    assert!(f.app.selected_media.contains(&1));
+    assert!(f.app.selected_media.contains(&300));
+    assert!(!f.app.selected_media.contains(&251));
+    assert!((2..51).contains(&f.app.selected_media.len()));
 }

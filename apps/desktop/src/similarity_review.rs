@@ -131,14 +131,20 @@ impl BdmApp {
             .iter()
             .map(|media| media.id as i64)
             .collect();
+        let contains = |id: i64| {
+            self.ingest
+                .pages
+                .as_ref()
+                .map_or_else(|| valid.contains(&id), |p| p.has(id as usize))
+        };
         let mut pairs: Vec<_> = self
             .workflows
             .candidates
             .iter()
             .filter(|pair| {
                 pair.state == if ignored { "rejected" } else { "pending" }
-                    && valid.contains(&pair.first)
-                    && valid.contains(&pair.second)
+                    && contains(pair.first)
+                    && contains(pair.second)
             })
             .cloned()
             .collect();
@@ -155,10 +161,10 @@ impl BdmApp {
     pub(crate) fn open_pair_review(&mut self, pair: &DuplicateCandidate) {
         self.similarity_review.ignored = pair.state == "rejected";
         self.similarity_review.scope = Some(
-            self.library
-                .media
+            self.workflows
+                .candidates
                 .iter()
-                .map(|media| media.id as i64)
+                .flat_map(|p| [p.first, p.second])
                 .collect(),
         );
         self.begin_pair_review(pair);
@@ -399,6 +405,10 @@ impl BdmApp {
             .min(pairs.len().saturating_sub(1));
         let pair = pairs.get(self.similarity_review.cursor).cloned();
         if let Some(pair) = &pair {
+            if let Err(error) = self.cache_rows(&[pair.first as usize, pair.second as usize]) {
+                self.form_error = error;
+                return true;
+            }
             if previous != Some((pair.first, pair.second)) {
                 self.similarity_review.release();
                 self.similarity_review.pair = Some((pair.first, pair.second));

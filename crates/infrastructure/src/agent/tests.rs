@@ -1488,6 +1488,7 @@ fn annotations_use_local_identity_format_preserve_source_manual_bytes_and_qualit
     tools::assess(&mut f.repo, &settings, assessment(&m, Decision::Keep)).unwrap();
     let mut args = AnnotationArgs {
         training: None,
+        instance_patch: None,
         expected_annotation_revision: None,
         media_id: m.id,
         expected_sha256: m.sha256.clone(),
@@ -1772,6 +1773,7 @@ fn payload(result: &ServiceReply) -> serde_json::Value {
 fn annotation_args(m: &bdm_domain::ingest::StoredMedia) -> AnnotationArgs {
     AnnotationArgs {
         training: None,
+        instance_patch: None,
         expected_annotation_revision: None,
         media_id: m.id,
         expected_sha256: m.sha256.clone(),
@@ -2823,6 +2825,7 @@ fn agent_character_review_blocks_ambiguous_keep_until_overridden_and_supports_de
             &settings,
             AnnotationArgs {
                 training: None,
+                instance_patch: None,
                 expected_annotation_revision: None,
                 media_id: m.id,
                 expected_sha256: m.sha256.clone(),

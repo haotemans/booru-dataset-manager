@@ -88,6 +88,11 @@ pub(super) fn checked_details(
         && details.schema_version.is_empty()
         && details.aesthetics.is_none()
         && details.training.is_none()
+        // A tag-only final submit is nonempty evidence, even without vision
+        // regions, training captions or an overall annotation image hash.
+        && details.tags_image_sha256.is_none()
+        && details.tags_content_sha256.is_none()
+        && details.projected_caption_sha256.is_none()
     {
         return Ok(None);
     }
@@ -171,7 +176,7 @@ fn stage_previous(
 fn stage_history(
     db: &Connection,
     repo: &SqliteCatalog,
-    job: &WorkflowJob,
+    selected: impl Fn(i64) -> bool,
 ) -> Result<(), IngestError> {
     let mut append = storage(db.prepare("INSERT INTO history VALUES(?1,?2,?3)"))?;
     let mut query=storage(repo.connection.prepare("SELECT id,action,metadata,created_at FROM audit_log WHERE action IN ('agent_annotation','agent_assessment','agent_crop','agent_restore','review_text') ORDER BY id"))?;
@@ -200,7 +205,7 @@ fn stage_history(
                 .and_then(|v| v.parse::<i64>().ok());
             (id, "human", Value::String(metadata))
         };
-        if let Some(id) = media_id.filter(|id| job.accepted.contains(id)) {
+        if let Some(id) = media_id.filter(|id| selected(*id)) {
             let event = json!({"event_id":event_id,"action":action,"recorded_at":time,"actor":actor,"data":data});
             storage(append.execute(params![
                 id,
@@ -411,19 +416,59 @@ pub(super) fn write_index(
     // SQLite's empty filename creates a private, disposable database. Spill
     // the sorted index and per-media history rather than retaining their JSON
     // trees and a second serialized copy in RAM. No persistent schema change.
-    let mut scratch = storage(Connection::open(""))?;
+    let mut scratch = workspace()?;
+    let tx = storage(scratch.transaction())?;
+    let previous = stage_previous(&tx, &path, &receipt)?;
+    let _guard = repo.media_lock.lock().map_err(|_| IngestError::Storage)?;
+    stage_history(&tx, repo, |id| job.accepted.contains(&id))?;
+    stage_current(&tx, repo, job, root)?;
+    storage(tx.commit())?;
+    plan.verify_checkpoint(root, job)?;
+    publish(&scratch, root, &path, &receipt, previous)
+}
+
+fn workspace() -> Result<Connection, IngestError> {
+    let scratch = storage(Connection::open(""))?;
     storage(scratch.execute_batch(
         "PRAGMA cache_size=-4096;
          CREATE TABLE entries(stem TEXT PRIMARY KEY, image TEXT NOT NULL, line TEXT NOT NULL, required INTEGER NOT NULL) WITHOUT ROWID;
          CREATE TABLE history(media_id INTEGER,event_id INTEGER,line TEXT NOT NULL,
              PRIMARY KEY(media_id,event_id)) WITHOUT ROWID;",
     ))?;
-    let tx = storage(scratch.transaction())?;
-    let previous = stage_previous(&tx, &path, &receipt)?;
-    let _guard = repo.media_lock.lock().map_err(|_| IngestError::Storage)?;
-    stage_history(&tx, repo, job)?;
-    stage_current(&tx, repo, job, root)?;
-    storage(tx.commit())?;
-    plan.verify_checkpoint(root, job)?;
-    publish(&scratch, root, &path, &receipt, previous)
+    Ok(scratch)
+}
+
+/// One disk-backed audit pass for an entire export. Rebuilding the full
+/// history for every 128-row shard would be quadratic in catalog size.
+pub(super) struct BatchIndex(Connection);
+impl BatchIndex {
+    pub(super) fn new(
+        repo: &SqliteCatalog,
+        selected: impl Fn(i64) -> bool,
+    ) -> Result<Self, IngestError> {
+        let mut scratch = workspace()?;
+        let tx = storage(scratch.transaction())?;
+        stage_history(&tx, repo, selected)?;
+        storage(tx.commit())?;
+        Ok(Self(scratch))
+    }
+
+    pub(super) fn write(
+        &mut self,
+        repo: &SqliteCatalog,
+        job: &WorkflowJob,
+        root: &Path,
+    ) -> Result<(), IngestError> {
+        let tx = storage(self.0.transaction())?;
+        storage(tx.execute("DELETE FROM entries", []))?;
+        stage_current(&tx, repo, job, root)?;
+        storage(tx.commit())?;
+        publish(
+            &self.0,
+            root,
+            &root.join("annotations.jsonl"),
+            &root.join(".bdm-manifests/annotations-index.json"),
+            None,
+        )
+    }
 }

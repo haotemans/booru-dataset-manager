@@ -5,7 +5,7 @@ use bdm_domain::{
 };
 use bdm_ports::{IngestError, MediaProvider};
 use image::{GenericImageView, ImageFormat};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -381,6 +381,70 @@ mod tests {
         assert_eq!(fs::read(&edited.thumbnail).unwrap(), thumbnail);
     }
     #[test]
+    fn nested_native_crop_offsets_include_alignment_and_skip_unknown_history() {
+        let mut f = imported();
+        let original = f.repo.list_media().unwrap().remove(0);
+        let cancel = AtomicBool::new(false);
+        let first = CropRect {
+            x: 3,
+            y: 5,
+            width: 793,
+            height: 791,
+        };
+        let p1 = native_crop_preview(&original, first, &cancel).unwrap();
+        let first_saved = f.repo.commit_repair(original.id, &p1).unwrap();
+        assert_eq!(first_saved.dimensions(), (768, 768));
+        let second = CropRect {
+            x: 5,
+            y: 11,
+            width: 733,
+            height: 710,
+        };
+        let p2 = crop_preview(&first_saved, second, &cancel).unwrap();
+        let mut legacy = serde_json::to_value(&first_saved).unwrap();
+        legacy["edit"]
+            .as_object_mut()
+            .unwrap()
+            .remove("source_crop");
+        let legacy: StoredMedia = serde_json::from_value(legacy).unwrap();
+        assert!(source_crop(&legacy, &p2).is_none());
+        let mut invalid = first_saved.clone();
+        invalid
+            .edit
+            .as_mut()
+            .unwrap()
+            .source_crop
+            .as_mut()
+            .unwrap()
+            .x = u32::MAX;
+        assert!(source_crop(&invalid, &p2).is_none());
+
+        let final_image = f.repo.commit_repair(original.id, &p2).unwrap();
+        let expected = CropRect {
+            x: 20,
+            y: 27,
+            width: 733,
+            height: 710,
+        };
+        assert_eq!(
+            final_image.edit.as_ref().unwrap().source_crop,
+            Some(expected)
+        );
+        let reloaded = f.repo.media_by_id(original.id).unwrap().unwrap();
+        assert_eq!(reloaded.edit.as_ref().unwrap().source_crop, Some(expected));
+        let original_pixels = image::load_from_memory(&f.provider.bytes).unwrap();
+        assert_eq!(
+            original_pixels
+                .crop_imm(expected.x, expected.y, expected.width, expected.height)
+                .to_rgb8(),
+            image::open(&final_image.path).unwrap().to_rgb8()
+        );
+        let restored = f.repo.restore_downloaded_original(original.id).unwrap();
+        assert!(restored.edit.is_none());
+        assert_eq!(restored.sha256, original.sha256);
+    }
+
+    #[test]
     fn crop_is_local_exact_and_repeated_edits_export_current_dimensions() {
         let mut f = imported();
         let media = f.repo.list_media().unwrap().remove(0);
@@ -431,6 +495,15 @@ mod tests {
         .unwrap();
         let cropped = f.repo.commit_repair(media.id, &preview).unwrap();
         assert_eq!(cropped.dimensions(), (300, 200));
+        assert_eq!(
+            cropped.edit.as_ref().unwrap().source_crop,
+            Some(CropRect {
+                x: 55,
+                y: 66,
+                width: 300,
+                height: 200
+            })
+        );
         assert_eq!(cropped.edit.as_ref().unwrap().source_sha256, media.sha256);
         f.repo.set_media_keep(media.id, true).unwrap();
         f.repo
@@ -452,6 +525,7 @@ mod tests {
     #[test]
     fn crop_recovery_finishes_confirmed_file_and_dimensions_after_database_failure() {
         let mut f = imported();
+        f.repo.recover_desktop_repairs().unwrap();
         let media = f.repo.list_media().unwrap().remove(0);
         let preview = crop_preview(
             &media,
@@ -470,7 +544,10 @@ mod tests {
             .connection
             .execute_batch("DROP TRIGGER fail_crop;")
             .unwrap();
-        f.repo.recover_repairs().unwrap();
+        // A hot startup must consume the audited pending-intent boundary and
+        // must not reapply the crop after its next cursor step.
+        f.repo.recover_desktop_repairs().unwrap();
+        f.repo.recover_desktop_repairs().unwrap();
         let edited = f.repo.list_media().unwrap().remove(0);
         assert_eq!(edited.dimensions(), (300, 500));
         assert_eq!(
@@ -480,6 +557,72 @@ mod tests {
         assert_eq!(hash(&edited.path).unwrap(), edited.sha256);
         assert_eq!(edited.post, media.post);
     }
+    #[test]
+    fn repair_cursor_retries_temporarily_offline_media_after_cold_and_warm_open() {
+        for warm in [false, true] {
+            let mut f = imported();
+            if warm {
+                f.repo.recover_desktop_repairs().unwrap();
+            }
+            let media = f.repo.list_media().unwrap().remove(0);
+            let preview = crop_preview(
+                &media,
+                CropRect {
+                    x: 20,
+                    y: 30,
+                    width: 300,
+                    height: 500,
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            f.repo
+                .connection
+                .execute_batch(
+                    "CREATE TRIGGER fail_crop BEFORE UPDATE OF metadata ON media
+                 BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;",
+                )
+                .unwrap();
+            assert!(f.repo.commit_repair(media.id, &preview).is_err());
+            f.repo
+                .connection
+                .execute_batch("DROP TRIGGER fail_crop;")
+                .unwrap();
+            drop(preview);
+
+            let directory = media.path.parent().unwrap();
+            let journal = directory.join(".repair-journal.json");
+            assert!(journal.is_file());
+            let offline = f.directory.path().join("unmounted");
+            fs::rename(directory, &offline).unwrap();
+            f.repo.recover_desktop_repairs().unwrap();
+            assert_eq!(
+                f.repo.media_by_id(media.id).unwrap().unwrap().sha256,
+                media.sha256
+            );
+            fs::rename(&offline, directory).unwrap();
+            f.repo.recover_desktop_repairs().unwrap();
+            f.repo.recover_desktop_repairs().unwrap();
+            assert!(
+                !journal.exists(),
+                "recovery skipped a pending journal (warm={warm})"
+            );
+            let current = f.repo.media_by_id(media.id).unwrap().unwrap();
+            assert_eq!(current.dimensions(), (300, 500));
+            assert_eq!(hash(&current.path).unwrap(), current.sha256);
+            let count: i64 = f
+                .repo
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM audit_log WHERE action='crop_commit'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+    }
+
     #[test]
     fn cancellation_stale_preview_and_confirmed_edit_preserve_source_text_and_identity() {
         let mut f = imported();
@@ -1150,6 +1293,41 @@ pub struct RepairPreview {
     pub training: Option<bdm_domain::training::TrainingCrop>,
 }
 
+/// Compose a new edit in *native* coordinates without inferring a transform
+/// from a thumbnail, normalized rounding, or incomplete historical metadata.
+fn source_crop(parent: &StoredMedia, preview: &RepairPreview) -> Option<CropRect> {
+    let dims = (parent.post.image_width, parent.post.image_height);
+    let frame = match &parent.edit {
+        None => crate::ingest::large_png::full(dims),
+        Some(edit) if edit.output_sha256 == parent.sha256 && parent.source_digest().is_some() => {
+            edit.source_crop?
+        }
+        Some(_) => return None,
+    };
+    if (frame.width, frame.height) != parent.dimensions() || !frame.valid(dims) {
+        return None;
+    }
+    // Inpainting preserves spatial coordinates, but never the visual claims.
+    let Some(region) = preview.crop else {
+        return Some(frame);
+    };
+    if !region.valid(parent.dimensions()) {
+        return None;
+    }
+    let mut selection = region;
+    if let Some(plan) = &preview.training {
+        if !plan.native || plan.resized != [region.width, region.height] {
+            return None;
+        }
+        selection.x = region.x.checked_add(plan.offset[0])?;
+        selection.y = region.y.checked_add(plan.offset[1])?;
+        [selection.width, selection.height] = plan.output;
+    }
+    selection.x = selection.x.checked_add(frame.x)?;
+    selection.y = selection.y.checked_add(frame.y)?;
+    selection.valid(dims).then_some(selection)
+}
+
 pub fn crop_preview(
     media: &StoredMedia,
     crop: CropRect,
@@ -1167,6 +1345,8 @@ pub fn crop_preview(
     }
     let streamed = if media.current_extension() == "png" {
         crate::ingest::large_png::native_crop(&media.path, media.dimensions(), crop, cancel)?
+    } else if media.current_extension() == "webp" {
+        crate::ingest::large_webp::native_crop(&media.path, media.dimensions(), crop)?
     } else {
         None
     };
@@ -1912,6 +2092,16 @@ impl SqliteCatalog {
         preview: &RepairPreview,
         cancel: &AtomicBool,
     ) -> Result<StoredMedia, IngestError> {
+        self.commit_repair_checked(id, preview, cancel, None)
+    }
+
+    pub(crate) fn commit_repair_checked(
+        &mut self,
+        id: i64,
+        preview: &RepairPreview,
+        cancel: &AtomicBool,
+        agent_fence: Option<&str>,
+    ) -> Result<StoredMedia, IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
         crate::agent::recycle::require_active(&self.connection, id)?;
@@ -1920,6 +2110,7 @@ impl SqliteCatalog {
             return Err(IngestError::StorageDetails("任务已取消。".into()));
         }
         let mut media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
+        self.check_pixel_fence(&media, agent_fence)?;
         let parent = media.clone();
         if media.sha256 != preview.parent_sha256 || hash(&media.path)? != preview.parent_sha256 {
             return Err(IngestError::Integrity);
@@ -2023,6 +2214,11 @@ impl SqliteCatalog {
                 .as_secs(),
             dimensions: Some([image.width(), image.height()]),
             crop: preview.crop,
+            source_crop: if source_archive.downloaded_original {
+                source_crop(&parent, preview)
+            } else {
+                None
+            },
             training,
             source_archive: Some(source_archive),
         });
@@ -2206,21 +2402,27 @@ impl SqliteCatalog {
     }
 
     pub fn restore_last_edit(&mut self, id: i64) -> Result<StoredMedia, IngestError> {
-        self.restore_edit(id, false)
+        self.restore_edit(id, false, None)
     }
 
     /// Two-image retention: restore the immutable download, not an accumulated
     /// history of earlier crops or inpainting results.
     pub fn restore_downloaded_original(&mut self, id: i64) -> Result<StoredMedia, IngestError> {
-        self.restore_edit(id, true)
+        self.restore_edit(id, true, None)
     }
 
-    fn restore_edit(&mut self, id: i64, original: bool) -> Result<StoredMedia, IngestError> {
+    pub(crate) fn restore_edit(
+        &mut self,
+        id: i64,
+        original: bool,
+        agent_fence: Option<&str>,
+    ) -> Result<StoredMedia, IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
         crate::agent::recycle::require_active(&self.connection, id)?;
         self.recover_overwrites_locked()?;
         let mut media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
+        self.check_pixel_fence(&media, agent_fence)?;
         let edit = media.edit.clone().ok_or(IngestError::InvalidMedia)?;
         let directory = media.path.parent().ok_or(IngestError::Storage)?.to_owned();
         let archive = edit.source_archive.as_ref().ok_or(IngestError::Integrity)?;
@@ -2259,6 +2461,7 @@ impl SqliteCatalog {
             match media.post.file_ext.as_str() {
                 "png" => crate::ingest::large_png::import_preview(&bytes, dims, 1, false)?,
                 "jpg" | "jpeg" => crate::ingest::large_jpeg::import_preview(&bytes, dims, 1)?,
+                "webp" => crate::ingest::large_webp::import_preview(&bytes, dims, 1)?,
                 _ => None,
             }
         } else {
@@ -2374,33 +2577,139 @@ impl SqliteCatalog {
     }
 
     pub fn recover_repairs(&mut self) -> Result<(), IngestError> {
+        self.recover_repairs_with_index(false)
+    }
+
+    /// The first V3 open retains the legacy full sweep. Later opens can use
+    /// the durable audit of pre-publish intents written by both V2 and V3.
+    pub fn recover_desktop_repairs(&mut self) -> Result<(), IngestError> {
+        self.recover_repairs_with_index(true)
+    }
+
+    fn recover_repairs_with_index(&mut self, indexed: bool) -> Result<(), IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
         self.recover_overwrites_locked()?;
-        let mut query = storage(self.connection.prepare("SELECT metadata FROM media"))?;
-        let rows: Vec<String> =
-            storage(query.query_map([], |r| r.get(0)).and_then(|r| r.collect()))?;
-        drop(query);
-        for row in rows {
-            let media: StoredMedia = storage(serde_json::from_str(&row))?;
-            let intent = media
-                .path
-                .parent()
-                .ok_or(IngestError::Storage)?
-                .join(".repair-journal.json");
-            if intent.is_file() {
-                let journal: Journal =
-                    storage(serde_json::from_slice(&storage(fs::read(&intent))?))?;
-                if journal.media.id != media.id
-                    || (journal.media.path != media.path
-                        && journal.parent.as_ref().map(|parent| &parent.path) != Some(&media.path))
-                {
-                    return Err(IngestError::Integrity);
+        let bookmark = if indexed {
+            storage(self.connection.execute_batch(
+                "CREATE TABLE IF NOT EXISTS desktop_repair_cursor (
+                     id INTEGER PRIMARY KEY CHECK(id=1), audit_id INTEGER NOT NULL CHECK(audit_id>=0));
+                 CREATE INDEX IF NOT EXISTS desktop_repair_intents ON audit_log(id)
+                   WHERE action IN ('crop_commit_pending','inpainting_commit_pending');",
+            ))?;
+            storage(
+                self.connection
+                    .query_row(
+                        "SELECT audit_id FROM desktop_repair_cursor WHERE id=1",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional(),
+            )?
+        } else {
+            None
+        };
+        // Hold the same cross-process media lock as publication. An intent
+        // can never be recorded between the upper bound and bookmark commit.
+        let through = if indexed {
+            storage(self.connection.query_row(
+                "SELECT COALESCE(max(id),0) FROM audit_log",
+                [],
+                |r| r.get::<_, i64>(0),
+            ))?
+        } else {
+            0
+        };
+        let bookmark = bookmark.filter(|after| *after <= through);
+        if bookmark.is_none() {
+            let mut after = 0_i64;
+            loop {
+                let rows: Vec<(i64, String)> = {
+                    let mut query = storage(self.connection.prepare_cached(
+                        "SELECT id,metadata FROM media WHERE id>?1 ORDER BY id LIMIT 128",
+                    ))?;
+                    storage(
+                        query
+                            .query_map([after], |r| Ok((r.get(0)?, r.get(1)?)))
+                            .and_then(|rows| rows.collect()),
+                    )?
+                };
+                if rows.is_empty() {
+                    break;
                 }
-                self.finish_repair(&journal)?;
+                for (id, row) in rows {
+                    after = id;
+                    let media: StoredMedia = storage(serde_json::from_str(&row))?;
+                    self.recover_one_repair(&media, false)?;
+                }
             }
         }
+        if indexed {
+            // A missing journal only proves publication finished if its parent
+            // was reachable. Check audited intents even after the legacy sweep:
+            // a removable library may be offline at the very first V3 open.
+            // Keep the earliest unresolved intent in the next replay window.
+            let mut after = bookmark.unwrap_or(0);
+            let mut checkpoint = through;
+            loop {
+                let rows: Vec<(i64, i64)> = {
+                    let mut query = storage(self.connection.prepare_cached(
+                        "SELECT id,json_extract(metadata,'$.media.id') FROM audit_log
+                         WHERE action IN ('crop_commit_pending','inpainting_commit_pending')
+                           AND id>?1 AND id<=?2 ORDER BY id LIMIT 128",
+                    ))?;
+                    storage(
+                        query
+                            .query_map(params![after, through], |r| Ok((r.get(0)?, r.get(1)?)))
+                            .and_then(|rows| rows.collect()),
+                    )?
+                };
+                if rows.is_empty() {
+                    break;
+                }
+                for (audit_id, id) in rows {
+                    after = audit_id;
+                    if let Some(media) = self.media_by_id(id)? {
+                        if !self.recover_one_repair(&media, true)? {
+                            checkpoint = checkpoint.min(audit_id - 1);
+                        }
+                    }
+                }
+            }
+            storage(self.connection.execute(
+                "INSERT INTO desktop_repair_cursor VALUES(1,?1)
+                 ON CONFLICT(id) DO UPDATE SET audit_id=excluded.audit_id
+                 WHERE audit_id IS NOT excluded.audit_id",
+                [checkpoint],
+            ))?;
+        }
         Ok(())
+    }
+
+    fn recover_one_repair(
+        &mut self,
+        media: &StoredMedia,
+        audited: bool,
+    ) -> Result<bool, IngestError> {
+        let parent = media.path.parent().ok_or(IngestError::Storage)?;
+        let intent = parent.join(".repair-journal.json");
+        match fs::symlink_metadata(&intent) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err(IngestError::Integrity),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(!audited || storage(parent.try_exists())?);
+            }
+            Err(error) => return storage(Err(error)),
+        }
+        let journal: Journal = storage(serde_json::from_slice(&storage(fs::read(&intent))?))?;
+        if journal.media.id != media.id
+            || (journal.media.path != media.path
+                && journal.parent.as_ref().map(|parent| &parent.path) != Some(&media.path))
+        {
+            return Err(IngestError::Integrity);
+        }
+        self.finish_repair(&journal)?;
+        Ok(true)
     }
 
     pub fn commit_current_edit_overwrite(
@@ -2437,6 +2746,7 @@ impl SqliteCatalog {
         media.source_sha256 = media.sha256.clone();
         if let Some(edit) = &mut media.edit {
             edit.source_archive = None;
+            edit.source_crop = None;
         }
         let tx = storage(
             self.connection
@@ -2463,6 +2773,25 @@ impl SqliteCatalog {
         source_path: &Path,
         minimum_short_side: u32,
         flatten_transparency: bool,
+    ) -> Result<StoredMedia, IngestError> {
+        self.overwrite_media_from_file_checked(
+            id,
+            expected_sha256,
+            source_path,
+            minimum_short_side,
+            flatten_transparency,
+            None,
+        )
+    }
+
+    pub(crate) fn overwrite_media_from_file_checked(
+        &mut self,
+        id: i64,
+        expected_sha256: &str,
+        source_path: &Path,
+        minimum_short_side: u32,
+        flatten_transparency: bool,
+        agent_fence: Option<&str>,
     ) -> Result<StoredMedia, IngestError> {
         let raw_bytes = crate::ingest::read_capped_bytes(source_path)?;
         let (format, decoded) =
@@ -2498,6 +2827,7 @@ impl SqliteCatalog {
         crate::agent::recycle::require_active(&self.connection, id)?;
         self.recover_overwrites_locked()?;
         let mut media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
+        self.check_pixel_fence(&media, agent_fence)?;
         let directory = media.path.parent().ok_or(IngestError::Storage)?.to_owned();
         if directory.join(".repair-journal.json").exists() {
             return Err(IngestError::StorageDetails(
@@ -2527,6 +2857,7 @@ impl SqliteCatalog {
                 .as_secs(),
             dimensions: Some(dimensions),
             crop: None,
+            source_crop: None,
             training: None,
             source_archive: None,
         });

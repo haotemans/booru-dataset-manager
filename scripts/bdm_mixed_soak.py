@@ -1,0 +1,292 @@
+"""Linux offline mixed-load probe, using a real BDM binary and only generated PNGs.
+
+No network/model calls. Scripted decisions exercise crop evidence and storage;
+they do not measure visual accuracy, GUI memory or Hydrogen. This keeps a
+single daemon alive throughout the run and overlaps ingestion with production.
+"""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import resource
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+
+from bdm_daemon_soak import emit, proc_sample
+
+
+MODEL = "offline_mixed_fixture"
+CAPTION = "A flat patterned square."
+
+
+def fixture(serial):
+    def chunk(kind, data):
+        body = kind + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+
+    color = (serial * 0x9E3779 & 0xFFFFFF).to_bytes(3, "big")
+    row = b"\0" + b"\xe0" * (32 * 3) + color * 960 + b"\xe0" * (32 * 3)
+    return (b"\x89PNG\r\n\x1a\n" +
+            chunk(b"IHDR", struct.pack(">IIBBBBB", 1024, 1024, 8, 2, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(row * 1024)) + chunk(b"IEND", b""))
+
+
+def require(value, message):
+    if not value:
+        raise RuntimeError(message)
+
+
+def image_hash(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def handle(cli, root, media, serial, *, generate_tags):
+    job = cli("job_submit", {"media_ids": [media["id"]], "mode": "curate", "outputs": ["caption", "tags"] if generate_tags else ["caption"],
+                             "request_id": f"mixed-{serial}"}, write=True)["job_id"]
+    mark = time.monotonic()
+    current = root / "current.jpg"
+    crop_file = root / "candidate.png"
+    saved_file = root / "saved.jpg"
+    for output in (current, crop_file, saved_file):
+        output.unlink(missing_ok=True)
+    # Status calls do not tick or replace the daemon.
+    while not any(item["stage"] == "triage" for item in cli("job_status", {"job_id": job})["items"]):
+        require(time.monotonic() - mark < 20, "Daemon did not prepare curation")
+        time.sleep(0.1)
+    view = cli("work_next", {"job_id": job, "owner": MODEL, "request_id": f"next-{serial}"},
+               write=True, output=current)
+    require(image_hash(current) == view["display_preview"]["sha256"], "Source preview mismatch")
+
+    def leased(operation, work, payload, output=None):
+        return cli(operation, {**work, "request_id": f"{operation}-{serial}", "payload": payload},
+                   write=True, output=output)
+
+    report = {"decision": "keep", "style": "flat illustration", "retained_elements": [],
+              "reason": "Scripted rectangular fixture; not a visual judgment", "model": MODEL}
+    leased("work_assess", view["work"], dict(report, crop_candidate=True))
+    crop = {"ratio": "1:1", "bbox_1000_xyxy": [32, 32, 968, 968],
+            "reason": "Trim fixture border", "model": MODEL}
+    candidate = leased("work_preview", view["work"], crop, crop_file)
+    require(image_hash(crop_file) == candidate["preview_sha256"], "Crop preview mismatch")
+    exact = dict(crop, preview_sha256=candidate["preview_sha256"])
+    result = leased("work_apply_view", view["work"], {"crop": exact}, saved_file)
+    require(result["applied"] and image_hash(saved_file) == result["display_preview"]["sha256"],
+            "Saved crop inspection failed")
+    finish = {"assessment": dict(report, crop_outcome="applied"),
+              "annotation": {"caption": CAPTION, "model": MODEL,
+                             "reason": "Scripted fixture"}}
+    if generate_tags:
+        finish["annotation"]["tags"] = ["abstract", "gradient"]
+    final = leased("work_finish", result["work"], finish)
+    require(final["next_stage"] == "completed", f"Curation did not complete: {final.get('annotation', final)}")
+    replay = leased("work_finish", result["work"], finish)
+    require(final == replay, "Curation replay was not idempotent")
+    return time.monotonic() - mark
+
+
+def export_recipe(cli, root, ids, serial):
+    output = root / f"training-{serial:05}"
+    output.mkdir()
+    request = {"action": "inspect", "media_ids": ids, "batch_size": 2, "output": str(output),
+               "recipe": {"schema": "bdm-dataset-recipe-v1", "name": "synthetic mixed soak",
+                          "version": 1, "seed": 42, "validation_basis_points": 200,
+                          "caption_basis_points": {"tags_only": 10000}}}
+    preview = cli("gallery_recipe", request)
+    require(preview["planned"] == len(ids), "Recipe preflight lost known approved fixture IDs")
+    delivered = cli("gallery_recipe", dict(request, action="export",
+                    expected_selection_sha256=preview["selection_sha256"]), write=True)
+    require(Path(delivered["manifest"]) == output / "manifest.json", "Unexpected recipe manifest")
+    require((output / "manifest.json").is_file(), "Export did not publish its final manifest")
+    required_parts = (len(ids) + 1) // 2
+    require(len(list(output.glob("part-*"))) == required_parts, "Missing verified export shards")
+    return len(ids)
+
+
+def verify_changes(cli, cursor, media_id):
+    """Drain only this cycle's committed prefix. Jobs alone do not prove delivery."""
+    expected = {("media", "update"), ("annotation", "insert"), ("review", "update")}
+    target = None
+    pages = 0
+    while target is None or cursor < target:
+        changed = cli("changes", {"after": cursor, "limit": 128})
+        if target is None:
+            target = changed["head"]
+        require(not changed["snapshot_required"] and changed["events"], "Missing event prefix")
+        for event in changed["events"]:
+            require(event["id"] == cursor + 1, "Non-contiguous events")
+            if event["id"] > target:
+                break
+            cursor = event["id"]
+            if event["entity_id"] == media_id:
+                expected.discard((event["topic"], event["operation"]))
+        pages += 1
+    require(not expected, "Missing committed media, review or annotation event")
+    return cursor, pages
+
+
+def verify_persisted(check, count):
+    """One terminal job, lease-free work item and current caption per cropped image."""
+    totals = check.execute(
+        "SELECT (SELECT count(*) FROM agent_jobs), (SELECT count(*) FROM agent_work), "
+        "(SELECT count(*) FROM audit_log WHERE action='agent_crop'), "
+        "(SELECT count(*) FROM text_artifacts WHERE kind='caption')"
+    ).fetchone()
+    require(totals == (count,) * len(totals), "Unexpected job, work, crop or caption count")
+    caption_sha = hashlib.sha256(CAPTION.encode()).hexdigest()
+    finalized = check.execute("""
+        SELECT count(DISTINCT w.media_id) FROM agent_work w
+        JOIN agent_jobs j ON j.id=w.job_id
+        JOIN media m ON m.id=w.media_id
+        JOIN agent_reviews r ON r.media_id=m.id
+        JOIN text_artifacts t ON t.media_id=m.id
+        WHERE w.stage='completed' AND j.state='completed'
+          AND w.lease IS NULL AND NOT w.busy AND w.owner=?
+          AND m.keep=1 AND w.sha=json_extract(m.metadata,'$.sha256')
+          AND r.decision='keep' AND r.image_sha256=w.sha
+          AND t.kind='caption' AND t.is_current=1 AND t.state='complete'
+          AND t.content=? AND t.sha256=?
+        """, (MODEL, CAPTION, caption_sha)).fetchone()[0]
+    require(finalized == count, "Missing current caption, review, lease release or terminal job")
+    return finalized
+
+
+def measure(exe, root, args, cores):
+    db = root / "db.sqlite3"
+    library = root / "library"
+    library.mkdir()
+    common = ["--catalog", db, "--project-root", root, "--library-root", library]
+    env = {key: str(root) for key in ("HOME", "TMPDIR", "TEMP", "TMP")}
+    params = dict(env=env, cwd=root, text=True)
+
+    def cli(operation, data=None, *, write=False, output=None):
+        command = [exe, operation, *common, "--input", "-"]
+        if write:
+            command.append("--allow-writes")
+        if output is not None:
+            command += ["--output", output]
+        result = subprocess.run(command, input=json.dumps(data or {}), capture_output=True,
+                                timeout=30, **params)
+        require(result.returncode == 0, f"{operation}: {result.stdout[:320]} {result.stderr[:320]}")
+        return json.loads(result.stdout)
+
+    def ingest(serial):
+        source = root / "next-source.png"
+        source.write_bytes(fixture(serial))
+        request = {"paths": [str(source)], "collection": "mixed_fixture",
+                   "reason": "offline mixed load", "model": MODEL}
+        if args.export_every:
+            request["general_tags"] = "abstract gradient"
+        report = cli("import_local", request, write=True)
+        require(report["imported_count"] == 1, "Fixture did not import exactly once")
+        return report["items"][0]
+
+    require(cli("init", write=True)["initialized"], "Initialization failed")
+    with subprocess.Popen([exe, "daemon-serve", *common, "--allow-writes"],
+                          stdout=subprocess.DEVNULL, **params) as child:
+        try:
+            ready = time.monotonic()
+            while True:
+                state = cli("status")["daemon"] or {}
+                if state.get("pid") == child.pid and state["owner_locked"] and state["alive"]:
+                    break
+                require(child.poll() is None and time.monotonic() - ready < 20, "Daemon not ready")
+                time.sleep(0.1)
+            emit("ready", seconds=time.monotonic() - ready)
+            media = ingest(1)
+            begin = time.monotonic()
+            baseline = proc_sample(child.pid, db)
+            counters = dict(crops=0, event_pages=0, generated_images=1, exports=0, exported_images=0)
+            export_ids = []
+            latest = dict(baseline)
+            max_rss = baseline["high_water_kib"]
+            max_fd = baseline["descriptors"]
+            max_wal = baseline["wal_bytes"]
+            rss_sum = 0
+            cursor = 0
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                while True:
+                    cycle = time.monotonic()
+                    serial = counters["crops"] + 1
+                    pending = pool.submit(ingest, serial + 1)
+                    processed_id = media["id"]
+                    production_seconds = handle(cli, root, media, serial, generate_tags=args.export_every > 0)
+                    media = pending.result(timeout=35)
+                    if args.export_every:
+                        export_ids.append(processed_id)
+                        if len(export_ids) == args.export_every:
+                            counters["exported_images"] += export_recipe(cli, root, export_ids, serial)
+                            counters["exports"] += 1
+                            export_ids.clear()
+                    counters["generated_images"] += 1
+                    counters["crops"] += 1
+                    cursor, pages = verify_changes(cli, cursor, processed_id)
+                    counters["event_pages"] += pages
+                    state = cli("status")["daemon"] or {}
+                    require(child.poll() is None and state["pid"] == child.pid and
+                            state["owner_locked"] and state["alive"], "Daemon restarted or lost ownership")
+                    time.sleep(max(0, min(cycle + args.interval, begin + args.seconds) - time.monotonic()))
+                    latest = proc_sample(child.pid, db)
+                    max_rss = max(max_rss, latest["high_water_kib"])
+                    max_fd = max(max_fd, latest["descriptors"])
+                    max_wal = max(max_wal, latest["wal_bytes"])
+                    rss_sum += latest["rss_kib"]
+                    elapsed = time.monotonic() - begin
+                    emit("sample", elapsed_seconds=elapsed, production_seconds=production_seconds,
+                         **latest, **counters)
+                    if elapsed >= args.seconds:
+                        break
+            stop_start = time.monotonic()
+            require(cli("daemon_stop", {"expected_pid": child.pid}, write=True)["stop_requested"],
+                    "Daemon stop not accepted")
+            require(child.wait(timeout=10) == 0, "Daemon clean shutdown failed")
+            stop = time.monotonic() - stop_start
+            with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as check:
+                require(check.execute("PRAGMA quick_check").fetchall() == [("ok",)], "SQLite integrity")
+                require(not check.execute("PRAGMA foreign_key_check").fetchall(), "SQLite foreign keys")
+                counters["verified_jobs"] = verify_persisted(check, counters["crops"])
+            cpu = 100 * (latest["cpu_seconds"] - baseline["cpu_seconds"]) / elapsed
+            emit("summary", workload="synthetic_cli_ingest_crop_annotate_event_replay",
+                 seconds=elapsed, daemon_cpu_percent_one_core=cpu,
+                 daemon_cpu_percent_affinity=cpu / len(cores),
+                 daemon_rss_mean_kib=rss_sum / counters["crops"],
+                 daemon_rss_peak_kib=max_rss, daemon_descriptors_max=max_fd,
+                 daemon_rss_delta_kib=latest["rss_kib"] - baseline["rss_kib"],
+                 wal_max_bytes=max_wal, stop_seconds=stop, **counters)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bdm", required=True, type=Path)
+    parser.add_argument("--seconds", type=int, default=1800)
+    parser.add_argument("--interval", type=int, default=15)
+    parser.add_argument("--export-every", type=int, default=0, choices=range(0, 17),
+                        help="also verify a native V3 recipe every N images (0 disables)")
+    args = parser.parse_args()
+    if sys.platform != "linux" or not 1 <= args.seconds <= 86400 or not 1 <= args.interval <= 60:
+        parser.error("Linux only; duration 1..86400s, interval 1..60s")
+    cores = sorted(os.sched_getaffinity(0))[:4]
+    os.sched_setaffinity(0, cores)
+    limit = min(value for value in (8 << 30, *resource.getrlimit(resource.RLIMIT_AS)) if value >= 0)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    exe = args.bdm.resolve(strict=True)
+    emit("configuration", cores=cores, process_as_limit_bytes=limit, binary_sha256=image_hash(exe),
+         planned_seconds=args.seconds, workload="generated_png_and_scripted_judgment", network=False)
+    with tempfile.TemporaryDirectory(prefix="bdm-mixed-") as temp:
+        measure(exe, Path(temp).resolve(), args, cores)
+
+
+if __name__ == "__main__":
+    main()

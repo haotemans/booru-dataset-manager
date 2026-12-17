@@ -275,7 +275,7 @@ fn info(repo: &SqliteCatalog, m: &StoredMedia) -> Result<Value, IngestError> {
         let content=a.content.chars().take(1200).collect::<String>();
         json!({"kind":a.kind,"state":a.state,"reviewed":a.reviewed,"content":content,"content_truncated":content.len()<a.content.len(),"generated":a.is_generated_output()})
     }).collect::<Vec<_>>();
-    let edit=m.edit.as_ref().map(|e|json!({"operation":e.operation,"crop":e.crop,"training":e.training,"dimensions":e.dimensions,"verified_original":e.source_archive.as_ref().is_some_and(|a|a.downloaded_original)}));
+    let edit=m.edit.as_ref().map(|e|json!({"operation":e.operation,"crop":e.crop,"source_crop":e.source_crop,"training":e.training,"dimensions":e.dimensions,"verified_original":e.source_archive.as_ref().is_some_and(|a|a.downloaded_original)}));
     Ok(
         json!({"id":m.id,"sha256":m.sha256,"dimensions":m.dimensions(),"original_dimensions":[m.post.image_width,m.post.image_height],"keep":m.keep,"artists":artists,"characters":m.post.tag_string_character,"character_hierarchy":character_hierarchy_json(&char_check),"general_tags":m.post.tag_string_general.chars().take(1000).collect::<String>(),"current_edit":edit,"text":artifacts,"agent_review":review_summary(repo,m)?}),
     )
@@ -515,12 +515,15 @@ pub(super) fn view(
             if details.image_sha256.as_ref() != Some(&m.sha256) {
                 // Never offer outdated subjects as evidence for the current pixels.
                 details.training = None;
+                details.locked_instances.clear();
+                details.manual_region_revision = None;
                 data["training_requires_refresh"] = json!(true);
             }
         }
         data["annotation_details"] = storage(serde_json::to_value(details))?;
         data["capabilities"] = json!([
             "training_instances_v1",
+            "standalone_instance_patch_v1",
             "training_crop_exclusions_v1",
             "expression_sheet_v1",
             "rich_text_regions",
@@ -603,6 +606,7 @@ pub(super) fn crop(
         }
     }
     if args.apply {
+        let fence = repo.agent_pixel_fence(&m)?;
         let preview = editing::native_crop_preview(&m, selection, &AtomicBool::new(false))?;
         let preview_sha = editing::hash(&preview.image)?;
         if receipt.as_ref().is_none_or(|(_, sha)| *sha != preview_sha)
@@ -617,7 +621,8 @@ pub(super) fn crop(
                 json!({"tool":"bdm_crop","action":"preview_exact_ratio_and_bbox"}),
             ));
         }
-        let saved = repo.commit_repair(m.id, &preview)?;
+        let saved =
+            repo.commit_repair_checked(m.id, &preview, &AtomicBool::new(false), Some(&fence))?;
         let saved = if args.overwrite_original {
             repo.commit_current_edit_overwrite(saved.id, &saved.sha256)?
         } else {
@@ -689,7 +694,8 @@ pub(super) fn restore(
             json!({"tool":"bdm_view_image","args":{"media_id":m.id,"original":true},"hint":"Restore only to expand a prior crop, then inspect current again."}),
         ));
     }
-    let saved = repo.restore_downloaded_original(m.id)?;
+    let fence = repo.agent_pixel_fence(&m)?;
+    let saved = repo.restore_edit(m.id, true, Some(&fence))?;
     repo.audit(
         "agent_restore",
         &json!({"id":m.id,"reason":args.reason,"model":args.model}).to_string(),
@@ -762,7 +768,7 @@ fn commit_training(
 pub(super) fn annotate(
     repo: &mut SqliteCatalog,
     settings: &Settings,
-    args: AnnotationArgs,
+    mut args: AnnotationArgs,
 ) -> Result<ServiceReply, IngestError> {
     writes(settings)?;
     let source = provenance(&args.reason, &args.model)?;
@@ -781,7 +787,7 @@ pub(super) fn annotate(
             json!({"action":"leave_for_human_review"}),
         ));
     }
-    let training_requested = args.training.is_some();
+    let training_requested = args.training.is_some() || args.instance_patch.is_some();
     let require_final = args.require_final_assessment || training_requested;
     if require_final {
         let review = repo.agent_review_value(m.id)?;
@@ -822,6 +828,49 @@ pub(super) fn annotate(
         .then(|| super::jobs::annotation_revision(repo, &m))
         .transpose()?;
     let mut details = annotation_details(repo, m.id)?;
+    if let Some(patch) = args.instance_patch.take() {
+        if settings.permit.is_some()
+            || args.training.is_some()
+            || args.caption.is_some()
+            || args.tags.is_some()
+            || args.special_elements.is_some()
+            || args.text_regions.is_some()
+            || args.visual_regions.is_some()
+            || args.review_reasons.is_some()
+        {
+            return Err(guidance_error(
+                "invalid_arguments",
+                "A focused recheck is a standalone single-instance correction only.",
+                json!({"field":"instance_patch"}),
+            ));
+        }
+        if details.image_sha256.as_ref() != Some(&m.sha256)
+            || !args.overwrite
+            || args.expected_annotation_revision != training_revision
+        {
+            return Err(manual_regions::conflict());
+        }
+        let mut bundle = details
+            .training
+            .clone()
+            .ok_or_else(manual_regions::conflict)?;
+        // Projected identity changes need a joint caption/tags transaction.
+        // A focused patch must never bypass that rule or change the cell map.
+        if bundle.cropped_out.is_some() {
+            return Err(guidance_error(
+                "invalid_training",
+                "Projected crops require the complete bundle and both texts.",
+                json!({"field":"training"}),
+            ));
+        }
+        let row = bundle
+            .instances
+            .iter_mut()
+            .find(|r| r.instance_id == patch.instance_id)
+            .ok_or_else(manual_regions::conflict)?;
+        *row = patch;
+        args.training = Some(bundle);
+    }
     let previous_details = details.clone();
     let was_projected = details.image_sha256.as_ref() == Some(&m.sha256)
         && details
@@ -979,6 +1028,12 @@ pub(super) fn annotate(
                 json!({"tool":"bdm_view_image","args":{"media_id":m.id,"original":false}}),
             ));
         }
+        if details.image_sha256.as_ref() == Some(&m.sha256) {
+            manual_regions::respect_locks(&details, &training)?;
+        } else {
+            details.locked_instances.clear();
+            details.manual_region_revision = None;
+        }
         if let Err(reason) = training.validate(&m, &rules) {
             return Err(guidance_error("invalid_training", "Invalid training bundle. Check final-image boxes, distinct instance IDs, locally verified names, variants and visual tags.",
                 json!({"tool":"bdm_save_annotation","field":"training","reason":reason})));
@@ -1109,7 +1164,7 @@ pub(super) fn annotate(
         details.user_hint = Some(args.reason.clone());
     } else {
         // Do not report unsaved proposed regions as if they were persisted.
-        details = previous_details;
+        details = previous_details.clone();
     }
     for (kind, content) in &mut outputs {
         *content = ai::format_caption(content, &normalized, "at", "plain");
@@ -1154,6 +1209,8 @@ pub(super) fn annotate(
             .to_string(),
         )?;
         details.training = None;
+        details.locked_instances.clear();
+        details.manual_region_revision = None;
         details.projected_caption_sha256 = None;
         if !persist_regions && details.aesthetics.is_none() {
             // The stale region guard above excludes any nonempty, omitted boxes.
@@ -1163,7 +1220,17 @@ pub(super) fn annotate(
     let details_saved =
         persist_regions || args.review_reasons.is_some() || tags_saved || invalidate;
     if details_saved && !training_requested {
+        // Never write a stale copy of the training bundle over an intervening
+        // manual correction made from another catalog connection.
+        let tx = storage(rusqlite::Transaction::new_unchecked(
+            &repo.connection,
+            rusqlite::TransactionBehavior::Immediate,
+        ))?;
+        if annotation_details(repo, m.id)? != previous_details {
+            return Err(manual_regions::conflict());
+        }
         repo.save_annotation_details(m.id, &details)?;
+        storage(tx.commit())?;
     }
     let mut verified = true;
     for a in current.iter().filter(|a| saved.contains(&a.kind.as_str())) {
@@ -1238,6 +1305,7 @@ pub(super) fn annotate(
 }
 
 pub(super) mod curation;
+mod manual_regions;
 
 pub(super) fn assess(
     repo: &mut SqliteCatalog,
@@ -1472,12 +1540,14 @@ pub(super) fn overwrite_media(
             ));
         }
         let flatten = args.flatten_transparency.unwrap_or(m.flatten_transparency);
-        let saved = repo.overwrite_media_from_file(
+        let fence = repo.agent_pixel_fence(&m)?;
+        let saved = repo.overwrite_media_from_file_checked(
             m.id,
             &args.expected_sha256,
             &source_path,
             minimum_short_side,
             flatten,
+            Some(&fence),
         )?;
         (saved, "source_path")
     } else {

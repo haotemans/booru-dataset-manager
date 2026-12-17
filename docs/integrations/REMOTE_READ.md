@@ -12,9 +12,15 @@ bdm remote-read-serve --catalog ABS_DB --project-root ABS_DIR --library-root ABS
 
 该进程收一个 JSON 请求，读到 EOF 后处理并退出。它使用现有、已经初始化的 SQLite 只读连接，不自动升级、修复或开启写入，拒绝 `--allow-writes`。预览沿用当前图片 SHA、根目录、解码预算和等比例缩小逻辑；读取前后均确认未进入回收站。它不生成 Agent 工作租约、裁剪回执，也不解锁任何写操作。不要将该入口用于需要区分同一图库内不同用户权限的多租户服务。事件页包含全库失效通知的对象号和操作类别，包括被隔离的对象，不携带图片路径或文本。
 
-客户端只接受预先配置、可信的 OpenSSH 主机别名（`bdm-` 开头，5–64 个 ASCII 字母、数字或连字符）。使用系统 OpenSSH（Unix /usr/bin/ssh，Windows 系统 OpenSSH）；禁用交互、转发和连接复用，严格核对已知主机，连接超时 10 秒，一次调用最长 120 秒，不自动重试。请求走 stdin，别名不用于拼接远端命令。只有显式 `--host` 才会发起连接。不要让不可信输入控制本机 SSH 配置或别名。
+客户端只接受预先配置、可信的 OpenSSH 主机别名（`bdm-` 开头，5–64 个 ASCII 字母、数字或连字符）。使用系统 OpenSSH（Unix /usr/bin/ssh，Windows 系统 OpenSSH）；禁用交互、转发和连接复用，严格核对已知主机，连接超时 10 秒，一次调用最长 120 秒，不自动重试。请求走 stdin，别名不用于拼接远端命令。只有 CLI 显式 `--host` 或在桌面端手动请求时才会发起连接。不要让不可信输入控制本机 SSH 配置或别名。
 
-## 操作
+## 桌面端只读浏览
+
+在 **设置 → 远程图库 · 只读** 输入受信任的 SSH 别名，点击「连接并浏览」。首次请求读取目录标记和 16 项摘要页；上一页、下一页和刷新按原目录标记请求，目录标记失效需要「断开并清空」后重连。缺失文件可能造成空页，若有下一页仍可继续。最多保留最近 64 个返回游标。
+
+点击「缩略图」或「查看大图」才会取图，长边分别不超过 320 和 1280，按原比例缩小。仅缓存当前页请求过的缩略图和一张大图；换页、刷新、请求失败或断开后清空图像。失败不推进游标。显示的是上次成功读取的摘要，不是实时订阅。每次只有一项后台读取操作，不保存连接凭据、别名或图片，不会自动连接、下载原图或修改任一图库。只读浏览与 Agent 审核证据无关。
+
+## CLI 操作
 
 以下示例的别名仅为占位。保存每个请求为 UTF-8 JSON 文件，替换实际的目录标记和 SHA。请求最长 4096 字节；元数据头不超过 64 KiB，JPEG 不超过 8 MiB。
 
@@ -61,8 +67,9 @@ bdm remote-read --host bdm-lab --input preview.json --output C:\Temp\bdm-12.jpg
 服务端 stdout 为单行 UTF-8 JSON + LF + 可选 JPEG 原始字节，不应经过文本转换。用 `bdm remote-read --reply-stdin --input request.json` 也可校验来自可信本地二进制管道的整帧；预览仍需 `--output`。此接口与 `--host` 互斥，不发起网络连接，也不为管道提供认证。
 
 ```text
-cargo test --locked -p bdm-agent --bin bdm remote::
+cargo test --locked -p bdm-infrastructure --lib remote::
+cargo test --locked -p bdm-desktop pages::remote::
 cargo test --locked -p bdm-agent --test remote
 ```
 
-这些测试检查 SSH 参数、实际 BDM 进程间接力、游标补齐、回收隔离与文件完整性。它们没有登录真实 SSH 服务，不是跨设备联网、真实权限配置或远程 GUI 验收。
+这些测试通过合成 PNG、真 SQLite 和无窗口 egui 验证桌面浏览路径，并检查 SSH 参数、实际 BDM 进程间接力、游标补齐、回收隔离与文件完整性。它们没有登录真实 SSH 服务，不是跨设备联网、真实权限配置或远程 GUI 验收。

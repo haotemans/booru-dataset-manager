@@ -139,7 +139,12 @@ impl BdmApp {
         }
         self.agent_sync.queued = rejected
             .into_iter()
-            .filter(|id| self.ingest.stored.contains_key(id))
+            .filter(|id| {
+                self.ingest
+                    .pages
+                    .as_ref()
+                    .map_or_else(|| self.ingest.stored.contains_key(id), |p| p.has(*id))
+            })
             .collect();
         self.pending_deletion.extend(&self.agent_sync.queued);
         self.agent_sync.file = identity;
@@ -151,11 +156,24 @@ impl BdmApp {
         {
             self.agent_sync.snapshots += 1;
         }
-        self.check_originals();
+        // Startup checks only the hydrated window. Full disk scans are opt-in.
+        self.agent_sync.checks.start(&self.ingest.stored);
+        self.ingest.missing_originals = self.agent_sync.checks.count();
     }
 
     pub(crate) fn check_originals(&mut self) {
-        self.agent_sync.checks.start(&self.ingest.stored);
+        if let Err(error) = self.check_catalog_identity() {
+            self.form_error = error;
+            return;
+        }
+        if let (Some(pages), Some(path)) = (&self.ingest.pages, &self.catalog.path) {
+            self.agent_sync.checks.start_catalog(
+                path.clone(),
+                pages.active.last().copied().unwrap_or_default(),
+            );
+        } else {
+            self.agent_sync.checks.start(&self.ingest.stored);
+        }
         self.ingest.missing_originals = self.agent_sync.checks.count();
     }
 
@@ -280,7 +298,30 @@ impl BdmApp {
                 .map_err(|e| e.to_string())?;
             records.push((id, collection));
         }
-        let covers = self.refresh_covers(repo, &delta.media)?;
+        if self.ingest.pages.is_none()
+            && self.library.media.len()
+                + delta
+                    .media
+                    .iter()
+                    .filter(|(id, row)| row.is_some() && !self.ingest.stored.contains_key(id))
+                    .count()
+                > crate::gallery::paged::LIMIT
+        {
+            // Switch an initially tiny catalog to bounded mode while ingest is running.
+            let ids = self.library.media.iter().map(|m| m.id).collect();
+            self.ingest.pages = Some(crate::gallery::paged::Pages::from_ids(ids));
+        }
+        let covers = if let Some(pages) = &mut self.ingest.pages {
+            if pages.patch_directory(repo, &delta.media)?
+                || delta.links_changed
+                || !records.is_empty()
+            {
+                self.ingest.collection_summaries.clear();
+            }
+            BTreeMap::new()
+        } else {
+            self.refresh_covers(repo, &delta.media)?
+        };
         for (id, collection) in records {
             for rows in [
                 &mut self.library.artists,
@@ -314,6 +355,7 @@ impl BdmApp {
         }
         if let Some(candidates) = delta.candidates {
             self.workflows.candidates = candidates;
+            self.workflows.deferred_pairs = false;
         }
         patch_jobs(&mut self.ingest.jobs, delta.downloads, |j| j.id);
         patch_jobs(&mut self.workflows.jobs, delta.jobs, |j| j.id);
@@ -348,7 +390,7 @@ impl BdmApp {
         repo.desktop_covers(&affected).map_err(|e| e.to_string())
     }
 
-    fn apply_rows(
+    pub(crate) fn apply_rows(
         &mut self,
         rows: BTreeMap<usize, Option<DesktopMedia>>,
         covers: BTreeMap<usize, Option<usize>>,
@@ -359,10 +401,28 @@ impl BdmApp {
             {
                 self.agent_sync.patched += 1;
             }
+            // Off-window changes update ranks and review state without growing the detail cache.
+            if self.ingest.pages.is_some() && !self.ingest.stored.contains_key(&id) {
+                self.agent_sync.checks.forget(id);
+                self.pending_deletion.remove(&id);
+                self.agent_sync.queued.remove(&id);
+                if row.as_ref().is_some_and(|r| r.rejected) {
+                    self.pending_deletion.insert(id);
+                    self.agent_sync.queued.insert(id);
+                }
+                if row.is_none() {
+                    self.selected_media.remove(&id);
+                    self.action_screened.remove(&id);
+                    removed.insert(id);
+                }
+                continue;
+            }
             let previous = self.ingest.stored.remove(&id);
             let current = row.as_ref().map(|m| &m.stored);
             if previous.as_ref() != current {
                 self.tags.invalidate();
+            }
+            if self.ingest.pages.is_none() && previous.as_ref() != current {
                 let empty = BTreeSet::new();
                 let old = previous.as_ref().map_or(&empty, |m| &m.collections);
                 let new = current.map_or(&empty, |m| &m.collections);

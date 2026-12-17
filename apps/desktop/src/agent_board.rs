@@ -639,6 +639,17 @@ impl BdmApp {
             }
             let columns = board_columns(ui.available_width());
             let mut open = None;
+            let board_ids = rows
+                .chunks(PAGE_SIZE)
+                .nth(board.page)
+                .unwrap_or_default()
+                .iter()
+                .map(|item| item.id)
+                .filter(|id| self.ingest.pages.as_ref().is_some_and(|p| p.has(*id)))
+                .collect::<Vec<_>>();
+            if let Err(e) = self.cache_rows(&board_ids) {
+                ui.colored_label(DANGER, e);
+            }
             for chunk in rows
                 .chunks(PAGE_SIZE)
                 .nth(board.page)

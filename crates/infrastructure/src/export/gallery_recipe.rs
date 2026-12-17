@@ -1,5 +1,6 @@
 //! Explicit local selection → weighted caption plan → flat export → verified pin.
-//! A package is ready ONLY when its content-addressed recipe receipt is present.
+//! Readiness requires the content-addressed recipe receipt for a single package
+//! or the root manifest after all part receipts have passed verification.
 //! Failed stages retain their own output for investigation, never roll back the gallery.
 use super::{
     annotations, guard, offline_snapshot, report, storage, IngestError, SqliteCatalog, WorkflowJob,
@@ -12,7 +13,22 @@ use bdm_domain::{
     },
     dataset_split::SPLIT_ALGORITHM,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+mod batches;
+pub use batches::{BatchProposal, BatchSummary};
+
+/// Missing aesthetic evidence never implies an invented high or low score.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingScore {
+    #[default]
+    Exclude,
+    AwaitReview,
+    KeepHumanReviewed,
+    Ignore,
+}
+
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -27,7 +43,7 @@ type Result<T> = std::result::Result<T, IngestError>;
 type Identity = (u64, u64, SystemTime);
 
 /// One entry per selected media ID with the image SHA visible at selection.
-/// Quality, when requested, is the current image's verified aesthetic score ×10.
+/// Quality is the current final curation aesthetic score, or the image-bound annotation rating ×10.
 pub struct Selection {
     pub images: BTreeMap<i64, String>,
     pub library: PathBuf,
@@ -76,13 +92,21 @@ fn identity(path: &Path) -> Result<Identity> {
 }
 
 fn check_layout(repo: &SqliteCatalog, input: &Selection) -> Result<(Identity, (u64, u64))> {
+    layout(repo, input, false)
+}
+
+fn layout(
+    repo: &SqliteCatalog,
+    input: &Selection,
+    allow_resume: bool,
+) -> Result<(Identity, (u64, u64))> {
     let root = &input.output;
     guard::directory(root)?;
     let library = storage(fs::canonicalize(&input.library))?;
     if !input.library.is_absolute()
         || !library.is_dir()
         || !root.is_dir()
-        || storage(fs::read_dir(root))?.next().is_some()
+        || (!allow_resume && storage(fs::read_dir(root))?.next().is_some())
         || offline_snapshot::nested(root, &library)?
         || offline_snapshot::nested(&library, root)?
     {
@@ -114,6 +138,12 @@ struct Captions {
     image: String,
     bytes: u64,
     annotation: Option<String>,
+    score: Option<u8>,
+    score_source: Option<&'static str>,
+    score_model: Option<String>,
+    reviewed: bool,
+    media_revision: ContentHash,
+    review_revision: Option<ContentHash>,
     artifact_id: i64,
     tags: String,
     short: Option<String>,
@@ -178,43 +208,31 @@ impl Prepared {
 }
 
 impl Selection {
-    fn edges(&self, repo: &SqliteCatalog) -> Result<BTreeSet<[i64; 2]>> {
-        if self.related.len() > 2048 {
-            return Err(problem("关联关系过多。"));
+    fn prepare(&self, repo: &SqliteCatalog) -> Result<Prepared> {
+        if self.images.is_empty() || self.images.len() > batches::MAX_PART {
+            return Err(problem("请通过批量配方接口预检大选区。"));
         }
-        let mut edges: BTreeSet<_> = self.related.iter().copied().collect();
-        // Includes links through rejected/filtered selections, so they cannot
-        // become a bridge leaking work into a different partition.
-        let ids = storage(serde_json::to_string(
-            &self.images.keys().collect::<Vec<_>>(),
-        ))?;
-        let mut stmt = storage(repo.connection.prepare(
-            "SELECT first_id,second_id FROM duplicate_candidates
-             WHERE first_id IN (SELECT value FROM json_each(?1))
-                OR second_id IN (SELECT value FROM json_each(?1))",
-        ))?;
-        for row in storage(stmt.query_map([ids], |r| Ok([r.get(0)?, r.get(1)?])))? {
-            let edge: [i64; 2] = storage(row)?;
-            if edge.iter().all(|id| self.images.contains_key(id)) {
-                edges.insert(edge);
-            } else if self.recipe.validation_basis_points != 0 {
-                return Err(problem(
-                    "选区不含完整的近重复组。请补选关联图片，或使用全训练集。",
-                ));
-            }
+        let groups = batches::graph(repo, self, false)?;
+        let selected = groups.selected;
+        let now = self.prepare_part(repo, &selected, MissingScore::Exclude)?;
+        if now.plan.assignments.is_empty() {
+            return Err(problem(
+                "没有符合美学门槛和文本权重的图片。请核对标注和配方。",
+            ));
         }
-        Ok(edges)
+        Ok(now)
     }
 
-    fn prepare(&self, repo: &SqliteCatalog) -> Result<Prepared> {
-        if !(1..=256).contains(&self.images.len()) || self.images.keys().any(|&i| i <= 0) {
-            return Err(problem("请在图库选择 1–256 张已审核图片。"));
-        }
+    fn prepare_part(
+        &self,
+        repo: &SqliteCatalog,
+        selected: &[batches::Member],
+        missing: MissingScore,
+    ) -> Result<Prepared> {
         let library = storage(fs::canonicalize(&self.library))?;
         let rules = repo.tag_rules()?;
         let mut assets = Vec::new();
-        let mut edges = self.edges(repo)?;
-        let mut originals = BTreeMap::new();
+        let mut exemptions = Vec::new();
         let mut sources = BTreeMap::new();
         for (&id, expected) in &self.images {
             let fail = || {
@@ -263,18 +281,58 @@ impl Selection {
             {
                 return Err(fail());
             }
-            let quality_score = details
+            let raw_report:Option<String> = storage(repo.connection.query_row("SELECT (SELECT report FROM agent_reviews WHERE media_id=?1 AND decision='keep' AND image_sha256=?2)",rusqlite::params![id,expected],|row|row.get(0)))?;
+            let report: Option<serde_json::Value> = raw_report
+                .as_deref()
+                .map(|r| storage(serde_json::from_str(r)))
+                .transpose()?;
+            let curated = report
+                .as_ref()
+                .filter(|v| {
+                    v["media_id"] == id
+                        && v["expected_sha256"].as_str() == Some(expected.as_str())
+                        && v["stage"] == "final"
+                        && v["curation_route"]["queue"] == "premium"
+                        && v["curation_route"]["policy"] == "curation_v1"
+                        && v["decision"] == "keep"
+                })
+                .and_then(|v| v["curation"]["scores"]["aesthetics"].as_u64())
+                .filter(|&score| score <= 100)
+                .map(|score| score as u8);
+            let annotation_score = details
                 .as_ref()
                 .filter(|d| d.image_sha256.as_ref() == Some(expected))
                 .and_then(|d| d.aesthetics.as_ref())
                 .filter(|a| a.rating.valid())
                 .map(|a| (a.rating.aesthetic_score * 10.).floor() as u8);
+            let quality_score = curated.or(annotation_score);
+            let score_model = if curated.is_some() {
+                report
+                    .as_ref()
+                    .and_then(|r| r["model"].as_str())
+                    .map(str::to_owned)
+            } else if annotation_score.is_some() {
+                details
+                    .as_ref()
+                    .and_then(|d| d.aesthetics.as_ref())
+                    .map(|a| a.model.clone())
+            } else {
+                None
+            };
             let annotation = annotations::digest(details.as_ref())?;
             let training = details.and_then(|d| d.training);
             let captions = Captions {
                 image: format!("media_{id}.{}", media.current_extension()),
                 bytes: storage(fs::metadata(&media.path))?.len(),
                 annotation,
+                score: quality_score,
+                score_model,
+                score_source: curated
+                    .map(|_| "curation_v1")
+                    .or_else(|| annotation_score.map(|_| "annotation_rating_x10_floor")),
+                reviewed,
+                media_revision: digest(&media)?,
+                review_revision: raw_report.as_deref().map(hash),
                 artifact_id,
                 tags,
                 short: training.as_ref().and_then(|t| t.short_caption.clone()),
@@ -286,12 +344,7 @@ impl Selection {
             let image_sha256: ContentHash = storage(serde_json::from_value(
                 serde_json::Value::String(expected.clone()),
             ))?;
-            if let Some(digest) = media.source_digest() {
-                if let Some(peer) = originals.insert(digest.to_owned(), id) {
-                    edges.insert([peer, id]);
-                }
-            }
-            assets.push(ManifestAsset {
+            let asset = ManifestAsset {
                 asset_id: id,
                 image_sha256,
                 approved: true,
@@ -301,17 +354,41 @@ impl Selection {
                     for_image_sha256: image_sha256,
                     hashes: captions.hashes(),
                 }),
-            });
+            };
+            if quality_score.is_none()
+                && self.recipe.minimum_quality_score.is_some()
+                && (missing == MissingScore::Ignore
+                    || (reviewed && missing == MissingScore::KeepHumanReviewed))
+            {
+                exemptions.push(asset);
+            } else {
+                assets.push(asset);
+            }
             sources.insert(id, captions);
         }
-        let plan = plan_recipe(&self.recipe, assets, edges.iter().copied())
-            .map_err(|e| problem(format!("配方无效：{e}")))?;
-        if plan.assignments.is_empty() {
-            return Err(problem(
-                "没有符合美学门槛和文本权重的图片。请核对标注和配方。",
-            ));
+        // Caption draws are ID/seed based and independent of the cohort. Global
+        // graph assignments always replace the local planner's split, even for
+        // exceptions to the missing score gate.
+        let build = |recipe: &Recipe, assets| {
+            plan_recipe(recipe, assets, []).map_err(|e| problem(format!("配方无效：{e}")))
+        };
+        let mut plan = build(&self.recipe, assets)?;
+        if !exemptions.is_empty() {
+            let mut no_floor = self.recipe.clone();
+            no_floor.minimum_quality_score = None;
+            let extra = build(&no_floor, exemptions)?;
+            plan.assignments.extend(extra.assignments);
+            plan.excluded.extend(extra.excluded);
+            plan.assignments.sort_unstable_by_key(|a| a.split.asset_id);
+            plan.excluded.sort_unstable_by_key(|e| e.asset_id);
         }
-        let fingerprint = digest((&self.recipe, &edges, &sources, &self.images, &plan))?;
+        for assignment in &mut plan.assignments {
+            let index = selected
+                .binary_search_by_key(&assignment.split.asset_id, |m| m.split.asset_id)
+                .map_err(|_| IngestError::Integrity)?;
+            assignment.split = selected[index].split;
+        }
+        let fingerprint = digest((&self.recipe, missing, &sources, &self.images, &plan))?;
         Ok(Prepared {
             plan,
             fingerprint,
@@ -370,27 +447,8 @@ impl Proposal {
         if snapshot.asset_count != now.plan.assignments.len() {
             return Err(IngestError::Integrity);
         }
-        let mut selected: BTreeSet<_> = job.ids.iter().copied().collect();
-        offline_snapshot::verify_bound(
-            &store,
-            snapshot.snapshot_sha256,
-            |id, name, sha, text, annotation| {
-                if !selected.remove(&id) {
-                    return Err(IngestError::Integrity);
-                }
-                let c = &now.sources[&id];
-                if name != c.image
-                    || sha.to_string() != self.request.images[&id]
-                    || text != hash(&c.tags)
-                    || annotation.map(|v| v.to_string()) != c.annotation
-                {
-                    return Err(IngestError::Integrity);
-                }
-                Ok(())
-            },
-        )?;
-        if !selected.is_empty()
-            || storage(offline_snapshot::directory_identity(root))? != self.directory
+        now.verify(&store, &snapshot)?;
+        if storage(offline_snapshot::directory_identity(root))? != self.directory
             || identity(Path::new(
                 repo.connection.path().ok_or(IngestError::Integrity)?,
             ))? != self.catalog
@@ -398,20 +456,7 @@ impl Proposal {
             return Err(IngestError::Integrity);
         }
         self.confirm_current(repo)?;
-        let samples: Vec<_> = now
-            .plan
-            .assignments
-            .iter()
-            .map(|a| {
-                let c = &now.sources[&a.split.asset_id];
-                serde_json::json!({"assignment":a, "image":c.image, "tags_revision":c.artifact_id,
-                "annotation_sha256":c.annotation,"text":c.sample(a.caption_hashes)})
-            })
-            .collect();
-        let receipt = serde_json::json!({"schema":"bdm-gallery-package-v1","recipe":self.request.recipe,
-            "snapshot":snapshot,"sample_algorithm":RECIPE_ALGORITHM,"split_algorithm":SPLIT_ALGORITHM,
-            "selection_sha256":self.fingerprint,"excluded":now.plan.excluded,"samples":samples});
-        let bytes = storage(serde_json::to_vec_pretty(&receipt))?;
+        let bytes = now.receipt(&self.request, &snapshot)?;
         let digest = ContentHash::from(<[u8; 32]>::from(Sha256::digest(&bytes)));
         let path = store.join(format!("recipe-{digest}.json"));
         guard::directory(&store)?;
@@ -433,5 +478,58 @@ impl Proposal {
     }
 }
 
+impl Prepared {
+    fn verify(&self, store: &Path, snapshot: &offline_snapshot::SnapshotInfo) -> Result<()> {
+        let expected: BTreeMap<_, _> = self
+            .plan
+            .assignments
+            .iter()
+            .map(|a| (a.split.asset_id, a.image_sha256))
+            .collect();
+        let mut selected: BTreeSet<_> = expected.keys().copied().collect();
+        offline_snapshot::verify_bound(
+            store,
+            snapshot.snapshot_sha256,
+            |id, name, sha, text, annotation| {
+                if !selected.remove(&id) {
+                    return Err(IngestError::Integrity);
+                }
+                let c = &self.sources[&id];
+                if name != c.image
+                    || sha != expected[&id]
+                    || text != hash(&c.tags)
+                    || annotation.map(|v| v.to_string()) != c.annotation
+                {
+                    return Err(IngestError::Integrity);
+                }
+                Ok(())
+            },
+        )?;
+        if !selected.is_empty() || snapshot.asset_count != expected.len() {
+            return Err(IngestError::Integrity);
+        }
+        Ok(())
+    }
+    fn receipt(
+        &self,
+        request: &Selection,
+        snapshot: &offline_snapshot::SnapshotInfo,
+    ) -> Result<Vec<u8>> {
+        let samples: Vec<_> = self
+            .plan
+            .assignments
+            .iter()
+            .map(|a| {
+                let c = &self.sources[&a.split.asset_id];
+                serde_json::json!({"assignment":a, "image":c.image, "tags_revision":c.artifact_id,
+                "annotation_sha256":c.annotation,"aesthetic":c.score,"aesthetic_source":c.score_source,"aesthetic_model_reported":c.score_model,"aesthetic_scale":100,"review_sha256":c.review_revision,"media_revision":c.media_revision,"text":c.sample(a.caption_hashes)})
+            })
+            .collect();
+        let receipt = serde_json::json!({"schema":"bdm-gallery-package-v1","recipe":request.recipe,
+            "snapshot":snapshot,"sample_algorithm":RECIPE_ALGORITHM,"split_algorithm":SPLIT_ALGORITHM,
+            "selection_sha256":self.fingerprint,"excluded":self.plan.excluded,"samples":samples});
+        storage(serde_json::to_vec_pretty(&receipt))
+    }
+}
 #[cfg(test)]
 mod tests;

@@ -15,6 +15,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod batch;
+mod discover;
 mod pixels;
 mod publish;
 mod sample;
@@ -27,10 +29,23 @@ type Result<T> = std::result::Result<T, IngestError>;
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 #[schemars(extend("type" = "object"))]
 pub(super) enum Command {
+    /// Discover groups in indexed similarity edges or adjacent imports. Limit bounds pixel probes, 1..8.
+    Discover {
+        #[serde(default)]
+        source: discover::Source,
+        /// Pass the previous next_after key with the same source until null.
+        after: Option<[i64; 2]>,
+        limit: usize,
+    },
     /// Sample catalog hints only: 2..256 related ordered IDs, representative first; 1..16 results.
     Sample { media_ids: Vec<i64>, limit: usize },
     /// Inspect the left source, middle target and right unsupervised difference.
     Inspect { pair: Pair },
+    /// Publish or resume 1..8 reviewed directions after explicit export approval.
+    ExportBatch {
+        store: PathBuf,
+        items: Vec<batch::Item>,
+    },
     /// Export only on explicit request after reviewing the paired pixels.
     Export {
         pair: Pair,
@@ -301,10 +316,40 @@ fn output_root(library: &Path, output: &Path) -> Result<PathBuf> {
 fn sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+struct Export {
+    review: Box<Review>,
+    store: PathBuf,
+    expected_plan_sha256: String,
+    expected_preview_sha256: String,
+    resume: bool,
+}
+
+fn require_writer(service: &AgentService) -> Result<()> {
+    if !service.settings.writes {
+        return Err(feedback(
+            "read_only",
+            "Edit export requires a write-enabled host.",
+            None,
+        ));
+    }
+    Ok(())
+}
+fn validate_ids(pair: &Pair) -> Result<()> {
+    if pair.media_ids[0] == pair.media_ids[1] || pair.media_ids.iter().any(|&id| id <= 0) {
+        return Err(invalid("Select two distinct positive catalog IDs."));
+    }
+    Ok(())
+}
 pub(super) fn dispatch(service: &AgentService, command: Command) -> Result<ServiceReply> {
     let (pair, export) = match command {
+        Command::Discover {
+            source,
+            after,
+            limit,
+        } => return discover::run(service, source, after, limit),
         Command::Sample { media_ids, limit } => return sample::sample(service, media_ids, limit),
         Command::Inspect { pair } => (pair, None),
+        Command::ExportBatch { store, items } => return batch::run(service, store, items),
         Command::Export {
             pair,
             review,
@@ -312,40 +357,54 @@ pub(super) fn dispatch(service: &AgentService, command: Command) -> Result<Servi
             expected_plan_sha256,
             expected_preview_sha256,
         } => {
-            if !service.settings.writes {
-                return Err(feedback(
-                    "read_only",
-                    "Edit export requires a write-enabled host.",
-                    None,
-                ));
-            }
+            require_writer(service)?;
             review.validate()?;
             let store = output_root(&service.settings.library_root, &store)?;
             (
                 pair,
-                Some((review, store, expected_plan_sha256, expected_preview_sha256)),
+                Some(Export {
+                    review,
+                    store,
+                    expected_plan_sha256,
+                    expected_preview_sha256,
+                    resume: false,
+                }),
             )
         }
     };
-    if pair.media_ids[0] == pair.media_ids[1] || pair.media_ids.iter().any(|&id| id <= 0) {
-        return Err(invalid("Select two distinct positive catalog IDs."));
-    }
+    process(service, pair, export)
+}
+
+fn process(service: &AgentService, pair: Pair, export: Option<Export>) -> Result<ServiceReply> {
+    validate_ids(&pair)?;
     let repo = service.connection(export.is_none())?;
     let tx = storage(repo.connection.unchecked_transaction())?;
-    let [left, right] = snapshot(service, &repo, &pair, export.as_ref().map(|e| e.0.as_ref()))?;
+    let [left, right] = snapshot(
+        service,
+        &repo,
+        &pair,
+        export.as_ref().map(|e| e.review.as_ref()),
+    )?;
     storage(tx.commit())?;
     let images = pixels::analyze(
         &left.media,
         &right.media,
         &pair,
-        export.as_ref().map(|e| e.0.as_ref()),
+        export.as_ref().map(|e| e.review.as_ref()),
     )?;
     let preview = images.comparison()?;
     let preview_sha = sha(&preview);
     let plan = json!({"schema":"bdm-edit-proof-v1","source":left.proof,"target":right.proof,
         "geometry":images.geometry,"difference":images.difference,"preview_sha256":preview_sha});
     let fingerprint = jobs::digest(&plan);
-    let Some((review, store, expected, expected_preview)) = export else {
+    let Some(Export {
+        review,
+        store,
+        expected_plan_sha256,
+        expected_preview_sha256,
+        resume,
+    }) = export
+    else {
         return Ok(ServiceReply {
             metadata: json!({"plan":plan,"plan_sha256":fingerprint,
             "preview_sha256":preview_sha,"panels":["source","target","absolute_rgb_difference"],
@@ -358,10 +417,10 @@ pub(super) fn dispatch(service: &AgentService, command: Command) -> Result<Servi
             is_error: false,
         });
     };
-    if expected != fingerprint || expected_preview != preview_sha {
+    if expected_plan_sha256 != fingerprint || expected_preview_sha256 != preview_sha {
         return Err(conflict());
     }
-    let staged = publish::stage(&store, &plan, &review, &images)?;
+    let staged = publish::stage(&store, &plan, &review, &images, resume)?;
     // Never hold the catalog writer while decoding, comparing or encoding.
     let _guard = repo.media_lock.lock().map_err(|_| IngestError::Storage)?;
     let tx = storage(Transaction::new_unchecked(
@@ -372,7 +431,7 @@ pub(super) fn dispatch(service: &AgentService, command: Command) -> Result<Servi
     if l.proof != left.proof || r.proof != right.proof {
         return Err(conflict());
     }
-    let receipt = staged.publish(&repo, &store, &fingerprint, pair.media_ids)?;
+    let receipt = staged.publish(&repo, &store, &fingerprint, pair.media_ids, resume)?;
     storage(tx.commit()).map_err(|_| {
         feedback(
             "recovery_required",

@@ -45,6 +45,60 @@ fn regular(meta: &fs::Metadata) -> bool {
     meta.is_file() && !meta.file_type().is_symlink()
 }
 
+fn is_entry(name: &str) -> bool {
+    name.strip_suffix(".bdmv")
+        .is_some_and(|stem| stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// One bounded, best-effort measurement, without creating the cache, taking
+/// locks, changing LRU timestamps or following links. Races return unknown.
+pub(in crate::agent) fn sizes(project: &Path, library: &Path) -> Option<(u64, u64)> {
+    let dir = project.canonicalize().ok()?.join(CACHE_DIR);
+    if !dir.try_exists().ok()? {
+        return Some((0, 0));
+    }
+    let library = library.canonicalize().ok()?;
+    if dir.starts_with(&library)
+        || library.starts_with(&dir)
+        || !dir.symlink_metadata().ok()?.is_dir()
+        || dir.canonicalize().ok()? != dir
+    {
+        return None;
+    }
+    let marker = dir.join("owner.bdm");
+    let meta = marker.symlink_metadata().ok()?;
+    let mut magic = [0; MAGIC.len()];
+    if !regular(&meta) || meta.len() != MAGIC.len() as u64 {
+        return None;
+    }
+    File::open(marker).ok()?.read_exact(&mut magic).ok()?;
+    if magic != MAGIC {
+        return None;
+    }
+    let (mut previews, mut pending) = (0_u64, 0);
+    for (index, entry) in fs::read_dir(dir).ok()?.enumerate() {
+        if index > DISK_ENTRIES + super::SLOTS + 4 {
+            return None;
+        }
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let name = name.to_str()?;
+        if !is_entry(name) && name != "pending.bdm-tmp" {
+            continue;
+        }
+        let meta = entry.path().symlink_metadata().ok()?;
+        if !regular(&meta) {
+            return None;
+        }
+        if name == "pending.bdm-tmp" {
+            pending = meta.len();
+        } else {
+            previews = previews.checked_add(meta.len())?;
+        }
+    }
+    Some((previews, pending))
+}
+
 fn lock(path: &Path, max_wait: Duration) -> io::Result<File> {
     match path.symlink_metadata() {
         Ok(meta) if !regular(&meta) => return Err(io::ErrorKind::InvalidData.into()),
@@ -246,10 +300,7 @@ impl Flight {
                 fs::remove_file(&candidate)?;
                 continue;
             }
-            if !name
-                .strip_suffix(".bdmv")
-                .is_some_and(|stem| stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit()))
-            {
+            if !is_entry(name) {
                 continue;
             }
             if candidate == path {
