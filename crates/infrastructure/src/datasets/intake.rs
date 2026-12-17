@@ -57,6 +57,58 @@ impl Review {
     }
 }
 
+// Read from the checked handle without reopening the pathname.
+// This does not authorize moving or removing the source.
+fn open_caption_input(path: &Path) -> Result<fs::File> {
+    #[cfg(unix)]
+    let file: fs::File = {
+        use rustix::fs::{open, Mode, OFlags};
+        storage(
+            open(
+                path,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from),
+        )?
+        .into()
+    };
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        storage(
+            fs::File::options()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path),
+        )?
+    };
+    #[cfg(not(any(unix, windows)))]
+    let file = storage(fs::File::open(path))?;
+    let metadata = storage(file.metadata())?;
+    if !metadata.is_file() {
+        return Err(IngestError::Integrity);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(IngestError::Integrity);
+        }
+    }
+    #[cfg(windows)]
+    {
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        let info = storage(winapi_util::file::information(&file))?;
+        if info.number_of_links() != 1 || info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return Err(IngestError::Integrity);
+        }
+    }
+    Ok(file)
+}
+
 fn caption(path: &Path) -> Result<String> {
     let txt = path.with_extension("txt");
     if !present_local_input(&txt)? {
@@ -66,11 +118,7 @@ fn caption(path: &Path) -> Result<String> {
         ));
     }
     let mut data = Vec::new();
-    storage(
-        storage(fs::File::open(&txt))?
-            .take(65537)
-            .read_to_end(&mut data),
-    )?;
+    storage(open_caption_input(&txt)?.take(65537).read_to_end(&mut data))?;
     let invalid_text = || {
         err(
             "invalid_local_caption",
@@ -380,6 +428,34 @@ mod tests {
             .is_err());
         assert!(f.repo.list_media().unwrap().is_empty());
     }
+    #[test]
+    fn caption_open_checks_the_same_handle_and_leaves_linked_input_untouched() {
+        let (f, root, path, id) = sample();
+        let txt = path.with_extension("txt");
+        assert!(matches!(
+            f.repo
+                .preview_dataset_image(&root, (id, 1), &path, true, 1, false),
+            Err(IngestError::Feedback {
+                code: "missing_local_caption",
+                ..
+            })
+        ));
+        let original = path.with_file_name("existing-caption.txt");
+        fs::write(&original, "测试 Caption").unwrap();
+        fs::hard_link(&original, &txt).unwrap();
+        assert!(matches!(
+            open_caption_input(&txt),
+            Err(IngestError::Integrity)
+        ));
+        assert!(f
+            .repo
+            .preview_dataset_image(&root, (id, 1), &path, true, 1, false)
+            .is_err());
+        assert_eq!(fs::read_to_string(&original).unwrap(), "测试 Caption");
+        assert_eq!(fs::read_to_string(&txt).unwrap(), "测试 Caption");
+        assert!(f.repo.list_media().unwrap().is_empty());
+    }
+
     #[test]
     fn empty_caption_is_explicit_and_invalid_bytes_are_never_silently_imported() {
         let (mut f, root, path, id) = sample();
