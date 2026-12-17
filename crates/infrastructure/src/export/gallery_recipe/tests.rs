@@ -846,19 +846,19 @@ fn late_receipt_conflict_preserves_both_source_and_existing_output() {
     };
     let first = s.inspect(&f.repo).unwrap();
     let mut occupant = None;
-    let error = first
-        .export_inner(&mut f.repo, |path| {
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .unwrap()
-                .write_all(b"existing user's file")
-                .unwrap();
-            occupant = Some(path.to_owned());
-        })
-        .err()
-        .expect("a conflicting receipt must not be reported as delivered");
+    let error = match first.export_inner(&mut f.repo, |path| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .unwrap()
+            .write_all(b"existing user's file")
+            .unwrap();
+        occupant = Some(path.to_owned());
+    }) {
+        Ok(_) => panic!("a conflicting receipt must not be reported as delivered"),
+        Err(error) => error,
+    };
     assert!(matches!(error,
         IngestError::StorageDetails(details)
         if details.starts_with("发布配方凭据：") && details.contains("AlreadyExists")
