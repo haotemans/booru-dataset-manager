@@ -923,3 +923,30 @@ fn paged_gallery_random_jumps_selection_and_filter_replay() {
     assert_eq!((scope, total), (2, 2));
     assert_eq!(f.app.ordered_gallery_ids(), [401, 1]);
 }
+
+#[test]
+fn manual_disk_check_streams_offscreen_files_without_expanding_the_cache() {
+    let mut f = fixture();
+    let db = f.connection();
+    f.app.dialog = None;
+    f.app.prefs.page_size = 50;
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<600)
+         INSERT INTO media(id,md5,metadata) SELECT i,printf('%032x',i),m.metadata
+         FROM n CROSS JOIN media m WHERE m.id=1;
+         UPDATE media SET metadata=json_set(metadata, '$.path', 'missing-v301-file.png') WHERE id=10;"
+    ).unwrap();
+    f.app.reload_media().unwrap();
+    assert!(!f.app.ingest.stored.contains_key(&10));
+    f.app.check_originals();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while f.app.agent_sync.checks.pending() {
+        f.app.poll_agent_changes(&f.ctx);
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert_eq!(f.app.ingest.missing_originals, 1);
+    assert_eq!(f.app.agent_sync.checks.dispatched, 600);
+    assert_eq!(f.app.ingest.stored.len(), 50);
+    assert!(!f.app.agent_sync.checks.interrupted);
+}

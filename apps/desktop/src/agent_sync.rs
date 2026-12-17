@@ -156,11 +156,24 @@ impl BdmApp {
         {
             self.agent_sync.snapshots += 1;
         }
-        self.check_originals();
+        // Startup checks only the hydrated window. Full disk scans are opt-in.
+        self.agent_sync.checks.start(&self.ingest.stored);
+        self.ingest.missing_originals = self.agent_sync.checks.count();
     }
 
     pub(crate) fn check_originals(&mut self) {
-        self.agent_sync.checks.start(&self.ingest.stored);
+        if let Err(error) = self.check_catalog_identity() {
+            self.form_error = error;
+            return;
+        }
+        if let (Some(pages), Some(path)) = (&self.ingest.pages, &self.catalog.path) {
+            self.agent_sync.checks.start_catalog(
+                path.clone(),
+                pages.active.last().copied().unwrap_or_default(),
+            );
+        } else {
+            self.agent_sync.checks.start(&self.ingest.stored);
+        }
         self.ingest.missing_originals = self.agent_sync.checks.count();
     }
 
@@ -389,6 +402,7 @@ impl BdmApp {
             }
             // Off-window changes update ranks and review state without growing the detail cache.
             if self.ingest.pages.is_some() && !self.ingest.stored.contains_key(&id) {
+                self.agent_sync.checks.forget(id);
                 self.pending_deletion.remove(&id);
                 self.agent_sync.queued.remove(&id);
                 if row.as_ref().is_some_and(|r| r.rejected) {

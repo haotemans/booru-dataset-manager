@@ -1,6 +1,11 @@
 //! Presence checks are maintenance, not part of projecting an annotation.
 //! One worker, one page in flight. Drop both channels to cancel on switch.
 use bdm_domain::ingest::StoredMedia;
+use bdm_infrastructure::catalog::SqliteCatalog;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -17,8 +22,52 @@ struct Worker {
     receive: Receiver<Output>,
 }
 
+type DiskResult = Result<(BTreeSet<usize>, usize), ()>;
+
+struct DiskCheck {
+    cancelled: Arc<AtomicBool>,
+    invalidated: BTreeSet<usize>,
+    status: Receiver<DiskResult>,
+}
+
+impl Drop for DiskCheck {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+// Only an explicit user action walks all files. Page by rowid without
+// retaining paths or a read transaction across filesystem I/O.
+fn walk(path: PathBuf, last: usize, stop: &AtomicBool) -> DiskResult {
+    let db = SqliteCatalog::connect_existing(&path, true).map_err(|_| ())?;
+    let mut missing = BTreeSet::new();
+    let mut checked = 0;
+    let mut cursor = 0;
+    while cursor < last as i64 {
+        let rows = db.media_page(None, cursor, 256).map_err(|_| ())?;
+        if rows.is_empty() {
+            break;
+        }
+        for row in rows {
+            if stop.load(Ordering::Relaxed) {
+                return Err(());
+            }
+            cursor = row.id;
+            if cursor > last as i64 {
+                break;
+            }
+            if !row.path.is_file() {
+                missing.insert(row.id as usize);
+            }
+            checked += 1;
+        }
+    }
+    Ok((missing, checked))
+}
+
 #[derive(Default)]
 pub(super) struct Checks {
+    disk: Option<DiskCheck>,
     after: Option<usize>,
     changed: BTreeSet<usize>,
     missing: BTreeSet<usize>,
@@ -48,16 +97,52 @@ impl Checks {
         }
     }
 
+    pub(super) fn start_catalog(&mut self, path: PathBuf, last: usize) {
+        *self = Self::default();
+        let (send, status) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        if std::thread::Builder::new()
+            .name("bdm-check-catalog".into())
+            .spawn(move || {
+                let _ = send.send(walk(path, last, &stop));
+            })
+            .is_err()
+        {
+            self.interrupted = true;
+        } else {
+            self.disk = Some(DiskCheck {
+                cancelled,
+                invalidated: BTreeSet::new(),
+                status,
+            });
+        }
+    }
+
     pub(super) fn pending(&self) -> bool {
-        self.busy || self.after.is_some() || !self.changed.is_empty()
+        self.disk.is_some() || self.busy || self.after.is_some() || !self.changed.is_empty()
     }
 
     pub(super) fn count(&self) -> usize {
         self.missing.len()
     }
 
-    pub(super) fn changed(&mut self, id: usize, present: bool) {
+    pub(super) fn forget(&mut self, id: usize) {
         self.missing.remove(&id);
+        if let Some(disk) = &mut self.disk {
+            // Ignore stale results after a move, deletion, or intervening edit.
+            // If writes overwhelm the bound, stop rather than build a backlog.
+            if disk.invalidated.len() < 4096 {
+                disk.invalidated.insert(id);
+            } else {
+                self.disk = None;
+                self.interrupted = true;
+            }
+        }
+    }
+
+    pub(super) fn changed(&mut self, id: usize, present: bool) {
+        self.forget(id);
         if !present {
             self.changed.remove(&id);
         } else if self.after.is_none_or(|after| id <= after) {
@@ -79,6 +164,7 @@ impl Checks {
             return;
         }
         if self.update(stored).is_err() {
+            self.disk = None;
             self.worker = None;
             self.busy = false;
             self.after = None;
@@ -90,6 +176,24 @@ impl Checks {
     }
 
     fn update(&mut self, stored: &BTreeMap<usize, StoredMedia>) -> Result<(), ()> {
+        if let Some(scan) = &self.disk {
+            match scan.status.try_recv() {
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) | Ok(Err(())) => return Err(()),
+                Ok(Ok((mut missing, _checked))) => {
+                    if !scan.invalidated.is_empty() {
+                        missing.retain(|id| !scan.invalidated.contains(id));
+                        self.interrupted = true;
+                    }
+                    self.missing = missing;
+                    #[cfg(test)]
+                    {
+                        self.dispatched += _checked;
+                    }
+                    self.disk = None;
+                }
+            }
+        }
         if self.busy {
             match self.worker.as_ref().ok_or(())?.receive.try_recv() {
                 Err(TryRecvError::Empty) => return Ok(()),
