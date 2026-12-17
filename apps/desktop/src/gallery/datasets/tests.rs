@@ -347,3 +347,51 @@ fn local_image_preview_cancel_and_confirm_bind_the_selected_dataset_and_caption(
         "本集独立文本"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn local_transfer_shows_separate_confirmation_and_preserves_recovery_bytes() {
+    let ctx = egui::Context::default();
+    crate::theme::setup(&ctx);
+    let mut f = Fixture::new().unwrap();
+    let set = f.create().unwrap();
+    f.app.prefs.minimum_short_side = 1;
+    let path = f.scope.catalog.with_file_name("待移交.png");
+    image::RgbImage::from_pixel(40, 38, image::Rgb([92, 11, 75]))
+        .save(&path)
+        .unwrap();
+    let original = std::fs::read(&path).unwrap();
+    click(&mut f, &ctx, "本地导入");
+    click(&mut f, &ctx, "粘贴图片绝对路径");
+    frame(
+        &mut f,
+        &ctx,
+        vec![egui::Event::Paste(path.to_string_lossy().into_owned())],
+    );
+    click(&mut f, &ctx, "入库后把所选图文移至源盘恢复目录");
+    click(&mut f, &ctx, "预检");
+    assert!(path.is_file());
+    assert_eq!(members(&f, set), (1, vec![]));
+    click(&mut f, &ctx, "确认移交到恢复目录");
+    let labels = frame(&mut f, &ctx, vec![]);
+    assert!(
+        labels
+            .iter()
+            .any(|(label, _)| label.contains("原路径已移交")),
+        "{labels:?}"
+    );
+    let hold = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|it| it.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".bdm-intake-")
+        })
+        .expect("durable source recovery directory");
+    assert!(!path.exists());
+    assert!(hold.join("intent.json").is_file());
+    assert_eq!(std::fs::read(hold.join("source-image")).unwrap(), original);
+    assert_eq!(members(&f, set).1.len(), 1);
+}

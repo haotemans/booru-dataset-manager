@@ -1,6 +1,11 @@
 //! Explicit, source-preserving desktop intake into one virtual training set.
 //! A managed image can outlive a failed attachment; retry by previewing it
 //! again. Never infer permission to remove a file from a matching hash.
+#[cfg(target_os = "linux")]
+mod movement;
+#[cfg(target_os = "linux")]
+pub use movement::{MoveReceipt, MoveReview, MoveState};
+
 use super::*;
 use crate::{
     agent::CatalogObserver,
@@ -141,6 +146,10 @@ impl SqliteCatalog {
     /// Revalidate the exact preview, publish through the existing file journal,
     /// then attach membership + independent Caption in one IMMEDIATE transaction.
     pub fn import_dataset_image(&mut self, review: Review) -> Result<i64> {
+        self.copy_dataset_image(&review)
+    }
+
+    fn copy_dataset_image(&mut self, review: &Review) -> Result<i64> {
         let root = &review.library;
         let dataset_id = review.dataset_id;
         let expected_revision = review.revision;
@@ -151,7 +160,7 @@ impl SqliteCatalog {
             review.caption.is_some(),
             review.minimum,
             review.flatten,
-        )? != review
+        )? != *review
         {
             return Err(err(
                 "stale_import_plan",
@@ -171,7 +180,7 @@ impl SqliteCatalog {
         let outcome = self.import_local_file_checked(
             root,
             &LocalImportSpec {
-                path: review.path,
+                path: review.path.clone(),
                 collection_id,
                 minimum_short_side: review.minimum,
                 flatten_transparency: review.flatten,
@@ -207,14 +216,14 @@ impl SqliteCatalog {
                 remove: vec![],
             },
         )?;
-        if let Some(content) = review.caption {
+        if let Some(content) = &review.caption {
             let revision = receipt["revision"].as_i64().ok_or(IngestError::Integrity)?;
             let current = text::Member::new(dataset_id, media_id, TextKind::Caption, revision)
                 .read(&tx, root, head(&tx)?)?;
             if receipt["changed_count"] == 0 {
                 // No replace path, even when the existing member is inheriting.
                 if current["mode"] == "inherit"
-                    || current["effective_text"].as_str() != Some(&content)
+                    || current["effective_text"].as_str() != Some(content.as_str())
                 {
                     return Err(err(
                         "local_caption_conflict",
@@ -225,7 +234,9 @@ impl SqliteCatalog {
                 let text = if content.is_empty() {
                     TextOverride::Blank {}
                 } else {
-                    TextOverride::Custom { content }
+                    TextOverride::Custom {
+                        content: content.clone(),
+                    }
                 };
                 mutate(
                     &tx,
@@ -254,7 +265,7 @@ mod tests {
     use super::*;
     use crate::workflow_tests::{fixture, Fixture};
 
-    fn sample() -> (Fixture, PathBuf, PathBuf, i64) {
+    pub(super) fn sample() -> (Fixture, PathBuf, PathBuf, i64) {
         let mut f = fixture();
         let library = f.directory.path().join("library");
         fs::create_dir(&library).unwrap();
