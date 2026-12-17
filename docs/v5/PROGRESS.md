@@ -65,3 +65,12 @@
 **两小时门槛未通过。** [首轮原始回执](evidence/soak-01.jsonl) 来自 `bf3cfeeae17a6d9b437e74c6c86fc88a29429304`（树 `956569dc97790699390217daf340a16de24aaf37`，Linux Python 3.12.16，二进制 SHA-256 `281a11bbadb8732b8d8b82cdc0a1b16633200925bbabd439126787dd604f390d`）。命令 `python3 scripts/bdm_mixed_soak.py --bdm <合成验收用 CLI> --seconds 7200 --interval 10 --export-every 4`。在 532.0487 秒、第 54 轮 `work_assess` 返回 `database_busy`，之前 53 次裁剪、13 批导出（52 张）。进程返回 1；守护进程 -9 为验收工具清理所致，不能认定守护进程自身崩溃。未生成成功终态，因此不报告完整性或恢复通过。不使用硬重试掩盖可能已发生的写入。
 
 以上是工程中间版，不是最终候选。不得据此合并 main。
+
+## 集成核查 · 2026-12-18 02:51（UTC+8）
+
+- `integration/bdm-v5` 推进到 `b76009f0d2ba04681b81fe96241db2ad06c0e1a4`；仅合并 V5。自基线起已合入 #107/#108/#109/#111/#114/#116/#117/#122/#112/#118/#125/#113/#123，未触碰 main。
+- #125 Windows 并发夹具以释放信号而非独立供应商倒计时同步，保留真实去重、来源和一致性断言，[CI](https://github.com/haotemans/booru-dataset-manager/actions/runs/50122233912)。#113 核对远端原图身份并保护当前编辑状态，[CI](https://github.com/haotemans/booru-dataset-manager/actions/runs/50128125034)。#123 是只读配方预览，不启动任务，[CI](https://github.com/haotemans/booru-dataset-manager/actions/runs/50128137765)。
+- 先前集成提交 `a92891e` 的 Linux Workspace：796 通过，0 失败，28 跳过。既不是最新提交的证明，也不是物理 Windows 验收。
+- 第二次诊断 `55e1691`：最后记录 2661.4219 秒、266 次裁剪、66 批导出；进程已不存在，无退出码/终态验证。结果为中断，不推测中断原因，不累计时长，不标通过。
+- 已迁移至 [GitHub Actions 诊断 50128710424](https://github.com/haotemans/booru-dataset-manager/actions/runs/50128710424)，绑定 `39530e16efc07b8750d7dff1a395cd3997abeea8`，7200 秒作业运行中。它不是最终冻结候选；最终须顺序核验 Windows 三连、实际 Windows 包和独立长测证据。
+- #115/#119/#120/#121 同步集成基线后正在验证精确新提交。#124 仅隔离合成试验，禁止合入或判作训练母版正式功能。
