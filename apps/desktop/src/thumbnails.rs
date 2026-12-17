@@ -33,6 +33,30 @@ struct Worker {
     receiver: Receiver<Reply>,
 }
 
+impl Worker {
+    fn run(
+        requests: impl IntoIterator<Item = Request>,
+        results: SyncSender<Reply>,
+        repaint: &egui::Context,
+        mut decode: impl FnMut(&std::path::Path, bool) -> Option<egui::ColorImage>,
+    ) {
+        for request in requests {
+            let image = decode(&request.path, request.original);
+            if results
+                .send(Reply {
+                    id: request.id,
+                    ticket: request.ticket,
+                    image,
+                })
+                .is_err()
+            {
+                break;
+            }
+            repaint.request_repaint();
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Thumbnails {
     worker: Option<Worker>,
@@ -89,22 +113,7 @@ impl Thumbnails {
             let repaint = ctx.clone();
             if std::thread::Builder::new()
                 .name("thumbnail-decoder".into())
-                .spawn(move || {
-                    while let Ok(request) = requests.recv() {
-                        let image = decode(&request.path, request.original);
-                        if results
-                            .send(Reply {
-                                id: request.id,
-                                ticket: request.ticket,
-                                image,
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                        repaint.request_repaint();
-                    }
-                })
+                .spawn(move || Worker::run(requests, results, &repaint, decode))
                 .is_err()
             {
                 self.remember_failure(id);
@@ -262,6 +271,53 @@ mod tests {
         assert!(!cache.contains_key(&201));
         assert_eq!(thumbnails.pending[&201], 3);
     }
+    // Simulate the shared catalog switching selections while its bounded worker
+    // is busy. Populate the real queue before allowing it to consume any item,
+    // so OS scheduler timing cannot decide whether this test passes.
+    #[test]
+    fn replacing_shared_preview_decodes_only_the_current_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let (sender, requests) = mpsc::sync_channel(QUEUE_LIMIT);
+        let (results, receiver) = mpsc::sync_channel(QUEUE_LIMIT);
+        let mut thumbs = Thumbnails {
+            worker: Some(Worker { sender, receiver }),
+            ..Default::default()
+        };
+        let mut paths = Vec::new();
+        for n in 0..QUEUE_LIMIT {
+            let path = dir.path().join(format!("selection-{n}.png"));
+            image::RgbImage::from_fn(768, 512, |x, y| {
+                image::Rgb([x as u8, y as u8, (n * 7) as u8])
+            })
+            .save(&path)
+            .unwrap();
+            thumbs.invalidate(0);
+            thumbs.request_preview(&ctx, 0, path.clone());
+            paths.push(path);
+        }
+        let mut decoded = Vec::new();
+        let start = std::time::Instant::now();
+        Worker::run(requests.try_iter(), results, &ctx, |path, original| {
+            assert!(original);
+            decoded.push(path.to_owned());
+            decode(path, original)
+        });
+        eprintln!(
+            "preview queue: files={} decoded={} worker_us={}",
+            paths.len(),
+            decoded.len(),
+            start.elapsed().as_micros()
+        );
+        let mut cache = BTreeMap::new();
+        for _ in 0..QUEUE_LIMIT.div_ceil(UPLOADS_PER_FRAME) {
+            thumbs.poll(&ctx, &mut cache);
+        }
+        assert_eq!(cache[&0].size(), [384, 256]);
+        assert!(thumbs.pending.is_empty());
+        assert_eq!(&decoded[..], &paths[paths.len() - 1..]);
+    }
+
     #[test]
     fn broken_catalog_cannot_grow_negative_cache_without_bound() {
         let mut thumbnails = Thumbnails::default();
