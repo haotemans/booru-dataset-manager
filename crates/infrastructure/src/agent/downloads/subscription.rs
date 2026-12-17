@@ -408,45 +408,52 @@ fn claim(
         repo.connection
             .transaction_with_behavior(TransactionBehavior::Immediate),
     )?;
-    let candidate: Option<(i64, i64, i64, String, i64)> = storage(tx.query_row(
-        "SELECT id,head_download_id,collection_id,source,interval_seconds
-         FROM agent_refresh_subscriptions
-         WHERE binding=?1 AND state='active' AND next_due<=?2
-           AND NOT EXISTS(SELECT 1 FROM agent_downloads WHERE state IN ('queued','running','pausing'))
-           AND NOT EXISTS(SELECT 1 FROM agent_daemon WHERE stop=1 AND heartbeat>0)
-         ORDER BY next_due,id LIMIT 1",
-        params![binding.digest, at], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
-    ).optional())?;
-    let Some((id, head, collection, source, interval)) = candidate else {
-        return Ok(None);
-    };
-    let eligible = decode_source(&source)
-        .and_then(|source| refresh::eligible(service, &tx, head, collection, source));
-    let (prior, floor) = match eligible {
-        Ok(value) => value,
-        Err(IngestError::Feedback { .. } | IngestError::Integrity) => {
-            storage(tx.execute(
-                "UPDATE agent_refresh_subscriptions SET state='blocked',reason='Head download must complete in the original scope' WHERE id=?1",
-                [id],
-            ))?;
-            audit(&tx, id, head, "blocked")?;
-            storage(tx.commit())?;
-            return Ok(None);
+    // A broken chain must not consume the entire 15-second poll. Each
+    // skipped row leaves the active set under the same write lock. Bound
+    // the scan by the per-catalog cap and still start at most one transfer.
+    for _ in 0..LIMIT {
+        let candidate: Option<(i64, i64, i64, String, i64)> = storage(tx.query_row(
+            "SELECT id,head_download_id,collection_id,source,interval_seconds
+             FROM agent_refresh_subscriptions
+             WHERE binding=?1 AND state='active' AND next_due<=?2
+               AND NOT EXISTS(SELECT 1 FROM agent_downloads WHERE state IN ('queued','running','pausing'))
+               AND NOT EXISTS(SELECT 1 FROM agent_daemon WHERE stop=1 AND heartbeat>0)
+             ORDER BY next_due,id LIMIT 1",
+            params![binding.digest, at], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+        ).optional())?;
+        let Some((id, head, collection, source, interval)) = candidate else {
+            break;
+        };
+        let eligible = decode_source(&source)
+            .and_then(|source| refresh::eligible(service, &tx, head, collection, source));
+        let (prior, floor) = match eligible {
+            Ok(value) => value,
+            Err(IngestError::Feedback { .. } | IngestError::Integrity) => {
+                storage(tx.execute(
+                    "UPDATE agent_refresh_subscriptions SET state='blocked',reason='Head download must complete in the original scope' WHERE id=?1",
+                    [id],
+                ))?;
+                audit(&tx, id, head, "blocked")?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let request = format!("{INTERNAL_PREFIX}{id}:{head}");
+        let job = refresh::successor(&tx, prior, floor, &request, &request, true)?;
+        storage(tx.execute(
+            "UPDATE agent_refresh_subscriptions SET head_download_id=?2,next_due=?3 WHERE id=?1",
+            params![id, job.id, at.saturating_add(interval)],
+        ))?;
+        audit(&tx, id, job.id, "running")?;
+        if !binding.matches_file(service) {
+            return Err(error("Catalog file was replaced before dispatch"));
         }
-        Err(error) => return Err(error),
-    };
-    let request = format!("{INTERNAL_PREFIX}{id}:{head}");
-    let job = refresh::successor(&tx, prior, floor, &request, &request, true)?;
-    storage(tx.execute(
-        "UPDATE agent_refresh_subscriptions SET head_download_id=?2,next_due=?3 WHERE id=?1",
-        params![id, job.id, at.saturating_add(interval)],
-    ))?;
-    audit(&tx, id, job.id, "running")?;
-    if !binding.matches_file(service) {
-        return Err(error("Catalog file was replaced before dispatch"));
+        storage(tx.commit())?;
+        return Ok(Some(job));
     }
+    // Persist any blocked heads even when no healthy schedule was due.
     storage(tx.commit())?;
-    Ok(Some(job))
+    Ok(None)
 }
 
 pub(in crate::agent) fn tick(
