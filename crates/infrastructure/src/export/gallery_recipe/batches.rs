@@ -35,6 +35,7 @@ pub struct BatchProposal {
     directory: (u64, u64),
     resume: bool,
     available_bytes: Option<u64>,
+    buckets: Projections,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -290,6 +291,7 @@ impl Selection {
         let mut copied_bytes = 0u64;
         let mut fingerprints = Vec::new();
         let mut parts = 0;
+        let mut buckets = Projections::default();
         for (i, members) in selected.chunks(batch_size).enumerate() {
             let request = subset(&self, members);
             let data = request.prepare_part(repo, members, missing)?;
@@ -303,6 +305,10 @@ impl Selection {
                 if receipts.get(parts) != Some(&actual) {
                     return Err(conflict());
                 }
+            }
+            // Final receipt verification consumes fingerprints, not UI diagnostics.
+            if receipts.is_none() {
+                buckets.add(&data);
             }
             fingerprints.push(data.fingerprint);
             parts += usize::from(!data.plan.assignments.is_empty());
@@ -344,6 +350,7 @@ impl Selection {
             &excluded,
         ))?;
         let plan = BatchProposal {
+            buckets,
             available_bytes: fs2::available_space(&self.output).ok(),
             request: self,
             catalog,
@@ -382,6 +389,10 @@ struct Part {
 }
 
 impl BatchProposal {
+    /// Advisory only, independent of the resumable v1 package header.
+    pub fn training_buckets(&self) -> &[TierProjection] {
+        &self.buckets.0
+    }
     pub fn summary(&self) -> &BatchSummary {
         &self.summary
     }

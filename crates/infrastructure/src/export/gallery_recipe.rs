@@ -16,7 +16,10 @@ use bdm_domain::{
 use serde::{Deserialize, Serialize};
 
 mod batches;
+mod buckets;
 pub use batches::{BatchProposal, BatchSummary};
+use buckets::Projections;
+pub use buckets::{SplitCounts, TierProjection};
 
 /// Missing aesthetic evidence never implies an invented high or low score.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -61,11 +64,15 @@ pub struct Proposal {
     export_fingerprint: String,
     planned: Plan,
     copied_bytes: u64,
+    buckets: Projections,
 }
 
 impl Proposal {
     pub fn plan(&self) -> &Plan {
         &self.planned
+    }
+    pub fn training_buckets(&self) -> &[TierProjection] {
+        &self.buckets.0
     }
     pub fn copied_bytes(&self) -> u64 {
         self.copied_bytes
@@ -135,6 +142,10 @@ fn optional_hash(s: Option<&str>) -> Option<ContentHash> {
 
 #[derive(Serialize)]
 struct Captions {
+    // Advisory only; media_revision already pins these dimensions. Do not
+    // change the v1 selection digest or invalidate previously paused exports.
+    #[serde(skip)]
+    dimensions: (u32, u32),
     image: String,
     bytes: u64,
     annotation: Option<String>,
@@ -322,6 +333,7 @@ impl Selection {
             let annotation = annotations::digest(details.as_ref())?;
             let training = details.and_then(|d| d.training);
             let captions = Captions {
+                dimensions: media.dimensions(),
                 image: format!("media_{id}.{}", media.current_extension()),
                 bytes: storage(fs::metadata(&media.path))?.len(),
                 annotation,
@@ -403,6 +415,8 @@ impl Selection {
         let prepared = self.prepare(repo)?;
         let preview = super::preview(repo, &prepared.job(&self.output)?)?;
         let copied_bytes = prepared.bytes();
+        let mut buckets = Projections::default();
+        buckets.add(&prepared);
         Ok(Proposal {
             catalog,
             directory,
@@ -411,6 +425,7 @@ impl Selection {
             export_fingerprint: preview.fingerprint,
             planned: prepared.plan,
             copied_bytes,
+            buckets,
         })
     }
 }

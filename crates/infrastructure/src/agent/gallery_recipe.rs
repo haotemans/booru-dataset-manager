@@ -119,6 +119,8 @@ pub(super) fn run(service: &AgentService, request: Request) -> Result<ServiceRep
         selection.inspect_batches(&repo, request.all_kept, request.batch_size, missing)?;
     let mut summary = storage(serde_json::to_value(planned.summary()))?;
     summary["available_bytes_at_preflight"] = json!(planned.available_bytes());
+    summary["training_bucket_projection"] =
+        storage(serde_json::to_value(planned.training_buckets()))?;
     if !export {
         return Ok(ServiceReply::success(summary));
     }
@@ -176,6 +178,20 @@ mod tests {
         let preview = readonly.execute("gallery_recipe", input.clone());
         assert!(!preview.is_error, "{}", preview.metadata);
         assert_eq!(preview.metadata["planned"], 1);
+        let tiers = preview.metadata["training_bucket_projection"]
+            .as_array()
+            .expect("tier projections");
+        assert_eq!(tiers.len(), 4);
+        assert_eq!(tiers[0]["resolution"], 768);
+        assert_eq!(tiers[0]["bins"][0]["width"], 768);
+        assert_eq!(tiers[0]["bins"][0]["height"], 768);
+        assert_eq!(
+            tiers[0]["bins"][0]["train"].as_u64().unwrap()
+                + tiers[0]["bins"][0]["validation"].as_u64().unwrap(),
+            1
+        );
+        assert_eq!(tiers[3]["bins"][0]["width"], 800);
+        assert_eq!(tiers[3]["unbucketed"], 0);
         assert!(output.read_dir().unwrap().next().is_none());
         input["action"] = json!("export");
         input["expected_selection_sha256"] = json!("0".repeat(64));
