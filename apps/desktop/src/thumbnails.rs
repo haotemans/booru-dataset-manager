@@ -2,7 +2,10 @@ use eframe::egui;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
-    sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+    sync::{
+        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+        Arc, Weak,
+    },
 };
 
 const CACHE_LIMIT: usize = 128;
@@ -19,7 +22,7 @@ const UPLOADS_PER_FRAME: usize = 4;
 
 struct Request {
     id: usize,
-    ticket: u64,
+    ticket: Weak<u64>,
     path: PathBuf,
     original: bool,
 }
@@ -41,11 +44,21 @@ impl Worker {
         mut decode: impl FnMut(&std::path::Path, bool) -> Option<egui::ColorImage>,
     ) {
         for request in requests {
+            // The UI is the sole owner of the ticket. Invalidate, selection
+            // replacement, or dropping the view retires queued reads without I/O.
+            let Some(ticket) = request.ticket.upgrade().map(|ticket| *ticket) else {
+                continue;
+            };
             let image = decode(&request.path, request.original);
+            // A decode already in progress can finish, but its stale pixels
+            // need not consume the bounded upload queue or trigger a redraw.
+            if request.ticket.strong_count() == 0 {
+                continue;
+            }
             if results
                 .send(Reply {
                     id: request.id,
-                    ticket: request.ticket,
+                    ticket,
                     image,
                 })
                 .is_err()
@@ -60,7 +73,7 @@ impl Worker {
 #[derive(Default)]
 pub struct Thumbnails {
     worker: Option<Worker>,
-    pending: BTreeMap<usize, u64>,
+    pending: BTreeMap<usize, Arc<u64>>,
     failed: BTreeSet<usize>,
     failed_order: VecDeque<usize>,
     used: BTreeMap<usize, u64>,
@@ -122,10 +135,10 @@ impl Thumbnails {
             self.worker = Some(Worker { sender, receiver });
         }
         self.clock += 1;
-        let ticket = self.clock;
+        let ticket = Arc::new(self.clock);
         match self.worker.as_ref().unwrap().sender.try_send(Request {
             id,
-            ticket,
+            ticket: Arc::downgrade(&ticket),
             path,
             original,
         }) {
@@ -162,7 +175,7 @@ impl Thumbnails {
                     break;
                 }
             };
-            if self.pending.get(&reply.id) != Some(&reply.ticket) {
+            if self.pending.get(&reply.id).map(Arc::as_ref) != Some(&reply.ticket) {
                 continue;
             }
             self.pending.remove(&reply.id);
@@ -244,7 +257,7 @@ mod tests {
             thumbnails.touch(id);
         }
         thumbnails.touch(0);
-        thumbnails.pending.insert(200, 1);
+        thumbnails.pending.insert(200, Arc::new(1));
         sender
             .send(Reply {
                 id: 200,
@@ -257,9 +270,9 @@ mod tests {
         assert!(cache.contains_key(&0));
         assert!(!cache.contains_key(&1));
         assert!(cache.contains_key(&200));
-        thumbnails.pending.insert(201, 2);
+        thumbnails.pending.insert(201, Arc::new(2));
         thumbnails.invalidate(201);
-        thumbnails.pending.insert(201, 3);
+        thumbnails.pending.insert(201, Arc::new(3));
         sender
             .send(Reply {
                 id: 201,
@@ -269,7 +282,7 @@ mod tests {
             .unwrap();
         thumbnails.poll(&ctx, &mut cache);
         assert!(!cache.contains_key(&201));
-        assert_eq!(thumbnails.pending[&201], 3);
+        assert_eq!(*thumbnails.pending[&201], 3);
     }
     // Simulate the shared catalog switching selections while its bounded worker
     // is busy. Populate the real queue before allowing it to consume any item,
@@ -319,6 +332,32 @@ mod tests {
     }
 
     #[test]
+    fn invalidation_during_decode_does_not_publish_or_cancel_other_ids() {
+        let ctx = egui::Context::default();
+        let (sender, requests) = mpsc::sync_channel(QUEUE_LIMIT);
+        let (results, receiver) = mpsc::sync_channel(QUEUE_LIMIT);
+        let mut thumbs = Thumbnails {
+            worker: Some(Worker { sender, receiver }),
+            ..Default::default()
+        };
+        thumbs.request(&ctx, 1, "superseded".into());
+        thumbs.request(&ctx, 2, "other".into());
+        Worker::run(requests.try_iter(), results, &ctx, |path, _| {
+            if path == std::path::Path::new("superseded") {
+                thumbs.invalidate(1);
+                thumbs.request(&ctx, 1, "replacement".into());
+                return None;
+            }
+            Some(egui::ColorImage::example())
+        });
+        let worker = thumbs.worker.as_ref().unwrap();
+        let received: Vec<_> = worker.receiver.try_iter().collect();
+        assert_eq!(received.iter().map(|r| r.id).collect::<Vec<_>>(), [2, 1]);
+        assert!(received.iter().all(|r| r.image.is_some()));
+        assert_eq!(received[1].ticket, *thumbs.pending[&1]);
+    }
+
+    #[test]
     fn broken_catalog_cannot_grow_negative_cache_without_bound() {
         let mut thumbnails = Thumbnails::default();
         for id in 0..10_000 {
@@ -347,7 +386,7 @@ mod tests {
                 sender: requests,
                 receiver,
             }),
-            pending: BTreeMap::from([(12, 1), (24, 2)]),
+            pending: BTreeMap::from([(12, Arc::new(1)), (24, Arc::new(2))]),
             ..Default::default()
         };
         thumbnails.poll(&ctx, &mut BTreeMap::new());
