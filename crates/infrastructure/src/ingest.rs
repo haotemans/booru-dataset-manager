@@ -34,9 +34,15 @@ pub(crate) fn storage<T, E: std::fmt::Debug + 'static>(
 ) -> Result<T, IngestError> {
     result.map_err(|error| {
         let value = &error as &dyn std::any::Any;
-        if let Some(rusqlite::Error::SqliteFailure(code, _)) =
-            value.downcast_ref::<rusqlite::Error>()
-        {
+        // The shared volume ledger bridges errors through io::Error. Preserve
+        // the SQLite classification without exposing its message or any path.
+        let io_error = value.downcast_ref::<std::io::Error>();
+        let sqlite_error = value.downcast_ref::<rusqlite::Error>().or_else(|| {
+            io_error
+                .and_then(std::io::Error::get_ref)
+                .and_then(|source| source.downcast_ref::<rusqlite::Error>())
+        });
+        if let Some(rusqlite::Error::SqliteFailure(code, _)) = sqlite_error {
             if code.code == rusqlite::ErrorCode::DiskFull {
                 return IngestError::DiskFull;
             }
@@ -51,7 +57,7 @@ pub(crate) fn storage<T, E: std::fmt::Debug + 'static>(
                 code.code, code.extended_code
             ));
         }
-        if let Some(error) = value.downcast_ref::<std::io::Error>() {
+        if let Some(error) = io_error {
             if matches!(
                 error.kind(),
                 std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
