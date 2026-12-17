@@ -81,3 +81,23 @@ foreach ($pattern in 'test_portable_batch.py', 'test_*runtime.py') {
 1. **Python 3.15**。在上述 PR 包上把第 3 步的解释器换成 `uv python find 3.15`，仅跑 `test_portable_batch.py`，16 项中 11 项报错。首个排查点为 [modelscope_backup.py 的 validated_entries](../../scripts/modelscope_backup.py#L507)，异常为 `AttributeError: 'PureWindowsPath' object has no attribute 'is_reserved'`。建议补齐跨平台 Windows 保留名检查，保留对设备名、末尾空格和点的拒绝。修复后同时跑 3.12 和 3.15 的批次传输及备份测试，再从新 CI 包复验。此问题尚未修复。
 2. **图形启动**。[V2 运行](https://github.com/haotemans/booru-dataset-manager/actions/runs/49993384172) 的 Windows runner 曾报 `egui_glow requires opengl 2.0+`。V3 的 [auto 策略](../../apps/desktop/src/renderer.rs) 先尝试 DX12。检查 `phase=ready`、`backend=Dx12`、适配器类型和 `fallback`。需要区分后端时分别指定 `--renderer dx12` 和 `--renderer glow`。本次未触发自动回退。后续优先在实体 GPU 和远程桌面重连、DPI 切换、最小化恢复场景验证。
 3. **交接记录**。记录 SHA、CI 运行号、Windows 版本、Python 版本、渲染后端、适配器类型、失败用例和最短复现步骤。只摘录脱敏错误，不上传本地图、数据库、密钥、个人路径或完整运行日志。
+
+## 配方线程超时（云端测试，不是实机渲染故障）
+
+「gallery_recipe_checks_selection_and_freezes_real_gallery_exports」[Windows 首次 CI](https://github.com/haotemans/booru-dataset-manager/actions/runs/50027116758/job/154215106534) 的错误只有 `dataset worker stalled`，未记录触发按钮或当时正在执行的步骤。工作树基线为 `0df3764650ff3812436629d642c99894d9a1c6fc`，该 PR 没有修改 Rust 源码。[同一合并树复跑](https://github.com/haotemans/booru-dataset-manager/actions/runs/50027116758/job/154223432700) 中该测试通过，不能据此识别首轮根因。遇到相同错误，保留相同提交与 Windows runner OS 记录，先看诊断里的操作、耗时、任务和阶段；5 秒上限未调整。`executing` 仅表示进入逻辑，不等同于数据库等待；`result_sent` 则要求检查 UI 是否继续接收。诊断不记录图像、图库绝对路径或文本。
+
+排查时可在**隔离云端 Windows 环境**仅给该次测试设临时 `LOCALAPPDATA`，再用相同提交对照正常 Windows runner 的共享状态。不要将已有真实用户目录带入压力测试，也不要只复跑单测来替代全量 CI。
+
+```powershell
+$original = $env:LOCALAPPDATA
+try {
+    $env:LOCALAPPDATA = Join-Path $env:TEMP ("bdm-test-volume-" + [guid]::NewGuid())
+    New-Item -ItemType Directory -Path $env:LOCALAPPDATA -Force | Out-Null
+    cargo test --locked -p bdm-desktop --bin bdm-desktop -- --exact gallery::datasets::tests::gallery_recipe_checks_selection_and_freezes_real_gallery_exports --nocapture
+    if ($LASTEXITCODE -ne 0) { throw "配方测试失败：$LASTEXITCODE" }
+} finally {
+    $env:LOCALAPPDATA = $original
+}
+```
+
+同一 Linux 测试源码（无诊断修改）在固定两核、六个并发进程的诊断对照中，共享可写 HOME 时 24 轮有 5 轮失败，每个进程用单独可写 HOME 时 24/24 通过。对合成卷账本持有 `BEGIN IMMEDIATE` 也可使目标测试报「文件 Other，系统码 None」，释放写锁后同一命令通过。这是不同于 Windows 5 秒超时的存储错误，不能由此认定 Windows 根因，不能作为增加时限或跳测的依据。
