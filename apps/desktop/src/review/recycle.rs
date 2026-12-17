@@ -288,7 +288,6 @@ impl BdmApp {
 
     pub(crate) fn recycle_dialog(&mut self, ui: &mut egui::Ui) -> bool {
         self.poll_recycle(ui.ctx());
-        ui.label("恢复后为待定，不自动进入训练集。此处不会永久删除文件。");
         let panel = &mut self.media_review.recycle;
         if let Some(error) = &panel.error {
             ui.colored_label(DANGER, error);
@@ -330,7 +329,7 @@ impl BdmApp {
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             if items.is_empty() && panel.error.is_none() {
-                ui.label("回收站为空");
+                crate::widgets::empty(ui, "回收站为空", "", "trash");
             }
             egui::ScrollArea::vertical()
                 .max_height(300.0)
@@ -346,7 +345,11 @@ impl BdmApp {
                                     "#{id} · {}",
                                     item["model"].as_str().unwrap_or("人工审核")
                                 ));
-                                if ui.button("恢复此项").clicked() {
+                                if ui
+                                    .button("恢复此项")
+                                    .on_hover_text("恢复后为待定，不自动进入训练集")
+                                    .clicked()
+                                {
                                     next = Some((Action::RestoreItem(id), None));
                                 }
                                 if ui.button("恢复整批").on_hover_text(batch).clicked() {
@@ -364,7 +367,9 @@ impl BdmApp {
                     }
                 });
             ui.horizontal(|ui| {
-                if ui.button("刷新 / 首页").clicked() {
+                if (!items.is_empty() || panel.error.is_some())
+                    && ui.button("刷新 / 首页").clicked()
+                {
                     next = Some((Action::Page(0), None));
                 }
                 if let Some(id) = panel.page["next_after_id"].as_i64() {

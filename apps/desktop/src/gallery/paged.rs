@@ -794,7 +794,8 @@ mod selection_tests {
     fn projection(ids: Vec<usize>) -> BdmApp {
         let mut app = BdmApp::from_preferences(Default::default(), false, None);
         app.gallery = true;
-        app.ingest.pages = Some(Pages::from_ids(ids));
+        let flags = vec![0; ids.len()];
+        app.ingest.pages = Some(Pages::from_flags(ids, flags, false));
         app
     }
 

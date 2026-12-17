@@ -2038,7 +2038,6 @@ impl BdmApp {
     pub fn workflow_history(&mut self, ui: &mut egui::Ui) {
         if !self.demo && !self.is_capture() && self.workflows.older_records {
             ui.horizontal_wrapped(|ui| {
-                ui.label("显示最近及未完成任务。");
                 if ui.button("载入全部历史记录").clicked() {
                     if let Err(error) = self.load_task_history() {
                         self.workflows.error = Some(error.clone());

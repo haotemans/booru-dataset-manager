@@ -284,7 +284,6 @@ impl BdmApp {
         self.refresh_collection_records(records)?;
         self.catalog.repository = Some(repo);
         self.catalog.error = None;
-        self.log("INFO", "已加载本地画师、角色和下载查询记录。");
         Ok(())
     }
 
