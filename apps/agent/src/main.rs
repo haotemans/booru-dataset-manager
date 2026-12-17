@@ -28,7 +28,7 @@ Offline snapshot (existing disjoint absolute directories required):
   bdm snapshot-create --approved-export ABS_DIR --store ABS_DIR
   bdm snapshot-verify --store ABS_DIR --snapshot SHA256
 Plan or export a full-gallery training recipe: gallery_recipe (inspect then export).
-Review a related edit pair: edit_pair (inspect: --output ABS_PNG; export: --allow-writes)
+Review a related edit pair: edit_pair (discover; inspect: --output ABS_PNG; export/export_batch: --allow-writes)
 Operations: policy, describe, doctor, status, collections, dataset, list, view, bucket_plan,
 artist (identity queries), artist_edit (manual identity changes; CLI only),
 character_repair (media_ids, apply=false by default; existing verified rules only),

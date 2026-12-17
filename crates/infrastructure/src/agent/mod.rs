@@ -605,7 +605,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Inspect one related ordered edit pair (left source, middle target, right absolute RGB difference). Inspect the real preview before describing changes. Only explicitly requested exports with host-reviewed semantics, unchanged evidence, eligible images and --allow-writes can publish a fresh package. Never modifies either image."
+        description = "Discover bounded candidates, inspect an ordered pair (source, target, absolute RGB difference), or publish/resume individually reviewed batch directions. Check actual previews before assigning semantic changes. Publication requires unchanged evidence, eligible images and --allow-writes. Never modifies source images."
     )]
     async fn bdm_edit_pair(
         &self,
