@@ -282,6 +282,23 @@ impl Editor {
         if self.sheet {
             ui.label("表情合集保留原有格数和格子对应关系。");
         }
+        if !self.sheet && self.rows == self.original && !locked {
+            if let Some(row) = self.rows.get(self.selected) {
+                if ui.button("复制所选框复核请求")
+                    .on_hover_text("仅复制 ID、版本及区域。不会上传图片或调用模型。保存后请重新打开以获取最新版本。")
+                    .clicked() {
+                    let request = serde_json::json!({
+                        "mode":"standalone_instance_recheck",
+                        "view":{"tool":"bdm_view_image","args":{"media_id":self.id,"original":false}},
+                        "verify_before_write":{"expected_sha256":self.sha,"expected_annotation_revision":self.revision},
+                        "detail":{"tool":"bdm_view_image","args":{"media_id":self.id,"original":false,"bbox_1000_xyxy":row.bbox_1000_xyxy}},
+                        "instance_id":row.instance_id,
+                        "instruction":"Inspect the full view and the tile. Stop on a version mismatch, projected crop, disputed result or human lock. Only if independently authorized, use bdm_save_annotation with overwrite=true, the verified SHA and revision, actual model and reason, and instance_patch for this single existing ID with full-image coordinates. Never send other outputs."
+                    });
+                    ui.output_mut(|o|o.copied_text=request.to_string());
+                }
+            }
+        }
         let Some(row) = self.rows.get_mut(self.selected) else {
             return;
         };

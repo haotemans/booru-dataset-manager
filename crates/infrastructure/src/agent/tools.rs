@@ -523,6 +523,7 @@ pub(super) fn view(
         data["annotation_details"] = storage(serde_json::to_value(details))?;
         data["capabilities"] = json!([
             "training_instances_v1",
+            "standalone_instance_patch_v1",
             "training_crop_exclusions_v1",
             "expression_sheet_v1",
             "rich_text_regions",
@@ -767,7 +768,7 @@ fn commit_training(
 pub(super) fn annotate(
     repo: &mut SqliteCatalog,
     settings: &Settings,
-    args: AnnotationArgs,
+    mut args: AnnotationArgs,
 ) -> Result<ServiceReply, IngestError> {
     writes(settings)?;
     let source = provenance(&args.reason, &args.model)?;
@@ -786,7 +787,7 @@ pub(super) fn annotate(
             json!({"action":"leave_for_human_review"}),
         ));
     }
-    let training_requested = args.training.is_some();
+    let training_requested = args.training.is_some() || args.instance_patch.is_some();
     let require_final = args.require_final_assessment || training_requested;
     if require_final {
         let review = repo.agent_review_value(m.id)?;
@@ -827,6 +828,49 @@ pub(super) fn annotate(
         .then(|| super::jobs::annotation_revision(repo, &m))
         .transpose()?;
     let mut details = annotation_details(repo, m.id)?;
+    if let Some(patch) = args.instance_patch.take() {
+        if settings.permit.is_some()
+            || args.training.is_some()
+            || args.caption.is_some()
+            || args.tags.is_some()
+            || args.special_elements.is_some()
+            || args.text_regions.is_some()
+            || args.visual_regions.is_some()
+            || args.review_reasons.is_some()
+        {
+            return Err(guidance_error(
+                "invalid_arguments",
+                "A focused recheck is a standalone single-instance correction only.",
+                json!({"field":"instance_patch"}),
+            ));
+        }
+        if details.image_sha256.as_ref() != Some(&m.sha256)
+            || !args.overwrite
+            || args.expected_annotation_revision != training_revision
+        {
+            return Err(manual_regions::conflict());
+        }
+        let mut bundle = details
+            .training
+            .clone()
+            .ok_or_else(manual_regions::conflict)?;
+        // Projected identity changes need a joint caption/tags transaction.
+        // A focused patch must never bypass that rule or change the cell map.
+        if bundle.cropped_out.is_some() {
+            return Err(guidance_error(
+                "invalid_training",
+                "Projected crops require the complete bundle and both texts.",
+                json!({"field":"training"}),
+            ));
+        }
+        let row = bundle
+            .instances
+            .iter_mut()
+            .find(|r| r.instance_id == patch.instance_id)
+            .ok_or_else(manual_regions::conflict)?;
+        *row = patch;
+        args.training = Some(bundle);
+    }
     let previous_details = details.clone();
     let was_projected = details.image_sha256.as_ref() == Some(&m.sha256)
         && details

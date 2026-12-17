@@ -183,3 +183,15 @@ instances. New and changed rows lock by default; unlock explicitly in this
 panel. A new Agent revision can change other rows but must preserve locked
 instances and their expression cells. Locks belong to the current image,
 not to unseen pixels after a crop. This control is not a model invocation.
+
+To request a focused, already-authorized external review, use
+**复制所选框复核请求** on an unchanged, unlocked subject. This copies a
+brief with the media ID, SHA, current revision and two MCP read arguments.
+No image bytes or model calls are sent by the button. A standalone MCP
+reviewer must recheck the full image first, inspect the tile in context,
+and submit only one existing `instance_patch` (same fields as a complete
+instance in `training.instances`) to `bdm_save_annotation`, plus media ID,
+current expected SHA and annotation revision, overwrite=true, reason and
+actual model. All coordinates are relative to the full current image. It
+cannot add IDs, touch other people, replace TXT or authorize a projected
+identity change. Leased work uses its original full-bundle contract.

@@ -674,3 +674,46 @@ fn manual_instances_fence_stale_humans_agents_and_preserve_locked_people() {
         .unwrap();
     assert_eq!(n, 1);
 }
+
+#[test]
+fn standalone_instance_patch_needs_fresh_view_revision_and_preserves_other_rows() {
+    let (mut f, settings, m) = fixture();
+    view(&mut f.repo, &settings, m.id);
+    tools::assess(&mut f.repo, &settings, assessment(&m, Decision::Keep)).unwrap();
+    let mut args = annotation_args(&m);
+    args.caption = None;
+    args.tags = None;
+    args.training = Some(serde_json::from_value(bundle()).unwrap());
+    tools::annotate(&mut f.repo, &settings, args.clone()).unwrap();
+    let before = tools::annotation_details(&f.repo, m.id).unwrap();
+    let revision = jobs::annotation_revision(&f.repo, &m).unwrap();
+    let mut changed = args.training.take().unwrap().instances[0].clone();
+    changed.caption = "A figure wearing a loose blue coat.".into();
+    let mut raw = serde_json::to_value(args).unwrap();
+    raw["instance_patch"] = json!(changed);
+    raw["overwrite"] = json!(true);
+    let submit = |repo: &mut SqliteCatalog, payload: &serde_json::Value| {
+        tools::annotate(
+            repo,
+            &settings,
+            serde_json::from_value(payload.clone()).unwrap(),
+        )
+    };
+    assert!(submit(&mut f.repo, &raw).is_err());
+    raw["expected_annotation_revision"] = json!(revision);
+    let mut mixed = raw.clone();
+    mixed["caption"] = json!("Unexpected global replacement.");
+    assert!(submit(&mut f.repo, &mixed).is_err());
+    let mut missing = raw.clone();
+    missing["instance_patch"]["instance_id"] = json!("new");
+    assert!(submit(&mut f.repo, &missing).is_err());
+    assert_eq!(tools::annotation_details(&f.repo, m.id).unwrap(), before);
+    assert!(submit(&mut f.repo, &raw).is_ok());
+    let mut expected = before.training.unwrap();
+    expected.instances[0] = changed;
+    assert_eq!(
+        tools::annotation_details(&f.repo, m.id).unwrap().training,
+        Some(expected)
+    );
+    assert!(submit(&mut f.repo, &raw).is_err());
+}
