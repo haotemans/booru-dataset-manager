@@ -57,6 +57,9 @@ pub struct EditorState {
     pub texture: Option<egui::TextureHandle>,
     pub show_preview: bool,
     pub error: String,
+    pub(crate) pending_exit: Option<(usize, Option<crate::app::Dialog>)>,
+    #[cfg(test)]
+    pub(crate) discard_button: Option<Rect>,
     media_id: Option<usize>,
     pending: Option<Receiver<ResultEvent>>,
     cancel: Option<Arc<AtomicBool>>,
@@ -90,6 +93,9 @@ impl Default for EditorState {
             texture: None,
             show_preview: true,
             error: String::new(),
+            pending_exit: None,
+            #[cfg(test)]
+            discard_button: None,
             media_id: None,
             pending: None,
             cancel: None,
@@ -118,7 +124,17 @@ impl Drop for EditorState {
     }
 }
 impl EditorState {
+    pub(crate) fn has_draft(&self, id: usize) -> bool {
+        self.media_id == Some(id)
+            && (self.crop.selection.is_some()
+                || !self.draft.is_empty()
+                || !self.regions.is_empty()
+                || self.preview.is_some()
+                || self.active())
+    }
+
     pub fn discard(&mut self) {
+        self.pending_exit = None;
         if let Some(cancel) = &self.cancel {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -152,6 +168,7 @@ impl EditorState {
         self.regions.clear();
         self.draft.clear();
         self.error.clear();
+        self.pending_exit = None;
         self.media_id = Some(id);
         self.tool = Tool::Pan;
         self.crop.selection = None;
