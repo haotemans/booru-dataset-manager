@@ -5,6 +5,7 @@ use std::sync::mpsc::{self, TryRecvError};
 pub(crate) struct RedownloadNotice {
     pub(crate) id: usize,
     pub(crate) confirming: bool,
+    expected_working_sha256: Option<String>,
     // None during confirmation or download; retain outcomes until dismissed.
     pub(crate) result: Option<Result<(), String>>,
 }
@@ -22,6 +23,7 @@ impl BdmApp {
         self.media_review.redownload_notice = Some(RedownloadNotice {
             confirming: std::env::args().any(|arg| arg == "--capture-redownload-confirmation"),
             id: 3,
+            expected_working_sha256: None,
             result: None,
         });
     }
@@ -31,6 +33,7 @@ impl BdmApp {
             self.media_review.redownload_notice = Some(RedownloadNotice {
                 confirming: false,
                 id: *active_id,
+                expected_working_sha256: None,
                 result: None,
             });
             return;
@@ -38,6 +41,7 @@ impl BdmApp {
         self.media_review.redownload_notice = Some(RedownloadNotice {
             id,
             confirming: true,
+            expected_working_sha256: self.ingest.stored.get(&id).map(|m| m.sha256.clone()),
             result: None,
         });
         crate::diagnostics::event(format!("redownload_confirmation_open media={id}"));
@@ -45,31 +49,38 @@ impl BdmApp {
     }
 
     pub(crate) fn confirm_redownload(&mut self, ctx: &egui::Context, id: usize) {
-        if !self
+        let Some(notice) = self
             .media_review
             .redownload_notice
             .as_ref()
-            .is_some_and(|notice| notice.id == id && notice.confirming)
-        {
+            .filter(|notice| notice.id == id && notice.confirming)
+        else {
             return;
-        }
+        };
+        let expected_sha = notice.expected_working_sha256.clone();
         crate::diagnostics::event(format!("redownload_confirmed media={id}"));
         self.image_editor.error.clear();
         self.form_error.clear();
-        let result = self.start_redownload(ctx, id);
+        let result = self.start_redownload(ctx, id, expected_sha);
         if let Err(error) = &result {
             self.image_editor.error = error.clone();
             self.notify(ctx, error);
         }
         self.media_review.redownload_notice = Some(RedownloadNotice {
             confirming: false,
+            expected_working_sha256: None,
             id,
             result: result.err().map(Err),
         });
         ctx.request_repaint();
     }
 
-    fn start_redownload(&mut self, ctx: &egui::Context, id: usize) -> Result<(), String> {
+    fn start_redownload(
+        &mut self,
+        ctx: &egui::Context,
+        id: usize,
+        expected_sha: Option<String>,
+    ) -> Result<(), String> {
         if self.demo || self.is_capture() {
             return Err("当前处于示例预览模式，不能下载真实原图。".into());
         }
@@ -94,6 +105,7 @@ impl BdmApp {
         }) {
             return Err("当前记录没有来源原图地址，无法自动下载。".into());
         }
+        let expected_sha = expected_sha.ok_or("无法确认当前图片版本。请重新查看后再试。")?;
         let path = self.catalog.path.clone().ok_or("本地数据库未打开。")?;
         let source = self.ingest.stored[&id].post.provider;
         let source_mode = self.prefs.download_source;
@@ -136,8 +148,9 @@ impl BdmApp {
                                 .map_err(|e| e.to_string())?,
                         ),
                     };
-                    repo.redownload_original(
+                    repo.redownload_original_if_current(
                         id as i64,
+                        &expected_sha,
                         provider.as_ref(),
                         &std::sync::atomic::AtomicBool::new(false),
                     )
@@ -169,7 +182,7 @@ impl BdmApp {
             Ok(media) => {
                 self.editor_apply_saved(ctx, media);
                 self.form_error.clear();
-                self.notify(ctx, "原图下载完成，已替换当前图片；旧文件已保留备份。");
+                self.notify(ctx, "来源原图已通过校验并替换当前图片。");
                 Ok(())
             }
             Err(error) => {
@@ -184,6 +197,7 @@ impl BdmApp {
         };
         self.media_review.redownload_notice = Some(RedownloadNotice {
             confirming: false,
+            expected_working_sha256: None,
             id,
             result: Some(outcome),
         });
@@ -217,12 +231,12 @@ impl BdmApp {
                 );
                 ui.add_space(12.0);
                 if confirming {
-                    ui.label(RichText::new("确认重新下载原图？").font(medium(15.0)));
+                    ui.label(RichText::new("确认用来源原图替换当前图片？").font(medium(15.0)));
                     ui.label("来源原图将替换当前图片，撤销当前裁剪和局部修复结果。");
-                    ui.label("替换前会保留当前文件备份。");
+                    ui.label("不会为当前编辑版本保留备份；若要保留，请先另行备份。");
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        let accept = ui.button("确认重新下载");
+                        let accept = ui.button("确认替换");
                         let cancel = ui.button("取消");
                         #[cfg(test)]
                         {
@@ -239,11 +253,11 @@ impl BdmApp {
                                 ui.spinner();
                                 ui.label("正在下载原图并校验…");
                             });
-                            ui.label("校验通过后替换当前图片，并保留当前文件备份。");
+                            ui.label("校验通过后才替换当前图片，不保留被替换的编辑版本。");
                         }
                         Some(Ok(())) => {
                             ui.label(RichText::new("原图下载完成").color(ACCENT));
-                            ui.label("已替换当前图片并刷新预览，旧文件已保留备份。");
+                            ui.label("已替换当前图片并刷新预览。");
                         }
                         Some(Err(error)) => {
                             ui.label(RichText::new("未能完成原图下载").color(DANGER));
@@ -354,7 +368,11 @@ mod tests {
             assert!(output
                 .shapes
                 .iter()
-                .any(|shape| text_in(&shape.shape, "确认重新下载原图")));
+                .any(|shape| text_in(&shape.shape, "确认用来源原图替换当前图片")));
+            assert!(output
+                .shapes
+                .iter()
+                .any(|shape| text_in(&shape.shape, "不会为当前编辑版本保留备份")));
             frame(
                 &ctx,
                 &mut app,

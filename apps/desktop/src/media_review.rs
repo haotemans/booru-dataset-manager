@@ -639,7 +639,7 @@ impl BdmApp {
             }
         }
         let download = tool_icon(ui, "reset", "重新下载", false)
-            .on_hover_text("重新下载原图，需要二次确认；当前文件保留备份。");
+            .on_hover_text("从来源重新下载并替换当前图片，需要二次确认；不会保留当前编辑版本。");
         #[cfg(test)]
         {
             self.image_editor.redownload_button = Some(download.rect);
