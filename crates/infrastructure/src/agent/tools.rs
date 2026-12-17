@@ -388,6 +388,8 @@ pub(super) fn collections(
     )?;
     Ok(page(rows, "collections"))
 }
+#[cfg(test)]
+mod list_tests;
 pub(super) fn list(
     repo: &mut SqliteCatalog,
     settings: &Settings,
