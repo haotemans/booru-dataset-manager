@@ -117,7 +117,8 @@ pub(super) fn run(service: &AgentService, request: Request) -> Result<ServiceRep
     }
     let planned =
         selection.inspect_batches(&repo, request.all_kept, request.batch_size, missing)?;
-    let summary = storage(serde_json::to_value(planned.summary()))?;
+    let mut summary = storage(serde_json::to_value(planned.summary()))?;
+    summary["available_bytes_at_preflight"] = json!(planned.available_bytes());
     if !export {
         return Ok(ServiceReply::success(summary));
     }

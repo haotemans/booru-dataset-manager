@@ -60,9 +60,10 @@ class PackageTests(unittest.TestCase):
         self.verify()
         self.assertFalse((self.copy / ".env").exists())
         self.assertEqual(json.loads((self.copy / "BUILD.json").read_bytes()), self.build)
-        self.assertEqual(len((self.copy / "SHA256SUMS").read_text().splitlines()), 12)
+        self.assertEqual(len((self.copy / "SHA256SUMS").read_text().splitlines()), 14)
         self.assertEqual((self.copy / "WEBP-NOTICE.txt").read_text(), "Fixture license notice")
-        for name in ("bdm_visual_eval.py", "bdm_visual_trial.py"):
+        for name in ("bdm_visual_eval.py", "bdm_visual_trial.py",
+                     "bdm_vision_host.py", "bdm_edit_review.py"):
             self.assertTrue((self.copy / "scripts" / name).is_file())
         self.assertTrue((self.copy / "scripts" / "portable_batch.py").is_file())
 

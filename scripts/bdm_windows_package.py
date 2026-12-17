@@ -19,6 +19,8 @@ SCRIPTS = (
     "scripts/portable_batch.py",
     "scripts/bdm_visual_eval.py",
     "scripts/bdm_visual_trial.py",
+    "scripts/bdm_vision_host.py",
+    "scripts/bdm_edit_review.py",
 )
 NOTICES = ("WEBP-NOTICE.txt",)
 PAYLOAD = (*EXES, *SCRIPTS, *NOTICES, "portable.flag", "BUILD.json")
