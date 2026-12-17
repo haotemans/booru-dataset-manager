@@ -19,12 +19,12 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: '002ebe1a610cf72b3590b8ae54829ccf23484e19'
+          ref: 'e53ead2741da502196761de6df97aee3281bdf6d'
           path: candidate
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: '6f176fc28bb884d7ff0f89cbf70ccc94ff0ad22a'
+          ref: '3a7f55fc7445bc5e8376f0c3cb9e1935038a10b1'
           path: harness
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -33,6 +33,8 @@ jobs:
           EVIDENCE: ${{ runner.temp }}/bdm-v4-soak-receipts
         run: |
           mkdir -p "$EVIDENCE"
+          test "$(git -C candidate rev-parse HEAD^{tree})" = a35804e5b10e512e02ee5f449b602f239e2ef6f4
+          test "$(git -C harness rev-parse HEAD^{tree})" = 87fd07cc2c737745263ee7b9a16f855e9897347c
           {
             git -C candidate log -1 --format='candidate=%H tree=%T'
             git -C harness log -1 --format='harness=%H tree=%T'
@@ -42,7 +44,7 @@ jobs:
             lscpu
             free -b
             df -T "$RUNNER_TEMP"
-            sha256sum harness/scripts/bdm{_mixed,_daemon}_soak.py
+            sha256sum harness/scripts/bdm{_mixed,_daemon}_soak.py harness/scripts/bdm_verify_mixed_soak.py
           } > "$EVIDENCE/provenance.txt"
       - name: Build candidate CLI
         working-directory: candidate
@@ -59,26 +61,10 @@ jobs:
             --bdm "$PWD/candidate/target/debug/bdm" \
             --seconds 7200 --interval 10 --export-every 4 \
             2> >(tee "$EVIDENCE/stderr.txt" >&2) | tee "$EVIDENCE/run.jsonl"
-          python3 - "$EVIDENCE/run.jsonl" <<'PY'
-          import json, sys
-          with open(sys.argv[1], encoding="utf-8") as f:
-              rows = [json.loads(line) for line in f if line.strip()]
-          last = rows[-1]
-          expected = (
-              last.get("kind") == "summary"
-              and last.get("seconds", 0) >= 7200
-              and last.get("exports", 0) > 0
-              and last.get("exported_images", 0) > 0
-              and last.get("verified_jobs", 0) > 0
-              and last.get("verified_jobs") == last.get("crops")
-              and last.get("quick_check") == "ok"
-              and last.get("foreign_key_errors") == 0
-              and last.get("outstanding_leases") == 0
-              and last.get("daemon_exit") == 0
-          )
-          if not expected:
-              raise SystemExit("Missing terminal mixed-load acceptance evidence")
-          PY
+          binary_sha="$(sha256sum candidate/target/debug/bdm | cut -d " " -f1)"
+          python3 harness/scripts/bdm_verify_mixed_soak.py "$EVIDENCE/run.jsonl" \
+            --seconds 7200 --export-every 4 --binary-sha256 "$binary_sha" \
+            | tee "$EVIDENCE/verified.json"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
