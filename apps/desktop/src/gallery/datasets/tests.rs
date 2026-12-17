@@ -333,6 +333,7 @@ fn local_image_preview_cancel_and_confirm_bind_the_selected_dataset_and_caption(
             assert_eq!(members(&f, set), (1, vec![]));
         } else {
             click(&mut f, &ctx, "确认导入并保留源文件");
+            assert_intake_receipt(&mut f, &ctx);
             click(&mut f, &ctx, "返回训练集");
         }
     }
@@ -355,6 +356,106 @@ fn local_image_preview_cancel_and_confirm_bind_the_selected_dataset_and_caption(
         std::fs::read_to_string(path.with_extension("txt")).unwrap(),
         "本集独立文本"
     );
+}
+
+// Both the success and error screens have a return button. Verify the actual
+// committed worker receipt, not the presence of a shared navigation control.
+fn assert_intake_receipt(f: &mut Fixture, ctx: &egui::Context) {
+    let labels = frame(f, ctx, vec![]);
+    assert!(
+        labels
+            .iter()
+            .any(|(s, _)| s.contains("已在本训练集，源文件保留")),
+        "no confirmed intake receipt; visible labels: {labels:?}"
+    );
+}
+
+#[test]
+fn local_intake_budget_contention_preserves_input_and_allows_explicit_retry() {
+    // The desktop depends on the normal infrastructure build. Isolate its real
+    // per-user ledger in a child process instead of changing process-global
+    // HOME/LOCALAPPDATA underneath other parallel tests.
+    const NAME: &str = "gallery::datasets::tests::local_intake_budget_contention_preserves_input_and_allows_explicit_retry";
+    const CHILD: &str = "BDM_TEST_DATASET_INTAKE_BUSY_HOME";
+    if std::env::var_os(CHILD).is_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .current_dir(temp.path())
+            .env(CHILD, temp.path())
+            .env("HOME", temp.path())
+            .env("LOCALAPPDATA", temp.path())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "child failed: {} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    let test_home = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
+    assert_eq!(
+        std::env::current_dir().unwrap().canonicalize().unwrap(),
+        test_home.canonicalize().unwrap()
+    );
+    assert_eq!(
+        std::env::var_os("HOME").as_deref(),
+        Some(test_home.as_os_str())
+    );
+    assert_eq!(
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+        Some(test_home.as_os_str())
+    );
+    #[cfg(windows)]
+    let ledger = test_home.join("bdm/volume-budget-v1/claims.sqlite3");
+    #[cfg(not(windows))]
+    let ledger = test_home.join(".local/state/bdm/volume-budget-v1/claims.sqlite3");
+    let ctx = egui::Context::default();
+    crate::theme::setup(&ctx);
+    let mut f = Fixture::new().unwrap();
+    let set = f.create().unwrap();
+    f.app.prefs.minimum_short_side = 1;
+    let path = f.scope.catalog.with_file_name("保留源.png");
+    image::RgbImage::from_pixel(48, 32, image::Rgb([77, 25, 103]))
+        .save(&path)
+        .unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let txt = path.with_extension("txt");
+    std::fs::write(&txt, "保留注释").unwrap();
+    drop(bdm_infrastructure::volume_budget::reserve_existing(&f.scope.library, 0).unwrap());
+    let mut db =
+        rusqlite::Connection::open_with_flags(ledger, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .unwrap();
+    let blocker = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    click(&mut f, &ctx, "本地导入");
+    click(&mut f, &ctx, "粘贴图片绝对路径");
+    frame(
+        &mut f,
+        &ctx,
+        vec![egui::Event::Paste(path.display().to_string())],
+    );
+    click(&mut f, &ctx, "读取同名 .txt 作为本集 Caption");
+    click(&mut f, &ctx, "预检");
+    click(&mut f, &ctx, "确认导入并保留源文件");
+    let labels = frame(&mut f, &ctx, vec![]);
+    assert!(labels.iter().any(|(s, _)| s == BUSY_NOTICE), "{labels:?}");
+    assert!(!labels.iter().any(|(s, _)| s.contains("已在本训练集")));
+    assert_eq!(members(&f, set), (1, vec![]));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(std::fs::read_to_string(&txt).unwrap(), "保留注释");
+    drop(blocker);
+    frame(&mut f, &ctx, vec![]);
+    assert_eq!(members(&f, set), (1, vec![])); // releasing the lock is not approval
+    click(&mut f, &ctx, "预检");
+    click(&mut f, &ctx, "确认导入并保留源文件");
+    assert_intake_receipt(&mut f, &ctx);
+    assert_eq!(members(&f, set).1.len(), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(std::fs::read_to_string(&txt).unwrap(), "保留注释");
 }
 
 #[cfg(target_os = "linux")]
