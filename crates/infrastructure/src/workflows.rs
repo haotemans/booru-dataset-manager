@@ -728,37 +728,36 @@ impl SqliteCatalog {
     pub fn materialize_artifacts(&self) -> Result<(), IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
-        let media = self.list_media()?;
-        // Never overwrite a manual sidecar while a logical hold is active.
-        // Keep the legacy deletion recovery queue independent of recycle holds.
+        // Stream only current, writable materializations. The former loop held
+        // all media and all artifacts and searched the media list for each artifact.
         let mut query = storage(self.connection.prepare(
-            "SELECT media_id FROM deletion_journal
-             UNION SELECT media_id FROM agent_reviews WHERE decision='recycled'
-             ORDER BY media_id",
+            "SELECT json_extract(m.metadata,'$.path'), a.kind, a.content
+             FROM text_artifacts a JOIN media m ON m.id=a.media_id
+             WHERE a.is_current=1
+               AND NOT EXISTS(SELECT 1 FROM deletion_journal d WHERE d.media_id=m.id)
+               AND NOT EXISTS(SELECT 1 FROM agent_reviews r WHERE r.media_id=m.id AND r.decision='recycled')",
         ))?;
-        let held: Vec<i64> = storage(
-            query
-                .query_map([], |r| r.get(0))
-                .and_then(|rows| rows.collect()),
-        )?;
-        for artifact in self.list_artifacts()? {
-            if held.binary_search(&artifact.media_id).is_ok() {
-                continue;
-            }
-            if let Some(item) = media.iter().find(|m| m.id == artifact.media_id) {
-                let path = item.path.with_extension(if artifact.kind == "tags" {
-                    "tags.txt"
-                } else {
-                    "txt"
-                });
-                if fs::read_to_string(&path).ok().as_deref() != Some(&artifact.content) {
-                    let mut temp = storage(tempfile::NamedTempFile::new_in(
-                        path.parent().ok_or(IngestError::Storage)?,
-                    ))?;
-                    storage(temp.write_all(artifact.content.as_bytes()))?;
-                    storage(temp.as_file().sync_all())?;
-                    storage(temp.persist(path))?;
-                }
+        let rows = storage(query.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        }))?;
+        for row in rows {
+            let (file, kind, content) = storage(row)?;
+            let path = std::path::PathBuf::from(file).with_extension(if kind == "tags" {
+                "tags.txt"
+            } else {
+                "txt"
+            });
+            if fs::read_to_string(&path).ok().as_deref() != Some(&content) {
+                let mut temp = storage(tempfile::NamedTempFile::new_in(
+                    path.parent().ok_or(IngestError::Storage)?,
+                ))?;
+                storage(temp.write_all(content.as_bytes()))?;
+                storage(temp.as_file().sync_all())?;
+                storage(temp.persist(path))?;
             }
         }
         Ok(())

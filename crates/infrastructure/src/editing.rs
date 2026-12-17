@@ -2377,27 +2377,45 @@ impl SqliteCatalog {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
         self.recover_overwrites_locked()?;
-        let mut query = storage(self.connection.prepare("SELECT metadata FROM media"))?;
-        let rows: Vec<String> =
-            storage(query.query_map([], |r| r.get(0)).and_then(|r| r.collect()))?;
-        drop(query);
-        for row in rows {
-            let media: StoredMedia = storage(serde_json::from_str(&row))?;
-            let intent = media
-                .path
-                .parent()
-                .ok_or(IngestError::Storage)?
-                .join(".repair-journal.json");
-            if intent.is_file() {
-                let journal: Journal =
-                    storage(serde_json::from_slice(&storage(fs::read(&intent))?))?;
-                if journal.media.id != media.id
-                    || (journal.media.path != media.path
-                        && journal.parent.as_ref().map(|parent| &parent.path) != Some(&media.path))
-                {
-                    return Err(IngestError::Integrity);
+        // Legacy filesystem intents are not indexed in SQLite. Keep checking
+        // them, but hold at most one page of payloads (and no open read cursor
+        // while replay mutates the media table).
+        const PAGE_SIZE: i64 = 128;
+        let mut after = 0_i64;
+        loop {
+            let rows: Vec<(i64, String)> = {
+                let mut query = storage(self.connection.prepare_cached(
+                    "SELECT id,metadata FROM media WHERE id>?1 ORDER BY id LIMIT ?2",
+                ))?;
+                storage(
+                    query
+                        .query_map(params![after, PAGE_SIZE], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .and_then(|rows| rows.collect()),
+                )?
+            };
+            if rows.is_empty() {
+                break;
+            }
+            for (id, row) in rows {
+                after = id;
+                let media: StoredMedia = storage(serde_json::from_str(&row))?;
+                let intent = media
+                    .path
+                    .parent()
+                    .ok_or(IngestError::Storage)?
+                    .join(".repair-journal.json");
+                if intent.is_file() {
+                    let journal: Journal =
+                        storage(serde_json::from_slice(&storage(fs::read(&intent))?))?;
+                    if journal.media.id != media.id
+                        || (journal.media.path != media.path
+                            && journal.parent.as_ref().map(|parent| &parent.path)
+                                != Some(&media.path))
+                    {
+                        return Err(IngestError::Integrity);
+                    }
+                    self.finish_repair(&journal)?;
                 }
-                self.finish_repair(&journal)?;
             }
         }
         Ok(())
