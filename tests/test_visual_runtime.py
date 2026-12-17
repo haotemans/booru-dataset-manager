@@ -113,12 +113,12 @@ class Runtime(unittest.TestCase):
         self.assertEqual(rows[-1]["exported_images"], rows[-1]["crops"])
         digest = rows[0]["binary_sha256"]
         receipt = result.stdout.splitlines()
-        self.assertEqual(verify(receipt, 1, digest, 1)["verified_jobs"], rows[-1]["crops"])
+        self.assertEqual(verify(receipt, 1, digest, 1, require_integrity=True)["verified_jobs"], rows[-1]["crops"])
         for position, key, invalid in (
             (0, "binary_sha256", "0" * 64), (0, "export_every", 0), (0, "planned_seconds", 7200),
             (2, "elapsed_seconds", 0), (2, "daemon_pid", -1), (2, "exports", 0),
             (-1, "outstanding_leases", 1), (-1, "quick_check", "broken"),
-            (-1, "foreign_key_errors", 1), (-1, "daemon_exit", 1),
+            (-1, "integrity_check", "broken"), (-1, "foreign_key_errors", 1), (-1, "daemon_exit", 1),
             (-1, "verified_jobs", 0), (-1, "exported_images", 0),
         ):
             with self.subTest(key=key):
@@ -126,6 +126,9 @@ class Runtime(unittest.TestCase):
                 tampered[position] = json.dumps({**rows[position], key: invalid})
                 with self.assertRaises(ValueError):
                     verify(tampered, 1, digest, 1)
+        legacy = receipt[:-1] + [json.dumps({k: v for k, v in rows[-1].items() if k != "integrity_check"})]
+        with self.assertRaisesRegex(ValueError, "full SQLite integrity check"):
+            verify(legacy, 1, digest, 1, require_integrity=True)
         for broken in (receipt[:-1], receipt + receipt):
             with self.assertRaises(ValueError):
                 verify(broken, 1, digest, 1)
@@ -174,6 +177,40 @@ class Runtime(unittest.TestCase):
         self.assertEqual(result.stderr, b"")
         with self.assertRaises(ValueError):
             verify(result.stdout.splitlines(), 1, rows[0]["binary_sha256"], 1)
+
+    @unittest.skipUnless(sys.platform == "linux", "daemon process sampler requires /proc")
+    def test_mixed_soak_rejects_damaged_sidecar_in_published_export(self):
+        wrapper = self.root / "bdm-damaged-sidecar"
+        wrapper.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, pathlib, sys, subprocess\n"
+            f"binary = {str(self.bdm)!r}\n"
+            "args = sys.argv[1:]\n"
+            "if args[0] != 'gallery_recipe':\n"
+            "    os.execv(binary, [binary, *args])\n"
+            "data = sys.stdin.buffer.read()\n"
+            "request = json.loads(data)\n"
+            "status = subprocess.run([binary, *args], input=data).returncode\n"
+            "if status == 0 and request['action'] == 'export':\n"
+            "    path = next(pathlib.Path(request['output']).glob('part-*/images/media_*.txt'))\n"
+            "    path.write_text('changed after the final receipt', encoding='utf-8')\n"
+            "raise SystemExit(status)\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o700)
+        result = subprocess.run([sys.executable, SCRIPTS / "bdm_mixed_soak.py", "--bdm", wrapper,
+                                 "--seconds", "1", "--interval", "1", "--export-every", "1"],
+                                cwd=self.root, capture_output=True, timeout=35)
+        self.assertNotEqual(result.returncode, 0)
+        rows = [json.loads(line) for line in result.stdout.splitlines()]
+        end = rows[-1]
+        self.assertEqual((end["kind"], end["stage"], end["failure_type"]),
+                         ("failure", "export_verify", "RuntimeError"))
+        self.assertTrue(end["export_state"]["manifest"])
+        self.assertEqual(end["completed_exports"], 0)
+        self.assertNotIn("summary", [row["kind"] for row in rows])
+        self.assertNotIn(str(self.root).encode(), result.stdout)
+        self.assertEqual(result.stderr, b"")
 
     def test_assessment_and_reopened_queue_score_the_same_effective_decision(self):
         images = self.root / "samples"
