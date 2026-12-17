@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod recipe;
 pub(crate) mod subscriptions;
 
 const PAGE_SIZE: usize = 24;
@@ -22,12 +23,16 @@ fn board_columns(width: f32) -> usize {
     (width / 166.0).floor().clamp(1.0, 12.0) as usize
 }
 
+type BoardRead = Result<(Snapshot, Option<recipe::CatalogBinding>), String>;
+
 #[derive(Default)]
 pub(crate) struct Board {
     data: Snapshot,
+    data_catalog: Option<recipe::CatalogBinding>,
     subscriptions: Option<subscriptions::Panel>,
+    recipe: Option<recipe::Panel>,
     pinned: Option<i64>,
-    pending: Option<Receiver<Result<Snapshot, String>>>,
+    pending: Option<Receiver<BoardRead>>,
     last: Option<Instant>,
     error: Option<String>,
     control_error: Option<String>,
@@ -309,7 +314,7 @@ impl Board {
         ctx.request_repaint_after(Duration::from_secs(1));
         if let Some(receiver) = &self.pending {
             match receiver.try_recv() {
-                Ok(Ok(data)) => {
+                Ok(Ok((data, catalog))) => {
                     if let Some(manual) = &mut self.manual {
                         manual.observe(&data);
                     }
@@ -320,6 +325,7 @@ impl Board {
                         self.control_error = None;
                     }
                     self.data = data;
+                    self.data_catalog = catalog;
                     self.error = None;
                 }
                 Ok(Err(message)) => self.error = Some(message),
@@ -341,7 +347,9 @@ impl Board {
         let repaint = ctx.clone();
         self.pending = Some(rx);
         std::thread::spawn(move || {
+            let catalog = recipe::CatalogBinding::capture(&path);
             let result = monitor::read(&path, pinned)
+                .map(|data| (data, catalog.filter(recipe::CatalogBinding::still_current)))
                 .map_err(|_| "无法同步任务，当前显示上次读取的结果".to_string());
             let _ = tx.send(result);
             repaint.request_repaint();
@@ -421,6 +429,14 @@ impl BdmApp {
             return;
         };
         let live = !self.demo && !self.is_capture();
+        if let Some(panel) = &mut board.recipe {
+            if !live || panel.show(self, ui) {
+                board.recipe = None;
+                ui.ctx().request_repaint();
+            }
+            self.board = Some(board);
+            return;
+        }
         if let Some(panel) = &mut board.subscriptions {
             if !live || panel.show(self, ui) {
                 board.subscriptions = None;
@@ -444,6 +460,28 @@ impl BdmApp {
                     .on_hover_text("未检测到守护进程");
             }
             refresh = icon_button(ui, "refresh", "刷新任务", false).clicked();
+            if live
+                && ui
+                    .add_enabled(
+                        board.manual.is_none() && self.catalog.path.is_some(),
+                        egui::Button::new("筛选配方"),
+                    )
+                    .on_disabled_hover_text("请先打开图库，并完成或归还当前人工审核。")
+                    .clicked()
+            {
+                let download = board.data.selected.filter(|id| *id > 0);
+                let observed = board
+                    .data_catalog
+                    .as_ref()
+                    .filter(|_| board.error.is_none());
+                match recipe::Panel::open(self, ui.ctx(), download, observed) {
+                    Ok(recipe) => board.recipe = Some(recipe),
+                    Err(message) => {
+                        board.control_error = Some(message.into());
+                        refresh = true;
+                    }
+                }
+            }
             if live
                 && !crate::paths::viewing_received_catalog()
                 && ui
