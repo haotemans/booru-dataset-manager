@@ -126,8 +126,7 @@ fn verify(service: &AgentService, repo: &SqliteCatalog, pair: &Pair) -> Result<V
     let tx = storage(repo.connection.unchecked_transaction())?;
     let [left, right] = snapshot(service, repo, pair, None)?;
     storage(tx.commit())?;
-    let images = pixels::analyze(&left.media, &right.media, pair, None)?;
-    Ok(json!({"difference":images.difference,"geometry":images.geometry}))
+    pixels::signal(&left.media, &right.media, pair)
 }
 
 pub(super) fn run(

@@ -202,12 +202,15 @@ pub(super) struct Images {
     pub(super) difference: Value,
     pub(super) geometry: Value,
 }
-pub(super) fn analyze(
-    a: &StoredMedia,
-    b: &StoredMedia,
-    pair: &Pair,
-    review: Option<&Review>,
-) -> Result<Images> {
+struct Probe {
+    left: RgbImage,
+    right: RgbImage,
+    crop: CropRect,
+    difference: Value,
+    geometry: Value,
+}
+
+fn probe(a: &StoredMedia, b: &StoredMedia, pair: &Pair, review: Option<&Review>) -> Result<Probe> {
     let (w, h) = a.dimensions();
     if (w, h) != b.dimensions() || w.max(h) > 8192 || u64::from(w) * u64::from(h) > MAX_PIXELS {
         return Err(invalid(
@@ -240,12 +243,41 @@ pub(super) fn analyze(
         ));
     }
     let difference = evidence(&left, &right, crop, review)?;
-    let cut = |image: &RgbImage| image::imageops::crop_imm(image, x, y, width, height).to_image();
-    Ok(Images {
-        source: cut(&left),
-        target: cut(&right),
+    Ok(Probe {
+        left,
+        right,
+        crop,
         difference,
         geometry: json!(choice),
+    })
+}
+
+/// Discovery has no image output. Drop the originals without ever allocating
+/// the two native crop buffers or generating the comparison strip.
+pub(super) fn signal(a: &StoredMedia, b: &StoredMedia, pair: &Pair) -> Result<Value> {
+    let probe = probe(a, b, pair, None)?;
+    Ok(json!({"difference":probe.difference,"geometry":probe.geometry}))
+}
+
+fn cut(image: RgbImage, crop: CropRect) -> RgbImage {
+    if crop.x == 0 && crop.y == 0 && image.dimensions() == (crop.width, crop.height) {
+        return image;
+    }
+    image::imageops::crop_imm(&image, crop.x, crop.y, crop.width, crop.height).to_image()
+}
+
+pub(super) fn analyze(
+    a: &StoredMedia,
+    b: &StoredMedia,
+    pair: &Pair,
+    review: Option<&Review>,
+) -> Result<Images> {
+    let probe = probe(a, b, pair, review)?;
+    Ok(Images {
+        source: cut(probe.left, probe.crop),
+        target: cut(probe.right, probe.crop),
+        difference: probe.difference,
+        geometry: probe.geometry,
     })
 }
 
@@ -275,6 +307,20 @@ impl Images {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn full_frame_reuses_decoded_storage() {
+        let image = RgbImage::from_pixel(768, 768, Rgb([10, 20, 30]));
+        let ptr = image.as_raw().as_ptr();
+        let full = CropRect {
+            x: 0,
+            y: 0,
+            width: 768,
+            height: 768,
+        };
+        let result = cut(image, full);
+        assert_eq!(result.as_raw().as_ptr(), ptr);
+        assert_eq!(result.dimensions(), (768, 768));
+    }
     #[test]
     fn real_jpeg_round_trip_and_single_pixel_are_not_automatically_promoted() {
         let a = RgbImage::from_fn(768, 768, |x, y| Rgb([(x / 4) as u8, (y / 4) as u8, 190]));
