@@ -75,6 +75,50 @@ fn can_fallback(order: &[Backend], app_pending: bool, failure: &eframe::Error) -
         && matches!(failure, eframe::Error::Wgpu(_))
 }
 
+fn launch_backend(
+    backend: Backend,
+    title: &str,
+    mut native: eframe::NativeOptions,
+    create: &mut Option<eframe::AppCreator<'_>>,
+) -> eframe::Result<()> {
+    match backend {
+        Backend::Glow => native.renderer = eframe::Renderer::Glow,
+        #[cfg(windows)]
+        Backend::Dx12 => configure_dx12(&mut native),
+        #[cfg(not(windows))]
+        Backend::Dx12 => unreachable!("DX12 is only selectable on Windows"),
+    }
+    let label = backend.label();
+    diagnostics::event(format!("renderer={label} phase=starting"));
+    // eframe's run_and_return reuses its thread-local event loop. Never
+    // retry a panic on that loop. Preserve application panics unchanged.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        eframe::run_native(
+            title,
+            native,
+            Box::new(|cc| {
+                #[cfg(windows)]
+                if let Some(state) = &cc.wgpu_render_state {
+                    let info = state.adapter.get_info();
+                    diagnostics::event(format!(
+                        "adapter={:?} type={:?} backend={:?} driver={:?}",
+                        info.name, info.device_type, info.backend, info.driver
+                    ));
+                }
+                diagnostics::event(format!("renderer={label} phase=ready"));
+                create.take().expect("only one app may start")(cc)
+            }),
+        )
+    }));
+    match result {
+        Ok(result) => result,
+        Err(payload) if create.is_none() => std::panic::resume_unwind(payload),
+        Err(_) => Err(eframe::Error::AppCreation(
+            "native renderer initialization panicked; see the crash log".into(),
+        )),
+    }
+}
+
 fn launch(
     order: &[Backend],
     title: &str,
@@ -82,54 +126,17 @@ fn launch(
     create: eframe::AppCreator<'_>,
 ) -> eframe::Result<()> {
     let mut create = Some(create);
-    for &backend in order {
-        let mut native = options.clone();
-        match backend {
-            Backend::Glow => native.renderer = eframe::Renderer::Glow,
-            #[cfg(windows)]
-            Backend::Dx12 => configure_dx12(&mut native),
-            #[cfg(not(windows))]
-            Backend::Dx12 => unreachable!("DX12 is only selectable on Windows"),
+    #[cfg(windows)]
+    let fallback_options = options.clone();
+    let result = launch_backend(order[0], title, options, &mut create);
+    #[cfg(windows)]
+    if let Err(error) = &result {
+        if can_fallback(order, create.is_some(), error) {
+            diagnostics::event(format!("renderer=dx12 fallback=glow error={error}"));
+            return launch_backend(Backend::Glow, title, fallback_options, &mut create);
         }
-        let label = backend.label();
-        diagnostics::event(format!("renderer={label} phase=starting"));
-        // eframe's run_and_return reuses its thread-local event loop. Never
-        // retry a panic on that loop. Preserve application panics unchanged.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            eframe::run_native(
-                title,
-                native,
-                Box::new(|cc| {
-                    #[cfg(windows)]
-                    if let Some(state) = &cc.wgpu_render_state {
-                        let info = state.adapter.get_info();
-                        diagnostics::event(format!(
-                            "adapter={:?} type={:?} backend={:?} driver={:?}",
-                            info.name, info.device_type, info.backend, info.driver
-                        ));
-                    }
-                    diagnostics::event(format!("renderer={label} phase=ready"));
-                    create.take().expect("only one app may start")(cc)
-                }),
-            )
-        }));
-        let result = match result {
-            Ok(result) => result,
-            Err(payload) if create.is_none() => std::panic::resume_unwind(payload),
-            Err(_) => Err(eframe::Error::AppCreation(
-                "native renderer initialization panicked; see the crash log".into(),
-            )),
-        };
-        #[cfg(windows)]
-        if let Err(error) = &result {
-            if backend == Backend::Dx12 && can_fallback(order, create.is_some(), error) {
-                diagnostics::event(format!("renderer=dx12 fallback=glow error={error}"));
-                continue;
-            }
-        }
-        return result;
     }
-    unreachable!("renderer choices are never empty")
+    result
 }
 
 pub(crate) fn run(
