@@ -10,6 +10,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn wait_after_contention(busy_since: &mut Option<Instant>, attempt: Instant) -> bool {
+    if busy_since.get_or_insert(attempt).elapsed() >= Duration::from_secs(3) {
+        return false;
+    }
+    thread::sleep(Duration::from_millis(100));
+    true
+}
+
 /// Emit one page on connection (even when empty), drain the backlog, then gate
 /// reads on the *same connection's* data_version. Periodic empty pages let a
 /// consumer distinguish idle from disconnected, and let closed pipes terminate.
@@ -24,23 +32,23 @@ pub(super) fn run(
     let mut last_emit = Instant::now();
     let mut busy_since: Option<Instant> = None;
     loop {
+        let attempt = Instant::now();
         let revision = match observer.revision() {
             Ok(revision) => revision,
             Err(error) if ErrorKind::classify(&error) == ErrorKind::DatabaseBusy => {
                 // SQLite's short observer timeout protects the desktop polling
                 // loop. A CLI subscription should survive ordinary writer
                 // contention without emitting an error as its next page.
-                if busy_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(3) {
+                if !wait_after_contention(&mut busy_since, attempt) {
                     return Err(error.into());
                 }
-                thread::sleep(Duration::from_millis(100));
                 continue;
             }
             Err(error) => return Err(error.into()),
         };
-        busy_since = None;
         let keepalive = last_emit.elapsed() >= Duration::from_secs(30);
         if last_revision == Some(revision) && !keepalive {
+            busy_since = None;
             thread::sleep(Duration::from_millis(500));
             continue;
         }
@@ -48,6 +56,14 @@ pub(super) fn run(
         // reads is either included or causes another refresh at the next poll.
         let response = service.execute("changes", input.clone());
         let page = response.metadata;
+        if response.is_error
+            && page["error_kind"] == "database_busy"
+            && wait_after_contention(&mut busy_since, attempt)
+        {
+            // This is an idempotent read of the same cursor, not a replay of a write.
+            continue;
+        }
+        busy_since = None;
         let reset = page["snapshot_required"] == true;
         let empty = page["events"].as_array().is_some_and(Vec::is_empty);
         if response.is_error || reset || last_revision.is_none() || !empty || keepalive {

@@ -62,3 +62,64 @@ class WatchContention(unittest.TestCase):
                 watch.wait(timeout=10)
                 reader.join(timeout=5)
                 watch.stdout.close()
+
+    def test_mcp_page_distinguishes_sqlite_contention_from_schema_errors(self):
+        with tempfile.TemporaryDirectory(prefix="bdm-page-") as tmp:
+            root = Path(tmp).resolve()
+            db = root / "catalog.sqlite3"
+            library = root / "library"
+            library.mkdir()
+            binary = Path(os.environ["BDM_TEST_BIN"]).resolve(strict=True)
+            common = ["--catalog", db, "--library-root", library, "--project-root", root]
+            subprocess.run([binary, "init", *common, "--allow-writes"], check=True,
+                           capture_output=True, timeout=30)
+            with subprocess.Popen([binary, "mcp-serve", *common],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+                lines = queue.Queue()
+
+                def read():
+                    for line in process.stdout:
+                        lines.put(line)
+                    lines.put(None)
+
+                reader = threading.Thread(target=read, daemon=True)
+                reader.start()
+
+                def send(request):
+                    process.stdin.write(json.dumps(dict(request, jsonrpc="2.0")).encode() + b"\n")
+                    process.stdin.flush()
+
+                def page(request_id):
+                    send(dict(id=request_id, method="tools/call",
+                              params=dict(name="bdm_changes", arguments=dict(after=0))))
+                    reply = json.loads(lines.get(timeout=15))
+                    self.assertEqual(reply["id"], request_id)
+                    return json.loads(reply["result"]["content"][0]["text"])
+
+                try:
+                    send(dict(id=1, method="initialize", params=dict(protocolVersion="2024-11-05",
+                              capabilities={}, clientInfo=dict(name="change-page-test", version="1"))))
+                    self.assertEqual(json.loads(lines.get(timeout=15))["id"], 1)
+                    send(dict(method="notifications/initialized"))
+                    first = page(2)
+                    self.assertEqual((first["events"], first["next_cursor"]), ([], 0))
+                    with closing(sqlite3.connect(db)) as writer:
+                        writer.execute("BEGIN EXCLUSIVE")
+                        transient = page(3)
+                        writer.rollback()
+                        self.assertEqual(transient["error_kind"], "database_busy", transient)
+                        self.assertEqual(page(4), first)
+                        version = writer.execute("PRAGMA user_version").fetchone()[0]
+                        writer.execute("PRAGMA user_version = 2147483647")
+                        future = page(5)
+                        self.assertEqual(future["error_kind"], "incompatible_schema", future)
+                        self.assertEqual(writer.execute("PRAGMA user_version").fetchone()[0], 2147483647)
+                        writer.execute(f"PRAGMA user_version = {version}")
+                        writer.execute("UPDATE schema_migrations SET checksum='invalid' WHERE version=1")
+                        writer.commit()
+                        self.assertEqual(page(6)["error_kind"], "incompatible_schema")
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                    process.wait(timeout=10)
+                    reader.join(timeout=5)

@@ -2,7 +2,7 @@
 use super::{control_params::EmptyArgs, params::*, tools, Settings, POLICY};
 use crate::catalog::SqliteCatalog;
 use bdm_config::AgentResources;
-use bdm_ports::IngestError;
+use bdm_ports::{CatalogError, IngestError};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
@@ -143,8 +143,13 @@ impl AgentService {
         })
     }
     pub(super) fn connection(&self, read_only: bool) -> Result<SqliteCatalog, IngestError> {
-        SqliteCatalog::connect_existing(&self.catalog, read_only || !self.settings.writes)
-            .map_err(|_| IngestError::Storage)
+        SqliteCatalog::connect_existing(&self.catalog, read_only || !self.settings.writes).map_err(
+            |error| match error {
+                CatalogError::DatabaseBusy => IngestError::DatabaseBusy,
+                CatalogError::Schema => IngestError::Catalog(CatalogError::Schema),
+                _ => IngestError::Storage,
+            },
+        )
     }
     /// Desktop-only entry; MCP callers cannot claim the human turn.
     pub fn claim_human(&self, job_id: i64) -> ServiceReply {
