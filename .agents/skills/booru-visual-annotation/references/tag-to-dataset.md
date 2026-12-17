@@ -1,5 +1,9 @@
 # 从一个 tag 连续处理到标注完成
 
+## 筛选阈值的保存与恢复
+
+在 policy.capabilities 包含 `pipeline_screening_recipe_v1` 时，先用 `bdm_pipeline({"action":"preview_recipe"})` 查看默认值；把返回的 `recipe` 对象保存为自己的 JSON 即可复制、编辑、复用。例如 `{"version":1,"minimum_short_side":1024,"illustration_minimum":8.5}`；将它作为 `preview_recipe` 或 `submit` 的 `recipe` 字段。不要同时传顶层同名阈值。配方只保存筛选阈值，不包含图库、查询、覆盖许可、上传许可或费用。当前批次恢复用原 download_id 查询 status，不因修改配方而重跑下载。
+
 ## 识别意图
 
 - “下载 blue_archive 开干”“下这个 tag 然后开始干活”“下载并清洗打标”均启动默认流程。提取用户实际给出的查询，保留下划线、括号及多标签的空格 AND 关系。示例 tag 不作为缺省值。

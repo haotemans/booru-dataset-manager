@@ -123,6 +123,29 @@ fn stale_generation_or_replaced_directory_blocks_publication() {
 }
 
 #[test]
+fn already_admitted_lease_rechecks_ledger_format_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("registry");
+    let lease = reserve_at(&registry, dir.path(), 123, ten).unwrap();
+    let db = Connection::open(registry.join("claims.sqlite3")).unwrap();
+    lease.check(dir.path()).unwrap();
+
+    // An upgraded ledger may retain an otherwise identical claims table.
+    // Neither a retained generation nor the OS lock authorizes an old client.
+    db.pragma_update(None, "user_version", 2).unwrap();
+    assert_eq!(
+        lease.check(dir.path()).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    db.pragma_update(None, "user_version", 1).unwrap();
+    db.pragma_update(None, "application_id", 0).unwrap();
+    assert_eq!(
+        lease.check(dir.path()).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+}
+
+#[test]
 fn free_space_floor_checked_without_overflow_or_partial_admission() {
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path();

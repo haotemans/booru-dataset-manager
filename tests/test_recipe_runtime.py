@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,55 @@ import time
 import unittest
 
 from bench_vision_run import fixture
+
+
+def fixture_path(root, path, *, file=False):
+    """Accept only existing, unaliased fixture descendants before testing writes."""
+    if not path.is_absolute() or root not in path.parents or ".." in path.parts:
+        raise ValueError(f"path is not a child of {root}: {path}")
+    actual = path.resolve(strict=True)
+    if actual != path:
+        raise ValueError(f"symbolic link in fixture path: {path}")
+    if file:
+        info = actual.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError(f"fixture file must be a regular, unshared file: {path}")
+    elif not actual.is_dir():
+        raise ValueError(f"fixture directory expected: {path}")
+    return actual
+
+
+def fixture_child(root, name, *, file=False):
+    # Reported image/receipt names are components, never absolute or nested paths.
+    if Path(name).parts != (name,) or name in (".", ".."):
+        raise ValueError(f"invalid fixture basename: {name!r}")
+    return fixture_path(root, root / name, file=file)
+
+
+@unittest.skipUnless(sys.platform == "linux", "fixture aliases require Linux")
+class FixturePathTest(unittest.TestCase):
+    def test_rejects_absolute_traversal_symlinks_and_hardlinks_before_writes(self):
+        with tempfile.TemporaryDirectory(prefix="bdm-fence-") as tmp:
+            root = Path(tmp).resolve()
+            images = root / "images"
+            images.mkdir()
+            outside = root / "outside.png"
+            outside.write_bytes(b"outside fixture images")
+            good = images / "output.png"
+            good.write_bytes(b"fixture output")
+            (images / "escape.txt").symlink_to(outside)
+            (images / "hard.png").hardlink_to(outside)
+            (images / "directory").symlink_to(root, target_is_directory=True)
+            for bad in (str(outside), "../outside.png", "escape.txt", "hard.png",
+                        "directory/outside.png"):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    fixture_child(images, bad, file=True)
+            with self.assertRaises(ValueError):
+                fixture_path(images, images / ".." / "outside.png", file=True)
+            with self.assertRaises(ValueError):
+                fixture_path(images, images / "directory")
+            self.assertEqual(fixture_child(images, good.name, file=True), good)
+            self.assertEqual(outside.read_bytes(), b"outside fixture images")
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.getenv("BDM_TEST_BIN"),
@@ -47,9 +97,9 @@ class RecipeRuntime(unittest.TestCase):
                 media = json.loads(raw)
                 self.originals[media_id] = media["sha256"]
                 tags = f"solid, fixture {media_id}"
-                path = Path(media["path"])
-                self.assertTrue(path.resolve().is_relative_to(self.library))
-                path.with_suffix(".tags.txt").write_text(tags, encoding="utf-8")
+                path = fixture_path(self.library, Path(media["path"]), file=True)
+                fixture_path(self.library, path.with_suffix(".tags.txt"), file=True).write_text(
+                    tags, encoding="utf-8")
                 db.execute("UPDATE text_artifacts SET content=?,sha256=?,reviewed=1 "
                            "WHERE media_id=? AND is_current=1 AND kind='tags'",
                            (tags, hashlib.sha256(tags.encode()).hexdigest(), media_id))
@@ -81,6 +131,37 @@ class RecipeRuntime(unittest.TestCase):
             self.assertIs(type(free), int)
             self.assertGreaterEqual(free, 0)
         return preview
+
+    def test_training_consumer_can_edit_a_shard_without_changing_managed_pixels_or_tags(self):
+        preview = self.frozen_plan()
+        self.cli("gallery_recipe", dict(self.request, action="export",
+                 expected_selection_sha256=preview["selection_sha256"]), write=True)
+        output = fixture_path(self.root, self.output)
+        package = json.loads(fixture_child(output, "manifest.json", file=True).read_bytes())
+        part = package["parts"][0]
+        folder = fixture_child(output, f"part-{part['ordinal']:06}")
+        snapshots = fixture_child(folder, "snapshot")
+        receipt = fixture_child(snapshots, f"recipe-{part['receipt_sha256']}.json", file=True)
+        sample, = json.loads(receipt.read_bytes())["samples"]
+        media_id = sample["assignment"]["asset_id"]
+        images = fixture_child(folder, "images")
+        image = fixture_child(images, sample["image"], file=True)
+        sidecar = fixture_path(images, image.with_suffix(".txt"), file=True)
+
+        with closing(sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True)) as db:
+            raw, = db.execute("SELECT metadata FROM media WHERE id=?", (media_id,)).fetchone()
+        library = fixture_path(self.root, self.library)
+        master = fixture_path(library, Path(json.loads(raw)["path"]), file=True)
+        reviewed = fixture_path(library, master.with_suffix(".tags.txt"), file=True)
+        original_tags = reviewed.read_bytes()
+        self.assertEqual(hashlib.sha256(image.read_bytes()).hexdigest(), self.originals[media_id])
+        self.assertEqual(sidecar.read_text(encoding="utf-8").strip(), original_tags.decode().strip())
+        self.assertFalse(image.samefile(master))
+        self.assertFalse(sidecar.samefile(reviewed))
+        image.write_bytes(b"training-side replacement")
+        sidecar.write_text("独立训练副本", encoding="utf-8")
+        self.assertEqual(hashlib.sha256(master.read_bytes()).hexdigest(), self.originals[media_id])
+        self.assertEqual(reviewed.read_bytes(), original_tags)
 
     def test_v317_process_kill_preserves_first_shard_and_resumes_without_leakage(self):
         preview = self.frozen_plan()

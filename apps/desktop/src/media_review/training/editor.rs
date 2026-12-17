@@ -18,7 +18,9 @@ pub(crate) struct Editor {
     original: Vec<SubjectInstance>,
     rows: Vec<SubjectInstance>,
     selected: usize,
+    original_locks: BTreeSet<String>,
     locks: BTreeSet<String>,
+    confirm_discard: bool,
     sheet: bool,
     view: CanvasView,
     drag: Option<canvas::Drag>,
@@ -49,7 +51,9 @@ impl Editor {
             original: training.instances.clone(),
             rows: training.instances.clone(),
             selected: 0,
+            original_locks: d.locked_instances.iter().cloned().collect(),
             locks: d.locked_instances.iter().cloned().collect(),
+            confirm_discard: false,
             sheet: !training.expression_sheet.is_empty(),
             view: CanvasView::default(),
             drag: None,
@@ -143,10 +147,30 @@ impl Editor {
                 }
             }
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-            && self.saving.is_none()
-        {
-            return false;
+        let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if self.confirm_discard {
+            if escape {
+                self.confirm_discard = false;
+                return true;
+            }
+            let mut discard = false;
+            egui::Window::new("放弃未保存的人物区域修改？")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label("区域位置、描述和锁定状态尚未保存。");
+                    ui.horizontal(|ui| {
+                        if ui.button("继续编辑").clicked() {
+                            self.confirm_discard = false;
+                        }
+                        discard = ui.button("放弃修改").clicked();
+                    });
+                });
+            return !discard;
+        }
+        if escape && self.saving.is_none() {
+            return self.keep_draft_on_exit();
         }
         let screen = crate::window_chrome::content_rect(ctx);
         let size = screen.size() - vec2(16.0, 16.0);
@@ -222,7 +246,13 @@ impl Editor {
                     });
                 });
             });
-        open
+        open || self.keep_draft_on_exit()
+    }
+
+    fn keep_draft_on_exit(&mut self) -> bool {
+        // Saving checks the revision; dismissing a dirty editor must never write it.
+        self.confirm_discard = self.rows != self.original || self.locks != self.original_locks;
+        self.confirm_discard
     }
 
     fn form(&mut self, ui: &mut egui::Ui) {
@@ -378,6 +408,120 @@ fn swap_bindings(rows: &mut [SubjectInstance], a: usize, b: usize) {
 mod tests {
     use super::*;
     #[test]
+    fn dirty_bbox_escape_preserves_caption_and_lock_until_discard_click() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), true, None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unused.sqlite");
+        app.catalog.path = Some(path.clone());
+        app.open_review_order(3, vec![3]);
+        let person = SubjectInstance {
+            instance_id: "left".into(),
+            bbox_1000_xyxy: [20, 40, 400, 900],
+            character_tag: None,
+            variant_tag: None,
+            tags: Vec::new(),
+            caption: "before".into(),
+        };
+        app.media_review.region_editor = Some(Editor {
+            path,
+            id: 3,
+            revision: "fixture".into(),
+            sha: "synthetic".into(),
+            original: vec![person.clone()],
+            rows: vec![person],
+            selected: 0,
+            original_locks: BTreeSet::new(),
+            locks: BTreeSet::new(),
+            confirm_discard: false,
+            sheet: false,
+            view: CanvasView::default(),
+            drag: None,
+            error: String::new(),
+            saving: None,
+            protect_changes: true,
+        });
+        let frame = |app: &mut BdmApp, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1050., 720.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.show_dialog(ctx),
+            )
+        };
+        let escape = |app: &mut BdmApp| {
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    vec![egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+        };
+        let editor = app.media_review.region_editor.as_mut().unwrap();
+        editor.rows[0].caption = "人工修订".into();
+        escape(&mut app);
+        assert!(
+            app.media_review.region_editor.is_some(),
+            "the outer review must not silently drop a changed BBox"
+        );
+        escape(&mut app); // dismiss confirmation without losing text or coordinate bindings
+        let editor = app.media_review.region_editor.as_mut().unwrap();
+        assert_eq!(editor.rows[0].caption, "人工修订");
+        assert_eq!(editor.rows[0].bbox_1000_xyxy, [20, 40, 400, 900]);
+        editor.rows.clone_from(&editor.original);
+        editor.locks.insert("left".into()); // locking alone changes the saved annotation
+        escape(&mut app);
+        assert!(app
+            .media_review
+            .region_editor
+            .as_ref()
+            .unwrap()
+            .locks
+            .contains("left"));
+        frame(&mut app, vec![]);
+        let out = frame(&mut app, vec![]);
+        let discard = out
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "放弃修改" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("a live, explicit discard action");
+        for pressed in [true, false] {
+            frame(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(discard),
+                    egui::Event::PointerButton {
+                        pos: discard,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(app.media_review.region_editor.is_none());
+        assert!(matches!(app.dialog, Some(crate::app::Dialog::Media(3))));
+        assert!(
+            app.workflows.annotation_details.is_empty(),
+            "discard must not persist an annotation"
+        );
+    }
+
+    #[test]
     fn instance_drag_on_live_egui_canvas_moves_only_unlocked_person_and_swap_keeps_ids() {
         let person = |id: &str, variant: &str, bbox| SubjectInstance {
             instance_id: id.to_owned(),
@@ -402,7 +546,9 @@ mod tests {
             original: rows.clone(),
             rows,
             selected: 1,
+            original_locks: BTreeSet::from(["right".into()]),
             locks: BTreeSet::from(["right".into()]),
+            confirm_discard: false,
             sheet: false,
             view: CanvasView::default(),
             drag: None,
