@@ -86,3 +86,10 @@
 - [Rust CI 推送运行 50134098641](https://github.com/haotemans/booru-dataset-manager/actions/runs/50134098641)，第 1 次尝试，已核对分支 `integration/bdm-v5`、提交 `98f9c41e708993260b38b3546fed6011ec584e85`。完整 Windows/Linux 常规检查、正式编译及托管 GUI 作业均成功。对应 Windows 作业重新下载上传包、在干净目录校验、启动 CLI，并通过 Python 3.12/3.15 离线批次传输测试；本运行长测作业按规则跳过。
 - [Windows x64 便携包 17154356240](https://github.com/haotemans/booru-dataset-manager/actions/runs/50134098641/artifacts/17154356240) 独立下载、解包核对 BUILD.json 及全部文件校验清单。外层 ZIP SHA-256：`b542d01b724c642eb8a6c4740f50295d6186a8cf65c7d52701035d4a651d0f9e`。桌面 EXE：`a9ac49d4cd17de12b777017817b72640caec17e5621a0b6a7b5d91c2b5a72683`；CLI EXE：`70b3bcc6223418f42565dff702193f66c7c9ca29780a6cb467fe25b4dba535d3`。两个 EXE 均为 Windows x64 PE；桌面二进制的六档关联云团图标与该提交品牌资源逐字节一致。
 - [Windows 真实进程的合成图库截图 17153369043](https://github.com/haotemans/booru-dataset-manager/actions/runs/50134098641/artifacts/17153369043)：核对截图与桌面 EXE 的哈希和构建身份，DX12 软件渲染，1024×768、100% 缩放。此结果不覆盖实体 GPU、多档 DPI、中文 IME、Explorer/任务栏/Alt+Tab。仅为一次当前集成构建，不是最终冻结 SHA 三连或正式发布。
+
+## 托管连续两小时诊断 · 2026-12-18
+
+- [运行 50128710424，第 1 次尝试](https://github.com/haotemans/booru-dataset-manager/actions/runs/50128710424)，Linux 作业 154569913801；确切诊断提交 `39530e16efc07b8750d7dff1a395cd3997abeea8`，树 `b6e68a7a5bfc4ec607432c41b53ab401dfd9ad4b`。本次不是最新集成 `98f9c41` 的压测，不作为最终冻结候选证据。
+- [原始产物 17160628687](https://github.com/haotemans/booru-dataset-manager/actions/runs/50128710424/artifacts/17160628687) 下载后校验外层 ZIP SHA-256 `962481fc7ccb3626660d6850043787f20673ffa827c437055e4d3e735c79bde0`；对照源树复核 Cargo.lock 和三个脚本哈希，以该提交的 verifier 独立复跑，二进制摘要 `53de9c6cfec9883e639e340e55c32d4b69bdcac97c5b762e4fcee014aa0663ab` 匹配运行摘要。
+- 单次连续 7200.000548 秒；720 次裁剪、720 个任务验证、180 批导出共 720 张、720 页事件。SQLite quick_check/integrity_check 均为 ok，外键错误 0、残留租约 0，daemon 退出码 0。
+- 此合成负载基线：每轮处理 P50 1.563 秒、P95 2.004 秒；daemon RSS 峰值 26,464 KiB、首尾增加 4,552 KiB。不是 Windows、真实模型、生产图库或百万条性能指标。之前失败及中断的两次不计入本次时长。
