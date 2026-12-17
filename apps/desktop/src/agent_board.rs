@@ -895,3 +895,6 @@ mod tests {
         assert!(app.board.is_none());
     }
 }
+
+#[cfg(test)]
+mod handoff_tests;
