@@ -453,6 +453,14 @@ impl Proposal {
     /// Explicitly confirms only this proposal. No path reuse, no implicit
     /// processing of interrupted jobs, and no unverified success receipt.
     pub fn export(self, repo: &mut SqliteCatalog) -> Result<Delivery> {
+        self.export_inner(repo, |_| {})
+    }
+
+    fn export_inner(
+        self,
+        repo: &mut SqliteCatalog,
+        before_receipt_publication: impl FnOnce(&Path),
+    ) -> Result<Delivery> {
         if check_layout(repo, &self.request)? != (self.catalog, self.directory) {
             return Err(IngestError::Integrity);
         }
@@ -504,6 +512,7 @@ impl Proposal {
         in_export_phase("写入配方凭据", super::budget(tmp.write_all(&bytes)))?;
         in_export_phase("同步配方凭据", super::budget(tmp.as_file().sync_all()))?;
         in_export_phase("复核配方凭据空间", super::budget(lease.check(&store)))?;
+        before_receipt_publication(&path);
         in_export_phase(
             "发布配方凭据",
             storage(tmp.persist_noclobber(&path).map_err(|e| e.error)),
