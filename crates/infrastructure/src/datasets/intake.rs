@@ -59,8 +59,14 @@ impl Review {
 
 // Read from the checked handle without reopening the pathname.
 // This does not authorize moving or removing the source.
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple"
+))]
 fn open_caption_input(path: &Path) -> Result<fs::File> {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     let file: fs::File = {
         use rustix::fs::{open, Mode, OFlags};
         storage(
@@ -84,8 +90,6 @@ fn open_caption_input(path: &Path) -> Result<fs::File> {
                 .open(path),
         )?
     };
-    #[cfg(not(any(unix, windows)))]
-    let file = storage(fs::File::open(path))?;
     let metadata = storage(file.metadata())?;
     if !metadata.is_file() {
         return Err(IngestError::Integrity);
@@ -99,7 +103,7 @@ fn open_caption_input(path: &Path) -> Result<fs::File> {
     }
     #[cfg(windows)]
     {
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u64 = 0x400;
         let info = storage(winapi_util::file::information(&file))?;
         if info.number_of_links() != 1 || info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
         {
@@ -109,13 +113,31 @@ fn open_caption_input(path: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
+#[cfg(not(any(
+    windows,
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple"
+)))]
+fn open_caption_input(_path: &Path) -> Result<fs::File> {
+    // These targets lack the platform-specific checked open above.
+    Err(IngestError::Integrity)
+}
+
 fn caption(path: &Path) -> Result<String> {
     let txt = path.with_extension("txt");
-    if !present_local_input(&txt)? {
-        return Err(err(
-            "missing_local_caption",
-            "No regular sibling .txt file.",
-        ));
+    match fs::symlink_metadata(&txt) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(err(
+                "missing_local_caption",
+                "No regular sibling .txt file.",
+            ));
+        }
+        other => {
+            if !storage(other)?.is_file() {
+                return Err(IngestError::Integrity);
+            }
+        }
     }
     let mut data = Vec::new();
     storage(open_caption_input(&txt)?.take(65537).read_to_end(&mut data))?;
