@@ -345,6 +345,10 @@ impl Runner<'_> {
                 .to_string()
             )
         );
+        let tag_vocabulary = self
+            .service
+            .vision_host_tag_vocabulary(&m["tag_vocabulary"])
+            .map_err(|_| "private_vocabulary_unavailable")?;
         // Particularly important after waiting in the ready slot: a pause,
         // human handoff or revoked scope must prevent a new dispatch.
         if self
@@ -360,7 +364,7 @@ impl Runner<'_> {
             "job_id":self.config.job_id,"work_id":envelope["work_id"],"generation":envelope["generation"],
             "media_id":m["id"],"dimensions":m["dimensions"],"view_transform":m["view_transform"],
             "display_preview":m["display_preview"],"display_dimensions":m["display_dimensions"],
-            "tag_vocabulary":m["tag_vocabulary"],"characters":m["characters"],
+            "tag_vocabulary":tag_vocabulary,"characters":m["characters"],
             "character_hierarchy":m["character_hierarchy"],"illustration_filter":m["illustration_filter"],
             "remaining_calls_after_dispatch":self.config.max_calls-stats.offered-1});
         // The intent must commit before the host sees even the first byte.

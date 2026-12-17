@@ -68,6 +68,14 @@ impl TagRules {
     pub fn private_visual_keys(&self) -> BTreeSet<String> {
         let mut keys = self.private_visual.clone();
         keys.extend(self.private_visual.iter().map(|key| self.canonical(key)));
+        // The annotation validator also accepts these protocol enum spellings
+        // as their locally verified hyphenated forms.
+        for (enum_key, synonym) in [("x_ray", "x-ray"), ("cross_section", "cross-section")] {
+            if keys.contains(enum_key) || keys.contains(synonym) {
+                keys.insert(enum_key.into());
+                keys.insert(synonym.into());
+            }
+        }
         keys
     }
 

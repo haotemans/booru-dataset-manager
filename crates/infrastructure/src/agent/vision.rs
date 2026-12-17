@@ -14,6 +14,43 @@ use std::{
 
 const SCHEMA: &str = "bdm-agent-v3/vision-1";
 
+impl super::AgentService {
+    /// The local view includes user-approved terms for training and coverage.
+    /// A visual host is not that view: copy only the fixed vocabulary fields,
+    /// with local words (including their current public aliases) removed.
+    pub fn vision_host_tag_vocabulary(&self, view: &Value) -> Result<Value, IngestError> {
+        let Some(source) = view.as_object() else {
+            return Ok(Value::Null);
+        };
+        let rules = self.connection(true)?.tag_rules()?;
+        let private = rules.private_visual_keys();
+        let mut wire = serde_json::Map::new();
+        for field in ["rule", "reduction_guard", "retention_rule"] {
+            if let Some(value) = source.get(field) {
+                wire.insert(field.into(), value.clone());
+            }
+        }
+        for field in ["source_general", "baseline_tags"] {
+            if let Some(values) = source.get(field).and_then(Value::as_array) {
+                let public = values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|word| {
+                        let key = word
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join("_")
+                            .to_lowercase();
+                        !private.contains(&key) && !private.contains(&rules.canonical(&key))
+                    })
+                    .collect::<Vec<_>>();
+                wire.insert(field.into(), json!(public));
+            }
+        }
+        Ok(Value::Object(wire))
+    }
+}
+
 fn prefix() -> &'static str {
     static SHA: OnceLock<String> = OnceLock::new();
     SHA.get_or_init(|| format!("{:x}", Sha256::digest(POLICY.as_bytes())))
