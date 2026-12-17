@@ -1,0 +1,12 @@
+PRECHECK all socket/connect/sendto blocked for runner and descendants, verified socket(AF_INET) denied
+test_worker_restart_and_replay (__main__.Stress.test_worker_restart_and_replay) ... imported 1000 unique images; job 2
+killed one worker after claim and stopped daemon abruptly
+worker item counts: [89, 93, 113, 98, 99, 109, 94, 104, 106, 95]
+ok
+
+----------------------------------------------------------------------
+Ran 1 test in 77.775s
+
+OK
+{"synthetic": true, "workers": 10, "completed": 1000, "expired_rejected": true, "replays": 10, "effective_writes": 1000, "handoff_cancel": true, "manual_protected": true, "elapsed_s": 77.671}
+exit 0 wall_seconds 78.42698392799866 largest_child_rss_kib 39184
