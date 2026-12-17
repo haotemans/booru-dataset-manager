@@ -5,6 +5,7 @@ use std::sync::mpsc::{self, TryRecvError};
 pub(crate) struct RedownloadNotice {
     pub(crate) id: usize,
     pub(crate) confirming: bool,
+    expected_working_sha256: Option<String>,
     // None during confirmation or download; retain outcomes until dismissed.
     pub(crate) result: Option<Result<(), String>>,
 }
@@ -22,6 +23,7 @@ impl BdmApp {
         self.media_review.redownload_notice = Some(RedownloadNotice {
             confirming: std::env::args().any(|arg| arg == "--capture-redownload-confirmation"),
             id: 3,
+            expected_working_sha256: None,
             result: None,
         });
     }
@@ -31,6 +33,7 @@ impl BdmApp {
             self.media_review.redownload_notice = Some(RedownloadNotice {
                 confirming: false,
                 id: *active_id,
+                expected_working_sha256: None,
                 result: None,
             });
             return;
@@ -38,6 +41,7 @@ impl BdmApp {
         self.media_review.redownload_notice = Some(RedownloadNotice {
             id,
             confirming: true,
+            expected_working_sha256: self.ingest.stored.get(&id).map(|m| m.sha256.clone()),
             result: None,
         });
         crate::diagnostics::event(format!("redownload_confirmation_open media={id}"));
@@ -45,31 +49,38 @@ impl BdmApp {
     }
 
     pub(crate) fn confirm_redownload(&mut self, ctx: &egui::Context, id: usize) {
-        if !self
+        let Some(notice) = self
             .media_review
             .redownload_notice
             .as_ref()
-            .is_some_and(|notice| notice.id == id && notice.confirming)
-        {
+            .filter(|notice| notice.id == id && notice.confirming)
+        else {
             return;
-        }
+        };
+        let expected_sha = notice.expected_working_sha256.clone();
         crate::diagnostics::event(format!("redownload_confirmed media={id}"));
         self.image_editor.error.clear();
         self.form_error.clear();
-        let result = self.start_redownload(ctx, id);
+        let result = self.start_redownload(ctx, id, expected_sha);
         if let Err(error) = &result {
             self.image_editor.error = error.clone();
             self.notify(ctx, error);
         }
         self.media_review.redownload_notice = Some(RedownloadNotice {
             confirming: false,
+            expected_working_sha256: None,
             id,
             result: result.err().map(Err),
         });
         ctx.request_repaint();
     }
 
-    fn start_redownload(&mut self, ctx: &egui::Context, id: usize) -> Result<(), String> {
+    fn start_redownload(
+        &mut self,
+        ctx: &egui::Context,
+        id: usize,
+        expected_sha: Option<String>,
+    ) -> Result<(), String> {
         if self.demo || self.is_capture() {
             return Err("当前处于示例预览模式，不能下载真实原图。".into());
         }
@@ -82,8 +93,8 @@ impl BdmApp {
         if self.workflow_active() {
             return Err("当前有工作流正在运行，请等待完成。".into());
         }
-        if self.image_editor.preview.is_some() {
-            return Err("当前存在未保存的编辑预览，请先确认或放弃预览。".into());
+        if self.image_editor.has_draft(id) || self.media_review.region_editor_open() {
+            return Err("当前存在未保存的图片编辑，请先保存或明确放弃，再重新下载。".into());
         }
         if !self.ingest.stored.get(&id).is_some_and(|media| {
             media
@@ -94,6 +105,7 @@ impl BdmApp {
         }) {
             return Err("当前记录没有来源原图地址，无法自动下载。".into());
         }
+        let expected_sha = expected_sha.ok_or("无法确认当前图片版本。请重新查看后再试。")?;
         let path = self.catalog.path.clone().ok_or("本地数据库未打开。")?;
         let source = self.ingest.stored[&id].post.provider;
         let source_mode = self.prefs.download_source;
@@ -136,8 +148,9 @@ impl BdmApp {
                                 .map_err(|e| e.to_string())?,
                         ),
                     };
-                    repo.redownload_original(
+                    repo.redownload_original_if_current(
                         id as i64,
+                        &expected_sha,
                         provider.as_ref(),
                         &std::sync::atomic::AtomicBool::new(false),
                     )
@@ -169,7 +182,7 @@ impl BdmApp {
             Ok(media) => {
                 self.editor_apply_saved(ctx, media);
                 self.form_error.clear();
-                self.notify(ctx, "原图下载完成，已替换当前图片；旧文件已保留备份。");
+                self.notify(ctx, "来源原图已通过校验并替换当前图片。");
                 Ok(())
             }
             Err(error) => {
@@ -184,6 +197,7 @@ impl BdmApp {
         };
         self.media_review.redownload_notice = Some(RedownloadNotice {
             confirming: false,
+            expected_working_sha256: None,
             id,
             result: Some(outcome),
         });
@@ -217,12 +231,12 @@ impl BdmApp {
                 );
                 ui.add_space(12.0);
                 if confirming {
-                    ui.label(RichText::new("确认重新下载原图？").font(medium(15.0)));
+                    ui.label(RichText::new("确认用来源原图替换当前图片？").font(medium(15.0)));
                     ui.label("来源原图将替换当前图片，撤销当前裁剪和局部修复结果。");
-                    ui.label("替换前会保留当前文件备份。");
+                    ui.label("不会为当前编辑版本保留备份；若要保留，请先另行备份。");
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        let accept = ui.button("确认重新下载");
+                        let accept = ui.button("确认替换");
                         let cancel = ui.button("取消");
                         #[cfg(test)]
                         {
@@ -239,11 +253,11 @@ impl BdmApp {
                                 ui.spinner();
                                 ui.label("正在下载原图并校验…");
                             });
-                            ui.label("校验通过后替换当前图片，并保留当前文件备份。");
+                            ui.label("校验通过后才替换当前图片，不保留被替换的编辑版本。");
                         }
                         Some(Ok(())) => {
                             ui.label(RichText::new("原图下载完成").color(ACCENT));
-                            ui.label("已替换当前图片并刷新预览，旧文件已保留备份。");
+                            ui.label("已替换当前图片并刷新预览。");
                         }
                         Some(Err(error)) => {
                             ui.label(RichText::new("未能完成原图下载").color(DANGER));
@@ -354,7 +368,11 @@ mod tests {
             assert!(output
                 .shapes
                 .iter()
-                .any(|shape| text_in(&shape.shape, "确认重新下载原图")));
+                .any(|shape| text_in(&shape.shape, "确认用来源原图替换当前图片")));
+            assert!(output
+                .shapes
+                .iter()
+                .any(|shape| text_in(&shape.shape, "不会为当前编辑版本保留备份")));
             frame(
                 &ctx,
                 &mut app,
@@ -441,6 +459,56 @@ mod tests {
             .any(|shape| text_in(&shape.shape, "测试：来源暂时不可用")));
         assert_eq!(app.image_editor.error, "测试：来源暂时不可用");
         assert_eq!(app.library.media, media);
+    }
+
+    #[test]
+    fn running_redownload_blocks_real_canvas_input_even_without_notice() {
+        fn click(ctx: &egui::Context, app: &mut BdmApp, pos: egui::Pos2) {
+            frame(ctx, app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(
+                    ctx,
+                    app,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    }],
+                );
+            }
+        }
+
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
+        app.library = crate::model::Library::demo();
+        app.open_media(3);
+        app.image_editor.reset(3);
+        app.image_editor.visible = true;
+        app.image_editor.cropping = false;
+        app.image_editor.tool = crate::image_editor::Tool::Polygon;
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        let pos = app.media_review.canvas.unwrap().center();
+
+        // Worker remains in flight, with no popup to protect the canvas.
+        let (sender, receiver) = mpsc::channel();
+        app.media_review.redownload = Some((3, receiver));
+        frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, pos);
+        assert!(app.image_editor.draft.is_empty());
+        assert!(app.media_review.redownload.is_some());
+
+        // The same input is accepted after the worker reports back and the
+        // outcome is dismissed, proving this was a usable canvas hit.
+        sender.send(Err("合成测试：来源不可用".into())).unwrap();
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![key(egui::Key::Escape)]);
+        frame(&ctx, &mut app, vec![]);
+        assert!(app.media_review.redownload_notice.is_none());
+        click(&ctx, &mut app, pos);
+        assert_eq!(app.image_editor.draft.len(), 1);
     }
 
     #[test]

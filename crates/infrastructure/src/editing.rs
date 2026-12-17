@@ -35,6 +35,7 @@ pub fn model_directory(root: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     mod deletion_hold;
+    mod redownload_identity;
     use super::*;
     use bdm_ports::IngestRepository;
     fn imported() -> crate::workflow_tests::Fixture {
@@ -1928,15 +1929,48 @@ impl SqliteCatalog {
         provider: &dyn MediaProvider,
         cancel: &AtomicBool,
     ) -> Result<StoredMedia, IngestError> {
+        self.redownload_original_checked(id, None, provider, cancel)
+    }
+
+    /// Restore only the working version the person actually confirmed.
+    pub fn redownload_original_if_current(
+        &mut self,
+        id: i64,
+        expected_working_sha256: &str,
+        provider: &dyn MediaProvider,
+        cancel: &AtomicBool,
+    ) -> Result<StoredMedia, IngestError> {
+        self.redownload_original_checked(id, Some(expected_working_sha256), provider, cancel)
+    }
+
+    fn redownload_original_checked(
+        &mut self,
+        id: i64,
+        expected_working_sha256: Option<&str>,
+        provider: &dyn MediaProvider,
+        cancel: &AtomicBool,
+    ) -> Result<StoredMedia, IngestError> {
         let media = {
             let lock = self.media_lock.clone();
             let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
             crate::agent::recycle::require_active(&self.connection, id)?;
             self.recover_overwrites_locked()?;
             let media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
+            if expected_working_sha256.is_some_and(|digest| digest != media.sha256) {
+                return Err(IngestError::StorageDetails(
+                    "图片在打开确认框后已变化。请重新查看后再决定是否替换。".into(),
+                ));
+            }
             verify_restore_input(&media)?;
             media
         };
+        let expected_source = original_download_digest(&media)?;
+        if media.post.file_size > 64 << 20 {
+            return Err(IngestError::InvalidMedia);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(IngestError::Cancelled);
+        }
         let directory = media.path.parent().ok_or(IngestError::Storage)?;
         let staging = storage(
             tempfile::Builder::new()
@@ -1950,18 +1984,17 @@ impl SqliteCatalog {
         if cancel.load(Ordering::Relaxed) {
             return Err(IngestError::Cancelled);
         }
-        let bytes = storage(fs::read(&downloaded))?;
-        if (media.post.file_size != 0 && bytes.len() as u64 != media.post.file_size)
-            || bytes.is_empty()
-            || bytes.len() > 64 * 1024 * 1024
-        {
+        let bytes = crate::ingest::read_capped_bytes(&downloaded)?;
+        if media.post.file_size != 0 && bytes.len() as u64 != media.post.file_size {
             return Err(IngestError::InvalidMedia);
         }
-        if format!("{:x}", md5::Md5::digest(&bytes)) != media.post.md5 {
+        let source_sha256 = format!("{:x}", Sha256::digest(&bytes));
+        if source_sha256 != expected_source
+            || format!("{:x}", md5::Md5::digest(&bytes)) != media.post.md5
+        {
             return Err(IngestError::Integrity);
         }
         let decoded = crate::ingest::validate(&bytes, &media.post, media.minimum_short_side)?;
-        let source_sha256 = format!("{:x}", Sha256::digest(&bytes));
         let (stored_image, stored_bytes) =
             if media.flatten_transparency && crate::ingest::has_transparency(&decoded) {
                 let flattened = crate::ingest::flatten_on_white(&decoded);
@@ -1974,9 +2007,9 @@ impl SqliteCatalog {
                 flattened
                     .write_to(&mut encoded, format)
                     .map_err(|_| IngestError::InvalidMedia)?;
-                (flattened, encoded.into_inner())
+                (flattened, std::borrow::Cow::Owned(encoded.into_inner()))
             } else {
-                (decoded, bytes)
+                (decoded, std::borrow::Cow::Borrowed(bytes.as_slice()))
             };
         let mut thumb = std::io::Cursor::new(Vec::new());
         storage(
@@ -1984,18 +2017,16 @@ impl SqliteCatalog {
                 .thumbnail(384, 384)
                 .write_to(&mut thumb, ImageFormat::Png),
         )?;
-        let normalized = format!("{:x}", Sha256::digest(&stored_bytes)) != source_sha256;
-        let archived = if normalized {
-            Some(storage(fs::read(&downloaded))?)
-        } else {
-            None
-        };
+        // Archive the verified bytes, never reopen the staging path after verification.
+        let expected = format!("{:x}", Sha256::digest(&stored_bytes));
+        let archived = (expected != source_sha256).then_some(bytes.as_slice());
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
         crate::agent::recycle::require_active(&self.connection, id)?;
         self.recover_overwrites_locked()?;
         let current = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
         if current.sha256 != media.sha256
+            || current.source_sha256 != media.source_sha256
             || current.edit != media.edit
             || current.path != media.path
             || current.post != media.post
@@ -2007,7 +2038,6 @@ impl SqliteCatalog {
         }
         verify_restore_input(&current)?;
         let restored_path = current.path.with_extension(&current.post.file_ext);
-        let expected = format!("{:x}", Sha256::digest(&stored_bytes));
         verify_restore_target(&current, &restored_path, &expected)?;
         if cancel.load(Ordering::Relaxed) {
             return Err(IngestError::Cancelled);
@@ -2019,10 +2049,16 @@ impl SqliteCatalog {
         updated.edit = None;
         updated.sha256 = expected;
         updated.source_sha256 = source_sha256;
-        let tx = storage(
-            self.connection
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
-        )?;
+        let tx = storage(rusqlite::Transaction::new_unchecked(
+            &self.connection,
+            rusqlite::TransactionBehavior::Immediate,
+        ))?;
+        crate::agent::recycle::require_active(&tx, id)?;
+        if self.media_by_id(id)?.as_ref() != Some(&current) {
+            return Err(IngestError::StorageDetails(
+                "图片在确认恢复前发生变化，请重新检查。".into(),
+            ));
+        }
         storage(tx.execute(
             "UPDATE media SET metadata=?2 WHERE id=?1",
             params![updated.id, storage(serde_json::to_string(&updated))?],
@@ -2054,7 +2090,7 @@ impl SqliteCatalog {
             &stored_bytes,
             thumb.get_ref(),
             true,
-            archived.as_deref(),
+            archived,
         )?;
         storage(tx.commit())?;
         self.finish_committed_overwrite(id)?;
@@ -2884,6 +2920,31 @@ fn persist_atomic(directory: &Path, target: &Path, bytes: &[u8]) -> Result<(), I
             .map_err(|e| e.error),
     )?;
     Ok(())
+}
+
+/// The working hash alone is not proof of the downloaded original once edited.
+/// An explicitly recognized legacy archive can supply a missing source hash.
+fn original_download_digest(media: &StoredMedia) -> Result<&str, IngestError> {
+    let digest = if !media.source_sha256.is_empty() {
+        if let Some(archive) = media.edit.as_ref().and_then(|e| e.source_archive.as_ref()) {
+            if archive.downloaded_original && archive.sha256 != media.source_sha256 {
+                return Err(IngestError::Integrity);
+            }
+        }
+        media.source_sha256.as_str()
+    } else {
+        // For an unedited legacy record the fallback only succeeds if the actual
+        // downloaded bytes match BOTH the working SHA-256 and the provider MD5.
+        media.source_digest().ok_or_else(|| {
+            IngestError::StorageDetails(
+                "旧记录缺少可验证的来源 SHA-256。为保护现有编辑，未替换图片。".into(),
+            )
+        })?
+    };
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(IngestError::Integrity);
+    }
+    Ok(digest)
 }
 
 fn verify_restore_input(media: &StoredMedia) -> Result<(), IngestError> {

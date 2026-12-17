@@ -34,7 +34,7 @@ pub struct ReviewState {
     #[cfg(test)]
     next_button: Option<Rect>,
     #[cfg(test)]
-    canvas: Option<Rect>,
+    pub(crate) canvas: Option<Rect>,
     #[cfg(test)]
     pub(crate) load_original_button: Option<Rect>,
     #[cfg(test)]
@@ -81,6 +81,18 @@ impl Default for ReviewState {
 }
 
 impl ReviewState {
+    pub(crate) fn region_editor_open(&self) -> bool {
+        self.region_editor.is_some()
+    }
+
+    pub(crate) fn redownload_blocks_review(&self, id: usize) -> bool {
+        self.redownload_notice.is_some()
+            || self
+                .redownload
+                .as_ref()
+                .is_some_and(|(active, _)| *active == id)
+    }
+
     pub(crate) fn reset_canvas(&mut self) {
         self.region_editor = None;
         self.canvas_id = None;
@@ -233,11 +245,14 @@ impl BdmApp {
                 self.load_review_original(ctx, id);
             }
         }
-        if let Some(mut editor) = self.media_review.region_editor.take() {
-            if editor.show(self, ctx, &media) {
-                self.media_review.region_editor = Some(editor);
+        let redownload_blocks_review = self.media_review.redownload_blocks_review(id);
+        if !redownload_blocks_review {
+            if let Some(mut editor) = self.media_review.region_editor.take() {
+                if editor.show(self, ctx, &media) {
+                    self.media_review.region_editor = Some(editor);
+                }
+                return false;
             }
-            return false;
         }
         let screen = crate::window_chrome::content_rect(ctx);
         self.image_editor.reset(id);
@@ -247,7 +262,7 @@ impl BdmApp {
         let response = egui::Window::new("图片审核")
             .id(egui::Id::new("media_review_dialog"))
             .order(egui::Order::Foreground)
-            .enabled(self.media_review.redownload_notice.is_none())
+            .enabled(!redownload_blocks_review)
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
@@ -422,7 +437,7 @@ impl BdmApp {
                         });
                     },
                 );
-                let review_keys = self.media_review.redownload_notice.is_none()
+                let review_keys = !self.media_review.redownload_blocks_review(id)
                     && !self.image_editor.active()
                     && !self.image_editor.visible
                     && !self.image_editor.cropping
@@ -639,7 +654,7 @@ impl BdmApp {
             }
         }
         let download = tool_icon(ui, "reset", "重新下载", false)
-            .on_hover_text("重新下载原图，需要二次确认；当前文件保留备份。");
+            .on_hover_text("从来源重新下载并替换当前图片，需要二次确认；不会保留当前编辑版本。");
         #[cfg(test)]
         {
             self.image_editor.redownload_button = Some(download.rect);
