@@ -207,6 +207,9 @@ impl AgentService {
                 ))?
             };
         }
+        if operation == "gallery_recipe" {
+            return super::gallery_recipe::run(self, args!(super::gallery_recipe::Request));
+        }
         if operation == "edit_pair" {
             return super::edit_pair::dispatch(self, args!(super::edit_pair::Command));
         }

@@ -7,6 +7,7 @@ pub mod contract;
 mod control_params;
 pub(crate) mod downloads;
 mod edit_pair;
+mod gallery_recipe;
 mod health;
 pub mod jobs;
 pub mod monitor;
@@ -222,6 +223,7 @@ fn operation_tool(operation: &str) -> &'static str {
         | "download_status"
         | "download_control" => "bdm_download",
         "edit_pair" => "bdm_edit_pair",
+        "gallery_recipe" => "bdm_gallery_recipe",
         "recycle" => "bdm_recycle",
         "delete_rejected" => "bdm_delete_rejected",
         "delete_media" => "bdm_delete_media",
@@ -486,6 +488,17 @@ impl AgentServer {
     )]
     async fn bdm_catalog_health(&self, Parameters(args): Parameters<EmptyArgs>) -> CallToolResult {
         self.execute_operation("catalog_health".into(), json!(args))
+            .await
+    }
+
+    #[tool(
+        description = "Inspect or export a resumable training recipe with global partitioning. Export requires the reviewed selection SHA and an isolated destination."
+    )]
+    async fn bdm_gallery_recipe(
+        &self,
+        Parameters(args): Parameters<gallery_recipe::Request>,
+    ) -> CallToolResult {
+        self.execute_operation("gallery_recipe".into(), json!(args))
             .await
     }
 
