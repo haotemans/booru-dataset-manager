@@ -102,24 +102,32 @@ of use.
 ## Desktop: export and freeze a selection
 
 The separate **图库 → 配方导出** workflow builds the planner input directly
-from the live catalog. Select 1–256 local, kept images (including across pages),
+from the live catalog. Select local, kept images (including across pages), or **全部已保留** for the whole library,
 choose an existing empty absolute destination outside the library, and use
 **预检配方**. Edit the name/version, seed, validation share, aesthetic floor
 and six caption weights. The optional aesthetic floor uses the current
-image’s validated aesthetic rating ×10, rounded down; zero disables the filter.
+image’s final premium curation aesthetic score (0–100), falling back to an
+image-bound validated annotation aesthetic rating ×10, rounded down. Zero
+disables the filter. Unknown scores are not zeroes: exclude (default), count
+for later analysis, waive for human-reviewed Tag text, or ignore the missing
+metric. A known low score still fails in every mode.
 Tag TXT must be current, complete, on disk and either human-reviewed or pinned
 to the current image and text. A missing/stale image, pending deletion or
 unresolved review blocks the selection. Specialty caption modes use validated
 training fields, not arbitrary unbound prose.
 
-The default is all train. For a validation split include complete near-duplicate
-groups. Selected rows with identical working images or original digests are
-linked, as are selected duplicate candidates. Enter other known relations
+The default is all train. Connected components are calculated over the whole
+catalog *before* filtering and batching, linking matching working/source/parent
+digests, duplicate candidates, audited edit pairs and supplied links. This includes paths through
+unselected, rejected and otherwise excluded bridge images. Enter other known relations
 (editing, variations, derivations) under **补充同组 ID**, for example
 `10,11,12;20,21`. Unknown relationships cannot be inferred. Review the
 resulting counts, IDs, modes, exclusions and disk estimate. **确认导出并冻结**
 confirms the reviewed selection. Preview, copying, pinning and verification
 run off the render thread. Changing the selection invalidates the preview.
+
+For up to 256 explicitly selected images without a floor or **分批续传**,
+the original single-package workflow is preserved:
 
 - `images/` is a normal flat export with native-size images, Tag sidecars,
   provenance receipts and `annotations.jsonl`. Training directly on all TXT
@@ -135,3 +143,34 @@ run off the render thread. Changing the selection invalidates the preview.
   failed. Keep interrupted output for inspection, retry in a fresh destination,
   and never use a partial package for training. This bounded path does not
   incrementally update or resume a previously frozen package.
+
+### Whole-catalog and resumable packages
+
+Select **分批续传** or use a larger selection, a nonzero floor, or **全部已保留**.
+The last option ignores the current screen and selection; only kept images are
+candidates. Missing, incomplete or unreviewed/unbound tags and unresolved
+reviews are counted separately. Inconsistent bytes or stale annotations
+abort export rather than silently changing the population. The preflight
+reads the actual gallery and validates source files. It can take substantial
+time on large disks. Pixel copies, metadata and annotation validation are
+bounded by the part size (1–256, default 128); the compact global graph is
+linear in catalog size. Allow for the flat images **and** the independently
+pinned snapshot contents plus text, indices, and temporary space.
+
+Confirm with **确认分批导出并冻结**. A planned package contains `plan.json`,
+an exclusive writer lock, and a series of `part-000000/`, `part-000001/` …
+directories; completely excluded parts have no directory. Each committed
+part contains `part.json`, `images/`, and `snapshot/` as above. Treat only
+the root **manifest.json** as a completion marker. Follow its `parts` array,
+using `ordinal` to find each directory and `receipt_sha256` to find each
+recipe receipt. Use the sample's frozen assignment and text, never a new
+per-directory split. A completed root cannot be overwritten or resumed.
+
+**本批结束后暂停** stops at a part boundary. After a pause or crash, reselect
+the same scope and original recipe, including links, seed, batch size, score
+policy, and output path. Re-run preflight and **确认续传并冻结**. Committed
+parts are verified before reuse; changed sources, evidence, cohort assignments
+or outputs block completion. After a crash, an unpublished `.bdm-part-*`
+directory may remain. It is never included or deleted automatically. Inspect
+unexpected files rather than treating them as export data. To abandon an
+interrupted export, retain it for inspection and use a new empty directory.

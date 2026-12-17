@@ -499,6 +499,12 @@ impl Editor {
                 "选区"
             };
             ui.label(format!("{scope_label} → {}", p.request().output.display()));
+            if let Some(free) = p.available_bytes() {
+                ui.label(format!("预检时可用 {:.1} MiB", free as f64 / 1048576.));
+                if !p.is_resume() && free < summary.copied_bytes.saturating_mul(2) {
+                    ui.colored_label(DANGER, "空间不足以复制图片并固定快照，请改选输出目录。");
+                }
+            }
             for (reason, n) in &summary.excluded {
                 let label = match reason.as_str() {
                     "awaiting_aesthetic" => "缺分待分析",
@@ -517,7 +523,10 @@ impl Editor {
             } else {
                 "确认分批导出并冻结"
             };
-            let ready = summary.planned > 0;
+            let ready = summary.planned > 0
+                && (p.is_resume()
+                    || p.available_bytes()
+                        .is_none_or(|free| free >= summary.copied_bytes.saturating_mul(2)));
             ui.horizontal(|ui| {
                 if ui.button("返回修改").clicked() {
                     self.batch = None;

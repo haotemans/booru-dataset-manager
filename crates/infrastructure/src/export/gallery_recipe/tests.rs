@@ -187,7 +187,7 @@ fn batch_fixture(n: i64) -> (Fixture, Selection) {
 fn v318_final_curated_score_used_without_synthesizing_missing_ratings() {
     let (f, mut s) = batch_fixture(2);
     s.recipe.minimum_quality_score = Some(85);
-    let report = json!({"stage":"final","decision":"keep","curation_route":{"policy":"curation_v1","queue":"premium"},
+    let report = json!({"media_id":1,"expected_sha256":f.repo.media_by_id(1).unwrap().unwrap().sha256,"model":"synthetic","stage":"final","decision":"keep","curation_route":{"policy":"curation_v1","queue":"premium"},
       "curation":{"scores":{"aesthetics":85,"technical_quality":56}}});
     f.repo.connection.execute("INSERT INTO agent_reviews(media_id,image_sha256,decision,report) SELECT id,json_extract(metadata,'$.sha256'),'keep',?1 FROM media WHERE id=1",[report.to_string()]).unwrap();
     let plan = s
@@ -457,4 +457,92 @@ fn changed_completed_part_blocks_final_publication() {
     });
     assert!(result.is_err());
     assert!(!output.join("manifest.json").exists());
+}
+
+// Abrupt process exit deliberately skips TempDir, SQLite, and lock destructors.
+// The parent, not the interrupted worker, owns the synthetic fixture's lifetime.
+#[test]
+fn v317_reopen_after_abrupt_worker_exit() {
+    const CHILD: &str = "BDM_TEST_RECIPE_CHILD_STDIN";
+    if std::env::var_os(CHILD).is_some() {
+        let (root, recipe): (PathBuf, Recipe) = serde_json::from_reader(std::io::stdin()).unwrap();
+        assert!(root.starts_with(std::env::temp_dir()));
+        let mut repo =
+            SqliteCatalog::connect_existing(&root.join("catalog.sqlite3"), false).unwrap();
+        let request = Selection {
+            recipe,
+            images: BTreeMap::new(),
+            library: root.join("library"),
+            output: root.join("训练配方"),
+            related: vec![],
+        };
+        let plan = request
+            .inspect_batches(&repo, true, 1, MissingScore::Exclude)
+            .unwrap();
+        let _ = plan.export(&mut repo, &AtomicBool::new(false), |_, _| {
+            std::process::exit(73)
+        });
+        panic!("child did not publish its first part");
+    }
+    let (mut f, s) = batch_fixture(3);
+    let mut process = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "export::gallery_recipe::tests::v317_reopen_after_abrupt_worker_exit",
+        ])
+        .env(CHILD, "1")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(
+        process.stdin.take().unwrap(),
+        &(f.directory.path(), &s.recipe),
+    )
+    .unwrap();
+    assert_eq!(process.wait().unwrap().code(), Some(73));
+    assert!(!s.output.join("manifest.json").exists());
+    let receipt = s.output.join("part-000000/part.json");
+    let prior = identity(&receipt).unwrap();
+    let plan = s
+        .inspect_batches(&f.repo, true, 1, MissingScore::Exclude)
+        .unwrap();
+    assert!(plan.is_resume());
+    let path = plan
+        .export(&mut f.repo, &AtomicBool::new(false), |_, _| {})
+        .unwrap();
+    assert!(path.is_file());
+    assert_eq!(identity(&receipt).unwrap(), prior);
+}
+
+#[test]
+fn v315_audited_edit_pairs_include_historical_bridges() {
+    let (f, mut s) = batch_fixture(4);
+    for (action, ids) in [("edit_pair_export", [1, 80]), ("edit_pair_reuse", [80, 4])] {
+        f.repo
+            .connection
+            .execute(
+                "INSERT INTO audit_log(action,metadata) VALUES(?1,?2)",
+                rusqlite::params![action, json!({"media_ids":ids}).to_string()],
+            )
+            .unwrap();
+    }
+    s.resolve_ids(&f.repo, [1, 4]).unwrap();
+    let graph = batches::graph(&f.repo, &s, false).unwrap();
+    assert_eq!(graph.selected.len(), 2);
+    assert_eq!(graph.selected[0].split.cohort_id, 1);
+    assert_eq!(graph.selected[1].split.cohort_id, 1);
+}
+
+#[test]
+fn v318_wrong_review_image_cannot_pass_aesthetic_floor() {
+    let (f, mut s) = batch_fixture(1);
+    s.recipe.minimum_quality_score = Some(85);
+    let report = json!({"media_id":1,"expected_sha256":"0".repeat(64),"stage":"final","decision":"keep",
+        "curation_route":{"policy":"curation_v1","queue":"premium"},"curation":{"scores":{"aesthetics":100}}});
+    f.repo.connection.execute("INSERT INTO agent_reviews(media_id,image_sha256,decision,report) SELECT id,json_extract(metadata,'$.sha256'),'keep',?1 FROM media WHERE id=1",[report.to_string()]).unwrap();
+    let plan = s
+        .inspect_batches(&f.repo, true, 128, MissingScore::Exclude)
+        .unwrap();
+    assert_eq!(plan.summary().planned, 0);
+    assert_eq!(plan.summary().excluded["missing_aesthetic"], 1);
 }

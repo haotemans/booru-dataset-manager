@@ -1,5 +1,6 @@
 //! Explicit local selection → weighted caption plan → flat export → verified pin.
-//! A package is ready ONLY when its content-addressed recipe receipt is present.
+//! Readiness requires the content-addressed recipe receipt for a single package
+//! or the root manifest after all part receipts have passed verification.
 //! Failed stages retain their own output for investigation, never roll back the gallery.
 use super::{
     annotations, guard, offline_snapshot, report, storage, IngestError, SqliteCatalog, WorkflowJob,
@@ -139,6 +140,7 @@ struct Captions {
     annotation: Option<String>,
     score: Option<u8>,
     score_source: Option<&'static str>,
+    score_model: Option<String>,
     reviewed: bool,
     media_revision: ContentHash,
     review_revision: Option<ContentHash>,
@@ -287,7 +289,9 @@ impl Selection {
             let curated = report
                 .as_ref()
                 .filter(|v| {
-                    v["stage"] == "final"
+                    v["media_id"] == id
+                        && v["expected_sha256"].as_str() == Some(expected.as_str())
+                        && v["stage"] == "final"
                         && v["curation_route"]["queue"] == "premium"
                         && v["curation_route"]["policy"] == "curation_v1"
                         && v["decision"] == "keep"
@@ -302,6 +306,19 @@ impl Selection {
                 .filter(|a| a.rating.valid())
                 .map(|a| (a.rating.aesthetic_score * 10.).floor() as u8);
             let quality_score = curated.or(annotation_score);
+            let score_model = if curated.is_some() {
+                report
+                    .as_ref()
+                    .and_then(|r| r["model"].as_str())
+                    .map(str::to_owned)
+            } else if annotation_score.is_some() {
+                details
+                    .as_ref()
+                    .and_then(|d| d.aesthetics.as_ref())
+                    .map(|a| a.model.clone())
+            } else {
+                None
+            };
             let annotation = annotations::digest(details.as_ref())?;
             let training = details.and_then(|d| d.training);
             let captions = Captions {
@@ -309,6 +326,7 @@ impl Selection {
                 bytes: storage(fs::metadata(&media.path))?.len(),
                 annotation,
                 score: quality_score,
+                score_model,
                 score_source: curated
                     .map(|_| "curation_v1")
                     .or_else(|| annotation_score.map(|_| "annotation_rating_x10_floor")),
@@ -504,7 +522,7 @@ impl Prepared {
             .map(|a| {
                 let c = &self.sources[&a.split.asset_id];
                 serde_json::json!({"assignment":a, "image":c.image, "tags_revision":c.artifact_id,
-                "annotation_sha256":c.annotation,"aesthetic":c.score,"aesthetic_source":c.score_source,"review_sha256":c.review_revision,"media_revision":c.media_revision,"text":c.sample(a.caption_hashes)})
+                "annotation_sha256":c.annotation,"aesthetic":c.score,"aesthetic_source":c.score_source,"aesthetic_model_reported":c.score_model,"aesthetic_scale":100,"review_sha256":c.review_revision,"media_revision":c.media_revision,"text":c.sample(a.caption_hashes)})
             })
             .collect();
         let receipt = serde_json::json!({"schema":"bdm-gallery-package-v1","recipe":request.recipe,

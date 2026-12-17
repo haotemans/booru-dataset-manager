@@ -33,6 +33,7 @@ pub struct BatchProposal {
     catalog: Identity,
     directory: (u64, u64),
     resume: bool,
+    available_bytes: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,13 +138,33 @@ pub(super) fn graph(repo: &SqliteCatalog, request: &Selection, all_kept: bool) -
             } else {
                 continue;
             }
-            selected.push((ids.len() - 1, current));
+            selected.push((id, current));
         }
     }
     if known != request.images.len() {
         return Err(problem("所选图片不存在，请重新选择。"));
     }
     drop(by_digest);
+    // Edit-pair publication is audited even when the pair was chosen manually
+    // and is absent from duplicate_candidates. Retain deleted bridge IDs in
+    // this graph only: they can never become export candidates.
+    let mut tombstones = BTreeSet::new();
+    {
+        let mut query=storage(tx.prepare(
+           "SELECT json_extract(metadata,'$.media_ids[0]'), json_extract(metadata,'$.media_ids[1]')
+            FROM audit_log WHERE action IN ('edit_pair_export','edit_pair_reuse')"
+        ))?;
+        for pair in storage(query.query_map([], |row| Ok([row.get::<_, i64>(0)?, row.get(1)?])))? {
+            let pair = storage(pair)?;
+            for id in pair {
+                if ids.binary_search(&id).is_err() {
+                    tombstones.insert(id);
+                }
+            }
+            edges.push(pair);
+        }
+    }
+    ids.extend(tombstones);
     let mut failed = false;
     let splits = {
         let mut stmt = storage(tx.prepare("SELECT first_id,second_id FROM duplicate_candidates"))?;
@@ -167,13 +188,16 @@ pub(super) fn graph(repo: &SqliteCatalog, request: &Selection, all_kept: bool) -
         return Err(IngestError::Storage);
     }
     storage(tx.commit())?;
+    let mut splits = splits.into_iter();
     let selected = selected
         .into_iter()
-        .map(|(i, sha)| Member {
-            split: splits[i],
-            sha,
+        .map(|(id, sha)| {
+            let split = splits
+                .find(|s| s.asset_id == id)
+                .ok_or(IngestError::Integrity)?;
+            Ok(Member { split, sha })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     Ok(Graph { selected, excluded })
 }
 
@@ -319,6 +343,7 @@ impl Selection {
             &excluded,
         ))?;
         let plan = BatchProposal {
+            available_bytes: fs2::available_space(&self.output).ok(),
             request: self,
             catalog,
             directory,
@@ -362,6 +387,12 @@ impl BatchProposal {
     pub fn request(&self) -> &Selection {
         &self.request
     }
+    /// Advisory only, sampled on the worker. Never pin changing free-space
+    /// values in the frozen request; each actual write uses volume_budget.
+    pub fn available_bytes(&self) -> Option<u64> {
+        self.available_bytes
+    }
+
     pub fn is_resume(&self) -> bool {
         self.resume
     }
@@ -465,6 +496,8 @@ impl BatchProposal {
         // Do not accept new links that could split cohorts during publication.
         // Re-run selection and source checks before writing the only success receipt.
         drop(index);
+        drop(self.selected);
+        drop(self.fingerprints);
         let current = self.request.inspect_verified(
             repo,
             self.summary.all_kept,
