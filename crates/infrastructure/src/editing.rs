@@ -5,7 +5,7 @@ use bdm_domain::{
 };
 use bdm_ports::{IngestError, MediaProvider};
 use image::{GenericImageView, ImageFormat};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -452,6 +452,7 @@ mod tests {
     #[test]
     fn crop_recovery_finishes_confirmed_file_and_dimensions_after_database_failure() {
         let mut f = imported();
+        f.repo.recover_desktop_repairs().unwrap();
         let media = f.repo.list_media().unwrap().remove(0);
         let preview = crop_preview(
             &media,
@@ -470,7 +471,10 @@ mod tests {
             .connection
             .execute_batch("DROP TRIGGER fail_crop;")
             .unwrap();
-        f.repo.recover_repairs().unwrap();
+        // A hot startup must consume the audited pending-intent boundary and
+        // must not reapply the crop after its next cursor step.
+        f.repo.recover_desktop_repairs().unwrap();
+        f.repo.recover_desktop_repairs().unwrap();
         let edited = f.repo.list_media().unwrap().remove(0);
         assert_eq!(edited.dimensions(), (300, 500));
         assert_eq!(
@@ -2374,49 +2378,122 @@ impl SqliteCatalog {
     }
 
     pub fn recover_repairs(&mut self) -> Result<(), IngestError> {
+        self.recover_repairs_with_index(false)
+    }
+
+    /// The first V3 open retains the legacy full sweep. Later opens can use
+    /// the durable audit of pre-publish intents written by both V2 and V3.
+    pub fn recover_desktop_repairs(&mut self) -> Result<(), IngestError> {
+        self.recover_repairs_with_index(true)
+    }
+
+    fn recover_repairs_with_index(&mut self, indexed: bool) -> Result<(), IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
         self.recover_overwrites_locked()?;
-        // Legacy filesystem intents are not indexed in SQLite. Keep checking
-        // them, but hold at most one page of payloads (and no open read cursor
-        // while replay mutates the media table).
-        const PAGE_SIZE: i64 = 128;
-        let mut after = 0_i64;
-        loop {
-            let rows: Vec<(i64, String)> = {
-                let mut query = storage(self.connection.prepare_cached(
-                    "SELECT id,metadata FROM media WHERE id>?1 ORDER BY id LIMIT ?2",
-                ))?;
-                storage(
-                    query
-                        .query_map(params![after, PAGE_SIZE], |r| Ok((r.get(0)?, r.get(1)?)))
-                        .and_then(|rows| rows.collect()),
-                )?
-            };
-            if rows.is_empty() {
-                break;
-            }
-            for (id, row) in rows {
-                after = id;
-                let media: StoredMedia = storage(serde_json::from_str(&row))?;
-                let intent = media
-                    .path
-                    .parent()
-                    .ok_or(IngestError::Storage)?
-                    .join(".repair-journal.json");
-                if intent.is_file() {
-                    let journal: Journal =
-                        storage(serde_json::from_slice(&storage(fs::read(&intent))?))?;
-                    if journal.media.id != media.id
-                        || (journal.media.path != media.path
-                            && journal.parent.as_ref().map(|parent| &parent.path)
-                                != Some(&media.path))
-                    {
-                        return Err(IngestError::Integrity);
+        let bookmark = if indexed {
+            storage(self.connection.execute_batch(
+                "CREATE TABLE IF NOT EXISTS desktop_repair_cursor (
+                     id INTEGER PRIMARY KEY CHECK(id=1), audit_id INTEGER NOT NULL CHECK(audit_id>=0));
+                 CREATE INDEX IF NOT EXISTS desktop_repair_intents ON audit_log(id)
+                   WHERE action IN ('crop_commit_pending','inpainting_commit_pending');",
+            ))?;
+            storage(
+                self.connection
+                    .query_row(
+                        "SELECT audit_id FROM desktop_repair_cursor WHERE id=1",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional(),
+            )?
+        } else {
+            None
+        };
+        // Hold the same cross-process media lock as publication. An intent
+        // can never be recorded between the upper bound and bookmark commit.
+        let through = if indexed {
+            storage(self.connection.query_row(
+                "SELECT COALESCE(max(id),0) FROM audit_log",
+                [],
+                |r| r.get::<_, i64>(0),
+            ))?
+        } else {
+            0
+        };
+        if let Some(mut after) = bookmark.filter(|after| *after <= through) {
+            loop {
+                let rows: Vec<(i64, i64)> = {
+                    let mut query = storage(self.connection.prepare_cached(
+                        "SELECT id,json_extract(metadata,'$.media.id') FROM audit_log
+                         WHERE action IN ('crop_commit_pending','inpainting_commit_pending')
+                           AND id>?1 AND id<=?2 ORDER BY id LIMIT 128",
+                    ))?;
+                    storage(
+                        query
+                            .query_map(params![after, through], |r| Ok((r.get(0)?, r.get(1)?)))
+                            .and_then(|rows| rows.collect()),
+                    )?
+                };
+                if rows.is_empty() {
+                    break;
+                }
+                for (audit_id, id) in rows {
+                    after = audit_id;
+                    if let Some(media) = self.media_by_id(id)? {
+                        self.recover_one_repair(&media)?;
                     }
-                    self.finish_repair(&journal)?;
                 }
             }
+        } else {
+            let mut after = 0_i64;
+            loop {
+                let rows: Vec<(i64, String)> = {
+                    let mut query = storage(self.connection.prepare_cached(
+                        "SELECT id,metadata FROM media WHERE id>?1 ORDER BY id LIMIT 128",
+                    ))?;
+                    storage(
+                        query
+                            .query_map([after], |r| Ok((r.get(0)?, r.get(1)?)))
+                            .and_then(|rows| rows.collect()),
+                    )?
+                };
+                if rows.is_empty() {
+                    break;
+                }
+                for (id, row) in rows {
+                    after = id;
+                    let media: StoredMedia = storage(serde_json::from_str(&row))?;
+                    self.recover_one_repair(&media)?;
+                }
+            }
+        }
+        if indexed {
+            storage(self.connection.execute(
+                "INSERT INTO desktop_repair_cursor VALUES(1,?1)
+                 ON CONFLICT(id) DO UPDATE SET audit_id=excluded.audit_id
+                 WHERE audit_id IS NOT excluded.audit_id",
+                [through],
+            ))?;
+        }
+        Ok(())
+    }
+
+    fn recover_one_repair(&mut self, media: &StoredMedia) -> Result<(), IngestError> {
+        let intent = media
+            .path
+            .parent()
+            .ok_or(IngestError::Storage)?
+            .join(".repair-journal.json");
+        if intent.is_file() {
+            let journal: Journal = storage(serde_json::from_slice(&storage(fs::read(&intent))?))?;
+            if journal.media.id != media.id
+                || (journal.media.path != media.path
+                    && journal.parent.as_ref().map(|parent| &parent.path) != Some(&media.path))
+            {
+                return Err(IngestError::Integrity);
+            }
+            self.finish_repair(&journal)?;
         }
         Ok(())
     }
