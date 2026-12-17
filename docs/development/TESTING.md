@@ -1,5 +1,7 @@
 # Testing strategy
 
+Windows V3 (2026-12-17) — [Windows 调试交接与复测命令](WINDOWS_DEBUG.md). The older local builds below are historical. Use the Windows package from Rust CI.
+
 Original-loading preference (2026-10-23, D-140): 136 regular workspace tests passed (eight opt-in skipped), plus fmt, Clippy with warnings denied and the desktop build. The existing review regression now clicks the System Settings checkbox, verifies on/off behavior, automatic loading on opening/changing images and per-image manual thumbnail override through idle frames. Preference round-trip/restart and legacy defaults are covered. Existing crop/inpainting tests validate source-dimension mapping and saves independent of display texture. target/ui-original-view-setting-20261023 completed 49 native states at 1050x720 with empty stderr; the Image viewing card was inspected with its checkbox off and on. Capture uses isolated synthetic data and does not save user preferences. Updated executable: target/debug/bdm-desktop.exe.
 
 Review canvas obstruction (2026-10-23): removed the thumbnail-preview text painted over the image; the existing status remains in the toolbar outside the canvas. All 136 regular workspace tests passed (eight opt-in skipped), plus fmt and Clippy with warnings denied. The first executable update was blocked by the running app's Windows file lock; its main window closed normally and the same-path desktop build then passed. Updated executable: target/debug/bdm-desktop.exe.
