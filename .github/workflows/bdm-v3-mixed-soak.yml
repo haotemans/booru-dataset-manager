@@ -1,0 +1,93 @@
+name: BDM V3 Synthetic Mixed Soak
+on:
+  push:
+    branches: [feature/bdm-next-v3-soak]
+    paths: [.github/workflows/bdm-v3-mixed-soak.yml]
+permissions:
+  contents: read
+concurrency:
+  group: bdm-v3-mixed-soak
+  cancel-in-progress: true
+jobs:
+  mixed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        seconds: [1800, 7200]
+    env:
+      PRODUCT_SHA: a27212256f192c0ec2e10d955185ab497c0783dc
+      PROBE_SECONDS: ${{ matrix.seconds }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the exact product tree and diagnostic-only diff
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$PRODUCT_SHA"
+          test "$(git diff --name-only "$PRODUCT_SHA" HEAD)" = '.github/workflows/bdm-v3-mixed-soak.yml'
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+      - run: cargo build --release --locked -p bdm-agent
+      - name: Run checked four-core eight-GiB mixed workload
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/bdm-v3-evidence"
+          mkdir -p "$evidence"
+          cat >"$evidence/run.sh" <<'BASH'
+          set -euo pipefail
+          unit=$1
+          sec=$2
+          evidence=$3
+          member=$(systemctl show -p ControlGroup --value "$unit")
+          mount=$(findmnt -n -t cgroup2 -o TARGET)
+          [[ "$member" == /*/"$unit" ]] && [[ "$mount" == /* ]]
+          group="$mount$member"
+          test "$(cat "$group/memory.max")" = 8589934592
+          read -r quota period <"$group/cpu.max"
+          test "$period" -gt 0 && test "$quota" -eq "$((4 * period))"
+          grep -Fx "$$" "$group/cgroup.procs"
+          test "$(nproc)" -ge 4
+          python3 scripts/bdm_mixed_soak.py --bdm target/release/bdm --seconds 6 --interval 1 --export-every 1 >"$evidence/preflight.jsonl"
+          touch "$evidence/resources.txt"
+          {
+            printf 'cgroup=%s\nplanned_seconds=%s\n' "$member" "$sec"
+            cat "$group/memory.max" "$group/cpu.max" "$group/cpu.stat"
+          } >>"$evidence/resources.txt"
+          # One uninterrupted daemon per matrix leg, with all child processes
+          # and the resource sampler sharing the checked cgroup.
+          (
+            while true; do
+              printf '%s %s\n' "$(date +%s)" "$(cat "$group/memory.current")"
+              sleep 5
+            done
+          ) >"$evidence/memory-samples.tsv" &
+          sampler=$!
+          trap 'kill "$sampler" 2>/dev/null || true; wait "$sampler" 2>/dev/null || true' EXIT
+          python3 scripts/bdm_mixed_soak.py --bdm target/release/bdm --seconds "$sec" --interval 12 --export-every 8 >"$evidence/samples.jsonl"
+          cat "$group/memory.peak" "$group/memory.events" "$group/cpu.stat" >>"$evidence/resources.txt"
+          python3 - "$evidence/samples.jsonl" "$sec" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          summary = json.loads(Path(sys.argv[1]).read_text().splitlines()[-1])
+          assert summary["kind"] == "summary" and summary["seconds"] >= int(sys.argv[2])
+          assert summary["exports"] > 0 and summary["exported_images"] == 8 * summary["exports"]
+          assert summary["crops"] > 0
+          print(json.dumps(summary, sort_keys=True))
+          PY
+          BASH
+          unit="bdm-v3-soak-$GITHUB_RUN_ID-$PROBE_SECONDS.service"
+          sudo systemd-run --unit="$unit" --wait --pipe --collect --uid="$(id -u)" \
+            --working-directory="$GITHUB_WORKSPACE" -p CPUQuota=400% -p MemoryMax=8G \
+            /usr/bin/bash "$evidence/run.sh" "$unit" "$PROBE_SECONDS" "$evidence"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: bdm-v3-mixed-${{ matrix.seconds }}
+          path: ${{ runner.temp }}/bdm-v3-evidence
+          retention-days: 30
+          if-no-files-found: warn
