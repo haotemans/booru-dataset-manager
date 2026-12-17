@@ -70,3 +70,26 @@ pub fn rename_directory_noreplace(from: &Path, to: &Path) -> io::Result<()> {
         Ok(())
     }
 }
+
+/// Report a fatal desktop error even when neither graphics backend could start.
+/// Capture tools and headless entry points must not use this modal dialog.
+#[allow(unsafe_code)]
+pub fn show_desktop_error(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let text: Vec<_> = message
+        .encode_utf16()
+        .filter(|&ch| ch != 0)
+        .chain([0])
+        .collect();
+    let title: Vec<_> = "Booru Dataset Manager".encode_utf16().chain([0]).collect();
+    // SAFETY: both UTF-16 strings are NUL terminated and live for the entire
+    // synchronous call. A null owner is allowed when no window could be made.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        )
+    };
+}

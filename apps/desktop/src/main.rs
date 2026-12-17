@@ -22,6 +22,7 @@ mod pages;
 mod paths;
 mod quality;
 mod redownload;
+mod renderer;
 mod review;
 mod review_ui;
 mod shared_catalog;
@@ -146,7 +147,8 @@ fn main() -> eframe::Result<()> {
             viewport
         }
     };
-    let result = eframe::run_native(
+    let result = renderer::run(
+        &args,
         paths::window_title(),
         eframe::NativeOptions {
             persistence_path: Some(
@@ -176,6 +178,7 @@ fn main() -> eframe::Result<()> {
             }
             Ok(Box::new(app::BdmApp::new(cc)))
         }),
+        (!capture).then_some(log_directory.as_path()),
     );
     match &result {
         Ok(()) => diagnostics::event("shutdown result=ok"),
@@ -190,6 +193,16 @@ fn main() -> eframe::Result<()> {
                 }
                 if compact {
                     command.arg("--compact");
+                }
+                if let Some((i, arg)) = args
+                    .iter()
+                    .enumerate()
+                    .find(|(_, arg)| *arg == "--renderer" || arg.starts_with("--renderer="))
+                {
+                    command.arg(arg);
+                    if arg == "--renderer" {
+                        command.arg(&args[i + 1]);
+                    }
                 }
                 command.spawn()
             });

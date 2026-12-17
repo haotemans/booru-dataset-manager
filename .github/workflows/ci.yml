@@ -160,18 +160,42 @@ jobs:
           $capture = Join-Path $env:RUNNER_TEMP 'bdm-windows-gui'
           New-Item -ItemType Directory -Path $capture | Out-Null
           $desktop = Join-Path $env:RUNNER_TEMP 'bdm-windows-downloaded/bdm-desktop.exe'
-          $arguments = '--capture "{0}" --capture-agent-board' -f $capture
+          $arguments = '--renderer auto --capture "{0}" --capture-agent-board' -f $capture
           $app = Start-Process -FilePath $desktop -ArgumentList $arguments -PassThru
           if (-not $app.WaitForExit(60000)) {
               Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
               throw 'Packaged desktop did not finish native capture in 60 seconds.'
           }
+          $log = Join-Path $capture 'logs/desktop.log'
+          $renderer = Get-Content -LiteralPath $log | Where-Object { $_ -match 'renderer=|adapter=|native window failed' }
+          $renderer | Write-Output
           if ($app.ExitCode -ne 0 -or -not (Test-Path (Join-Path $capture 'capture.complete'))) {
               throw "Windows GUI capture failed or did not complete; exit code $($app.ExitCode)."
           }
-          if (-not (Get-ChildItem -LiteralPath $capture -Filter '*.png' -File)) {
-              throw 'Windows GUI did not produce a capture.'
+          if (-not ($renderer -match 'renderer=(dx12|glow) phase=ready')) {
+              throw 'No active desktop backend was recorded.'
           }
+          if (($renderer -match 'renderer=dx12 phase=ready') -and -not ($renderer -match 'backend=Dx12')) {
+              throw 'The active DX12 adapter was not identified.'
+          }
+          Add-Type -AssemblyName System.Drawing
+          $hashes = foreach ($name in @('agent-board.png', 'agent-review.png')) {
+              $path = Join-Path $capture $name
+              $image = [System.Drawing.Bitmap]::new($path)
+              try {
+                  $colors = [System.Collections.Generic.HashSet[int]]::new()
+                  for ($y = 0; $y -lt $image.Height; $y += 8) {
+                      for ($x = 0; $x -lt $image.Width; $x += 8) {
+                          [void]$colors.Add($image.GetPixel($x, $y).ToArgb())
+                      }
+                  }
+                  if ($colors.Count -lt 8) { throw "Blank or invalid Windows capture: $name" }
+              } finally {
+                  $image.Dispose()
+              }
+              (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+          }
+          if ($hashes[0] -eq $hashes[1]) { throw 'Board and review captures are identical.' }
           "Synthetic GUI capture completed using the downloaded Windows executable ($env:BDM_HEAD_SHA). This is not interactive target-hardware validation." >> $env:GITHUB_STEP_SUMMARY
       - name: Record incomplete Windows GUI capture
         if: steps.windows_gui.outcome == 'failure'
