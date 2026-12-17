@@ -57,6 +57,9 @@ pub struct EditorState {
     pub texture: Option<egui::TextureHandle>,
     pub show_preview: bool,
     pub error: String,
+    pub(crate) pending_exit: Option<(usize, Option<crate::app::Dialog>)>,
+    #[cfg(test)]
+    pub(crate) discard_button: Option<Rect>,
     media_id: Option<usize>,
     pending: Option<Receiver<ResultEvent>>,
     cancel: Option<Arc<AtomicBool>>,
@@ -90,6 +93,9 @@ impl Default for EditorState {
             texture: None,
             show_preview: true,
             error: String::new(),
+            pending_exit: None,
+            #[cfg(test)]
+            discard_button: None,
             media_id: None,
             pending: None,
             cancel: None,
@@ -118,7 +124,17 @@ impl Drop for EditorState {
     }
 }
 impl EditorState {
+    pub(crate) fn has_draft(&self, id: usize) -> bool {
+        self.media_id == Some(id)
+            && (self.crop.selection.is_some()
+                || !self.draft.is_empty()
+                || !self.regions.is_empty()
+                || self.preview.is_some()
+                || self.active())
+    }
+
     pub fn discard(&mut self) {
+        self.pending_exit = None;
         if let Some(cancel) = &self.cancel {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -152,6 +168,7 @@ impl EditorState {
         self.regions.clear();
         self.draft.clear();
         self.error.clear();
+        self.pending_exit = None;
         self.media_id = Some(id);
         self.tool = Tool::Pan;
         self.crop.selection = None;
@@ -952,7 +969,14 @@ impl BdmApp {
         image: Rect,
         size: egui::Vec2,
     ) {
-        if !self.image_editor.visible || self.image_editor.saving {
+        if !ui.is_enabled()
+            || !self.image_editor.visible
+            || self.image_editor.saving
+            || self
+                .image_editor
+                .media_id
+                .is_some_and(|id| self.media_review.redownload_blocks_review(id))
+        {
             return;
         }
         if self.image_editor.cropping {
@@ -1353,6 +1377,37 @@ mod tests {
             );
             assert_ne!(std::fs::read(&media.path).unwrap(), original);
             assert_eq!(app.prefs.confirm_image_edits, confirm);
+        }
+    }
+
+    #[test]
+    fn redownload_refuses_each_unsaved_pixel_draft_at_confirmation() {
+        for kind in ["mask", "polygon", "crop"] {
+            let (_directory, mut app, media) = imported_app();
+            let ctx = egui::Context::default();
+            let id = media.id as usize;
+            let original = std::fs::read(&media.path).unwrap();
+            app.request_redownload(&ctx, id);
+            // State at confirmation matters even if the initial request was clean.
+            match kind {
+                "mask" => app.image_editor.regions.push(MaskRegion::Rectangle {
+                    start: [5.0, 5.0],
+                    end: [50.0, 50.0],
+                }),
+                "polygon" => app.image_editor.draft.push([5.0, 5.0]),
+                "crop" => {
+                    app.image_editor.crop.selection = Some(Rect::from_min_max(
+                        egui::pos2(5.0, 5.0),
+                        egui::pos2(50.0, 50.0),
+                    ))
+                }
+                _ => unreachable!(),
+            }
+            app.confirm_redownload(&ctx, id);
+            assert!(app.media_review.redownload.is_none(), "{kind}");
+            assert!(app.image_editor.has_draft(id), "{kind}");
+            assert!(app.image_editor.error.contains("未保存"), "{kind}");
+            assert_eq!(std::fs::read(&media.path).unwrap(), original);
         }
     }
 

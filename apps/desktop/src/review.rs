@@ -366,6 +366,69 @@ mod tests {
     }
 
     #[test]
+    fn escape_cannot_silently_discard_a_crop_or_change_gallery_scope() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let mut app = sample();
+        app.selected_media.insert(23);
+        let before = (
+            app.review_order.clone(),
+            app.selected_media.clone(),
+            app.sort,
+            app.page_number,
+        );
+        let frame = |app: &mut BdmApp, pressed: Option<bool>| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(1050.0, 720.0),
+                    )),
+                    events: pressed
+                        .map(|pressed| egui::Event::Key {
+                            key: egui::Key::Escape,
+                            physical_key: None,
+                            pressed,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        })
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+                |ctx| app.show_dialog(ctx),
+            );
+        };
+        frame(&mut app, None);
+        app.image_editor.visible = true;
+        app.image_editor.cropping = true;
+        let crop = egui::Rect::from_min_size(egui::pos2(16.0, 32.0), vec2(128.0, 128.0));
+        app.image_editor.crop.selection = Some(crop);
+        frame(&mut app, Some(true));
+        assert!(matches!(app.dialog, Some(Dialog::Media(23))));
+        assert_eq!(app.image_editor.crop.selection, Some(crop));
+        frame(&mut app, Some(false));
+        frame(&mut app, Some(true));
+        assert!(matches!(app.dialog, Some(Dialog::Media(23))));
+        assert_eq!(app.image_editor.crop.selection, Some(crop));
+        assert_eq!(
+            before,
+            (
+                app.review_order.clone(),
+                app.selected_media.clone(),
+                app.sort,
+                app.page_number
+            )
+        );
+        // No draft after the user's own reset: a single Escape still returns directly.
+        frame(&mut app, Some(false));
+        app.image_editor.cropping = false;
+        app.image_editor.crop.selection = None;
+        frame(&mut app, Some(true));
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
     fn leaving_review_opens_confirmation_and_escape_cancels_without_deleting() {
         let ctx = egui::Context::default();
         crate::theme::setup(&ctx);

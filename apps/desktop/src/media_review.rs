@@ -34,7 +34,7 @@ pub struct ReviewState {
     #[cfg(test)]
     next_button: Option<Rect>,
     #[cfg(test)]
-    canvas: Option<Rect>,
+    pub(crate) canvas: Option<Rect>,
     #[cfg(test)]
     pub(crate) load_original_button: Option<Rect>,
     #[cfg(test)]
@@ -81,6 +81,18 @@ impl Default for ReviewState {
 }
 
 impl ReviewState {
+    pub(crate) fn region_editor_open(&self) -> bool {
+        self.region_editor.is_some()
+    }
+
+    pub(crate) fn redownload_blocks_review(&self, id: usize) -> bool {
+        self.redownload_notice.is_some()
+            || self
+                .redownload
+                .as_ref()
+                .is_some_and(|(active, _)| *active == id)
+    }
+
     pub(crate) fn reset_canvas(&mut self) {
         self.region_editor = None;
         self.canvas_id = None;
@@ -233,11 +245,14 @@ impl BdmApp {
                 self.load_review_original(ctx, id);
             }
         }
-        if let Some(mut editor) = self.media_review.region_editor.take() {
-            if editor.show(self, ctx, &media) {
-                self.media_review.region_editor = Some(editor);
+        let redownload_blocks_review = self.media_review.redownload_blocks_review(id);
+        if !redownload_blocks_review {
+            if let Some(mut editor) = self.media_review.region_editor.take() {
+                if editor.show(self, ctx, &media) {
+                    self.media_review.region_editor = Some(editor);
+                }
+                return false;
             }
-            return false;
         }
         let screen = crate::window_chrome::content_rect(ctx);
         self.image_editor.reset(id);
@@ -247,7 +262,7 @@ impl BdmApp {
         let response = egui::Window::new("图片审核")
             .id(egui::Id::new("media_review_dialog"))
             .order(egui::Order::Foreground)
-            .enabled(self.media_review.redownload_notice.is_none())
+            .enabled(!redownload_blocks_review)
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
@@ -422,7 +437,7 @@ impl BdmApp {
                         });
                     },
                 );
-                let review_keys = self.media_review.redownload_notice.is_none()
+                let review_keys = !self.media_review.redownload_blocks_review(id)
                     && !self.image_editor.active()
                     && !self.image_editor.visible
                     && !self.image_editor.cropping
@@ -2459,7 +2474,7 @@ mod tests {
             frame(&ctx, &mut app, size, Vec::new());
             assert!(matches!(app.dialog, Some(Dialog::Media(3))));
             assert_eq!(app.image_editor.regions.len(), 1);
-            // Only deliberate on-screen navigation can discard the active region.
+            // Even an explicit next-image click cannot silently discard a hand-drawn region.
             let next = app.media_review.next_button.unwrap().center();
             for pressed in [true, false] {
                 frame(
@@ -2478,6 +2493,38 @@ mod tests {
                 );
             }
             frame(&ctx, &mut app, size, Vec::new());
+            assert!(matches!(app.dialog, Some(Dialog::Media(3))));
+            assert_eq!(app.image_editor.regions.len(), 1);
+            // Escape from the discard prompt means keep editing, not return to the gallery.
+            key(&ctx, &mut app, egui::Key::Escape);
+            assert!(matches!(app.dialog, Some(Dialog::Media(3))));
+            assert_eq!(app.image_editor.regions.len(), 1);
+            frame(&ctx, &mut app, size, Vec::new());
+            let next = app.media_review.next_button.unwrap().center();
+            let click = |app: &mut BdmApp, pos| {
+                for pressed in [true, false] {
+                    frame(
+                        &ctx,
+                        app,
+                        size,
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
+                }
+            };
+            click(&mut app, next);
+            for _ in 0..3 {
+                frame(&ctx, &mut app, size, Vec::new());
+            }
+            let discard = app.image_editor.discard_button.unwrap().center();
+            click(&mut app, discard);
             assert!(matches!(app.dialog, Some(Dialog::Media(2))));
             assert!(app.image_editor.regions.is_empty());
             assert!(app.open_original(2).is_err()); // Synthetic capture must never launch the OS viewer.

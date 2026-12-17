@@ -93,8 +93,8 @@ impl BdmApp {
         if self.workflow_active() {
             return Err("当前有工作流正在运行，请等待完成。".into());
         }
-        if self.image_editor.preview.is_some() {
-            return Err("当前存在未保存的编辑预览，请先确认或放弃预览。".into());
+        if self.image_editor.has_draft(id) || self.media_review.region_editor_open() {
+            return Err("当前存在未保存的图片编辑，请先保存或明确放弃，再重新下载。".into());
         }
         if !self.ingest.stored.get(&id).is_some_and(|media| {
             media
@@ -459,6 +459,56 @@ mod tests {
             .any(|shape| text_in(&shape.shape, "测试：来源暂时不可用")));
         assert_eq!(app.image_editor.error, "测试：来源暂时不可用");
         assert_eq!(app.library.media, media);
+    }
+
+    #[test]
+    fn running_redownload_blocks_real_canvas_input_even_without_notice() {
+        fn click(ctx: &egui::Context, app: &mut BdmApp, pos: egui::Pos2) {
+            frame(ctx, app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(
+                    ctx,
+                    app,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    }],
+                );
+            }
+        }
+
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
+        app.library = crate::model::Library::demo();
+        app.open_media(3);
+        app.image_editor.reset(3);
+        app.image_editor.visible = true;
+        app.image_editor.cropping = false;
+        app.image_editor.tool = crate::image_editor::Tool::Polygon;
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        let pos = app.media_review.canvas.unwrap().center();
+
+        // Worker remains in flight, with no popup to protect the canvas.
+        let (sender, receiver) = mpsc::channel();
+        app.media_review.redownload = Some((3, receiver));
+        frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, pos);
+        assert!(app.image_editor.draft.is_empty());
+        assert!(app.media_review.redownload.is_some());
+
+        // The same input is accepted after the worker reports back and the
+        // outcome is dismissed, proving this was a usable canvas hit.
+        sender.send(Err("合成测试：来源不可用".into())).unwrap();
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![key(egui::Key::Escape)]);
+        frame(&ctx, &mut app, vec![]);
+        assert!(app.media_review.redownload_notice.is_none());
+        click(&ctx, &mut app, pos);
+        assert_eq!(app.image_editor.draft.len(), 1);
     }
 
     #[test]
