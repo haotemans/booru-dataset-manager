@@ -143,13 +143,30 @@ macro_rules! crop_payload {
         }
     };
 }
+#[derive(Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct CropComposition {
+    /// Full current-image xyxy in 0..1000. Every protected rectangle must fit after alignment.
+    pub protected_regions: Vec<[u32; 4]>,
+    /// Full current-image xyxy in 0..1000. Must be disjoint from the final native selection.
+    pub removed_regions: Vec<[u32; 4]>,
+    pub predicted_benefits: Vec<String>,
+    pub risks: Vec<String>,
+}
+
 crop_payload!(CropPreviewPayload {
+    /// Optional visual rationale for the candidate. A second distinct preview enables A/B comparison.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub composition: Option<CropComposition>,
     #[serde(default="PreviewOptions::compact")]
     pub preview: PreviewOptions,
 });
 crop_payload!(CropApplyPayload {
     /// Echo the exact inspected crop preview's SHA, never a display file hash.
     pub preview_sha256: String,
+    /// Optional measured host usage for the crop decision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_usage: Option<super::vision::HostUsage>,
 });
 
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -219,6 +236,10 @@ macro_rules! job_plan_args {
         #[serde(deny_unknown_fields)]
         pub struct $name {
             pub mode: JobMode,
+            /// Optional external-host routing and per-job Agent lease limit. Curate/annotate only.
+            #[serde(default, deserialize_with="super::params::supplied", skip_serializing_if="Option::is_none")]
+            #[schemars(with="super::vision::Profile")]
+            pub vision_agent: Option<super::vision::Profile>,
             /// Curate only. Enable the illustration preset and require this aesthetic minimum (0..10).
             #[serde(skip_serializing_if="Option::is_none")]
             pub illustration_minimum: Option<f64>,
@@ -270,6 +291,9 @@ pub struct JobStatusArgs {
     pub limit: Option<u32>,
     #[serde(default)]
     pub include_plan: bool,
+    /// Aggregate optional host reports from successful write receipts for this job.
+    #[serde(default)]
+    pub include_usage: bool,
 }
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -332,6 +356,80 @@ pub struct DownloadSubmitArgs {
 }
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct DownloadRefreshArgs {
+    pub request_id: String,
+    /// Latest completed non-pipeline download in this chain.
+    pub download_id: i64,
+    /// Must match the completed scope, not a new collection.
+    pub collection_id: i64,
+    /// Must match the pinned source. Automatic and fallback runs are ineligible.
+    pub source: RefreshSource,
+}
+#[derive(Clone, Copy, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RefreshSource {
+    Danbooru,
+    #[serde(alias = "safedanbooru")]
+    Safebooru,
+    Gelbooru,
+}
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionAction {
+    Pause,
+    Resume,
+    Cancel,
+}
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DownloadSubscriptionArgs {
+    Create {
+        request_id: String,
+        download_id: i64,
+        collection_id: i64,
+        source: RefreshSource,
+        /// Seconds between refresh starts (30 minutes to 30 days).
+        #[schemars(range(min = 1800, max = 2592000))]
+        interval_seconds: i64,
+    },
+    List {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        after_id: Option<i64>,
+    },
+    /// Schedules, their head counters and one bounded page of recent downloads.
+    Dashboard {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        after_id: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        before_download_id: Option<i64>,
+    },
+    Control {
+        subscription_id: i64,
+        command: SubscriptionAction,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expected_version: Option<String>,
+    },
+    /// Change the period, without activating paused or copied schedules.
+    Reschedule {
+        subscription_id: i64,
+        expected_version: String,
+        #[schemars(range(min = 1800, max = 2592000))]
+        interval_seconds: i64,
+    },
+    /// Make the listed active schedules due; only an opted-in daemon can claim.
+    Expedite {
+        #[schemars(length(min = 1, max = 64))]
+        items: Vec<SubscriptionRevision>,
+    },
+}
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionRevision {
+    pub subscription_id: i64,
+    pub expected_version: String,
+}
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DownloadQuerySubmitArgs {
     pub request_id: String,
     /// Booru tag query joined with spaces (AND), e.g. "kay_(arknights)".
@@ -387,6 +485,10 @@ pub struct DownloadControlArgs {
 pub enum DownloadRequest {
     #[serde(rename = "download_submit")]
     Submit(DownloadSubmitArgs),
+    #[serde(rename = "download_refresh")]
+    Refresh(DownloadRefreshArgs),
+    #[serde(rename = "download_subscription")]
+    Subscription(DownloadSubscriptionArgs),
     #[serde(rename = "download_query_submit")]
     QuerySubmit(DownloadQuerySubmitArgs),
     #[serde(rename = "download_pixiv_submit")]
@@ -408,6 +510,11 @@ pub struct DoctorArgs {
 #[serde(deny_unknown_fields)]
 pub struct MediaIdArgs {
     pub media_id: i64,
+    /// Current full-image digest. Required when sending composition observations.
+    pub expected_sha256: Option<String>,
+    /// Optional observed regions: protect subjects, avoid dispensable edges.
+    /// Geometry only; neither this query nor the suggested boxes authorize an edit.
+    pub composition: Option<CropComposition>,
 }
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -473,6 +580,8 @@ pub const SCHEMA_OPERATIONS: &[&str] = &[
     "policy",
     "doctor",
     "status",
+    "changes",
+    "catalog_health",
     "collections",
     "dataset",
     "list",
@@ -483,6 +592,8 @@ pub const SCHEMA_OPERATIONS: &[&str] = &[
     "assess",
     "scan",
     "pair",
+    "edit_pair",
+    "recycle",
     "delete_rejected",
     "delete_media",
     "overwrite_media",
@@ -501,6 +612,8 @@ pub const SCHEMA_OPERATIONS: &[&str] = &[
     "job_control",
     "jobs_tick",
     "download_submit",
+    "download_refresh",
+    "download_subscription",
     "download_query_submit",
     "download_pixiv_submit",
     "download_x_preflight",
@@ -528,11 +641,12 @@ pub fn operation_schema(operation: &str) -> Option<serde_json::Value> {
         };
     }
     match operation {
-        "policy" | "status" | "jobs_tick" => schema!(EmptyArgs),
+        "policy" | "status" | "jobs_tick" | "catalog_health" => schema!(EmptyArgs),
         "doctor" => schema!(DoctorArgs),
         "quality_scan" => schema!(QualityScan),
         "aesthetic_scan" => schema!(AestheticScan),
         "pipeline" => schema!(Pipeline),
+        "changes" => schema!(super::changes::ChangesArgs),
         "collections" | "list" => schema!(ListArgs),
         "dataset" => schema!(crate::datasets::Command),
         "view" => schema!(ViewArgs),
@@ -542,6 +656,8 @@ pub fn operation_schema(operation: &str) -> Option<serde_json::Value> {
         "assess" => schema!(AssessArgs),
         "scan" => schema!(ScanArgs),
         "pair" => schema!(PairArgs),
+        "edit_pair" => schema!(super::edit_pair::Command),
+        "recycle" => schema!(super::recycle::Command),
         "delete_rejected" => schema!(DeleteRejectedArgs),
         "delete_media" => schema!(DeleteMediaArgs),
         "overwrite_media" => schema!(OverwriteMediaArgs),
@@ -559,6 +675,8 @@ pub fn operation_schema(operation: &str) -> Option<serde_json::Value> {
         "job_status" => schema!(JobStatusArgs),
         "job_control" => schema!(JobControlArgs),
         "download_submit" => schema!(DownloadSubmitArgs),
+        "download_refresh" => schema!(DownloadRefreshArgs),
+        "download_subscription" => schema!(DownloadSubscriptionArgs),
         "download_query_submit" => schema!(DownloadQuerySubmitArgs),
         "download_pixiv_submit" => schema!(PixivDownloadSubmitArgs),
         "download_x_preflight" => schema!(XPreflightArgs),

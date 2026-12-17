@@ -55,7 +55,7 @@ pub fn collection_kind(page: Page) -> Option<CollectionKind> {
     }
 }
 
-fn collection(record: &CollectionRecord) -> Result<Collection, CatalogError> {
+pub(crate) fn collection(record: &CollectionRecord) -> Result<Collection, CatalogError> {
     if let Some(tag) = &record.source {
         bdm_application::catalog::validate_tag(record.kind, tag)?;
     } else if record.kind == CollectionKind::Query {
@@ -216,6 +216,16 @@ impl BdmApp {
         if self.demo || self.is_capture() {
             return;
         }
+        if self.ingest_active()
+            || self.workflow_active()
+            || self.image_editor.active()
+            || self.media_review.recycle.busy()
+            || self.media_review.redownload.is_some()
+        {
+            self.form_error = "任务仍在处理中，请结束后再切换图库。".into();
+            return;
+        }
+        self.reset_catalog_projection();
         self.catalog.path = Some(path.to_owned());
         let mut detail = None;
         fn map_step<E: std::fmt::Display>(

@@ -1,4 +1,6 @@
 //! Queue adapter around the same ingestion use case used by the desktop.
+mod refresh;
+pub(super) mod subscription;
 use super::{
     jobs::now,
     service::{AgentService, ServiceReply},
@@ -18,7 +20,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-pub(crate) const SCHEMA:&str="CREATE TABLE IF NOT EXISTS agent_downloads(id INTEGER PRIMARY KEY REFERENCES ingest_jobs(id),request_id TEXT UNIQUE NOT NULL,fingerprint TEXT NOT NULL,state TEXT NOT NULL,expires INTEGER NOT NULL DEFAULT 0);";
+pub(crate) const SCHEMA: &str = include_str!("downloads/schema.sql");
 
 pub(super) fn credentials(root: &Path) -> (NativeCredentialStore, NativeCredentialStore) {
     let portable = root.join("portable.flag").is_file();
@@ -61,8 +63,14 @@ pub(super) fn dispatch(
         value["source_label"] = json!(job.source_label());
         return Ok(ServiceReply::success(value));
     }
+    if operation == "download_subscription" {
+        return subscription::dispatch(service, repo, input);
+    }
     if !service.settings.writes {
         return Err(fail("Restart with --allow-writes"));
+    }
+    if operation == "download_refresh" {
+        return refresh::submit(service, repo, input);
     }
     if matches!(
         operation,
@@ -73,7 +81,12 @@ pub(super) fn dispatch(
         let query_mode = pipeline || operation == "download_query_submit";
         let request = input["request_id"]
             .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 128
+                    && !s.chars().any(char::is_control)
+                    && !subscription::reserved_request_id(s)
+            })
             .ok_or_else(|| fail("request_id required"))?;
         let query = if query_mode {
             let raw = input["query"]
@@ -203,14 +216,9 @@ pub(super) fn dispatch(
         if let Some(reply) = replay(&tx, request, &fingerprint)? {
             return Ok(reply);
         }
-        storage(tx.execute(
-            "INSERT INTO ingest_jobs(collection_id,metadata) VALUES(?1,'{}')",
-            [collection],
-        ))?;
-        let id = tx.last_insert_rowid();
-        let job = IngestJob {
+        let mut job = IngestJob {
             pixiv_max_works,
-            id,
+            id: 0,
             collection_id: collection,
             tag,
             root: service.settings.library_root.clone(),
@@ -227,14 +235,8 @@ pub(super) fn dispatch(
             error: None,
             failed_posts: Vec::new(),
         };
-        storage(tx.execute(
-            "UPDATE ingest_jobs SET metadata=?2 WHERE id=?1",
-            params![id, serde_json::to_string(&job).unwrap()],
-        ))?;
-        storage(tx.execute(
-            "INSERT INTO agent_downloads VALUES(?1,?2,?3,'queued',0)",
-            params![id, request, fingerprint],
-        ))?;
+        enqueue(&tx, &mut job, request, &fingerprint)?;
+        let id = job.id;
         if pipeline {
             storage(tx.execute(
                 "INSERT INTO agent_pipelines(download_id,options,baseline) VALUES(?1,?2,(SELECT coalesce(max(id),0) FROM media))",
@@ -242,10 +244,6 @@ pub(super) fn dispatch(
             ))?;
         }
         storage(tx.commit())?;
-        repo.audit(
-            "agent_job_event",
-            &json!({"download_id":id,"state":"queued"}).to_string(),
-        )?;
         return Ok(ServiceReply::success(
             json!({"download_id":id,"collection_id":collection,"state":"queued","next":{"operation":"jobs_tick","hint":"Daemon runs the queued downloader."}}),
         ));
@@ -259,6 +257,42 @@ pub(super) fn dispatch(
     }
 
     Err(fail("Unknown download operation"))
+}
+
+/// Queue state, scope snapshot and audit commit together. No network work here.
+fn enqueue(
+    tx: &rusqlite::Transaction<'_>,
+    job: &mut IngestJob,
+    request: &str,
+    fingerprint: &str,
+) -> Result<(), IngestError> {
+    storage(tx.execute(
+        "INSERT INTO ingest_jobs(collection_id,metadata) VALUES(?1,'{}')",
+        [job.collection_id],
+    ))?;
+    job.id = tx.last_insert_rowid();
+    storage(tx.execute(
+        "UPDATE ingest_jobs SET metadata=?2 WHERE id=?1",
+        params![job.id, storage(serde_json::to_string(job))?],
+    ))?;
+    let expires = match job.state.as_str() {
+        "running" => now() + 300,
+        "queued" => 0,
+        _ => return Err(IngestError::Integrity),
+    };
+    storage(tx.execute(
+        "INSERT INTO agent_downloads(id,request_id,fingerprint,state,expires) VALUES(?1,?2,?3,?4,?5)",
+        params![job.id, request, fingerprint, job.state, expires],
+    ))?;
+    let mut event = json!({"download_id":job.id,"state":job.state});
+    if let Some(window) = &job.progress.refresh {
+        event["refresh"] = json!(window);
+    }
+    storage(tx.execute(
+        "INSERT INTO audit_log(action,metadata) VALUES('agent_job_event',?1)",
+        [event.to_string()],
+    ))?;
+    Ok(())
 }
 
 fn replay(
@@ -306,7 +340,20 @@ pub(super) fn tick_for(
         params![id, now() + 300],
     ))?;
     storage(tx.commit())?;
-    let mut job: IngestJob = serde_json::from_str(&raw).map_err(|_| IngestError::Storage)?;
+    let job: IngestJob = serde_json::from_str(&raw).map_err(|_| IngestError::Storage)?;
+    if job.id != id {
+        return Err(IngestError::Integrity);
+    }
+    run_claimed(service, repo, job)
+}
+
+/// Both manual and scheduled jobs enter the same serial, leased downloader.
+fn run_claimed(
+    service: &AgentService,
+    repo: &mut SqliteCatalog,
+    mut job: IngestJob,
+) -> Result<Value, IngestError> {
+    let id = job.id;
     let cancel = std::sync::Arc::new(AtomicBool::new(false));
     let done = AtomicBool::new(false);
     let result = std::thread::scope(|scope| {

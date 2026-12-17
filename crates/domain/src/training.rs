@@ -72,11 +72,18 @@ pub fn best_bucket(width: u32, height: u32, ratio: &str) -> Result<BucketChoice,
             .abs()
             .total_cmp(&(area / f64::from(*b).powi(2)).ln().abs())
     });
+    // A nearby training tier must not cause needless loss of native pixels.
+    // Compare valid choices across tiers, retaining the nearest on ties.
+    let mut best = None;
+    let mut best_pixels = 0;
     for tier in tiers {
-        let mut best: Option<BucketChoice> = None;
         for dx in 0..=16_u32.min((w - 576) / STEP) {
             for dy in 0..=16_u32.min((h - 576) / STEP) {
                 let (cw, ch) = (w - dx * STEP, h - dy * STEP);
+                let pixels = u64::from(cw) * u64::from(ch);
+                if pixels <= best_pixels {
+                    break; // further vertical trims in this column are smaller
+                }
                 // Presets are nominal training ratios on a 32-pixel grid. Do
                 // not silently drift into a different ratio to find a bucket.
                 if target_aspect.is_some_and(|target| {
@@ -92,24 +99,25 @@ pub fn best_bucket(width: u32, height: u32, ratio: &str) -> Result<BucketChoice,
                 }
                 let fraction =
                     f64::from(cw) * f64::from(ch) / (f64::from(width) * f64::from(height));
-                if best.as_ref().is_none_or(|b| fraction > b.retained_fraction) {
-                    best = Some(BucketChoice {
-                        ratio: ratio.into(),
-                        native_crop: [(width - cw) / 2, (height - ch) / 2, cw, ch],
-                        resolution: tier,
-                        training_resize_required: training.resized != [cw, ch],
-                        training,
-                        retained_fraction: fraction,
-                        extra_training_crop: false,
-                    });
+                let choice = BucketChoice {
+                    ratio: ratio.into(),
+                    native_crop: [(width - cw) / 2, (height - ch) / 2, cw, ch],
+                    resolution: tier,
+                    training_resize_required: training.resized != [cw, ch],
+                    training,
+                    retained_fraction: fraction,
+                    extra_training_crop: false,
+                };
+                if dx == 0 && dy == 0 {
+                    return Ok(choice);
                 }
+                best_pixels = pixels;
+                best = Some(choice);
+                break;
             }
         }
-        if let Some(choice) = best {
-            return Ok(choice);
-        }
     }
-    Err("当前选区未找到可复核的分桶方案；请调整现有比例或选区，不会自动缩放原像素图片。")
+    best.ok_or("当前选区未找到可复核的分桶方案；请调整现有比例或选区，不会自动缩放原像素图片。")
 }
 
 pub fn bucket_choices(width: u32, height: u32) -> Vec<BucketChoice> {
@@ -279,6 +287,25 @@ mod tests {
         assert!(best_bucket(4096, 4096, "unknown").is_err());
     }
     use super::*;
+
+    #[test]
+    fn cross_ratio_avoids_extra_side_trim_and_all_presets_are_distinct_and_valid() {
+        // A top-94% proposal on a 960x1280 portrait. The nearest tier
+        // unnecessarily trimmed 64 horizontal pixels to match the trainer.
+        let crop = best_bucket(960, 1203, "4:5").unwrap();
+        assert_eq!(crop.native_crop, [0, 9, 960, 1184]);
+        assert_eq!(crop.training.output, [960, 1184]);
+        assert_eq!(RATIOS.len(), 17);
+        let mut seen = std::collections::BTreeSet::new();
+        for (ratio, rw, rh) in RATIOS {
+            assert!(seen.insert(ratio));
+            let [x, y, w, h] = best_bucket(3072, 3072, ratio).unwrap().native_crop;
+            assert_eq!((w % STEP, h % STEP), (0, 0));
+            assert!(x + w <= 3072 && y + h <= 3072);
+            let actual = f64::from(w) * f64::from(rh) / (f64::from(h) * f64::from(rw));
+            assert!((actual - 1.0).abs() <= 0.02, "{ratio}");
+        }
+    }
 
     #[test]
     fn automatic_tiers_keep_native_pixels_even_above_2048() {

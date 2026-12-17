@@ -26,3 +26,34 @@ Desktop dispatch runs download and dedup concurrently. Starting/resuming a downl
 Pausing processing disables automatic continuation for that session even if further imports arrive. A new download, **继续任务** on an automatic dedup job, or **继续自动去重** explicitly enables it again. Restart never auto-resumes network or analysis jobs. Missing-model items persist as `needs_model`; they are excluded from automatic batches while weights are absent, and failed items require manual retry. Analysis failure does not cancel downloads or discard committed media.
 
 Tag optimization, caption generation, alias/character discovery and metadata refresh are manually triggered. Download completion never starts these operations. Import still preserves raw source tags and materializes deterministic local normalization using saved rules; recovery fills missing local artifacts without replacing current edited/AI text. AI, metadata and export workflows wait until download/dedup processing has finished or been paused, and block a new download while active.
+
+### Large static images: bounded headless views
+
+Local import and its dry-run, source-staging thumbnails, local quality sampling and Agent
+views use a reduced representation when a side exceeds 16,384 px or the advertised native
+decoded buffer exceeds 256 MiB. This is **not** a whole-process RSS limit. Imports still
+check file integrity, the requested minimum side, codec and the 64 MiB input ceiling.
+The original file and native dimensions stay unchanged. A single process-local permit
+serializes the expensive reduced renderers.
+
+- Static non-interlaced PNG: existing checked row stream, including detail views.
+- Sequential 8-bit RGB/grayscale JPEG: scaled IDCT using a private single-worker pool,
+  then an aspect-preserving box reduction to the requested edge, never from a previous
+  thumbnail. The reduced output buffer is limited to 24 MiB. Oversized progressive,
+  CMYK, lossless, incomplete JPEGs, high-resolution tiles and native JPEG edits beyond
+  the full decode budget are **not** supported. A display image is not a crop source.
+- Reduced PNG/JPEG inputs are limited to 32,768 px per side and 320 million pixels.
+- WebP: ordinary static files remain supported. The current codec cannot downsample
+  during decode. Above budget, BDM refuses the import/view before allocating an
+  oversized output (no low-resolution fallback or claim of format parity).
+
+The CLI/MCP display transport reports `view_transform.decoder` as `full`, `png_rows`
+or `jpeg_scaled_idct`. See [preview caching and lease checks](../agent-control-plane.md#display-previews).
+These bounds are not guarantees for external programs, GPU tools, real-world color
+fidelity or the desktop original viewer. Reproduce isolated synthetic cases with:
+
+```sh
+cargo test --locked -p bdm-infrastructure --lib agent::preview::
+cargo test --locked -p bdm-infrastructure --lib extreme_sequential_jpeg_10000_by_30300 -- --ignored --nocapture
+cargo test --locked -p bdm-infrastructure --lib extreme_portrait_10000_by_30300 -- --ignored --nocapture
+```

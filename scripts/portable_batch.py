@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stdout
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -16,8 +17,9 @@ from uuid import uuid4
 from modelscope_backup import (
     BACKUP_ID, DATABASE, VERSION, BackupError, ModelScope, backup_roots, catalog_version,
     configured_dataset, configured_site, file_info, object_key, valid_dataset, validated_entries,
+    pinned_extension, recycle_objects, schema_objects, suspend_recycle_guards_on_copy,
     windows_extended_path, windows_token,
-    windows_path_spelling,
+    windows_path_spelling, REFRESH_SCHEDULE_TABLE, refresh_schedule_objects,
 )
 
 
@@ -42,16 +44,39 @@ OTHER_TABLES = {
 }
 SAFE_TABLES = OTHER_TABLES | MEDIA_TABLES.keys()
 
+# Pin precisely the extension DDL shipped by catalog/changes_v1.sql. In
+# particular, a trigger must never become trusted by matching a name alone.
+EVENT_SIGNATURE = "1871b968eec7522ab3711fa1d6e0125d3d7ba1f6e6d7ba541d9a36effd9b4c27"
+EVENT_TABLE = "bdm_catalog_evt_v1"
+
 
 def tables(db):
-    rows = db.execute(
-        "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'"
-    ).fetchall()
+    rows = schema_objects(db)
+    feed = pinned_extension(rows, "bdm_catalog_evt_", EVENT_SIGNATURE, "change-feed")
+    recycle = recycle_objects(db, rows)
+    schedules = refresh_schedule_objects(db)
+    pinned = feed + recycle + schedules
+    rows = [row for row in rows if row not in pinned]
     if any(kind not in ("table", "index") or table not in SAFE_TABLES
            or (kind == "table" and not sql.lstrip().upper().startswith("CREATE TABLE "))
            for kind, _, table, sql in rows):
         raise BackupError("Unknown BDM catalog structure. Use the matching app version.")
-    return {name for kind, name, _, _ in rows if kind == "table"}
+    return {name for kind, name, _, _ in rows + pinned if kind == "table"}
+
+
+@contextmanager
+def rewrite_copy(db, job):
+    """Temporarily suspend exact pinned recycle triggers on a private staged DB.
+
+    Scoping a transferred job deletes unselected rows and rebasing changes paths.
+    Neither action is allowed to publish a copy with suspended protections.
+    """
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        present, state = select_batch(db, job)
+        with suspend_recycle_guards_on_copy(db):
+            yield present, state
+        tables(db)
 
 
 def connect(path, *, readonly=False):
@@ -92,14 +117,12 @@ def select_batch(db, job):
     return present, row[0]
 
 
-def prune_snapshot(db, job):
-    present, state = select_batch(db, job)
-
+def prune_snapshot(db, job, present, state):
     def keep(table, condition, args=()):
         if table in present:
             db.execute(f"DELETE FROM {table} WHERE NOT ({condition})", args)
 
-    for table in ("agent_claims", "agent_daemon", "agent_screen_cache",
+    for table in (REFRESH_SCHEDULE_TABLE, "agent_claims", "agent_daemon", "agent_screen_cache",
                   "agent_upload_intent", "api_rate_state", "agent_receipts"):
         keep(table, "0")
     for table, column in MEDIA_TABLES.items():
@@ -226,9 +249,14 @@ def export_batch(data, job_id, destination, libraries=()):
                 live.backup(db)
                 db.execute("PRAGMA journal_mode=DELETE")
                 schema = catalog_version(db)
-                with db:
-                    state = prune_snapshot(db, job_id)
+                with rewrite_copy(db, job_id) as (present, state):
+                    state = prune_snapshot(db, job_id, present, state)
                     files = snapshot_files(db, roots, stage)
+                    if EVENT_TABLE in present:
+                        # Erase both old identifiers and events created by pruning.
+                        # The staged copy is a new catalog, never a continuation.
+                        db.execute("DELETE FROM bdm_catalog_evt_v1")
+                        db.execute("DELETE FROM sqlite_sequence WHERE name=?", (EVENT_TABLE,))
                     catalog_version(db)
                 db.execute("VACUUM")
             if (any(file_info(path) != info for path, info in files.values())
@@ -303,17 +331,16 @@ def read_manifest(bundle):
 def rebase_batch_catalog(stage, destination, manifest, entries, mapped):
     with closing(connect(stage / DATABASE)) as db:
         schema = catalog_version(db)
-        present, state = select_batch(db, manifest["job_id"])
-        if (schema != manifest["schema"] or state != manifest["state"]
-                or state in {"running", "queued"}
-                or db.execute("SELECT COUNT(*) FROM agent_jobs").fetchone() != (1,)
-                or db.execute("SELECT 1 FROM agent_work WHERE lease IS NOT NULL OR owner IS NOT NULL").fetchone()
-                or db.execute("SELECT 1 FROM media WHERE id NOT IN keep_media").fetchone()):
-            raise BackupError("Catalog and manifest do not describe one portable, stopped batch.")
-        for name in ("agent_claims", "agent_daemon", "agent_receipts", "agent_upload_intent"):
-            if name in present and db.execute(f"SELECT 1 FROM {name}").fetchone():
-                raise BackupError("The package contains active session state.")
-        with db:
+        with rewrite_copy(db, manifest["job_id"]) as (present, state):
+            if (schema != manifest["schema"] or state != manifest["state"]
+                    or state in {"running", "queued"}
+                    or db.execute("SELECT COUNT(*) FROM agent_jobs").fetchone() != (1,)
+                    or db.execute("SELECT 1 FROM agent_work WHERE lease IS NOT NULL OR owner IS NOT NULL").fetchone()
+                    or db.execute("SELECT 1 FROM media WHERE id NOT IN keep_media").fetchone()):
+                raise BackupError("Catalog and manifest do not describe one portable, stopped batch.")
+            for name in ("agent_claims", "agent_daemon", "agent_receipts", "agent_upload_intent", EVENT_TABLE, REFRESH_SCHEDULE_TABLE):
+                if name in present and db.execute(f"SELECT 1 FROM {name}").fetchone():
+                    raise BackupError("The package contains active session state.")
             for media_id, raw in db.execute("SELECT id,metadata FROM media").fetchall():
                 item = json.loads(raw)
                 for obj, key, path, expected, optional in list(media_paths(item)):

@@ -246,3 +246,88 @@ fn orphaned_journal_is_not_attached_to_a_new_backup() {
         1
     );
 }
+
+#[test]
+fn change_feed_upgrade_snapshots_v7_wal_once_and_preserves_linked_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.sqlite3");
+    let writer = fixture(&path, 7);
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+         UPDATE collections SET tag='saved-in-wal' WHERE id=43;",
+        )
+        .unwrap();
+    let legacy = SqliteCatalog::connect_existing(&path, true).unwrap();
+    assert!(matches!(
+        legacy.changes_since(0, 1),
+        Err(bdm_ports::IngestError::Feedback {
+            code: "catalog_events_unavailable",
+            ..
+        })
+    ));
+    let backup = path.with_extension("pre-events-v1.sqlite3");
+    assert!(!backup.exists());
+    drop(legacy);
+    for _ in 0..2 {
+        let db = SqliteCatalog::open(&path).unwrap();
+        assert_eq!(version(&db.connection), Ok(7));
+        assert_eq!(db.list().unwrap()[0].name, "saved-in-wal");
+        let linked: String = db
+            .connection
+            .query_row(
+                "SELECT metadata FROM media JOIN collection_media cm ON media.id=cm.media_id
+            WHERE cm.collection_id=43 AND media.id=73 AND media.keep=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(linked, "人工原文");
+        assert_eq!(db.changes_since(0, 1).unwrap().head, 0);
+    }
+    let copy = Connection::open_with_flags(backup, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(version(&copy), Ok(7));
+    verify(&copy, &PLAN).unwrap();
+    assert!(!super::super::changes::installed(&copy).unwrap());
+    let tag: String = copy
+        .query_row("SELECT tag FROM collections WHERE id=43", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(tag, "saved-in-wal");
+    assert_eq!(
+        fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|x| x.file_name().to_string_lossy().contains("pre-events-v1"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn unavailable_feed_backup_slot_aborts_before_installation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.sqlite3");
+    drop(fixture(&path, 7));
+    let first = path.with_extension("pre-events-v1.sqlite3");
+    let before = digest(&path).unwrap();
+    // Exhaust the fallback slot without guessing SQLite backup file bytes.
+    let tx_db = Connection::open(&path).unwrap();
+    let tx = tx_db.unchecked_transaction().unwrap();
+    snapshot(&tx, &PLAN, "test-rollback").unwrap();
+    let sha = digest(&path.with_extension("test-rollback.sqlite3")).unwrap();
+    drop(tx);
+    drop(tx_db);
+    fs::write(&first, "other backup").unwrap();
+    let alternate = first.with_extension(format!("{sha}.sqlite3"));
+    fs::write(&alternate, "do not overwrite").unwrap();
+    assert!(matches!(
+        SqliteCatalog::open(&path),
+        Err(CatalogError::Storage)
+    ));
+    assert_eq!(digest(&path).unwrap(), before);
+    assert_eq!(fs::read(&first).unwrap(), b"other backup");
+    assert_eq!(fs::read(&alternate).unwrap(), b"do not overwrite");
+    assert!(!super::super::changes::installed(&Connection::open(&path).unwrap()).unwrap());
+}
+
+mod scale;

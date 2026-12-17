@@ -1,29 +1,191 @@
-use crate::app::BdmApp;
+use crate::{
+    app::{BdmApp, Dialog},
+    model::{Collection, Media},
+};
+use bdm_domain::{catalog::CollectionKind, ingest::StoredMedia};
+use bdm_infrastructure::{
+    agent::CatalogObserver,
+    catalog::{
+        projection::{DesktopCursor, DesktopDelta, DesktopMedia},
+        SqliteCatalog,
+    },
+};
+use eframe::egui;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+
+mod checks;
+#[cfg(test)]
+mod tests;
 
 #[derive(Default)]
 pub(crate) struct AgentSync {
     last_poll: Option<Instant>,
-    revision: i64,
+    revision: Option<i64>,
     queued: BTreeSet<usize>,
-    observer: Option<(
-        std::path::PathBuf,
-        bdm_infrastructure::agent::CatalogObserver,
-    )>,
+    observer: Option<CatalogObserver>,
+    file: Option<(u64, u64, std::time::SystemTime)>,
+    cursor: Option<(PathBuf, DesktopCursor)>,
+    backlog: bool,
+    checks: checks::Checks,
+    #[cfg(test)]
+    snapshots: usize,
+    #[cfg(test)]
+    patched: usize,
+}
+
+impl AgentSync {
+    pub(crate) fn is_agent_rejection(&self, id: usize) -> bool {
+        self.queued.contains(&id)
+    }
+
+    fn bound_to(&self, path: &Path) -> bool {
+        self.cursor.as_ref().is_some_and(|(p, _)| p == path)
+    }
+}
+
+fn patch_jobs<T>(rows: &mut Vec<T>, patch: BTreeMap<i64, Option<T>>, id: impl Fn(&T) -> i64) {
+    if !patch.is_empty() {
+        rows.retain(|row| !patch.contains_key(&id(row)));
+        rows.extend(patch.into_values().flatten());
+        rows.sort_unstable_by_key(|row| std::cmp::Reverse(id(row)));
+    }
 }
 
 impl BdmApp {
-    pub(crate) fn poll_agent_changes(&mut self, ctx: &eframe::egui::Context) {
+    pub(crate) fn media_row(&self, item: &StoredMedia) -> Media {
+        // Collections and media are sorted by their authoritative row ID.
+        let first = |rows: &[Collection]| {
+            item.collections.iter().find_map(|&key| {
+                let id = key as usize;
+                rows.binary_search_by_key(&id, |c| c.id).ok().map(|_| id)
+            })
+        };
+        Media {
+            id: item.id as usize,
+            artist: first(&self.library.artists),
+            character: first(&self.library.characters),
+            tags: item
+                .post
+                .tag_string
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
+            keep: item.keep,
+            optimized: false,
+            caption: false,
+            width: item.dimensions().0 as usize,
+            height: item.dimensions().1 as usize,
+            rating: 1,
+        }
+    }
+
+    pub(crate) fn reset_catalog_projection(&mut self) {
+        if self.agent_sync.cursor.is_some() || !self.library.media.is_empty() {
+            self.cancel_ingestion();
+            self.pause_processing();
+            self.agent_sync = AgentSync::default();
+            // A failed switch must never expose the previous library's IDs
+            // under the new path, even if the two files reuse a row number.
+            self.catalog.repository = None;
+            self.library = Default::default();
+            self.ingest = Default::default();
+            self.workflows = Default::default();
+            self.tags.invalidate();
+            self.image_editor = Default::default();
+            self.media_review = Default::default();
+            self.similarity_review = Default::default();
+            self.pending_deletion.clear();
+            self.selected.clear();
+            self.selected_media.clear();
+            self.review_order.clear();
+            self.action_snapshot.clear();
+            self.action_screened.clear();
+            self.context = None;
+            self.gallery = false;
+            self.dialog = None;
+            self.dataset_panel = None;
+            self.board = None;
+            self.quality = None;
+        }
+    }
+
+    /// Replacing a live SQLite database is unsupported. Never automatically
+    /// migrate or replay a different file under the old UI's selected IDs.
+    pub(crate) fn check_catalog_identity(&mut self) -> Result<(), String> {
+        if let (Some(path), Some(file)) = (self.catalog.path.as_deref(), self.agent_sync.file) {
+            if self.agent_sync.bound_to(path) && CatalogObserver::file_identity(path) != Some(file)
+            {
+                self.reset_catalog_projection();
+                self.catalog.error = Some(bdm_ports::CatalogError::Storage);
+                return Err("图库文件已替换或不可用。请停止写入并重新打开图库。".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn publish_snapshot(
+        &mut self,
+        path: PathBuf,
+        identity: Option<(u64, u64, std::time::SystemTime)>,
+        cursor: DesktopCursor,
+        rejected: BTreeSet<usize>,
+    ) {
+        for id in &self.agent_sync.queued {
+            self.pending_deletion.remove(id);
+        }
+        self.agent_sync.queued = rejected
+            .into_iter()
+            .filter(|id| self.ingest.stored.contains_key(id))
+            .collect();
+        self.pending_deletion.extend(&self.agent_sync.queued);
+        self.agent_sync.file = identity;
+        self.agent_sync.cursor = Some((path, cursor));
+        self.agent_sync.observer = None;
+        self.agent_sync.revision = None;
+        self.agent_sync.backlog = false;
+        #[cfg(test)]
+        {
+            self.agent_sync.snapshots += 1;
+        }
+        self.check_originals();
+    }
+
+    pub(crate) fn check_originals(&mut self) {
+        self.agent_sync.checks.start(&self.ingest.stored);
+        self.ingest.missing_originals = self.agent_sync.checks.count();
+    }
+
+    pub(crate) fn original_check_status(&self) -> (bool, bool) {
+        (
+            self.agent_sync.checks.pending(),
+            self.agent_sync.checks.interrupted,
+        )
+    }
+
+    fn sync_blocked(&self) -> bool {
+        self.demo
+            || self.is_capture()
+            || self.catalog.error.is_some()
+            || self.media_review.redownload.is_some()
+            || self.image_editor.active()
+            || self.image_editor.visible
+            || self.image_editor.cropping
+            || self.image_editor.preview.is_some()
+    }
+
+    pub(crate) fn poll_agent_changes(&mut self, ctx: &egui::Context) {
         if self.demo || self.is_capture() {
             return;
         }
         ctx.request_repaint_after(Duration::from_secs(1));
-        if self.image_editor.active()
-            || self.image_editor.visible
-            || self
+        self.agent_sync.checks.poll(ctx, &self.ingest.stored);
+        self.ingest.missing_originals = self.agent_sync.checks.count();
+        if !self.agent_sync.backlog
+            && self
                 .agent_sync
                 .last_poll
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
@@ -31,279 +193,275 @@ impl BdmApp {
             return;
         }
         self.agent_sync.last_poll = Some(Instant::now());
-        let Some(path) = self.catalog.path.as_deref() else {
-            return;
-        };
-        if self
-            .agent_sync
-            .observer
-            .as_ref()
-            .is_none_or(|(p, _)| p != path)
-        {
-            let Ok(observer) = bdm_infrastructure::agent::CatalogObserver::open(path) else {
-                return;
-            };
-            self.agent_sync.observer = Some((path.to_owned(), observer));
-            self.agent_sync.revision = -1;
-            self.agent_sync.queued.clear();
-        }
-        let Ok(state) = self.agent_sync.observer.as_ref().unwrap().1.snapshot() else {
-            return;
-        };
-        if state.revision == self.agent_sync.revision {
-            return;
-        }
-        if let Err(error) = self.reload_media() {
+        if let Err(error) = self.check_catalog_identity() {
             self.form_error = error;
             return;
         }
-        for id in &self.agent_sync.queued {
-            self.pending_deletion.remove(id);
+        if self.sync_blocked() {
+            return;
         }
-        self.pending_deletion.extend(state.rejected.iter());
-        self.agent_sync.queued = state.rejected;
-        self.agent_sync.revision = state.revision;
-        ctx.request_repaint();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use bdm_domain::{
-        catalog::{CollectionKind, SourceTag},
-        editing::CropRect,
-        ingest::{SourcePost, StoredMedia},
-        sources::SourceProvider,
-    };
-    use bdm_infrastructure::{catalog::SqliteCatalog, editing};
-    use bdm_ports::{CollectionRepository, IngestError, IngestRepository, MediaProvider};
-    use eframe::egui;
-    use md5::{Digest, Md5};
-    use std::{path::Path, sync::atomic::AtomicBool};
-
-    struct Provider(Vec<u8>);
-    impl MediaProvider for Provider {
-        fn posts(&self, _: &str, _: Option<i64>) -> Result<Vec<SourcePost>, IngestError> {
-            Ok(Vec::new())
-        }
-        fn download(&self, _: &SourcePost, path: &Path, _: &AtomicBool) -> Result<(), IngestError> {
-            std::fs::write(path, &self.0).map_err(|_| IngestError::Storage)
-        }
-    }
-    struct Fixture {
-        app: BdmApp,
-        repo: SqliteCatalog,
-        media: StoredMedia,
-        ctx: egui::Context,
-        _directory: tempfile::TempDir,
-    }
-    fn fixture() -> Fixture {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("catalog.sqlite3");
-        let mut repo = SqliteCatalog::open(&path).unwrap();
-        let collection = repo
-            .add(
-                CollectionKind::Artist,
-                &SourceTag {
-                    provider: SourceProvider::Danbooru,
-                    id: 1,
-                    name: "sync_artist".into(),
-                    category: 1,
-                    post_count: 1,
-                },
-            )
-            .unwrap()
-            .record
-            .id;
-        let mut bytes = std::io::Cursor::new(Vec::new());
-        image::RgbImage::from_pixel(1024, 800, image::Rgb([30, 60, 90]))
-            .write_to(&mut bytes, image::ImageFormat::Jpeg)
-            .unwrap();
-        let provider = Provider(bytes.into_inner());
-        let post = SourcePost {
-            provider: SourceProvider::Danbooru,
-            id: 99,
-            md5: format!("{:x}", Md5::digest(&provider.0)),
-            file_url: Some("https://cdn.danbooru.donmai.us/original/test.jpg".into()),
-            file_ext: "jpg".into(),
-            file_size: provider.0.len() as u64,
-            image_width: 1024,
-            image_height: 800,
-            tag_string: "sync_artist blue".into(),
-            tag_string_artist: "sync_artist".into(),
-            tag_string_character: String::new(),
-            tag_string_general: "blue".into(),
-            tag_string_copyright: String::new(),
-            tag_string_meta: String::new(),
-            rating: "g".into(),
-            is_deleted: false,
+        let Some(path) = self.catalog.path.as_deref() else {
+            return;
         };
-        repo.import(
-            &post,
-            &directory.path().join("library"),
-            collection,
-            800,
-            &AtomicBool::new(false),
-            &provider,
-        )
-        .unwrap();
-        let media = repo.list_media().unwrap().remove(0);
-        let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), false, None);
-        app.catalog.path = Some(path);
-        app.reload_media().unwrap();
-        app.open_media(media.id as usize);
-        let ctx = egui::Context::default();
-        app.poll_agent_changes(&ctx);
-        Fixture {
-            app,
-            repo,
-            media,
-            ctx,
-            _directory: directory,
+        if self.agent_sync.observer.is_none() || !self.agent_sync.bound_to(path) {
+            let Ok(observer) = CatalogObserver::open(path) else {
+                return;
+            };
+            self.agent_sync.observer = Some(observer);
+            self.agent_sync.revision = None;
         }
-    }
-    fn external_crop(f: &mut Fixture) -> StoredMedia {
-        let preview = editing::native_crop_preview(
-            &f.media,
-            CropRect {
-                x: 4,
-                y: 4,
-                width: 1016,
-                height: 792,
-            },
-            &AtomicBool::new(false),
-        )
-        .unwrap();
-        f.repo.commit_repair(f.media.id, &preview).unwrap()
-    }
-    fn loaded_size(f: &mut Fixture) -> [usize; 2] {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(texture) = f.app.review_texture(&f.ctx, f.media.id as usize) {
-                return texture.size();
+        let Ok(revision) = self.agent_sync.observer.as_ref().unwrap().revision() else {
+            self.agent_sync.observer = None;
+            return;
+        };
+        if !self.agent_sync.backlog && self.agent_sync.revision == Some(revision) {
+            return;
+        }
+        match self.sync_catalog(ctx) {
+            Ok(()) => {
+                // Only compare data_version observations on the same connection.
+                if self.agent_sync.observer.is_some() {
+                    self.agent_sync.revision = Some(revision);
+                }
             }
-            assert!(
-                f.app.ingest.detail_error.is_none(),
-                "{:?}",
-                f.app.ingest.detail_error
-            );
-            assert!(Instant::now() < deadline, "Image decode never completed");
-            std::thread::sleep(Duration::from_millis(5));
+            Err(error) => {
+                self.agent_sync.backlog = false;
+                self.form_error = error;
+            }
         }
     }
-    #[test]
-    fn native_changes_without_audit_refresh_the_desktop() {
-        let mut f = fixture();
-        let id = f.media.id as usize;
-        let path = f.app.catalog.path.as_deref().unwrap();
-        let before = bdm_infrastructure::agent::snapshot(path).unwrap().revision;
-        f.repo.set_media_keep(f.media.id, true).unwrap();
-        assert_eq!(
-            bdm_infrastructure::agent::snapshot(path).unwrap().revision,
-            before
-        );
-        f.app.agent_sync.last_poll = None;
-        f.app.poll_agent_changes(&f.ctx);
-        assert!(f.app.ingest.stored[&id].keep);
-        assert!(
-            f.app
-                .library
-                .media
-                .iter()
-                .find(|m| m.id == id)
-                .unwrap()
-                .keep
-        );
+
+    /// Also called from local ingestion and workflow progress. At most one
+    /// bounded page per call. The cursor advances only after the UI commits.
+    pub(crate) fn sync_catalog(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        if self.sync_blocked() {
+            return Ok(());
+        }
+        let path = self.catalog.path.as_deref().ok_or("本地数据库未打开。")?;
+        if !self.agent_sync.bound_to(path) {
+            self.reset_catalog_projection();
+            return self.reload_media();
+        }
+        let cursor = self.agent_sync.cursor.as_ref().unwrap().1;
+        let repo = SqliteCatalog::connect_existing(path, true).map_err(|e| e.to_string())?;
+        let Some(delta) = repo.desktop_delta(cursor).map_err(|e| e.to_string())? else {
+            return self.reload_media();
+        };
+        self.check_catalog_identity()?;
+        let next = delta.next;
+        let more = delta.more;
+        self.apply_delta(&repo, delta)?;
+        self.agent_sync.cursor.as_mut().unwrap().1 = next;
+        self.agent_sync.backlog = more;
+        if more || cursor.event != next.event {
+            ctx.request_repaint();
+        }
+        Ok(())
     }
 
-    #[test]
-    fn ai_and_native_annotation_changes_are_visible_without_restarting_clients() {
-        use bdm_infrastructure::agent::AgentService;
-        use serde_json::json;
-        let mut f = fixture();
-        let service = AgentService::open(
-            f.app.catalog.path.as_deref().unwrap(),
-            f._directory.path(),
-            &f._directory.path().join("library"),
-            true,
-        )
-        .unwrap();
-        let view = service.execute("view", json!({"media_id":f.media.id}));
-        assert!(!view.is_error, "{}", view.metadata);
-        let saved = service.execute(
-            "annotate",
-            json!({"media_id":f.media.id,"expected_sha256":f.media.sha256,
-                "caption":"A blue rectangle.","reason":"Observed pixels","model":"test"}),
-        );
-        assert!(!saved.is_error, "{}", saved.metadata);
-        f.app.agent_sync.last_poll = None;
-        f.app.poll_agent_changes(&f.ctx);
-        assert!(
-            f.app.workflows.artifacts[&(f.media.id as usize, "caption".into())]
-                .content
-                .contains("A blue rectangle.")
-        );
-        f.repo
-            .write_artifact(
-                &f.media,
-                "caption",
-                "Locally edited description.",
-                "manual",
-                "complete",
-            )
-            .unwrap();
-        let latest = service.execute("view", json!({"media_id":f.media.id}));
-        assert!(!latest.is_error, "{}", latest.metadata);
-        assert!(latest
-            .metadata
-            .to_string()
-            .contains("Locally edited description."));
+    pub(crate) fn refresh_single_media(&mut self, id: usize) -> Result<(), String> {
+        let path = self.catalog.path.as_deref().ok_or("本地数据库未打开。")?;
+        let repo = SqliteCatalog::connect_existing(path, true).map_err(|e| e.to_string())?;
+        let row = repo.desktop_media(id).map_err(|e| e.to_string())?;
+        self.check_catalog_identity()?;
+        let rows = BTreeMap::from([(id, row)]);
+        let covers = self.refresh_covers(&repo, &rows)?;
+        self.apply_rows(rows, covers);
+        Ok(())
     }
 
-    #[test]
-    fn native_external_crop_refreshes_path_and_failed_texture_without_agent_audit() {
-        let mut f = fixture();
-        let id = f.media.id as usize;
-        f.app.load_review_original(&f.ctx, id);
-        assert_eq!(loaded_size(&mut f), [1024, 800]);
-        let changed = external_crop(&mut f);
-        assert!(!f.media.path.exists());
-        assert!(changed.path.is_file());
-        f.app.ingest.detail_texture = None;
-        f.app.ingest.detail_error = Some((id, "Unable to read old JPEG path".into()));
-        f.app.agent_sync.last_poll = None;
-        f.app.poll_agent_changes(&f.ctx);
-        assert_eq!(f.app.ingest.stored[&id].path, changed.path);
-        assert!(f.app.ingest.detail_error.is_none());
-        assert_eq!(loaded_size(&mut f), [992, 768]);
-        assert!(matches!(f.app.dialog,Some(crate::app::Dialog::Media(current)) if current==id));
-        // Reloading is read-only and must not create a stream of new revisions.
-        let revision = bdm_infrastructure::agent::snapshot(f.app.catalog.path.as_deref().unwrap())
-            .unwrap()
-            .revision;
-        f.app.agent_sync.last_poll = None;
-        f.app.poll_agent_changes(&f.ctx);
-        assert_eq!(
-            revision,
-            bdm_infrastructure::agent::snapshot(f.app.catalog.path.as_deref().unwrap())
-                .unwrap()
-                .revision
-        );
+    fn apply_delta(&mut self, repo: &SqliteCatalog, delta: DesktopDelta) -> Result<(), String> {
+        // Validate every fallible projection before mutating local state.
+        let mut records = Vec::new();
+        for (id, record) in delta.collections {
+            let collection = record
+                .map(|r| crate::catalog::collection(&r).map(|c| (r.kind, c)))
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            records.push((id, collection));
+        }
+        let covers = self.refresh_covers(repo, &delta.media)?;
+        for (id, collection) in records {
+            for rows in [
+                &mut self.library.artists,
+                &mut self.library.characters,
+                &mut self.library.queries,
+            ] {
+                if let Ok(i) = rows.binary_search_by_key(&id, |c| c.id) {
+                    rows.remove(i);
+                }
+            }
+            if let Some((kind, item)) = collection {
+                let rows = match kind {
+                    CollectionKind::Artist => &mut self.library.artists,
+                    CollectionKind::Character => &mut self.library.characters,
+                    CollectionKind::Query => &mut self.library.queries,
+                };
+                rows.insert(rows.partition_point(|c| c.id < id), item);
+            } else {
+                self.selected.remove(&id);
+                if self.context == Some(id) {
+                    self.gallery = false;
+                    self.context = None;
+                    self.selected_media.clear();
+                }
+            }
+            self.tags.invalidate();
+        }
+        if let Some(rules) = delta.rules {
+            self.workflows.rules = rules;
+            self.tags.invalidate();
+        }
+        if let Some(candidates) = delta.candidates {
+            self.workflows.candidates = candidates;
+        }
+        patch_jobs(&mut self.ingest.jobs, delta.downloads, |j| j.id);
+        patch_jobs(&mut self.workflows.jobs, delta.jobs, |j| j.id);
+        self.apply_rows(delta.media, covers);
+        Ok(())
     }
-    #[test]
-    fn retry_refreshes_stale_jpeg_path_before_decoder_and_local_edit_defers_polling() {
-        let mut f = fixture();
-        let id = f.media.id as usize;
-        let changed = external_crop(&mut f);
-        f.app.image_editor.visible = true;
-        f.app.agent_sync.last_poll = None;
-        f.app.poll_agent_changes(&f.ctx);
-        assert_eq!(f.app.ingest.stored[&id].path, f.media.path);
-        f.app.image_editor.visible = false;
-        // Retry heals the stale path even before the periodic poll runs.
-        f.app.load_review_original(&f.ctx, id);
-        assert_eq!(f.app.ingest.stored[&id].path, changed.path);
-        assert_eq!(loaded_size(&mut f), [992, 768]);
+
+    fn refresh_covers(
+        &self,
+        repo: &SqliteCatalog,
+        rows: &BTreeMap<usize, Option<DesktopMedia>>,
+    ) -> Result<BTreeMap<usize, Option<usize>>, String> {
+        let mut affected = BTreeSet::new();
+        for (&id, row) in rows {
+            if let Some(old) = self.ingest.stored.get(&id) {
+                for &key in &old.collections {
+                    let key_id = key as usize;
+                    if row
+                        .as_ref()
+                        .is_none_or(|m| !m.stored.collections.contains(&key))
+                        && self
+                            .ingest
+                            .collection_summaries
+                            .get(&key_id)
+                            .is_some_and(|s| s.1 == Some(id))
+                    {
+                        affected.insert(key_id);
+                    }
+                }
+            }
+        }
+        repo.desktop_covers(&affected).map_err(|e| e.to_string())
+    }
+
+    fn apply_rows(
+        &mut self,
+        rows: BTreeMap<usize, Option<DesktopMedia>>,
+        covers: BTreeMap<usize, Option<usize>>,
+    ) {
+        let mut removed = BTreeSet::new();
+        for (id, row) in rows {
+            #[cfg(test)]
+            {
+                self.agent_sync.patched += 1;
+            }
+            let previous = self.ingest.stored.remove(&id);
+            let current = row.as_ref().map(|m| &m.stored);
+            if previous.as_ref() != current {
+                self.tags.invalidate();
+                let empty = BTreeSet::new();
+                let old = previous.as_ref().map_or(&empty, |m| &m.collections);
+                let new = current.map_or(&empty, |m| &m.collections);
+                for &key in old.difference(new) {
+                    let id = key as usize;
+                    if let Some(entry) = self.ingest.collection_summaries.get_mut(&id) {
+                        entry.0 = entry.0.saturating_sub(1);
+                        if entry.0 == 0 {
+                            self.ingest.collection_summaries.remove(&id);
+                        }
+                    }
+                }
+                for &key in new.difference(old) {
+                    let entry = self
+                        .ingest
+                        .collection_summaries
+                        .entry(key as usize)
+                        .or_default();
+                    entry.0 += 1;
+                    entry.1 = entry.1.max(Some(id));
+                }
+            }
+            if previous.as_ref().map(|m| &m.path) != current.map(|m| &m.path) {
+                self.agent_sync.checks.changed(id, current.is_some());
+            }
+            if previous.as_ref().is_some_and(|old| {
+                current.is_none_or(|new| {
+                    new.path != old.path
+                        || new.sha256 != old.sha256
+                        || new.thumbnail != old.thumbnail
+                        || new.edit != old.edit
+                })
+            }) {
+                // A manual rejection must not silently follow a new crop.
+                self.pending_deletion.remove(&id);
+                self.invalidate_review_texture(id);
+            }
+            self.ingest.source_providers.remove(&id);
+            self.workflows.artifacts.remove(&(id, "tags".into()));
+            self.workflows.artifacts.remove(&(id, "caption".into()));
+            self.workflows.annotation_details.remove(&id);
+            if self.agent_sync.queued.remove(&id) {
+                self.pending_deletion.remove(&id);
+            }
+            let index = self.library.media.binary_search_by_key(&id, |m| m.id);
+            let Some(row) = row else {
+                if let Ok(index) = index {
+                    self.library.media.remove(index);
+                }
+                self.pending_deletion.remove(&id);
+                self.selected_media.remove(&id);
+                self.action_screened.remove(&id);
+                removed.insert(id);
+                if self.ingest.detail_requested == Some(id) {
+                    self.clear_review_original();
+                }
+                if matches!(self.dialog,Some(Dialog::Media(current)) if current==id) {
+                    self.dialog = None;
+                }
+                continue;
+            };
+            let mut media = self.media_row(&row.stored);
+            for a in row.artifacts {
+                if a.kind == "tags" {
+                    media.optimized = a.is_generated_output();
+                }
+                if a.kind == "caption" {
+                    media.caption = a.is_generated_output();
+                }
+                self.workflows.artifacts.insert((id, a.kind.clone()), a);
+            }
+            if row.rejected {
+                self.pending_deletion.insert(id);
+                self.agent_sync.queued.insert(id);
+            }
+            if let Some(details) = row.details {
+                self.workflows.annotation_details.insert(id, details);
+            }
+            if !row.providers.is_empty() {
+                self.ingest.source_providers.insert(id, row.providers);
+            }
+            self.ingest.stored.insert(id, row.stored);
+            match index {
+                Ok(i) => self.library.media[i] = media,
+                Err(i) => self.library.media.insert(i, media),
+            }
+        }
+        for (key, cover) in covers {
+            if let Some(entry) = self.ingest.collection_summaries.get_mut(&key) {
+                entry.1 = cover;
+            }
+        }
+        if !removed.is_empty() {
+            self.action_snapshot.retain(|id| !removed.contains(id));
+            self.review_order.retain(|id| !removed.contains(id));
+            self.workflows.candidates.retain(|p| {
+                !removed.contains(&(p.first as usize)) && !removed.contains(&(p.second as usize))
+            });
+        }
+        self.ingest.missing_originals = self.agent_sync.checks.count();
     }
 }

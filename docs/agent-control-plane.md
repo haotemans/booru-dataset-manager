@@ -26,7 +26,7 @@ The daemon runs in the foreground so a supervisor can own its lifetime. On Windo
 ### 守护进程状态与重启（BDM V2）
 
 - `bdm status`、`bdm doctor`、MCP 的 `bdm_agent(operation="doctor")` 与桌面工作台读取同一个状态投影。无历史登记时 `daemon` 为 `null`。有登记时保留 `pid`、`alive`，增加 `owner_locked`、`stop_requested`。只读查询不创建锁文件。
-- 只有原有的系统独占锁仍被占用且 SQLite 心跳在最近 10 秒以内，才判定在线。进程被强制结束后，旧心跳不能单独证明在线。`owner_locked=true` 且 `alive=false` 表示锁仍被占用但心跳过期或系统时间变化，应先检查长任务，不要删除锁文件或强行接管。空闲队列仍每 250 ms 检查，心跳改为每 3 秒一次；这没有消除同库心跳对备份变更检测的影响。
+- 只有原有的系统独占锁仍被占用且 SQLite 心跳在最近 10 秒以内，才判定在线。进程被强制结束后，旧心跳不能单独证明在线。`owner_locked=true` 且 `alive=false` 表示锁仍被占用但心跳过期或系统时间变化，应先检查长任务，不要删除锁文件或强行接管。空闲队列从 250 ms 起退避至最多 1 s，发现任务后恢复初始间隔；独立心跳仍每 3 秒一次，订阅轮询也保留独立期限。同库心跳仍可能影响备份变更检测。
 - `daemon_stop --allow-writes` 仍可直接请求当前实例在本次操作结束时退出。自动化客户端建议从最新状态读取 PID，并通过 `--input` 传入 `{"expected_pid":1234}`，将示例数字换成刚读取的 PID。如果当前 PID 不同则拒绝请求；无进程时返回 `{"stop_requested":false,"reason":"offline"}`，不为下一次启动排队。PID 可能被系统复用，不能作为跨重启的永久身份或授权凭据。停止请求不是退出回执，应等待进程退出并复查锁状态。
 - 重启仍使用原来的 `daemon-serve`，不创建第二个服务或重置任务。已提交的记录由原来的 SQLite 队列与幂等回执恢复。不可确定是否产生过文件副作用的任务保留原恢复规则，请先检查 `recovery_required`，不要盲目重跑。
 - 复验：`cargo test --locked -p bdm-agent --test cli` 覆盖独占、强杀、立即重启和过期停止请求；`cargo test --locked -p bdm-infrastructure --lib agent::jobs::daemon_tests` 通过独立客户端提交合成图片分桶任务，关闭提交端后启动守护进程，再次启动并重放同一请求，核对桌面状态及分桶审计记录只出现一次。桌面状态投影测试不等于真实 Windows 界面验收。
@@ -38,7 +38,7 @@ When policy advertises `typed_work_tools`, prefer these typed MCP adapters. They
 | CLI operation | MCP tool / arguments |
 | --- | --- |
 | `job_plan`, `job_submit`, `jobs_list`, `job_status`, `job_control`, `jobs_tick` | `bdm_job(operation,input)`; input is typed for each operation |
-| `download_submit`, `download_status`, `download_control` | `bdm_download(operation,input)` |
+| `download_submit`, `download_query_submit`, `download_refresh`, `download_subscription`, `download_status`, `download_control` | `bdm_download(operation,input)` |
 | `work_claim`, `work_view`, `work_preview`, `work_apply`, `work_assess`, `work_annotate` | Corresponding `bdm_work_*` tool, direct arguments without operation/input wrapper |
 | `work_heartbeat`, `work_release` | `bdm_work_control(action="heartbeat"/"release",work_id,lease_token,generation)` |
 
@@ -68,7 +68,11 @@ If apply saved but subsequent view fails, the response remains an error with `ap
 
 Typed MCP work tools default to longest edge 1024 and JPEG quality 90. Legacy tools/CLI operations default to PNG; the two new compound CLI image operations default to JPEG. Set `preview` on standalone view/crop arguments or `payload.preview` on work view/preview: `{"max_edge":2048,"format":"png"}`. The edge range is 256–2048; small images are never upscaled. Use PNG or detail tiles for fine text. These options affect Agent viewing only: originals, native crop PNGs and training export are never resized or recompressed by preview transport.
 
-Each response reports native/display dimensions, MIME type, byte length, encoded SHA, a source-bound `display_preview.token`, cache hit and `not_modified`. An in-memory LRU holds at most 32 previews / 32 MiB, shared across leased work. Source hashes/path boundaries and fresh metadata are still checked before cache use. No cache image files or backup copies are created. Exact native crop proof (`preview_sha256`) is separate from display hash/token and verified again on apply.
+Each response reports native/display dimensions, MIME type, byte length, encoded SHA, a source-bound `display_preview.token`, cache hit and `not_modified`. An in-memory LRU holds at most 32 previews / 32 MiB, shared across leased work. Source hashes/path boundaries and fresh metadata are still checked before cache use. Disk caching is off unless explicitly configured below. Exact native crop proof (`preview_sha256`) is separate from display hash/token and verified again on apply.
+
+To opt in across CLI/MCP restarts, start with `--allow-writes` and set `BDM_AGENT_PREVIEW_DISK_MIB=256` (0–2048 MiB per project, default 0). Read-only mode or zero RAM cache disables this tier. Keep the project root private. The directory `.bdm-preview-v1` directly below that root must be separate from the managed library; it holds **unencrypted image derivatives**, including requested originals/tiles, and is not a backup. Never share it. It may outlive a source deletion; with all BDM instances stopped the operator may discard the entire dedicated cache directory. Existing non-cache directories, lack of write permission or cache errors degrade to normal rendering.
+
+The disk tier keeps up to 256 recent views by file modification time (touched on disk hits; limits applied at admission), at most 20 MiB per entry, using one staging file and bounded lock stripes. The key includes source and edit revision, SHA, native region, display format, edge, JPEG quality and encoder version. It never supplies native crop evidence. Each display response exposes `cache_tier` (`render`, `memory`, `disk`) and `cache_stats` (instance totals for renders, memory/disk hits, successful/skipped disk writes). Integrity checks still read source bytes even for hits. These counts are unrelated to model prompt caches. Only request the size needed: e.g. 384, 768, 1024, 1536, 2048 or a separate detail tile.
 
 Supply `known_preview_token` only when the client retains and has actually inspected that exact full preview. A repeat full-current view under an already-viewed lease may return `not_modified:true` without an image block. Omit the token to fetch pixels again. A new lease, changed current SHA, original/detail tile and crop preview always send an image. Cropping clears the inspection receipt; the saved current image must be delivered/seen again. Cache hits alone are never inspection evidence.
 
@@ -127,22 +131,62 @@ Example write envelope:
 
 Empty region arrays assert an actual inspection found no such elements; do not fabricate an empty inspection. Identity formatting, variant merging and artist-first prefixes remain local. Raw source data is immutable. Regions-only jobs may save regions without touching existing training TXT. Corrections may omit fields already saved in earlier calls; completion is checked against persisted outputs, not just the latest response.
 
-Full curation routes preliminary crop candidates through a preview before a final decision. Applying a crop clears the full-image inspection receipt; the new saved PNG must be viewed again before final assessment. Final KEEP is required before full-curation annotation. Rejection enters the existing human deletion queue and never directly deletes image files.
+Full curation routes preliminary crop candidates through a preview before a final decision. Applying a crop clears the full-image inspection receipt; the new saved PNG must be viewed again before final assessment. Final KEEP is required before full-curation annotation. Rejection enters the human review queue and never directly deletes image files. Ordinary confirmed desktop rejection now uses reversible quarantine; separate legacy destructive actions are not part of this path.
 
 ## Desktop and Agent synchronization
 
-Point the desktop and BDM MCP/CLI at the same catalog and library. The desktop
-keeps a read-only SQLite observer and checks committed changes about once per
-second, including native edits without audit events. Reads and rolled-back
-transactions do not generate refreshes. Downloads and workflows no longer block
-these polls. While an image editor is open, refresh waits until it closes to
-preserve unsaved input; pending committed changes are then loaded automatically.
+Point the desktop and BDM MCP/CLI at the same catalog and library. A read-only
+SQLite observer checks committed changes about once per second. A changed
+`data_version` triggers a page of up to 256 persisted invalidations, not a
+library reload. IDs are deduplicated within the page and used for indexed
+reads of only affected media, current text, collection rows or tasks. An idle
+observer skips these reads. Ordinary metadata updates never trigger a full
+file-existence sweep; original presence checks run independently and increment
+by path change. Reads and rolled-back writes do not generate invalidations.
+The desktop defers replay while an editor owns unsaved input. A lost event
+window requires a full projection; a replaced catalog file requires explicitly
+reopening it. Do not replace a live SQLite file in place. A catalog's initial
+projection still retains its media metadata in memory.
 
 Every Agent operation opens a fresh catalog connection, so its next view/list
 reads native changes without restarting MCP. Image-hash, annotation-revision and
 lease checks continue to reject stale writes. This synchronization applies to
 one shared local catalog; separate catalogs on other machines still require the
 explicit ModelScope transfer/catalog synchronization operations.
+
+### Resumable local invalidations (v1)
+
+Use CLI `changes`, typed MCP `bdm_changes`, or `bdm_agent` operation `changes` for
+one read-only page. CLI `watch` streams those same pages as JSON Lines. The
+optional input file contains e.g. `{"after":42,"limit":64}` (exclusive event ID,
+default 0; page size 1–256, default 64). Existing v7 catalogs without the feed
+need one authorized initialization via the desktop or `init --allow-writes`.
+
+```text
+bdm changes --catalog ABS_DB --project-root ABS_DIR --library-root ABS_DIR
+bdm watch --catalog ABS_DB --project-root ABS_DIR --library-root ABS_DIR --input cursor.json
+```
+
+Each page has `head`, `next_cursor`, `snapshot_required`, and `events` in ascending
+`id` order. Each event gives a `topic`, `entity_id`, and `operation`, not an
+authoritative object or a command to apply. Re-query relevant media, source,
+membership, annotation, quality, review, collection, tag rules, download or job
+state (including handoff/work). Coalesce repeated invalidations as needed.
+Deduplicate by event ID per catalog; save `next_cursor` **only after** processing
+the page, and use it as `after` on reconnect. If behind `head`, read again.
+
+The feed retains 8,192–8,255 recent invalidations once full. A missing range
+or cursor ahead of the feed sets `snapshot_required`; watch prints this page
+and exits with code 2. On first sync or a gap, take the returned `head` **before**
+reloading full state, then resume from that head. Repeat if the window rolled
+over during reload. Always restart and rebuild on catalog replacement, restore
+or switch, even at the same path: event IDs alone cannot identify a catalog.
+
+Watch emits an initial page even when empty, drains backlog immediately, then
+checks a connection-local revision every 500 ms and sends a page at least every
+30 seconds while idle. It finishes each read transaction before writing stdout.
+Slow readers may fall outside the replay window but cannot hold up the writer.
+This is local observation, not a remote listener or an exhaustive audit log.
 
 ## Lease, failure and recovery rules
 
@@ -157,6 +201,19 @@ explicit ModelScope transfer/catalog synchronization operations.
 
 `bucket_plan` accepts `media_id` and returns candidates for the existing ratios only. It chooses among 768/1024/1536/2048 using native area and checks actual `BucketManager(no_upscale=True, reso_steps=32)` geometry. It does not automatically force 1024. The Agent still chooses composition after seeing the image.
 
+With capability `composition_geometry`, after full inspection and **before** marking a crop candidate, optionally supply the observed composition to CLI `bucket_plan` or MCP `bdm_agent(operation="bucket_plan",input=...)`. Use the current view SHA, not a display token:
+
+```json
+{"media_id":123,"expected_sha256":"CURRENT_SHA256","composition":{
+  "protected_regions":[[110,100,440,780],[620,140,890,720]],
+  "removed_regions":[[0,960,1000,1000]]
+}}
+```
+
+Boxes are normalized current-image xyxy. Protect every subject, margin, prop, gesture, semantic text and intentional negative space that must survive. Describe only genuinely dispensable regions the operator may trim. All declared removals must be completely outside the final selection. The original `choices` remain unchanged. `composition_plan` checks 17 presets on a bounded set of centered and edge-trimmed windows. It can suggest no crop, a single maximum-area proposal or a second materially different proposal when the protected envelope becomes more centered. This is not an exhaustive search or visual score. Do not force centering against gaze or intended composition.
+
+Use just the suggested `ratio` and `bbox_1000_xyxy` with those same `composition` observations and your own reason/model in the existing `work_preview` payload. The query never creates preview evidence or permits applying a suggestion. Compare the actual previews against original pixels and use the existing durable apply/reinspection or `not_improved` path.
+
 Leased crop previews include the exact native-pixel selection, recommended tier and trainer resize geometry. Any extra trim needed to avoid a subsequent Kohya edge crop is shown **before** apply. Apply saves that exact selection as native-pixel PNG, preserves the complete original and never downsamples the stored image. If this trim harms the expression, keep the original and report `not_improved` after inspecting a preview. `training_resize_required=true` means the trainer will resize for that tier; no-upscale does not mean no downscale. The guarantee applies to the reported tier and no-upscale/32 settings, not every possible training configuration. Legacy crop/restore records retain their earlier geometry semantics.
 
 The Rust geometry is tested against 44 outputs generated from the user's local `sd-scripts/library/dataset.py`; the fixture records its SHA-256. Native flat export remains the default: source-sized current PNG and existing selected TXT, with managed ownership checks and a single dataset annotation index. Export mode additionally requires absolute `destination` and `text_kind` (`caption`/`tags`). Explicit `export_layout:"multi-resolution"` opts into the existing separate-resolution export; it does not replace flat export or resize the library original. Export the whole selected batch once, not one new export/index per image.
@@ -164,6 +221,8 @@ The Rust geometry is tested against 44 outputs generated from the user's local `
 ## Downloads and standalone dedup
 
 `download_submit` accepts a unique `request_id`, an existing `collection_id`, `source` (`automatic`/`danbooru`/`safebooru`/`gelbooru`), and `minimum_short_side` (default 800). `safedanbooru` is an alias for `safebooru`: the fixed `safebooru.donmai.us` General-only entry, sharing Danbooru's IDs and account, with no source fallback. It queues the desktop ingestion use case; only daemon execution or `jobs_tick` starts network requests. Source credentials stay in the native credential store with the same portable/global account scope as the desktop. `download_status` and `download_control` use `download_id`; controls support pause/resume/retry with saved cursors and failed items, including the persisted safe-entry mode. Desktop controls route these managed downloads through the same queue.
+
+For a completed single-source Booru download, `download_refresh` queues one incremental run for newer post IDs only. See [explicit incremental refresh](features/INGEST_JOB_STATE.md#explicit-incremental-refresh) for the exact scope, cursor and retry rules. Use [scheduled refresh](features/INGEST_JOB_STATE.md#scheduled-refresh-opt-in) only with a deliberate local daemon opt-in.
 
 For Pixiv, call `bdm_download` with `operation: "download_pixiv_submit"` and `input: {"request_id":"pixiv-first-batch","user_id":87610448,"max_works":3}`. The numeric ID comes from `/users/<id>`. The first submission verifies the public profile and creates the artist collection. `max_works` optionally limits the newest artwork entries, including all eligible pages within each work. The queue downloads publicly accessible all-ages still originals and applies the usual size, dimension, and integrity checks. Monitor with `download_status` and process the returned `collection_id` through the ordinary annotation tools. Upgrade an older headless catalog with `bdm init --allow-writes` and the same catalog/project/library arguments while the old server is stopped. Schema v7 retains existing source IDs and adds a Pixiv namespace.
 
@@ -254,3 +313,65 @@ A running curation job has one active turn: `agent` by default or `human`. The w
 The first desktop slice can claim and actually view initial or post-crop review images, then explicitly approve unchanged pixels for annotation when no further crop or retained-element boxes are needed. The same assessment validator applies (including the configured illustration threshold). Returning the task to the Agent resumes from annotation, with a fresh inspection on the new lease, not a second initial review. Desktop crop/annotation controls outside this handoff screen do not yet count as queue steps. Upgrade desktop and MCP together before testing on one catalog.
 
 For an isolated Linux smoke test, set `BDM_SAFEBOORU_TEST_IMAGE` to an absolute path to one static General-rated PNG/JPEG with short side at least 800, then run the ignored `safebooru_linux_curation_handoff` test. The test imports the file into a disposable catalog and writes a synthetic caption; it does not call a model or contact backup services. It does not establish live BDM provider ingestion or human GUI input.
+
+## BDM Next：外部视觉宿主、租约上限与计量
+
+需要在同一个本地宿主会话连续收取单图、返回真实模型执行结果时，见 [vision-run 双向管道](integrations/VISION_RUN.md)。原有 MCP 与逐条 CLI 仍可独立使用。
+
+在 `job_plan` / `job_submit` 的 `curate` 或 `annotate` 请求中可以加入以下字段（示例型号并不表示运行环境实际具有这些模型）：
+
+```json
+{
+  "vision_agent": {
+    "preferred_model": "Hydrogen",
+    "models": {"caption": "host:caption"},
+    "fallback_model": "Luna",
+    "automatic_fallback": true,
+    "available_models": ["Luna", "host:caption"],
+    "prompt_versions": {"caption": "v2"},
+    "max_in_flight": 2
+  }
+}
+```
+
+- 该配置进入计划摘要和持久化任务选项。显式传入 `vision_agent: {}` 默认每任务最多同时持有 2 张 Agent 图片租约（范围 1–16）；跨 CLI/MCP 客户端在原领取事务内执行，批量领取可能少于请求值。不传该配置保留 v3 的领取限制。它不是全进程图片解码或网络并发限制。精细分析首选 `work_next`，一次只交付一张图；批量领取也要逐张查看。
+- 完整当前图的 `work_view`、`work_next`、`work_apply_view` 返回 `vision_context`。从 `policy.instructions` 读取稳定 UTF-8 前缀（SHA-256 见 `vision_agent.prefix_sha256`），动态参数、元数据、图像和任务在后。不同图片应隔离内容，不能用缓存判断跳过实际检查。每个任务的 `analysis_seed` 包含协议、策略、阶段、对应 Prompt 版本、图片 ID、当前 SHA、裁剪信息和必要的标注修订等。宿主仍须自行验证其他输入、模型版本及缓存能力。没有自动复用旧结论。
+- 模型以宿主实际 ID 配置。默认优先 Hydrogen；`available_models` 只能填写宿主已确认的可用 ID（最多 32 个），未提供时状态为 `unverified`。只有显式允许且候选模型确实在声明列表中才建议自动回退。不可用时为 `unavailable`。宿主仍要复核实际可用性和许可。各项均为路由提示，不代表已执行、不增加处理范围、不会发起上传、也不改变 Google 的逐图授权。
+- `models` 与 `prompt_versions` 可按 `screening`、`aesthetic`、`watermark`、`crop`、`tags`、`caption`、`bbox`、`review` 配置。预留的 `variation` 不创建双图任务。仅填非敏感标识符，禁止密钥、用户数据或 Prompt 正文。
+- 确有宿主计量时，可在 `work_assess`、`work_annotate`、`work_apply` 的业务 payload 内加入例如 `"host_usage":{"task":"caption","model_version":"v1","input_tokens":1000,"cached_input_tokens":512,"elapsed_ms":900}`。任务类型必须符合当前阶段与请求目标，`model` 是实际执行型号，型号和版本必填；输入、输出 token 数、耗时与费用未知则省略，不支持缓存统计时省略 `cached_input_tokens`，不可用展示预览命中数代替。复合操作填在对应子 payload 内，同一次推理仅报告一次。实际模型及版本进入成功回执的 `analysis_key`。回执不会自动触发重试、收费或缓存写回。
+- `job_status` 指定 `include_usage:true` 才聚合此任务的成功写入回执，重放与复合父回执不重复计入。命中率为 `cached_input_tokens > 0` 的报告数除以报告缓存计量的数量；没有分母时为 `null`，不代表全量计费审计或已验证的模型执行。测试：`cargo test --locked -p bdm-infrastructure --lib agent::vision::`，使用本地合成图和合成计量，不调用模型。
+
+复现领取查询基准：`cargo test --locked -p bdm-infrastructure --lib agent::vision::tests::benchmark_claim_selector -- --ignored --nocapture`。它在临时内存 SQLite 中创建 100 个合成任务、100 万条工作记录（99 万条已完成，末批首张已有租约），比较基准提交与当前实现对同一个下一条记录的选择。各运行 9 次、输出中位纳秒，分别检查有无 job_id 两种情况。只度量 SQL 选取，不代表图片处理、整次领取、真实图库或 Windows 资源消耗。指定 job_id 时必须为正整数，错误类型不再扩大为整队列领取。
+
+### stdio MCP overload
+
+Each stdio server allows two ordinary blocking calls and reserves two separate
+slots for lease heartbeat, release and job control. The limit is shared by
+server clones and covers image reply encoding. A full lane returns
+`error.code = "server_busy"` and `retryable = true` before opening a catalog or
+starting the request. Apply backoff and normally use the original request ID
+for retried idempotent mutations. Disconnecting a caller does not release its
+slot before the underlying blocking call finishes. These limits do not replace
+persistent job leases and do not cap separate CLI, GUI, or daemon processes.
+
+### 本地 Agent 资源配置
+
+启动前设置 `BDM_AGENT_RESOURCE_PROFILE`。不设则保持均衡模式。由同一个有效配置驱动 MCP 阻塞任务准入和编码预览 LRU：
+
+| 配置 | MCP 普通任务槽（含图片处理） | Agent 编码预览缓存 |
+| --- | ---: | ---: |
+| `eco` | 1 | 16 MiB |
+| `balanced`（默认） | 2 | 32 MiB |
+| `performance` | 3 | 64 MiB |
+
+可用 `BDM_AGENT_WORK_SLOTS`（1–4）与 `BDM_AGENT_PREVIEW_CACHE_MIB`（0–64，0 不留缓存）单独覆盖。最多保留 32 个预览；缓存预算仅统计缓存保留的编码字节，不算响应持有的图、Base64、解码缓冲或整个进程的内存。设置不改变输出像素、图像准入规则或独立的两个控制槽；非法配置在 CLI/MCP 打开目录前拒绝，不回显原值。配置仅在启动时读取。
+
+示例（PowerShell，应与启动命令处于同一环境）：
+
+```powershell
+$env:BDM_AGENT_RESOURCE_PROFILE = 'eco'
+$env:BDM_AGENT_PREVIEW_CACHE_MIB = '16'
+bdm.exe mcp-serve --catalog ABS_DB --project-root ABS_DIR --library-root ABS_DIR
+```
+
+`bdm policy` / `bdm_policy` 返回当前配置和实际上限。一个 stdio 实例的所有 MCP 请求共享其工作槽；它不是全机、跨进程、跨图库的限额，也不对 Python/DINO 内部线程、GUI 缩略图缓存、后台下载并发或外部模型执行量作承诺。未实施系统级软内存限制或动态 CPU 调速。现有下载策略/授权、租约和视觉宿主授权保持不变。

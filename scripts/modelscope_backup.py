@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing, nullcontext, redirect_stdout
+from contextlib import closing, contextmanager, nullcontext, redirect_stdout
 from datetime import datetime, timezone
 from getpass import getpass, GetPassWarning
 from hashlib import sha256
@@ -28,6 +28,10 @@ REMOTE_PREFIX = 'bdm'
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / 'config' / 'modelscope.json'
 HASH = re.compile(r'[0-9a-f]{64}')
 BACKUP_ID = re.compile(r'[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}')
+# The exact schema shipped as agent/recycle/guard.sql. Prefix matching alone
+# must never trust a trigger when preparing a catalog for publication.
+RECYCLE_SIGNATURE = '9773733cec02ad31ff6fcca12df6cc615f32d09cb71578fa2929849dca32a875'
+RECYCLE_PREFIX = 'bdm_recycle_guard_'
 
 
 class BackupError(Exception):
@@ -223,6 +227,50 @@ class ModelScope:
             raise BackupError(f'ModelScope did not confirm the upload: {key}')
 
 
+def schema_objects(db):
+    return db.execute(
+        "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE lower(substr(name,1,7)) <> 'sqlite_'"
+    ).fetchall()
+
+
+def pinned_extension(rows, prefix, expected, label):
+    objects = [row for row in rows if row[1].lower().startswith(prefix)]
+    if objects:
+        fingerprint = sha256()
+        for row in sorted(objects, key=lambda item: item[1]):
+            for field in row:
+                if not isinstance(field, str):
+                    raise BackupError(f'Invalid BDM {label} object.')
+                fingerprint.update(field.replace('\r\n', '\n').encode() + b'\0')
+        if fingerprint.hexdigest() != expected:
+            raise BackupError(f'Unknown BDM {label} schema.')
+    return objects
+
+
+def recycle_objects(db, rows=None):
+    rows = schema_objects(db) if rows is None else rows
+    guards = pinned_extension(rows, RECYCLE_PREFIX, RECYCLE_SIGNATURE, 'recycle guard')
+    if not guards and any(row[:2] == ('table', 'agent_reviews') for row in rows) and db.execute(
+        "SELECT 1 FROM agent_reviews WHERE decision='recycled' LIMIT 1"
+    ).fetchone():
+        raise BackupError('Active recycle holds require the BDM recycle guards.')
+    return guards
+
+
+@contextmanager
+def suspend_recycle_guards_on_copy(db):
+    """Suspend only pinned guards, only on a private copy in a write transaction."""
+    if not db.in_transaction:
+        raise BackupError('Catalog path rewrite requires an open transaction.')
+    guards = [row for row in recycle_objects(db) if row[0] == 'trigger']
+    for _, name, _, _ in guards:
+        db.execute(f'DROP TRIGGER "{name}"')
+    yield
+    for _, _, _, ddl in guards:
+        db.execute(ddl)
+    recycle_objects(db)
+
+
 def catalog_version(db):
     if db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
         raise BackupError('SQLite integrity check failed.')
@@ -235,10 +283,47 @@ def catalog_version(db):
     return db.execute('PRAGMA user_version').fetchone()[0]
 
 
+REFRESH_SCHEDULE_TABLE = 'agent_refresh_subscriptions'
+# SQLite's normalized statements from downloads/schema.sql. Reject unknown
+# objects in this namespace, including an injected trigger on the table.
+REFRESH_SCHEDULE_SIGNATURE = '18f271335ead0599bf5653e8117dbd4e22f4f93d1576626e1840a621c6a4744d'
+
+
+def refresh_schedule_objects(db):
+    rows = db.execute(
+        "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND "
+        "(lower(tbl_name)=? OR substr(lower(name),1,?)=?) ORDER BY name",
+        (REFRESH_SCHEDULE_TABLE, len(REFRESH_SCHEDULE_TABLE), REFRESH_SCHEDULE_TABLE),
+    ).fetchall()
+    if rows:
+        digest = sha256()
+        for row in rows:
+            for field in row:
+                if not isinstance(field, str):
+                    raise BackupError('Invalid refresh schedule object.')
+                digest.update(field.replace('\r\n', '\n').encode() + b'\0')
+        if digest.hexdigest() != REFRESH_SCHEDULE_SIGNATURE:
+            raise BackupError('Unknown BDM refresh schedule schema.')
+    return rows
+
+
+def clear_refresh_schedules(db):
+    if refresh_schedule_objects(db):
+        head = f"SELECT head_download_id FROM {REFRESH_SCHEDULE_TABLE}"
+        db.execute(f'''UPDATE ingest_jobs
+            SET metadata=json_set(metadata,'$.state','paused','$.dismissed',json('false'))
+            WHERE id IN (SELECT id FROM agent_downloads WHERE id IN ({head})
+                         AND state IN ('running','pausing','queued'))''')
+        db.execute(f'''UPDATE agent_downloads SET state='paused',expires=0
+            WHERE id IN ({head}) AND state IN ('running','pausing','queued')''')
+        db.execute(f'DELETE FROM {REFRESH_SCHEDULE_TABLE}')
+
+
 def clear_agent_sessions(db):
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     db.execute('PRAGMA secure_delete=ON')
     with db:
+        clear_refresh_schedules(db)
         if 'agent_claims' in tables:
             db.execute('DELETE FROM agent_claims')
         if 'agent_work' in tables:
@@ -348,6 +433,7 @@ def write_backup(source, roots, remote):
                 raise BackupError('Insufficient disk space to prepare the catalog snapshot.')
             with closing(sqlite3.connect(snapshot)) as db:
                 live.backup(db)
+                recycle_objects(db)
                 db.execute('PRAGMA journal_mode=DELETE')
                 clear_agent_sessions(db)
                 schema = catalog_version(db)
@@ -447,17 +533,20 @@ def relocate_catalog(stage, destination, manifest, entries):
         return value
 
     with closing(sqlite3.connect(stage / DATABASE)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
         if catalog_version(db) != manifest['schema']:
             raise BackupError('Backup schema version mismatch.')
-        for table in ('media', 'ingest_jobs', 'workflow_jobs'):
-            if not db.execute('SELECT 1 FROM sqlite_master WHERE name=?', (table,)).fetchone():
-                continue
-            for rowid, metadata in db.execute(f'SELECT rowid, metadata FROM {table}').fetchall():
-                value = rebase(json.loads(metadata))
-                if table != 'media' and value.get('state') in ('running', 'queued'):
-                    value['state'] = 'interrupted'
-                db.execute(f'UPDATE {table} SET metadata=? WHERE rowid=?',
-                           (json.dumps(value, ensure_ascii=False), rowid))
+        clear_refresh_schedules(db)
+        with suspend_recycle_guards_on_copy(db):
+            for table in ('media', 'ingest_jobs', 'workflow_jobs'):
+                if not db.execute('SELECT 1 FROM sqlite_master WHERE name=?', (table,)).fetchone():
+                    continue
+                for rowid, metadata in db.execute(f'SELECT rowid, metadata FROM {table}').fetchall():
+                    value = rebase(json.loads(metadata))
+                    if table != 'media' and value.get('state') in ('running', 'queued'):
+                        value['state'] = 'interrupted'
+                    db.execute(f'UPDATE {table} SET metadata=? WHERE rowid=?',
+                               (json.dumps(value, ensure_ascii=False), rowid))
         def restored_path(path):
             if not path.is_relative_to(destination) or '..' in path.parts:
                 raise BackupError('Restored catalog references a path outside the destination.')

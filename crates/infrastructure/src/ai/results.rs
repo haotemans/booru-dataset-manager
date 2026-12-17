@@ -139,6 +139,20 @@ impl Guard {
             return Ok(false);
         }
         let current = revision(repo, media)?;
+        // This optimizer cannot express per-instance exclusions. Block before
+        // dispatch (including cached jobs), not just at training export.
+        if media.edit.is_some()
+            && storage(repo.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM media_quality WHERE media_id=?1
+             AND json_valid(provenance) AND json_extract(provenance,'$.image_sha256')=?2
+             AND json_type(provenance,'$.training.cropped_out')='object')",
+                params![media.id, media.sha256],
+                |r| r.get::<_, bool>(0),
+            ))?
+        {
+            self.conflicts.insert(id);
+            return Ok(false);
+        }
         let expected = job.ai_inputs.entry(id).or_insert_with(|| current.clone());
         if *expected != current
             || !crate::editing::hash(&media.path).is_ok_and(|sha| sha == media.sha256)
@@ -210,7 +224,22 @@ impl Guard {
             staged.push(file);
             versions.push(tx.last_insert_rowid());
         }
-        if let Some(details) = output.details {
+        if let Some(mut details) = output.details {
+            // A joint model (including a cache replay) owns its own outputs, never
+            // the Agent's separate per-person/final-image training bundle. Read
+            // the live value inside the guarded transaction, not the cached copy.
+            let existing: Option<String> = storage(
+                tx.query_row(
+                    "SELECT provenance FROM media_quality WHERE media_id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional(),
+            )?;
+            details.training = existing
+                .and_then(|raw| serde_json::from_str::<AnnotationDetails>(&raw).ok())
+                .filter(|saved| saved.image_sha256.as_ref() == Some(&current.sha256))
+                .and_then(|saved| saved.training);
             let [caption, tags] = versions.as_slice() else {
                 return Err(IngestError::InvalidMedia);
             };
@@ -266,6 +295,38 @@ mod tests {
                 ..Default::default()
             }),
         }
+    }
+
+    #[test]
+    fn text_only_optimizer_does_not_reintroduce_excluded_source_identities() {
+        let (mut f, m, mut job) = setup();
+        let preview = crate::editing::native_crop_preview(
+            &m,
+            bdm_domain::editing::CropRect {
+                x: 16,
+                y: 16,
+                width: 768,
+                height: 768,
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let current = f.repo.commit_repair(m.id, &preview).unwrap();
+        let mut guard = Guard::default();
+        f.repo
+            .connection
+            .execute(
+                "INSERT INTO media_quality(media_id,provenance) VALUES(?1,?2)",
+                params![
+                    m.id,
+                    json!({"image_sha256":current.sha256,"training":{"cropped_out":{}}})
+                        .to_string()
+                ],
+            )
+            .unwrap();
+        assert!(!guard.prepare(&f.repo, &mut job, &current).unwrap());
+        assert!(guard.blocked(&m.id));
+        assert!(job.ai_inputs.is_empty());
     }
 
     #[test]
@@ -325,6 +386,45 @@ mod tests {
         assert!(!completed(&f.repo, &m, "job:").unwrap());
         assert!(cached(&f.repo, &m, "joint", "A").unwrap().is_none());
         assert!(job.accepted.is_empty());
+    }
+
+    #[test]
+    fn training_bundle_survives_joint_writes_without_replaying_old_bindings() {
+        let (mut f, m, mut job) = setup();
+        let mut guard = Guard::default();
+        for (i, short) in ["First description.", "Corrected description."]
+            .iter()
+            .enumerate()
+        {
+            let training = TrainingAnnotation {
+                short_caption: Some(short.to_string()),
+                ..Default::default()
+            };
+            let details = AnnotationDetails {
+                image_sha256: Some(m.sha256.clone()),
+                training: Some(training.clone()),
+                schema_version: "agent-regions-v1".into(),
+                ..Default::default()
+            };
+            f.repo.save_annotation_details(m.id, &details).unwrap();
+            if i == 1 {
+                job = f.repo.new_workflow("optimize", vec![m.id]).unwrap();
+            }
+            assert!(guard.prepare(&f.repo, &mut job, &m).unwrap());
+            let output = if i == 0 {
+                joint(&m, "Blue.", &[])
+            } else {
+                cached(&f.repo, &m, "joint", "A").unwrap().unwrap()
+            };
+            guard
+                .commit(&f.repo, &mut job, &m, output, "one:cache=A")
+                .unwrap();
+            assert_eq!(
+                f.repo.list_annotation_details().unwrap()[&m.id].training,
+                Some(training)
+            );
+            assert!(completed(&f.repo, &m, "one:").unwrap());
+        }
     }
 
     #[test]

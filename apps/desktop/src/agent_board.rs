@@ -14,6 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod subscriptions;
+
 const PAGE_SIZE: usize = 24;
 
 fn board_columns(width: f32) -> usize {
@@ -23,6 +25,7 @@ fn board_columns(width: f32) -> usize {
 #[derive(Default)]
 pub(crate) struct Board {
     data: Snapshot,
+    subscriptions: Option<subscriptions::Panel>,
     pinned: Option<i64>,
     pending: Option<Receiver<Result<Snapshot, String>>>,
     last: Option<Instant>,
@@ -377,6 +380,14 @@ impl BdmApp {
             return;
         };
         let live = !self.demo && !self.is_capture();
+        if let Some(panel) = &mut board.subscriptions {
+            if !live || panel.show(self, ui) {
+                board.subscriptions = None;
+                board.reset();
+            }
+            self.board = Some(board);
+            return;
+        }
         if live {
             board.poll(ui.ctx(), self.catalog.path.clone());
         }
@@ -392,6 +403,15 @@ impl BdmApp {
                     .on_hover_text("未检测到守护进程");
             }
             refresh = icon_button(ui, "refresh", "刷新任务", false).clicked();
+            if live
+                && !crate::paths::viewing_received_catalog()
+                && ui
+                    .add_enabled(board.manual.is_none(), egui::Button::new("下载订阅"))
+                    .on_disabled_hover_text("请先完成或归还当前人工审核。")
+                    .clicked()
+            {
+                board.subscriptions = Some(subscriptions::Panel::new(self));
+            }
         });
         if close {
             return;

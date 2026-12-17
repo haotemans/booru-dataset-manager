@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 use serde::{Deserialize, Serialize};
+mod agent_resources;
+pub use agent_resources::{AgentResourceError, AgentResourceMode, AgentResources};
 
 /// Hard provider-side safety limits shared by the desktop settings and uploader.
 pub const AI_IMAGE_MAX_EDGE: u32 = 1024;

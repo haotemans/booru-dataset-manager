@@ -1,6 +1,7 @@
 //! Transport-independent operations used by the headless CLI and MCP adapter.
-use super::{params::*, tools, Settings, POLICY};
+use super::{control_params::EmptyArgs, params::*, tools, Settings, POLICY};
 use crate::catalog::SqliteCatalog;
+use bdm_config::AgentResources;
 use bdm_ports::IngestError;
 use serde_json::{json, Value};
 use std::{
@@ -42,6 +43,7 @@ pub struct AgentService {
     pub(super) catalog: PathBuf,
     pub(super) google_approval: Option<super::source_use::OneShot>,
     pub(super) settings: Arc<Settings>,
+    resources: AgentResources,
 }
 impl AgentService {
     pub(super) fn runtime_probe(&self) -> Value {
@@ -75,6 +77,39 @@ impl AgentService {
         library_root: &Path,
         writes: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_with_resources(
+            catalog,
+            project_root,
+            library_root,
+            writes,
+            AgentResources::default(),
+        )
+    }
+
+    /// Honor the headless operator's environment while leaving embedded desktop
+    /// and library callers on their unchanged local defaults.
+    pub fn open_for_command_line(
+        catalog: &Path,
+        project_root: &Path,
+        library_root: &Path,
+        writes: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_with_resources(
+            catalog,
+            project_root,
+            library_root,
+            writes,
+            AgentResources::from_environment()?,
+        )
+    }
+
+    pub(super) fn open_with_resources(
+        catalog: &Path,
+        project_root: &Path,
+        library_root: &Path,
+        writes: bool,
+        resources: AgentResources,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         if !catalog.is_absolute()
             || !project_root.is_absolute()
             || !library_root.is_absolute()
@@ -92,6 +127,7 @@ impl AgentService {
         Ok(Self {
             catalog: catalog.canonicalize()?,
             google_approval: None,
+            resources,
             settings: Arc::new(Settings {
                 project_root: project_root.canonicalize()?,
                 library_root: library_root.canonicalize()?,
@@ -99,7 +135,10 @@ impl AgentService {
                 permit: None,
                 seen: Default::default(),
                 previews: Default::default(),
-                preview_cache: Default::default(),
+                preview_cache: Arc::new(std::sync::Mutex::new(super::preview::Cache::new(
+                    resources.preview_cache_max_bytes(),
+                    resources.preview_disk_max_bytes(writes),
+                ))),
             }),
         })
     }
@@ -128,11 +167,16 @@ impl AgentService {
         ServiceReply::success(
             json!({"protocol":"bdm-agent-v3","instructions":POLICY,"writes_enabled":self.settings.writes,
         "google_screening":{"approval":"trusted_host_one_shot","scope":"catalog_library_media_sha256_sources_pipeline","cache_only_by_default":true},
-        "capabilities":["finish_next","pipeline","quality_scan","aesthetic_scan","rich_text_regions","visual_regions","review_reasons","dataset_jsonl","crop_first_assessment","bucket_planning","jobs","work_leases","sql_paging","preset_crop_proposal","retained_element_boxes","tag_coverage_guard","typed_work_tools","display_preview_cache","compound_work","idempotent_claims","bidirectional_curation_handoff"],
+        "vision_agent":super::vision::policy(),
+        "agent_resources":{"profile":self.resources.mode(),"custom_overrides":self.resources.overridden(),"gpu_required":false,"memory_limit_enforced":false},
+        "mcp_admission":{"work":self.resources.work_slots(),"control":super::admission::CONTROL_LIMIT,"scope":"per_stdio_server","overload_code":"server_busy","rejected_requests_started":false},
+        "capabilities":["vision_routing","host_usage","training_instances_v1","ab_crop_candidates","finish_next","pipeline","quality_scan","aesthetic_scan","rich_text_regions","visual_regions","review_reasons","dataset_jsonl","crop_first_assessment","bucket_planning","jobs","work_leases","sql_paging","preset_crop_proposal","composition_geometry","retained_element_boxes","tag_coverage_guard","typed_work_tools","display_preview_cache","compound_work","idempotent_claims","bidirectional_curation_handoff"],
         "compound_tools":{"next":"bdm_work_next","apply_view":"bdm_work_apply_view","finish":"bdm_work_finish","inspection":"Inspect actual returned pixels before subsequent decisions; no crop-preview bypass","write_semantics":"Ordered recoverable phases, not atomic rollback; read assessment/annotation results independently"},
         "typed_tools":{"pipeline":"bdm_pipeline","quality_scan":"bdm_quality_scan","aesthetic_scan":"bdm_aesthetic_scan","jobs":"bdm_job","downloads":"bdm_download","claim":"bdm_work_claim","view":"bdm_work_view","preview":"bdm_work_preview","apply":"bdm_work_apply","assess":"bdm_work_assess","annotate":"bdm_work_annotate","lease":"bdm_work_control","legacy":"bdm_agent"},
-        "display_preview":{"new_work_tools_default":"1024-edge JPEG quality 90","legacy_default":"1024-edge PNG","max_edge_range":[256,2048],"memory_cache_max_bytes":33554432,"memory_cache_max_entries":32,"native_training_pixels_unchanged":true,"repeat_full_view":"Send known_preview_token only if this client retains the inspected preview; first view of a lease and changed current SHA always return pixels"},
+        "display_preview":{"new_work_tools_default":"1024-edge JPEG quality 90","legacy_default":"1024-edge PNG","max_edge_range":[256,2048],"memory_cache_max_bytes":self.resources.preview_cache_max_bytes(),"disk_cache_max_bytes":self.resources.preview_disk_max_bytes(self.settings.writes),"disk_cache_max_entries":if self.resources.preview_disk_max_bytes(self.settings.writes) == 0 {0}else{super::preview::DISK_ENTRIES},"memory_cache_max_entries":if self.resources.preview_cache_max_bytes() == 0 {0}else{super::preview::MAX_ENTRIES},"native_training_pixels_unchanged":true,"repeat_full_view":"Send known_preview_token only if this client retains the inspected preview; first view of a lease and changed current SHA always return pixels"},
         "crop_ratios":bdm_domain::training::RATIOS.iter().map(|r|r.0).collect::<Vec<_>>(),
+        "catalog_health":{"version":1,"operation":"catalog_health","tool":"bdm_catalog_health","scan":"full_local_metadata","visual_semantics_verified":false},
+        "catalog_changes":{"version":1,"operation":"changes","tool":"bdm_changes","cli_stream":"watch","max_page_size":256,"snapshot_on_gap":true},
         "image_retention":{"original":1,"current":1,"thumbnail":1},"next":{"action":"resolve_scope_then_submit_or_inspect"}}),
         )
     }
@@ -163,6 +207,12 @@ impl AgentService {
                 ))?
             };
         }
+        if operation == "edit_pair" {
+            return super::edit_pair::dispatch(self, args!(super::edit_pair::Command));
+        }
+        if operation == "recycle" {
+            return super::recycle::dispatch(self, args!(super::recycle::Command));
+        }
         if operation == "dataset" {
             let command: crate::datasets::Command =
                 serde_json::from_value(input).map_err(|_| {
@@ -184,10 +234,17 @@ impl AgentService {
                 .dataset(&self.settings.library_root, command)
                 .map(ServiceReply::success);
         }
+        if operation == "catalog_health" {
+            let _: EmptyArgs = args!(EmptyArgs);
+            return super::health::run(&self.connection(true)?);
+        }
         let read_only = (operation == "character_repair" && input["apply"] != true)
+            || (operation == "download_subscription"
+                && matches!(input["action"].as_str(), Some("list" | "dashboard")))
             || matches!(
                 operation,
                 "quality_scan"
+                    | "changes"
                     | "collections"
                     | "list"
                     | "view"
@@ -305,6 +362,7 @@ impl AgentService {
                     repo.repair_character_outputs(&ids, apply)?,
                 ))
             }
+            "changes" => super::changes::read(&repo, args!(super::changes::ChangesArgs)),
             "collections" => tools::collections(&mut repo, settings, args!(ListArgs)),
             "list" => tools::list(&mut repo, settings, args!(ListArgs)),
             "view" => tools::view(&mut repo, settings, args!(ViewArgs)),
@@ -344,21 +402,17 @@ impl AgentService {
                 super::composite::dispatch(self, &mut repo, operation, input)
             }
             "download_submit"
+            | "download_refresh"
+            | "download_subscription"
             | "download_query_submit"
             | "download_pixiv_submit"
             | "download_control"
             | "download_status" => super::downloads::dispatch(self, &mut repo, operation, input),
-            "bucket_plan" => {
-                let id = input["media_id"]
-                    .as_i64()
-                    .ok_or(IngestError::InvalidMedia)?;
-                let m = repo.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
-                let choices =
-                    bdm_domain::training::bucket_choices(m.dimensions().0, m.dimensions().1);
-                Ok(ServiceReply::success(
-                    json!({"media_id":id,"sha256":m.sha256,"choices":choices,"native_pixels_unchanged":true,"next":{"tool":"bdm_view_image","hint":"Planning is geometry only; inspect composition before selecting a crop."}}),
-                ))
-            }
+            "bucket_plan" => super::preview::composition::plan(
+                &repo,
+                settings,
+                args!(super::control_params::MediaIdArgs),
+            ),
             _ => super::jobs::dispatch(self, &mut repo, operation, input),
         }
     }

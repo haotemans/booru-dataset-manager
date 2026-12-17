@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod training;
+pub use training::{
+    CropExclusions, CroppedSubject, ExpressionCell, SubjectInstance, TrainingAnnotation,
+};
+
 pub(super) const SCHEMA: &str = "bdm-text-v1";
 pub(super) const JOINT_SCHEMA: &str = "bdm-v4-joint-v1";
 pub(super) const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -132,6 +137,9 @@ pub struct AnnotationDetails {
     pub special_elements: Vec<String>,
     pub user_hint: Option<String>,
     pub visual_regions: Vec<VisualRegion>,
+    /// Additional visual descriptions bound to image_sha256; absent on legacy records.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub training: Option<TrainingAnnotation>,
     pub review_reasons: Vec<String>,
     /// All boxes and decisions refer to this current image, never silently to a later crop.
     pub image_sha256: Option<String>,
@@ -139,6 +147,9 @@ pub struct AnnotationDetails {
     /// Independent of the region hash so a tags-only save cannot rebind old boxes.
     pub tags_image_sha256: Option<String>,
     pub tags_content_sha256: Option<String>,
+    /// Nonempty only for a final crop with an explicit character projection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projected_caption_sha256: Option<String>,
 }
 
 impl TextRegion {

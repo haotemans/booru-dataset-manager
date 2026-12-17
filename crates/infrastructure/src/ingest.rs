@@ -1,3 +1,5 @@
+pub(crate) mod large_jpeg;
+pub(crate) mod large_png;
 pub(crate) mod publication;
 
 use crate::catalog::SqliteCatalog;
@@ -65,6 +67,18 @@ pub(crate) fn storage<T, E: std::fmt::Debug + 'static>(
     })
 }
 
+/// Full-resolution paths must not accidentally bypass the import budget
+/// when encountering a source admitted via a reduced display decoder.
+pub(crate) fn open_bounded(path: &Path) -> Result<image::DynamicImage, IngestError> {
+    let mut reader = storage(ImageReader::open(path))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(large_png::FULL_DECODE_BUDGET);
+    reader.limits(limits);
+    reader.decode().map_err(|_| IngestError::InvalidMedia)
+}
+
 pub(crate) fn decode_static_image(
     bytes: &[u8],
     expected_format: Option<image::ImageFormat>,
@@ -85,7 +99,12 @@ pub(crate) fn decode_static_image(
         image::ImageFormat::WebP => {
             let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
                 .map_err(|_| IngestError::InvalidMedia)?;
-            if decoder.has_animation() {
+            // Static WebP has no reduced decoder in the current codec. Fail
+            // closed before requesting an oversized native output buffer.
+            use image::ImageDecoder;
+            if decoder.has_animation()
+                || large_png::oversized(decoder.dimensions(), decoder.total_bytes())
+            {
                 return Err(IngestError::InvalidMedia);
             }
         }
@@ -205,7 +224,7 @@ impl SqliteCatalog {
     }
     pub fn pending_analysis(&self) -> Result<Vec<i64>, IngestError> {
         let mut query = storage(self.connection.prepare(
-            "SELECT media_id FROM analysis_jobs WHERE state IN ('pending','needs_model') ORDER BY media_id DESC",
+            "SELECT media_id FROM analysis_jobs WHERE state IN ('pending','needs_model') AND NOT EXISTS(SELECT 1 FROM agent_reviews WHERE media_id=analysis_jobs.media_id AND decision='recycled') ORDER BY media_id DESC",
         ))?;
         storage(
             query
@@ -213,19 +232,24 @@ impl SqliteCatalog {
                 .and_then(|rows| rows.collect()),
         )
     }
+    /// Oldest actionable IDs first. A request is capped at 256; callers drain
+    /// further pages as their results advance the persisted job states.
     pub fn pending_analysis_batch(
         &self,
         limit: usize,
         model_available: bool,
     ) -> Result<Vec<i64>, IngestError> {
-        let mut query = storage(self.connection.prepare(
-            "SELECT media_id FROM analysis_jobs WHERE state='pending' OR (?1 AND state='needs_model') ORDER BY media_id LIMIT ?2",
-        ))?;
+        // Keep the predicates identical to the partial indexes. A parameterized
+        // OR forces a scan of completed jobs even when only a few are pending.
+        let sql = if model_available {
+            "SELECT media_id FROM analysis_jobs WHERE state IN ('pending','needs_model') AND NOT EXISTS(SELECT 1 FROM agent_reviews WHERE media_id=analysis_jobs.media_id AND decision='recycled') ORDER BY media_id LIMIT ?1"
+        } else {
+            "SELECT media_id FROM analysis_jobs WHERE state='pending' AND NOT EXISTS(SELECT 1 FROM agent_reviews WHERE media_id=analysis_jobs.media_id AND decision='recycled') ORDER BY media_id LIMIT ?1"
+        };
+        let mut query = storage(self.connection.prepare(sql))?;
         storage(
             query
-                .query_map(rusqlite::params![model_available, limit as i64], |r| {
-                    r.get(0)
-                })
+                .query_map([limit.min(256)], |r| r.get(0))
                 .and_then(|rows| rows.collect()),
         )
     }
@@ -268,10 +292,24 @@ impl SqliteCatalog {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
         let tx = storage(self.connection.transaction())?;
-        if storage(tx.execute("UPDATE media SET keep=?2 WHERE id=?1", params![id, keep]))? != 1 {
+        crate::agent::recycle::require_active(&tx, id)?;
+        if storage(tx.execute(
+            "UPDATE media SET keep=?2 WHERE id=?1 AND keep IS NOT ?2",
+            params![id, keep],
+        ))? == 0
+            && !storage(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM media WHERE id=?1)",
+                [id],
+                |r| r.get::<_, bool>(0),
+            ))?
+        {
             return Err(IngestError::Storage);
         }
-        let changed=storage(tx.execute("UPDATE agent_reviews SET decision=?2,survivor_id=NULL,survivor_sha256=NULL WHERE media_id=?1",params![id,if keep{"keep"}else{"defer"}]))?;
+        let decision = if keep { "keep" } else { "defer" };
+        if Self::record_curation_override(&tx, id, decision)? {
+            return storage(tx.commit());
+        }
+        let changed=storage(tx.execute("UPDATE agent_reviews SET decision=?2,survivor_id=NULL,survivor_sha256=NULL WHERE media_id=?1",params![id,decision]))?;
         if changed > 0 {
             storage(tx.execute(
                 "INSERT INTO audit_log(action,metadata) VALUES('agent_review_override',?1)",
@@ -535,7 +573,9 @@ impl SqliteCatalog {
         backfill_artist_scopes(&tx)?;
         {
             let mut query = storage(
-                tx.prepare("SELECT s.media_id,s.metadata,m.metadata FROM media_sources s JOIN media m ON s.media_id=m.id ORDER BY s.media_id"),
+                tx.prepare("SELECT s.media_id,s.metadata,m.metadata FROM media_sources s JOIN media m ON s.media_id=m.id
+                 WHERE NOT EXISTS (SELECT 1 FROM agent_reviews r WHERE r.media_id=m.id AND r.decision='recycled')
+                 ORDER BY s.media_id"),
             )?;
             for row in storage(query.query_map([], |row| {
                 Ok((
@@ -563,6 +603,7 @@ impl SqliteCatalog {
                 // Its remaining sidecars may now be the only copy of manual edits.
                 "SELECT m.id FROM media m
                  WHERE NOT EXISTS (SELECT 1 FROM deletion_journal j WHERE j.media_id=m.id)
+                   AND NOT EXISTS (SELECT 1 FROM agent_reviews r WHERE r.media_id=m.id AND r.decision='recycled')
                    AND NOT EXISTS (SELECT 1 FROM text_artifacts a WHERE a.media_id=m.id AND a.kind='tags' AND a.is_current=1)",
             ))?;
             storage(
@@ -683,7 +724,9 @@ fn attach_post_collections(
 /// source-discovered card or a coincidental co-occurring artist name.
 fn backfill_artist_scopes(tx: &rusqlite::Transaction<'_>) -> Result<(), IngestError> {
     let mut scopes: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
-    let mut query=storage(tx.prepare("SELECT DISTINCT s.media_id,c.tag FROM ingest_outcomes o JOIN ingest_jobs j ON j.id=o.job_id JOIN collections c ON c.id=j.collection_id JOIN media_sources s ON s.provider=o.provider AND s.post_id=o.post_id JOIN media m ON m.id=s.media_id WHERE c.category=1 AND o.outcome IN ('imported','duplicate') AND NOT EXISTS(SELECT 1 FROM json_each(m.metadata,'$.artist_scope') a WHERE a.value=c.tag)"))?;
+    let mut query=storage(tx.prepare("SELECT DISTINCT s.media_id,c.tag FROM ingest_outcomes o JOIN ingest_jobs j ON j.id=o.job_id JOIN collections c ON c.id=j.collection_id JOIN media_sources s ON s.provider=o.provider AND s.post_id=o.post_id JOIN media m ON m.id=s.media_id WHERE c.category=1 AND o.outcome IN ('imported','duplicate')
+        AND NOT EXISTS(SELECT 1 FROM agent_reviews r WHERE r.media_id=m.id AND r.decision='recycled')
+        AND NOT EXISTS(SELECT 1 FROM json_each(m.metadata,'$.artist_scope') a WHERE a.value=c.tag)"))?;
     for row in storage(query.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))))?
     {
         let (id, tag) = storage(row)?;
@@ -892,6 +935,23 @@ pub(crate) fn read_capped_bytes(path: &Path) -> Result<Vec<u8>, IngestError> {
     Ok(bytes)
 }
 
+fn import_dimensions(bytes: &[u8], format: image::ImageFormat) -> Result<(u32, u32), IngestError> {
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    let edge = if matches!(format, image::ImageFormat::Png | image::ImageFormat::Jpeg) {
+        large_png::MAX_EDGE
+    } else {
+        16_384
+    };
+    limits.max_image_width = Some(edge);
+    limits.max_image_height = Some(edge);
+    limits.max_alloc = Some(large_png::FULL_DECODE_BUDGET);
+    reader.limits(limits);
+    reader
+        .into_dimensions()
+        .map_err(|_| IngestError::InvalidMedia)
+}
+
 fn canonical_tag_list(raw: &str) -> String {
     let mut seen = BTreeSet::new();
     raw.split_whitespace()
@@ -947,15 +1007,7 @@ impl SqliteCatalog {
             image::ImageFormat::WebP => "webp",
             _ => return Err(IngestError::InvalidMedia),
         };
-        let mut reader = ImageReader::with_format(Cursor::new(&bytes), format);
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(16384);
-        limits.max_image_height = Some(16384);
-        limits.max_alloc = Some(256 * 1024 * 1024);
-        reader.limits(limits);
-        let (image_width, image_height) = reader
-            .into_dimensions()
-            .map_err(|_| IngestError::InvalidMedia)?;
+        let (image_width, image_height) = import_dimensions(&bytes, format)?;
         let artist = canonical_tag_list(&spec.artist);
         let character = canonical_tag_list(&spec.character);
         let general = canonical_tag_list(&spec.general_tags);
@@ -1086,46 +1138,61 @@ impl SqliteCatalog {
         };
         let filename = format!("original.{}", post.file_ext);
         let original = staging.path().join(&filename);
-        let decoded = validate(&bytes, post, minimum_short_side)?;
-        let source_sha256 = format!("{:x}", Sha256::digest(&bytes));
-        let (stored_image, stored_bytes) = if flatten_transparency && has_transparency(&decoded) {
-            let flattened = flatten_on_white(&decoded);
-            let format = match post.file_ext.as_str() {
-                "png" => image::ImageFormat::Png,
-                "webp" => image::ImageFormat::WebP,
-                _ => image::ImageFormat::Jpeg,
-            };
-            let mut encoded = Cursor::new(Vec::new());
-            flattened
-                .write_to(&mut encoded, format)
-                .map_err(|_| IngestError::InvalidMedia)?;
-            let stored_bytes = encoded.into_inner();
-            if wrote_original {
-                // Never truncate the provider's file in place. A different
-                // name could reference that inode even in a private stage.
-                use std::io::Write;
-                let mut temp = storage(tempfile::NamedTempFile::new_in(staging.path()))?;
-                storage(temp.write_all(&stored_bytes))?;
-                storage(temp.as_file().sync_all())?;
-                storage(temp.persist(&original))?;
-            } else {
-                durable_write(&original, &stored_bytes)?;
+        // Only preview.png may come from this reduced image. The source
+        // filename/bytes/hash are never inferred from display pixels.
+        let dims = (post.image_width, post.image_height);
+        let reduced = match post.file_ext.as_str() {
+            "png" => {
+                large_png::import_preview(&bytes, dims, minimum_short_side, flatten_transparency)?
             }
-            (flattened, stored_bytes)
-        } else {
-            if !wrote_original {
-                durable_write(&original, &bytes)?;
-            } else {
-                // A provider may have completed its write without flushing to disk.
-                storage(
-                    fs::OpenOptions::new()
-                        .write(true)
-                        .open(&original)
-                        .and_then(|f| f.sync_all()),
-                )?;
-            }
-            (decoded, bytes.clone())
+            "jpg" | "jpeg" => large_jpeg::import_preview(&bytes, dims, minimum_short_side)?,
+            _ => None,
         };
+        let streamed = reduced.is_some();
+        let decoded = match reduced {
+            Some(thumbnail) => thumbnail,
+            None => validate(&bytes, post, minimum_short_side)?,
+        };
+        let source_sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let (stored_image, stored_bytes) =
+            if !streamed && flatten_transparency && has_transparency(&decoded) {
+                let flattened = flatten_on_white(&decoded);
+                let format = match post.file_ext.as_str() {
+                    "png" => image::ImageFormat::Png,
+                    "webp" => image::ImageFormat::WebP,
+                    _ => image::ImageFormat::Jpeg,
+                };
+                let mut encoded = Cursor::new(Vec::new());
+                flattened
+                    .write_to(&mut encoded, format)
+                    .map_err(|_| IngestError::InvalidMedia)?;
+                let stored_bytes = encoded.into_inner();
+                if wrote_original {
+                    // Never truncate the provider's file in place. A different
+                    // name could reference that inode even in a private stage.
+                    use std::io::Write;
+                    let mut temp = storage(tempfile::NamedTempFile::new_in(staging.path()))?;
+                    storage(temp.write_all(&stored_bytes))?;
+                    storage(temp.as_file().sync_all())?;
+                    storage(temp.persist(&original))?;
+                } else {
+                    durable_write(&original, &stored_bytes)?;
+                }
+                (flattened, std::borrow::Cow::Owned(stored_bytes))
+            } else {
+                if !wrote_original {
+                    durable_write(&original, &bytes)?;
+                } else {
+                    // A provider may have completed its write without flushing to disk.
+                    storage(
+                        fs::OpenOptions::new()
+                            .write(true)
+                            .open(&original)
+                            .and_then(|f| f.sync_all()),
+                    )?;
+                }
+                (decoded, std::borrow::Cow::Borrowed(bytes.as_slice()))
+            };
         // Prepare files privately before locking promotion/commit against dedup deletion.
         let mut preview = storage(fs::File::create_new(staging.path().join("preview.png")))?;
         storage(
@@ -1136,7 +1203,7 @@ impl SqliteCatalog {
         storage(preview.sync_all())?;
         drop(preview);
         // The working file already is the full download unless normalization changed it.
-        if bytes != stored_bytes {
+        if bytes.as_slice() != stored_bytes.as_ref() {
             durable_write(
                 &staging
                     .path()

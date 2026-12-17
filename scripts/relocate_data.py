@@ -10,6 +10,8 @@ from pathlib import Path
 import shutil
 import sqlite3
 
+from modelscope_backup import clear_refresh_schedules
+
 
 def sha256(path):
     digest = hashlib.sha256()
@@ -33,6 +35,15 @@ def main():
         raise ValueError("staging exists; inspect the previous migration first")
     database = source / "catalog.sqlite3"
     connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
+    # Current holds protect media metadata against path rewrites. Stop
+    # before copying a large library into a staging tree that cannot commit.
+    if connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_reviews'"
+    ).fetchone() and connection.execute(
+            "SELECT 1 FROM agent_reviews WHERE decision='recycled' LIMIT 1"
+    ).fetchone():
+        connection.close()
+        raise ValueError("restore recycled images in BDM before relocating the library")
     for table in ("import_journal", "deletion_journal"):
         if connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]:
             raise ValueError("recover outstanding file journals before migration")
@@ -40,6 +51,8 @@ def main():
         "catalog.sqlite3", "catalog.sqlite3-wal", "catalog.sqlite3-shm"))
     copied = sqlite3.connect(staging / "catalog.sqlite3")
     connection.backup(copied)
+    with copied:
+        clear_refresh_schedules(copied)
     counts = {table: connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
               for table in ("media", "media_sources", "collections", "collection_media",
                             "ingest_jobs", "workflow_jobs", "text_artifacts")}

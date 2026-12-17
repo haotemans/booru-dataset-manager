@@ -224,6 +224,12 @@ fn stdio_mcp_uses_the_same_headless_core_and_exposes_durable_tools() {
         let response: serde_json::Value = serde_json::from_str(&line).unwrap();
         if response["id"] == 2 {
             let tools = response["result"]["tools"].as_array().unwrap();
+            let annotation = tools
+                .iter()
+                .find(|t| t["name"] == "bdm_work_annotate")
+                .unwrap();
+            let schema = annotation["inputSchema"].to_string();
+            assert!(schema.contains("expression_sheet") && schema.contains("cropped_out"));
             listed = [
                 "bdm_agent",
                 "bdm_job",
@@ -306,6 +312,8 @@ fn schema_discovery_needs_no_catalog_and_has_complete_lease_payload() {
     assert!(
         text.contains("text_regions")
             && text.contains("visual_regions")
+            && text.contains("expression_sheet")
+            && text.contains("cropped_out")
             && text.contains("caption")
     );
     assert_eq!(
@@ -448,4 +456,189 @@ fn hard_kill_restart_and_pid_guard_are_shared_by_desktop_and_service() {
     wait_for_drain(&mut replacement);
     assert_eq!(status()["alive"], false);
     assert!(!monitor::read(&db, None).unwrap().daemon);
+}
+
+#[test]
+fn mcp_stdio_profiles_change_real_preview_cache_and_reject_invalid_configuration() {
+    use bdm_infrastructure::agent::AgentService;
+    use serde_json::{json, Value};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Stdio,
+        time::Duration,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let library = root.join("library");
+    let db = root.join("catalog.sqlite3");
+    std::fs::create_dir(&library).unwrap();
+    assert!(command(root, "init", true).status.success());
+    // Synthetic, 2 by 2 RGB PNG. Purely local, no provider or inference call.
+    let input = root.join("fixture.png");
+    std::fs::write(
+        &input,
+        [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2,
+            8, 2, 0, 0, 0, 253, 212, 154, 115, 0, 0, 0, 16, 73, 68, 65, 84, 120, 156, 99, 112, 237,
+            56, 13, 68, 12, 16, 10, 0, 42, 150, 6, 97, 90, 27, 176, 1, 0, 0, 0, 0, 73, 69, 78, 68,
+            174, 66, 96, 130,
+        ],
+    )
+    .unwrap();
+    let s = AgentService::open(&db, root, &library, true).unwrap();
+    let imported = s.execute("import_local", json!({
+        "paths":[input],"collection":"resource_fixture","minimum_short_side":1,"reason":"fixture","model":"test"
+    }));
+    assert!(!imported.is_error, "{}", imported.metadata);
+    let media = imported.metadata["items"][0]["id"].as_i64().unwrap();
+    let configured_command = |op: &str, mode: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bdm"));
+        cmd.arg(op)
+            .arg("--catalog")
+            .arg(&db)
+            .arg("--project-root")
+            .arg(root)
+            .arg("--library-root")
+            .arg(&library)
+            .env("BDM_AGENT_RESOURCE_PROFILE", mode)
+            .env_remove("BDM_AGENT_WORK_SLOTS")
+            .env_remove("BDM_AGENT_PREVIEW_CACHE_MIB")
+            .env_remove("BDM_AGENT_PREVIEW_DISK_MIB");
+        cmd
+    };
+    let request = root.join("view.json");
+    std::fs::write(&request, json!({"media_id":media}).to_string()).unwrap();
+    let view = |name: &str, write: bool| {
+        let mut cmd = configured_command("view", "balanced");
+        if write {
+            cmd.arg("--allow-writes");
+        }
+        let result = cmd
+            .env("BDM_AGENT_PREVIEW_DISK_MIB", "8")
+            .arg("--input")
+            .arg(&request)
+            .arg("--output")
+            .arg(root.join(name))
+            .output()
+            .unwrap();
+        let response: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert!(result.status.success(), "{response}");
+        response["display_preview"].clone()
+    };
+    assert_eq!(view("readonly.png", false)["cache_tier"], "render");
+    assert!(!root.join(".bdm-preview-v1").exists());
+    let cold = view("cold.png", true);
+    let warm = view("restart.png", true);
+    assert_eq!(cold["cache_tier"], "render");
+    assert_eq!(warm["cache_tier"], "disk");
+    assert_eq!(warm["cache_stats"]["renders"], 0);
+    assert_eq!(cold["token"], warm["token"]);
+    assert_eq!(
+        std::fs::read(root.join("cold.png")).unwrap(),
+        std::fs::read(root.join("restart.png")).unwrap()
+    );
+    let invalid = configured_command("mcp-serve", "invalid-secret-value")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+    let error: Value = serde_json::from_slice(&invalid.stdout).unwrap();
+    assert!(error["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("BDM_AGENT_RESOURCE_PROFILE"));
+    assert!(!error.to_string().contains("invalid-secret-value"));
+
+    for (mode, custom, slots, cache_mib) in [
+        ("eco", false, 1, 16),
+        ("performance", true, 4, 0),
+        ("balanced", true, 2, 32),
+    ] {
+        let mut cmd = configured_command("mcp-serve", mode);
+        if mode == "balanced" {
+            cmd.arg("--allow-writes")
+                .env("BDM_AGENT_PREVIEW_DISK_MIB", "8");
+        } else if custom {
+            cmd.env("BDM_AGENT_WORK_SLOTS", "4")
+                .env("BDM_AGENT_PREVIEW_CACHE_MIB", "0");
+        }
+        let mut child = ChildGuard(
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let stdout = child.0.stdout.take().unwrap();
+        let mut stdin = child.0.stdin.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut send = |message: Value| {
+            writeln!(stdin, "{message}").unwrap();
+            stdin.flush().unwrap();
+        };
+        let receive = |id: i64| {
+            let line = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("MCP response timeout");
+            let response: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(response["id"], id);
+            assert!(response.get("error").is_none(), "{response}");
+            assert_ne!(response["result"]["isError"], true, "{response}");
+            response
+        };
+        send(
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"integration-test","version":"1"}}}),
+        );
+        receive(1);
+        send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        send(
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bdm_policy","arguments":{}}}),
+        );
+        let policy: Value =
+            serde_json::from_str(receive(2)["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(policy["agent_resources"]["profile"], mode);
+        assert_eq!(policy["agent_resources"]["custom_overrides"], custom);
+        assert_eq!(policy["agent_resources"]["memory_limit_enforced"], false);
+        assert_eq!(policy["mcp_admission"]["work"], slots);
+        assert_eq!(policy["mcp_admission"]["control"], 2);
+        assert_eq!(
+            policy["display_preview"]["memory_cache_max_bytes"],
+            cache_mib * 1024 * 1024
+        );
+        assert_eq!(
+            policy["display_preview"]["memory_cache_max_entries"],
+            if cache_mib == 0 { 0 } else { 32 }
+        );
+        for id in [3, 4] {
+            send(
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"bdm_view_image","arguments":{"media_id":media}}}),
+            );
+            let raw = receive(id);
+            let content = raw["result"]["content"].as_array().unwrap();
+            assert_eq!(content[1]["type"], "image");
+            assert_eq!(content[1]["mimeType"], "image/png");
+            let image_metadata: Value =
+                serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                image_metadata["display_preview"]["cache_hit"],
+                mode == "balanced" || (id == 4 && cache_mib > 0)
+            );
+            if mode == "balanced" {
+                assert_eq!(
+                    image_metadata["display_preview"]["cache_tier"],
+                    if id == 3 { "disk" } else { "memory" }
+                );
+            }
+        }
+        drop(stdin);
+        drop(child);
+        reader.join().unwrap();
+    }
 }

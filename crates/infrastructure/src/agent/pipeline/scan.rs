@@ -3,6 +3,7 @@ use crate::aesthetic_screen::{
     preferences::{local_reason, tag_hits, ALL},
     Client, Decision, ScreenError, MODEL,
 };
+use crate::ingest::{large_jpeg, large_png, read_capped_bytes};
 use bdm_domain::ingest::StoredMedia;
 use std::collections::BTreeSet;
 
@@ -28,6 +29,7 @@ fn reason(
     repo: &SqliteCatalog,
     m: &StoredMedia,
     side: u32,
+    original_upload: bool,
 ) -> Result<Option<&'static str>, IngestError> {
     let pending: bool = storage(repo.connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM duplicate_candidates WHERE (first_id=?1 OR second_id=?1) AND json_extract(metadata,'$.state')='pending')",
@@ -36,22 +38,47 @@ fn reason(
     if pending {
         return Ok(Some("pending_duplicate"));
     }
-    if repo
-        .agent_review_value(m.id)?
-        .is_some_and(|r| r["decision"] == "reject" && r["image_sha256"] == m.sha256)
-    {
+    if repo.agent_review_value(m.id)?.is_some_and(|r| {
+        r["decision"] == "recycled" || (r["decision"] == "reject" && r["image_sha256"] == m.sha256)
+    }) {
         return Ok(Some("pending_deletion"));
     }
     let (w, h) = m.dimensions();
     if w.min(h) < side {
         return Ok(Some("short_side"));
     }
-    let Ok(image) = image::open(&m.path) else {
-        return Ok(Some("decode_failed"));
+    // Same checked reduced decoders as import. No full decode on failure.
+    let reduced = if matches!(m.current_extension(), "png" | "jpg" | "jpeg")
+        && (w.max(h) > 16_384 || u64::from(w) * u64::from(h) > large_png::FULL_DECODE_BUDGET / 8)
+    {
+        let Ok(reduced) =
+            read_capped_bytes(&m.path).and_then(|bytes| match m.current_extension() {
+                "png" => large_png::import_preview(&bytes, (w, h), side, false),
+                _ => large_jpeg::import_preview(&bytes, (w, h), side),
+            })
+        else {
+            return Ok(Some("decode_failed"));
+        };
+        reduced
+    } else {
+        None
     };
-    if (image.width(), image.height()) != (w, h) {
-        return Ok(Some("dimensions_changed"));
-    }
+    let image = if let Some(thumbnail) = reduced {
+        // The legacy Google adapter submits original bytes, not this preview.
+        // Keep huge sources local even if compression puts them below 12 MiB.
+        if original_upload {
+            return Ok(Some("oversized_original"));
+        }
+        thumbnail
+    } else {
+        let Ok(image) = crate::ingest::open_bounded(&m.path) else {
+            return Ok(Some("decode_failed"));
+        };
+        if (image.width(), image.height()) != (w, h) {
+            return Ok(Some("dimensions_changed"));
+        }
+        image
+    };
     let sample = image.thumbnail(96, 96).to_luma8();
     let (lo, hi) = sample
         .iter()
@@ -85,7 +112,7 @@ impl Scan {
         if expected.is_some_and(|sha| sha != m.sha256) {
             return Ok(json!({"media_id":id,"reason":"changed"}));
         }
-        if let Some(reason) = reason(repo, &m, self.side)? {
+        if let Some(reason) = reason(repo, &m, self.side, self.upload)? {
             return Ok(json!({"media_id":id,"reason":reason}));
         }
         if self.pipeline.is_some()

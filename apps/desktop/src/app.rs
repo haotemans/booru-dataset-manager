@@ -10,6 +10,7 @@ pub enum Dialog {
     CharacterRelations,
     Similarity,
     Media(usize),
+    Recycle,
     Delete { return_media: Option<usize> },
     DeleteCollections(crate::collections::CollectionDeletion),
 }

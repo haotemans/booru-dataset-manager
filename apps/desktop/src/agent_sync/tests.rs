@@ -1,0 +1,823 @@
+use super::*;
+use bdm_domain::{
+    catalog::{CollectionKind, SourceTag},
+    editing::CropRect,
+    ingest::{SourcePost, StoredMedia},
+    sources::SourceProvider,
+};
+use bdm_infrastructure::{catalog::SqliteCatalog, editing};
+use bdm_ports::{CollectionRepository, IngestError, IngestRepository, MediaProvider};
+use eframe::egui;
+use md5::{Digest, Md5};
+use std::{path::Path, sync::atomic::AtomicBool};
+
+struct Provider(Vec<u8>);
+impl MediaProvider for Provider {
+    fn posts(&self, _: &str, _: Option<i64>) -> Result<Vec<SourcePost>, IngestError> {
+        Ok(Vec::new())
+    }
+    fn download(&self, _: &SourcePost, path: &Path, _: &AtomicBool) -> Result<(), IngestError> {
+        std::fs::write(path, &self.0).map_err(|_| IngestError::Storage)
+    }
+}
+struct Fixture {
+    app: BdmApp,
+    repo: SqliteCatalog,
+    media: StoredMedia,
+    ctx: egui::Context,
+    _directory: tempfile::TempDir,
+}
+fn fixture() -> Fixture {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("catalog.sqlite3");
+    let mut repo = SqliteCatalog::open(&path).unwrap();
+    let collection = repo
+        .add(
+            CollectionKind::Artist,
+            &SourceTag {
+                provider: SourceProvider::Danbooru,
+                id: 1,
+                name: "sync_artist".into(),
+                category: 1,
+                post_count: 1,
+            },
+        )
+        .unwrap()
+        .record
+        .id;
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(1024, 800, image::Rgb([30, 60, 90]))
+        .write_to(&mut bytes, image::ImageFormat::Jpeg)
+        .unwrap();
+    let provider = Provider(bytes.into_inner());
+    let post = SourcePost {
+        provider: SourceProvider::Danbooru,
+        id: 99,
+        md5: format!("{:x}", Md5::digest(&provider.0)),
+        file_url: Some("https://cdn.danbooru.donmai.us/original/test.jpg".into()),
+        file_ext: "jpg".into(),
+        file_size: provider.0.len() as u64,
+        image_width: 1024,
+        image_height: 800,
+        tag_string: "sync_artist blue".into(),
+        tag_string_artist: "sync_artist".into(),
+        tag_string_character: String::new(),
+        tag_string_general: "blue".into(),
+        tag_string_copyright: String::new(),
+        tag_string_meta: String::new(),
+        rating: "g".into(),
+        is_deleted: false,
+    };
+    repo.import(
+        &post,
+        &directory.path().join("library"),
+        collection,
+        800,
+        &AtomicBool::new(false),
+        &provider,
+    )
+    .unwrap();
+    let media = repo.list_media().unwrap().remove(0);
+    let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), false, None);
+    app.catalog.path = Some(path);
+    app.reload_media().unwrap();
+    app.open_media(media.id as usize);
+    let ctx = egui::Context::default();
+    app.poll_agent_changes(&ctx);
+    Fixture {
+        app,
+        repo,
+        media,
+        ctx,
+        _directory: directory,
+    }
+}
+fn external_crop(f: &mut Fixture) -> StoredMedia {
+    let preview = editing::native_crop_preview(
+        &f.media,
+        CropRect {
+            x: 4,
+            y: 4,
+            width: 1016,
+            height: 792,
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    f.repo.commit_repair(f.media.id, &preview).unwrap()
+}
+fn loaded_size(f: &mut Fixture) -> [usize; 2] {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(texture) = f.app.review_texture(&f.ctx, f.media.id as usize) {
+            return texture.size();
+        }
+        assert!(
+            f.app.ingest.detail_error.is_none(),
+            "{:?}",
+            f.app.ingest.detail_error
+        );
+        assert!(Instant::now() < deadline, "Image decode never completed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+#[test]
+fn native_changes_without_audit_refresh_the_desktop() {
+    let mut f = fixture();
+    let id = f.media.id as usize;
+    let path = f.app.catalog.path.as_deref().unwrap();
+    let before = bdm_infrastructure::agent::snapshot(path).unwrap().revision;
+    f.repo.set_media_keep(f.media.id, true).unwrap();
+    assert_eq!(
+        bdm_infrastructure::agent::snapshot(path).unwrap().revision,
+        before
+    );
+    f.app.agent_sync.last_poll = None;
+    f.app.poll_agent_changes(&f.ctx);
+    assert!(f.app.ingest.stored[&id].keep);
+    assert!(
+        f.app
+            .library
+            .media
+            .iter()
+            .find(|m| m.id == id)
+            .unwrap()
+            .keep
+    );
+}
+
+#[test]
+fn ai_and_native_annotation_changes_are_visible_without_restarting_clients() {
+    use bdm_infrastructure::agent::AgentService;
+    use serde_json::json;
+    let mut f = fixture();
+    let service = AgentService::open(
+        f.app.catalog.path.as_deref().unwrap(),
+        f._directory.path(),
+        &f._directory.path().join("library"),
+        true,
+    )
+    .unwrap();
+    let view = service.execute("view", json!({"media_id":f.media.id}));
+    assert!(!view.is_error, "{}", view.metadata);
+    let saved = service.execute(
+        "annotate",
+        json!({"media_id":f.media.id,"expected_sha256":f.media.sha256,
+                "caption":"A blue rectangle.","reason":"Observed pixels","model":"test"}),
+    );
+    assert!(!saved.is_error, "{}", saved.metadata);
+    f.app.agent_sync.last_poll = None;
+    f.app.poll_agent_changes(&f.ctx);
+    assert!(
+        f.app.workflows.artifacts[&(f.media.id as usize, "caption".into())]
+            .content
+            .contains("A blue rectangle.")
+    );
+    f.repo
+        .write_artifact(
+            &f.media,
+            "caption",
+            "Locally edited description.",
+            "manual",
+            "complete",
+        )
+        .unwrap();
+    let latest = service.execute("view", json!({"media_id":f.media.id}));
+    assert!(!latest.is_error, "{}", latest.metadata);
+    assert!(latest
+        .metadata
+        .to_string()
+        .contains("Locally edited description."));
+}
+
+#[test]
+fn native_external_crop_refreshes_path_and_failed_texture_without_agent_audit() {
+    let mut f = fixture();
+    let id = f.media.id as usize;
+    f.app.load_review_original(&f.ctx, id);
+    assert_eq!(loaded_size(&mut f), [1024, 800]);
+    let changed = external_crop(&mut f);
+    assert!(!f.media.path.exists());
+    assert!(changed.path.is_file());
+    f.app.ingest.detail_texture = None;
+    f.app.ingest.detail_error = Some((id, "Unable to read old JPEG path".into()));
+    f.app.agent_sync.last_poll = None;
+    f.app.poll_agent_changes(&f.ctx);
+    assert_eq!(f.app.ingest.stored[&id].path, changed.path);
+    assert!(f.app.ingest.detail_error.is_none());
+    assert_eq!(loaded_size(&mut f), [992, 768]);
+    assert!(matches!(f.app.dialog,Some(crate::app::Dialog::Media(current)) if current==id));
+    // Reloading is read-only and must not create a stream of new revisions.
+    let revision = bdm_infrastructure::agent::snapshot(f.app.catalog.path.as_deref().unwrap())
+        .unwrap()
+        .revision;
+    f.app.agent_sync.last_poll = None;
+    f.app.poll_agent_changes(&f.ctx);
+    assert_eq!(
+        revision,
+        bdm_infrastructure::agent::snapshot(f.app.catalog.path.as_deref().unwrap())
+            .unwrap()
+            .revision
+    );
+}
+#[test]
+fn retry_refreshes_stale_jpeg_path_before_decoder_and_local_edit_defers_polling() {
+    let mut f = fixture();
+    let id = f.media.id as usize;
+    let changed = external_crop(&mut f);
+    f.app.image_editor.visible = true;
+    f.app.agent_sync.last_poll = None;
+    f.app.poll_agent_changes(&f.ctx);
+    assert_eq!(f.app.ingest.stored[&id].path, f.media.path);
+    f.app.image_editor.visible = false;
+    // Retry heals the stale path even before the periodic poll runs.
+    f.app.load_review_original(&f.ctx, id);
+    assert_eq!(f.app.ingest.stored[&id].path, changed.path);
+    assert_eq!(loaded_size(&mut f), [992, 768]);
+}
+
+impl Fixture {
+    fn connection(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.app.catalog.path.as_deref().unwrap()).unwrap()
+    }
+    fn tick(&mut self) {
+        self.app.agent_sync.last_poll = None;
+        self.app.poll_agent_changes(&self.ctx);
+        assert!(self.app.form_error.is_empty(), "{}", self.app.form_error);
+    }
+    fn agent(&self) -> bdm_infrastructure::agent::AgentService {
+        bdm_infrastructure::agent::AgentService::open(
+            self.app.catalog.path.as_deref().unwrap(),
+            self._directory.path(),
+            &self._directory.path().join("library"),
+            true,
+        )
+        .unwrap()
+    }
+}
+
+#[test]
+fn page_coalesces_edits_and_resumes_after_editor_and_observer_disconnect() {
+    use bdm_infrastructure::ai::{AnnotationDetails, TrainingAnnotation};
+    let mut f = fixture();
+    let id = f.media.id as usize;
+    let checks = f.app.agent_sync.checks.dispatched;
+    let cursor = f.app.agent_sync.cursor.clone();
+    f.app.image_editor.cropping = true;
+    f.repo
+        .write_artifact(
+            &f.media,
+            "caption",
+            "Current caption.",
+            "manual",
+            "complete",
+        )
+        .unwrap();
+    f.repo.review_artifact(f.media.id, "caption").unwrap();
+    let details = AnnotationDetails {
+        training: Some(TrainingAnnotation {
+            short_caption: Some("Blue rectangle.".to_owned()),
+            ..Default::default()
+        }),
+        image_sha256: Some(f.media.sha256.clone()),
+        ..Default::default()
+    };
+    f.repo
+        .save_annotation_details(f.media.id, &details)
+        .unwrap();
+    f.tick();
+    assert_eq!(cursor, f.app.agent_sync.cursor);
+    assert!(!f.app.library.media[0].caption);
+    f.app.image_editor.cropping = false;
+    f.app.agent_sync.observer = None;
+    f.tick();
+    assert_eq!(f.app.agent_sync.patched, 1);
+    assert_eq!(f.app.agent_sync.snapshots, 1);
+    assert_eq!(f.app.agent_sync.checks.dispatched, checks);
+    assert!(f.app.library.media[0].caption);
+    assert_eq!(f.app.workflows.annotation_details[&id], details);
+    assert_eq!(
+        f.repo.list_annotation_details().unwrap()[&f.media.id],
+        details
+    );
+    assert!(f.app.workflows.artifacts[&(id, "caption".into())].reviewed);
+    f.connection()
+        .execute(
+            "UPDATE text_artifacts SET is_current=0 WHERE kind='caption'",
+            [],
+        )
+        .unwrap();
+    f.tick();
+    assert!(!f.app.library.media[0].caption);
+    assert!(!f
+        .app
+        .workflows
+        .artifacts
+        .contains_key(&(id, "caption".into())));
+    assert_eq!(f.app.agent_sync.patched, 2);
+}
+
+#[test]
+fn failed_page_is_retried_and_retention_gap_takes_one_snapshot() {
+    let mut f = fixture();
+    let conn = f.connection();
+    let cursor = f.app.agent_sync.cursor.clone();
+    conn.execute("UPDATE media SET metadata='invalid',keep=1", [])
+        .unwrap();
+    f.app.agent_sync.last_poll = None;
+    f.app.poll_agent_changes(&f.ctx);
+    assert!(!f.app.form_error.is_empty());
+    assert_eq!(cursor, f.app.agent_sync.cursor);
+    assert!(!f.app.library.media[0].keep);
+    f.app.form_error.clear();
+    conn.execute(
+        "UPDATE media SET metadata=?1",
+        [serde_json::to_string(&f.media).unwrap()],
+    )
+    .unwrap();
+    f.tick();
+    assert!(f.app.library.media[0].keep);
+    conn.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<8400)
+        INSERT INTO bdm_catalog_evt_v1(topic,entity_id,operation) SELECT 'job',i,'update' FROM n;
+        UPDATE media SET keep=0;",
+    )
+    .unwrap();
+    f.tick();
+    assert!(!f.app.library.media[0].keep);
+    assert_eq!(f.app.agent_sync.snapshots, 2);
+    f.tick();
+    assert_eq!(f.app.agent_sync.snapshots, 2);
+}
+
+#[test]
+fn membership_and_source_updates_repair_cover_and_recycle_restore_real_bytes() {
+    use serde_json::json;
+    let mut f = fixture();
+    let db = f.connection();
+    let id = f.media.id as usize;
+    let collection = *f.media.collections.first().unwrap() as usize;
+    db.execute_batch("INSERT INTO media(id,md5,metadata) SELECT 999,'other',metadata FROM media LIMIT 1;
+        INSERT INTO collection_media SELECT id,999 FROM collections;
+        INSERT INTO media_sources(provider,media_id,post_id,metadata) VALUES('gelbooru',999,10,'{}');").unwrap();
+    f.tick();
+    assert_eq!(
+        f.app.ingest.collection_summaries[&collection],
+        (2, Some(999))
+    );
+    assert!(f.app.ingest.source_providers[&999].contains(&SourceProvider::Gelbooru));
+    db.execute_batch(
+        "DELETE FROM collection_media WHERE media_id=999;
+        DELETE FROM media_sources WHERE media_id=999;
+        DELETE FROM media WHERE id=999;",
+    )
+    .unwrap();
+    f.tick();
+    assert_eq!(
+        f.app.ingest.collection_summaries[&collection],
+        (1, Some(id))
+    );
+    assert!(!f.app.ingest.source_providers.contains_key(&999));
+    let s = f.agent();
+    let ok = |op, args| {
+        let reply = s.execute(op, args);
+        assert!(!reply.is_error, "{}", reply.metadata);
+        reply.metadata
+    };
+    let recycle = |mut args: serde_json::Value| {
+        let preview = ok("recycle", args.clone());
+        args["expected_plan_sha256"] = preview["plan_sha256"].clone();
+        assert_eq!(ok("recycle", args)["applied"], true);
+    };
+    let before = std::fs::read(&f.media.path).unwrap();
+    ok("view", json!({"media_id":id}));
+    ok(
+        "assess",
+        json!({"media_id":id,"expected_sha256":f.media.sha256,"decision":"reject","stage":"final","style":"illustration","reason":"Fixture","model":"test","retained_elements":[]}),
+    );
+    f.tick();
+    assert!(f.app.pending_deletion.contains(&id));
+    f.app.open_deletion_review(Some(id));
+    f.app.cancel_deletion(Some(id));
+    assert!(f.app.dialog.is_none());
+    assert!(f.app.pending_deletion.contains(&id));
+    recycle(json!({"action":"stage","media_ids":[id],"actor":"test","policy_version":"test"}));
+    f.tick();
+    assert!(f.app.library.media.is_empty());
+    assert!(f.app.pending_deletion.is_empty());
+    assert!(f.app.dialog.is_none());
+    assert!(f.app.ingest.collection_summaries.is_empty());
+    assert_eq!(f.app.agent_sync.snapshots, 1);
+    f.app.reload_media().unwrap();
+    assert!(f.app.library.media.is_empty());
+    assert_eq!(
+        ok("recycle", json!({"action":"list"}))["items"][0]["media_id"],
+        id
+    );
+    recycle(json!({"action":"restore","media_ids":[id],"actor":"test"}));
+    f.tick();
+    assert_eq!(f.app.agent_sync.snapshots, 2);
+    assert_eq!(f.app.ingest.stored[&id], f.media);
+    assert_eq!(
+        f.app.ingest.collection_summaries[&collection],
+        (1, Some(id))
+    );
+    assert!(f.app.pending_deletion.is_empty());
+    assert_eq!(std::fs::read(&f.media.path).unwrap(), before);
+}
+
+#[test]
+fn switch_catalog_rebuilds_even_with_overlapping_media_ids() {
+    let mut f = fixture();
+    let mut second = fixture();
+    let id = f.media.id as usize;
+    second.repo.set_media_keep(second.media.id, true).unwrap();
+    f.app.pending_deletion.insert(id);
+    f.app.selected_media.insert(id);
+    f.app.catalog.path.clone_from(&second.app.catalog.path);
+    f.tick();
+    assert!(f
+        .app
+        .agent_sync
+        .bound_to(second.app.catalog.path.as_deref().unwrap()));
+    assert!(f.app.library.media[0].keep);
+    assert_eq!(f.app.ingest.stored[&id].path, second.media.path);
+    assert!(f.app.pending_deletion.is_empty() && f.app.selected_media.is_empty());
+    assert!(f.app.dialog.is_none());
+    second.repo.set_media_keep(second.media.id, false).unwrap();
+    f.tick();
+    assert!(!f.app.library.media[0].keep);
+}
+
+#[test]
+fn task_control_and_idle_writes_do_not_read_media_or_probe_paths() {
+    use serde_json::json;
+    let mut f = fixture();
+    let s = f.agent();
+    let checks = f.app.agent_sync.checks.dispatched;
+    let job = s.execute("job_submit",json!({"mode":"annotate","request_id":"test","media_ids":[f.media.id],"outputs":["caption"]}));
+    assert!(!job.is_error, "{}", job.metadata);
+    f.tick();
+    let id = job.metadata["job_id"].as_i64().unwrap();
+    assert_eq!(f.app.workflows.jobs[0].id, id);
+    for action in ["pause", "resume"] {
+        let reply = s.execute("job_control", json!({"job_id":id, "action":action}));
+        assert!(!reply.is_error, "{}", reply.metadata);
+        f.tick();
+        assert_eq!(f.app.workflows.jobs[0].state == "paused", action == "pause");
+    }
+    f.connection()
+        .execute(
+            "INSERT INTO audit_log(action,metadata) VALUES('idle','{}')",
+            [],
+        )
+        .unwrap();
+    for _ in 0..3 {
+        f.tick();
+    }
+    assert_eq!(f.app.agent_sync.patched, 0);
+    assert_eq!(f.app.agent_sync.snapshots, 1);
+    assert_eq!(f.app.agent_sync.checks.dispatched, checks);
+}
+
+#[test]
+fn browsing_keeps_selection_while_a_thousand_annotations_drain_in_four_pages() {
+    let mut f = fixture();
+    let db = f.connection();
+    let id = f.media.id as usize;
+    f.app.dialog = None;
+    f.app.gallery = true;
+    f.app.selected_media.insert(id);
+    crate::theme::setup(&f.ctx);
+    let before = f.app.agent_sync.checks.dispatched;
+    let tx = db.unchecked_transaction().unwrap();
+    for i in 0..1_000 {
+        assert_eq!(tx.execute("UPDATE text_artifacts SET content=?1 WHERE media_id=?2 AND kind='tags' AND is_current=1",rusqlite::params![format!("sky, frame_{i}"),id]).unwrap(),1);
+    }
+    tx.commit().unwrap();
+    let mut pages = 0;
+    loop {
+        let _ = f.ctx.run(egui::RawInput::default(), |ctx| {
+            f.app.agent_sync.last_poll = None;
+            f.app.poll_agent_changes(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| f.app.gallery_page(ui));
+        });
+        pages += 1;
+        assert!(pages <= 4);
+        if !f.app.agent_sync.backlog {
+            break;
+        }
+    }
+    assert_eq!(pages, 4);
+    assert_eq!(
+        f.app.workflows.artifacts[&(id, "tags".into())].content,
+        "sky, frame_999"
+    );
+    assert_eq!(f.app.agent_sync.patched, 4);
+    assert!(f.app.selected_media.contains(&id));
+    assert_eq!(f.app.agent_sync.snapshots, 1);
+    assert_eq!(f.app.agent_sync.checks.dispatched, before);
+}
+
+#[test]
+fn recrop_cancels_manual_rejection_and_bad_switch_never_reuses_previous_ids() {
+    let mut f = fixture();
+    f.app.reject_media(f.media.id as usize);
+    external_crop(&mut f);
+    f.tick();
+    assert!(f.app.pending_deletion.is_empty());
+    let path = f._directory.path().join("invalid.sqlite3");
+    std::fs::write(&path, b"invalid").unwrap();
+    f.app.open_catalog(&path);
+    assert!(f.app.catalog.error.is_some());
+    assert!(f.app.ingest.stored.is_empty());
+    assert!(f.app.library.media.is_empty());
+    assert!(f.app.workflows.artifacts.is_empty());
+    assert!(f.app.agent_sync.cursor.is_none());
+    assert!(f.app.dialog.is_none());
+}
+
+#[test]
+fn file_check_is_bounded_and_late_replies_do_not_cross_paths() {
+    let mut f = fixture();
+    for id in 2..=600 {
+        let mut media = f.media.clone();
+        media.id = id;
+        media.path.set_extension("missing");
+        f.app.ingest.stored.insert(id as usize, media);
+    }
+    f.app.check_originals();
+    assert_eq!(f.app.agent_sync.checks.dispatched, 0);
+    f.app.agent_sync.checks.poll(&f.ctx, &f.app.ingest.stored);
+    assert_eq!(f.app.agent_sync.checks.dispatched, 512);
+    f.app
+        .ingest
+        .stored
+        .get_mut(&100)
+        .unwrap()
+        .path
+        .clone_from(&f.media.path);
+    f.app.agent_sync.checks.changed(100, true);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while f.app.agent_sync.checks.pending() {
+        assert!(Instant::now() < deadline);
+        f.app.poll_agent_changes(&f.ctx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(f.app.ingest.missing_originals, 598);
+    assert_eq!(f.app.agent_sync.checks.dispatched, 601);
+    assert!(!f.app.agent_sync.checks.interrupted);
+}
+
+// Synthetic metadata shares a single real file path; this measures controller
+// synchronization only, not decoding/rendering one million images.
+#[test]
+#[ignore = "1M synthetic rows; needs >=2 GiB RAM and free temporary space"]
+fn million_row_desktop_delta() {
+    #[cfg(target_os = "linux")]
+    fn cpu_ns() -> u64 {
+        std::fs::read_to_string("/proc/thread-self/schedstat")
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse().ok())
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn cpu_ns() -> u64 {
+        0
+    }
+    let mut f = fixture();
+    let db = f.connection();
+    let template = serde_json::json!({
+        "id": 0, "path": f.media.path, "thumbnail": "fixture-thumb.png", "sha256": "0".repeat(64),
+        "collections": [], "keep": false, "post": {
+            "id": 1, "file_size": 1024, "image_width": 1024, "image_height": 1024,
+            "tag_string": "artist sky", "tag_string_artist": "artist", "tag_string_character": "",
+            "rating": "g", "is_deleted": false
+        }
+    })
+    .to_string();
+    db.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<1000000)
+        INSERT INTO media(id,md5,metadata) SELECT i,printf('%032x',i),?1 FROM n",
+        [template],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO text_artifacts(media_id,kind,content,sha256,provenance,state)
+        SELECT id,'tags','seed','hash','manual','complete' FROM media WHERE id>999000",
+        [],
+    )
+    .unwrap();
+    let start = Instant::now();
+    f.app.reload_media().unwrap();
+    assert_eq!(f.app.library.media.len(), 1_000_000);
+    println!(
+        "initial metadata rebuild ms={}",
+        start.elapsed().as_millis()
+    );
+    let start = Instant::now();
+    while f.app.agent_sync.checks.pending() {
+        f.app.poll_agent_changes(&f.ctx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    f.tick();
+    println!(
+        "separate presence check ms={} calls={}",
+        start.elapsed().as_millis(),
+        f.app.agent_sync.checks.dispatched
+    );
+    let snapshots = f.app.agent_sync.snapshots;
+    let probes = f.app.agent_sync.checks.dispatched;
+    for count in [1, 1000] {
+        let patched = f.app.agent_sync.patched;
+        let mut times = Vec::new();
+        let mut cpu = Vec::new();
+        let mut max_page_us = 0;
+        let mut total_pages = 0;
+        for i in 0..21 {
+            let label = format!("sky, sample_{count}_{i}");
+            assert_eq!(db.execute("UPDATE text_artifacts SET content=?1 WHERE media_id>?2 AND is_current=1 AND kind='tags'",
+                rusqlite::params![label,1_000_000-count]).unwrap(),count);
+            let before = cpu_ns();
+            let start = Instant::now();
+            loop {
+                let page = Instant::now();
+                f.tick();
+                max_page_us = max_page_us.max(page.elapsed().as_micros());
+                total_pages += 1;
+                if !f.app.agent_sync.backlog {
+                    break;
+                }
+            }
+            times.push(start.elapsed().as_micros());
+            cpu.push(cpu_ns().saturating_sub(before) / 1000);
+            for id in 1_000_001 - count..=1_000_000 {
+                assert_eq!(
+                    f.app.workflows.artifacts[&(id, "tags".into())].content,
+                    label
+                );
+            }
+        }
+        assert_eq!(f.app.agent_sync.snapshots, snapshots);
+        assert_eq!(f.app.agent_sync.checks.dispatched, probes);
+        assert_eq!(f.app.agent_sync.patched - patched, count * 21);
+        assert_eq!(total_pages, 21 * count.div_ceil(256));
+        let initial = times.remove(0);
+        times.sort_unstable();
+        cpu.sort_unstable();
+        println!("1M count={count} patched={} pages={} list_media=0 path_checks=0 first_us={initial} warm_p50_us={} warm_p95_us={} max_page_us={max_page_us} main_thread_cpu_median_us={} warm_us={times:?}",count*21,total_pages,times[9],times[18],cpu[10]);
+    }
+    #[cfg(target_os = "linux")]
+    for line in std::fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .filter(|line| {
+            line.starts_with("VmRSS")
+                || line.starts_with("VmHWM")
+                || line.starts_with("Cpus_allowed_list")
+        })
+    {
+        println!("{line}");
+    }
+}
+
+#[test]
+fn replacing_catalog_at_same_path_stops_replay_until_explicit_reopen() {
+    let Fixture {
+        mut app,
+        repo,
+        ctx,
+        _directory,
+        ..
+    } = fixture();
+    let path = app.catalog.path.clone().unwrap();
+    // Not every filesystem exposes file identity / creation time.
+    let identity_available = app.agent_sync.file.is_some();
+    drop(repo);
+    app.agent_sync.observer = None;
+    app.pending_deletion.insert(1);
+    std::fs::rename(&path, path.with_extension("old")).unwrap();
+    let mut replacement = SqliteCatalog::open(&path).unwrap();
+    replacement.add_query("replacement").unwrap();
+    drop(replacement);
+    if identity_available {
+        app.agent_sync.last_poll = None;
+        app.poll_agent_changes(&ctx);
+        assert_eq!(app.catalog.error, Some(bdm_ports::CatalogError::Storage));
+        assert!(app.agent_sync.cursor.is_none() && app.pending_deletion.is_empty());
+        assert!(app.library.media.is_empty() && app.ingest.stored.is_empty());
+    }
+    app.open_catalog(&path);
+    assert!(app.pending_deletion.is_empty() && app.ingest.stored.is_empty());
+    assert!(app.catalog.error.is_none());
+    assert_eq!(app.library.queries[0].tag, "replacement");
+    assert!(app.agent_sync.cursor.is_some());
+}
+
+#[test]
+fn human_review_clicks_preflight_quarantine_and_restore_without_snapshot_or_file_deletion() {
+    fn frame(f: &mut Fixture, events: Vec<egui::Event>, label: &str) -> Option<egui::Pos2> {
+        let output = f.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1050.0, 720.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| f.app.show_dialog(ctx),
+        );
+        output.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+    }
+    fn click(f: &mut Fixture, label: &str) {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let center = loop {
+            if frame(f, vec![], label).is_some() {
+                frame(f, vec![], label);
+                if let Some(point) = frame(f, vec![], label) {
+                    break point;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Button missing: {label}; {}",
+                f.app.form_error
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        for pressed in [true, false] {
+            frame(
+                f,
+                vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                label,
+            );
+        }
+        while f.app.media_review.recycle.busy() {
+            assert!(
+                Instant::now() < deadline,
+                "Background check not completed: {label}"
+            );
+            frame(f, vec![], label);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let mut f = fixture();
+    crate::theme::setup(&f.ctx);
+    f.app.prefs.root = f._directory.path().join("library").display().to_string();
+    let id = f.media.id as usize;
+    let originals = || {
+        [
+            f.media.path.clone(),
+            f.media.path.with_extension("tags.txt"),
+            f.media.path.with_extension("txt"),
+        ]
+    };
+    let paths = originals();
+    let contents = || {
+        paths
+            .iter()
+            .map(|p| std::fs::read(p).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let before = contents();
+    f.app.reject_media(id);
+    f.app.open_deletion_review(Some(id));
+    click(&mut f, "预检本批");
+    assert_eq!(f.app.ingest.stored[&id], f.media);
+    assert!(f.repo.recycled_media_ids().unwrap().is_empty());
+    click(&mut f, "确认移入回收站 · 1 张");
+    assert!(f.app.library.media.is_empty());
+    assert!(f.app.dialog.is_none());
+    assert_eq!(f.repo.recycled_media_ids().unwrap(), BTreeSet::from([id]));
+    assert_eq!(contents(), before);
+    f.app.open_recycle(&f.ctx);
+    // The background result stays bound to its original gallery until polled.
+    assert!(f.app.media_review.recycle.busy());
+    let current = f.app.catalog.path.clone();
+    let other = f._directory.path().join("other.sqlite");
+    f.app.open_catalog(&other);
+    assert_eq!(f.app.catalog.path, current);
+    assert!(!other.exists());
+    assert!(f.app.form_error.contains("切换图库"));
+    click(&mut f, "恢复整批");
+    assert_eq!(f.repo.recycled_media_ids().unwrap(), BTreeSet::from([id]));
+    click(&mut f, "确认恢复");
+    assert!(f.repo.recycled_media_ids().unwrap().is_empty());
+    assert_eq!(f.app.ingest.stored[&id], f.media);
+    assert_eq!(f.app.agent_sync.snapshots, 1);
+    assert_eq!(contents(), before);
+}

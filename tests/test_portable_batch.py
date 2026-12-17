@@ -111,6 +111,86 @@ class PortableBatchTests(unittest.TestCase):
         self.assertEqual(item["edit"]["crop"], [3, 4, 800, 800])
         self.assertFalse((received / "library" / "3").exists())
 
+    def test_unknown_trigger_and_imitation_feed_fail_closed(self):
+        for sql in [
+            "CREATE TRIGGER extra AFTER UPDATE ON media BEGIN SELECT 1; END",
+            "CREATE TRIGGER bdm_catalog_evt_media_update AFTER UPDATE ON media BEGIN SELECT 1; END",
+            "CREATE TABLE bdm_catalog_evt_v1(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE agent_refresh_subscriptions(id INTEGER PRIMARY KEY)",
+        ]:
+            with self.subTest(sql=sql), closing(sqlite3.connect(self.catalog)) as db:
+                db.execute(sql)
+                with self.assertRaises(BackupError):
+                    export_batch(self.data, 9, self.bundle)
+                self.assertFalse(self.bundle.exists())
+                kind, name = sql.split()[1:3]
+                db.execute(f"DROP {kind} {name.split('(')[0]}")
+
+    def install_fixture_holds(self, db):
+        db.executescript("""
+            ALTER TABLE media ADD COLUMN md5 TEXT;
+            CREATE TABLE agent_reviews(media_id INTEGER PRIMARY KEY REFERENCES media(id), decision TEXT, report TEXT);
+            CREATE TABLE deletion_journal(media_id INTEGER PRIMARY KEY REFERENCES media(id), metadata TEXT);
+            INSERT INTO agent_reviews VALUES
+                (1,'recycled','{"recycle":{"batch_id":"selected-fixture"}}'),
+                (3,'recycled','{"recycle":{"batch_id":"private unselected hold"}}');
+        """)
+        ddl = (Path(__file__).resolve().parents[1] /
+               "crates/infrastructure/src/agent/recycle/guard.sql").read_text(encoding="utf-8")
+        db.executescript(ddl)
+
+    def test_selected_recycle_remains_guarded_after_offline_transfer(self):
+        with closing(sqlite3.connect(self.catalog)) as db:
+            self.install_fixture_holds(db)
+        export_batch(self.data, 9, self.bundle)
+        received = self.root / "received"
+        import_batch(self.bundle / MANIFEST, received)
+        for catalog, expected_ids in [(self.catalog, [1, 3]), (received / DATABASE, [1])]:
+            with closing(sqlite3.connect(catalog)) as db:
+                self.assertEqual(db.execute(
+                    "SELECT media_id FROM agent_reviews WHERE decision='recycled' ORDER BY media_id"
+                ).fetchall(), [(ident,) for ident in expected_ids])
+                self.assertEqual(db.execute("SELECT report FROM agent_reviews WHERE media_id=1").fetchone(),
+                                 ('{"recycle":{"batch_id":"selected-fixture"}}',))
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "restore_recycled_media_first"):
+                    db.execute("INSERT INTO deletion_journal VALUES(1,'legacy intent')")
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "restore_recycled_media_first"):
+                    db.execute("UPDATE agent_reviews SET decision='defer' WHERE media_id=1")
+        self.assertNotIn(b"private unselected hold", (self.bundle / DATABASE).read_bytes())
+
+    def test_unguarded_or_imitation_recycle_objects_fail_closed(self):
+        with closing(sqlite3.connect(self.catalog)) as db:
+            self.install_fixture_holds(db)
+            db.executescript("""
+                DROP TRIGGER bdm_recycle_guard_review_update;
+                CREATE TRIGGER bdm_recycle_guard_review_update BEFORE UPDATE ON agent_reviews
+                BEGIN SELECT 1; END;
+            """)
+            with self.assertRaisesRegex(BackupError, "recycle guard schema"):
+                export_batch(self.data, 9, self.bundle)
+            objects = db.execute("SELECT type,name FROM sqlite_schema WHERE name GLOB 'bdm_recycle_guard_*'").fetchall()
+            for kind, name in objects:
+                db.execute(f'DROP {kind} "{name}"')
+            with self.assertRaisesRegex(BackupError, "Active recycle holds require"):
+                export_batch(self.data, 9, self.bundle)
+        self.assertFalse(self.bundle.exists())
+
+    def test_export_removes_host_bound_schedules_from_staged_copy_only(self):
+        schema = Path(__file__).resolve().parents[1] / "crates/infrastructure/src/agent/downloads/schema.sql"
+        with closing(sqlite3.connect(self.catalog)) as db, db:
+            db.executescript(schema.read_text(encoding="utf-8"))
+            db.execute("INSERT INTO ingest_jobs VALUES(4,5)")
+            db.execute("INSERT INTO agent_downloads VALUES(4,'initial','fingerprint','completed',0)")
+            db.execute("""INSERT INTO agent_refresh_subscriptions
+                VALUES(1,'scope',4,4,5,'safebooru',?,1800,0,'active',NULL)""",
+                ("d" * 64,))
+        export_batch(self.data, 9, self.bundle)
+        received = self.root / "scheduled-restore"
+        import_batch(self.bundle / MANIFEST, received)
+        for path, n in [(self.catalog, 1), (self.bundle / DATABASE, 0), (received / DATABASE, 0)]:
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM agent_refresh_subscriptions").fetchone(), (n,))
+
     def test_offline_export_then_import_from_json(self):
         export_batch(self.data, 9, self.bundle)
         self.assertNotIn(b"live-lease-secret", (self.bundle / DATABASE).read_bytes())
@@ -323,6 +403,9 @@ class RealCatalogTests(unittest.TestCase):
                 work_id = db.execute("SELECT id FROM agent_work WHERE media_id=?", (ids[1],)).fetchone()[0]
             manifest = export_batch(source, job, bundle, [extra])
             self.assertTrue(any(name.startswith("library-1/") for name in manifest["files"]))
+            with closing(sqlite3.connect(bundle / DATABASE)) as copy, closing(sqlite3.connect(source / DATABASE)) as live:
+                self.assertIsNone(copy.execute("SELECT 1 FROM bdm_catalog_evt_v1").fetchone())
+                self.assertIsNotNone(live.execute("SELECT 1 FROM bdm_catalog_evt_v1").fetchone())
             shutil.rmtree(source)
             shutil.rmtree(extra)
             import_batch(bundle / MANIFEST, received)

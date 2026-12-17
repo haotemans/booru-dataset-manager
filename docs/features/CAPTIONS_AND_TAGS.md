@@ -50,3 +50,117 @@ New successful image-based Tag and Caption jobs do **not** require a human text-
 This does not remove the **image upload authorization** step, which is a privacy/permission gate separate from text-result review.
 
 Training export already writes one image and same-basename `media_<id>.txt` in the export, choosing the current Tag or Caption artifact by the selected export mode. The internal `.tags.txt` filename is intentionally not used as the training sidecar.
+
+## Final-image training bundle (Agent v3, additive)
+
+A full current-image view advertises `training_instances_v1`. After a final
+`keep` with an explicit retained-elements inventory, `annotate` or
+`work_annotate` may submit a complete optional `training` object. A leased
+plan must request both `caption` and `regions`; a regular `caption` is
+still needed to fulfill the existing TXT target. Example field:
+
+```json
+{
+  "training": {
+    "short_caption": "Two figures face each other.",
+    "long_caption": "The figure at left wears a blue coat. The other figure stands at right in a white dress.",
+    "instances": [
+      {"instance_id":"left","character_tag":"hero","variant_tag":"hero_blue","bbox_1000_xyxy":[0,0,450,1000],"tags":["blue coat"],"caption":"The left figure wears a blue coat."},
+      {"instance_id":"right","character_tag":"hero","variant_tag":"hero_white","bbox_1000_xyxy":[510,120,984,990],"tags":["white dress"],"caption":"The right figure wears a white dress."}
+    ]
+  }
+}
+```
+
+The example assumes both variants occur in source metadata and have verified
+direct relations to the named character, and both clothing tags are verified
+general tags. Omit uncertain identity fields. The local validator cannot infer
+who is where. It rejects unknown bindings, duplicate IDs or boxes, unknown or
+noncanonical tags, known identity names in anonymous prose, empty bundles,
+out-of-bounds or empty regions. Limits: 64 instances, 64 tags per instance,
+2,048 bytes per short or instance caption, 8,192 per long caption, 128 KiB
+serialized bundle. Coordinates are integer edges relative to the top-left of
+the current image, 0–1000, with exclusive right/bottom. Use the existing
+floor(edge × source dimension / 1000) mapping for source pixels, not preview
+dimensions. `TrainingAnnotation::inline_bbox_caption()` derives inline box
+text; the structured data remains authoritative.
+
+Omit `training` to preserve a current bundle. If an imported bundle is stale,
+the full view hides it and sets `training_requires_refresh`; an independent
+successful save archives that stale bundle in the local audit log rather
+than binding old boxes to new pixels. Replacement requires `overwrite` and an
+unchanged lease revision, or `expected_annotation_revision` from a fresh
+standalone full view. Updated descriptions and instance records are stored
+together in `annotation_details.training`, keyed by the enclosing
+`image_sha256`, and included in the existing export index. They do not alter
+the raw sidecar or create additional TXT files. A passed local check does not
+verify visual accuracy, confidence, caption completeness, identity placement,
+or all cross-caption contradictions. Inspect the actual pixels.
+
+### Removing a fully cropped-out source identity (additive V2)
+
+When a first native crop excludes an entire named subject, retaining its
+source name in a new training prefix would be misleading. In the **same**
+`annotate` / `work_annotate` payload supply complete final `tags`, `caption`,
+and `training` (including all remaining visible instances). A leased plan
+must therefore authorize caption, tags and regions. Example training field
+when the right half is kept and the left-hand guest was entirely removed:
+
+```json
+{
+  "short_caption": "One figure wears blue.",
+  "instances": [
+    {"instance_id":"right","character_tag":"hero","variant_tag":"hero_blue","bbox_1000_xyxy":[50,25,980,900],"tags":["blue coat"],"caption":"A blue coat."}
+  ],
+  "cropped_out": {
+    "parent_sha256":"<SHA-256 of the inspected pre-crop image>",
+    "subjects":[{"source_tag":"guest","parent_bbox_1000_xyxy":[100,25,500,980]}]
+  }
+}
+```
+
+The SHA is also returned in the current full view's `current_edit` for a
+first crop. Exclusion boxes are **parent** coordinates; visible instance
+boxes still refer to the **final** image. Use the effective specific source
+tag, never an alias, approximate match or presumed hidden identity. Submit
+only a complete inventory. Partial intersections, ambiguous or protected
+identities, nested crops, resized crops, stale hashes, inconsistent counts,
+missing texts, rejected tags and manual/confirmed text block the projection.
+Do not drop uncertain subjects: defer for review instead. A successful save
+commits the bound text pair and annotation in one catalog transaction;
+the original tags, hierarchy and image stay unchanged. Later unrelated text
+changes block export until the projected texts and bindings are reconciled.
+Geometry checks do not prove the model located or identified people correctly.
+
+### Expression sheets (V2)
+
+Add an `expression_sheet` array to the final-image training bundle. Give the
+whole sheet a short and/or long caption. A cell refers to exactly one entry
+in `instances`; that entry supplies its visible box, optional verified
+character/variant, visual tags and factual regional caption. For example:
+
+```json
+{
+  "short_caption":"Two depictions face forward with different expressions.",
+  "instances":[
+    {"instance_id":"a","bbox_1000_xyxy":[0,0,500,1000],"caption":"The face at left smiles."},
+    {"instance_id":"b","bbox_1000_xyxy":[500,0,1000,1000],"caption":"The face at right frowns."}
+  ],
+  "expression_sheet":[
+    {"instance_id":"a","expression":"smiling","action":"Facing forward."},
+    {"instance_id":"b","expression":"frowning"}
+  ]
+}
+```
+
+Use 2–64 cells and cover **all** instances once. Expressions (256 bytes)
+and optional actions (512 bytes) follow the same anonymous prose rules.
+The save receipt and `annotations.jsonl` include `expression_layout`.
+The server groups overlapping horizontal and vertical projections of the
+**submitted** boxes. Only a full rectangular occupancy yields grid sizes
+and row-major IDs. Irregular/overlapping layouts retain the submitted
+boxes without invented grid positions. `same_character` compares bound base
+identities, not appearance or count, and is null if any identity is unknown.
+The export keeps the whole image; no automatic pixel detection, emotion
+classification or single-cell slicing is implied. Check the actual picture
+before using any inferred grid for further processing.

@@ -155,7 +155,10 @@ fn restore_stage(media: &StoredMedia, nonce: &str) -> Result<(), IngestError> {
     crate::ingest::publication::promote(&stage, media.path.parent().ok_or(IngestError::Integrity)?)
 }
 
-fn verify_delete_text(db: &rusqlite::Connection, media: &StoredMedia) -> Result<(), IngestError> {
+pub(crate) fn verify_delete_text(
+    db: &rusqlite::Connection,
+    media: &StoredMedia,
+) -> Result<(), IngestError> {
     for (kind, ext) in [("tags", "tags.txt"), ("caption", "txt")] {
         let saved: Option<String> = storage(
             db.query_row(
@@ -293,11 +296,16 @@ impl SqliteCatalog {
             self.connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
         )?;
-        storage(tx.execute(
-            "INSERT INTO audit_log(action,metadata) VALUES('tag_rules',?1)",
+        let changed = storage(tx.execute(
+            "UPDATE tag_rules SET metadata=?1 WHERE id=1 AND metadata IS NOT ?1",
             [&json],
         ))?;
-        storage(tx.execute("UPDATE tag_rules SET metadata=?1 WHERE id=1", [&json]))?;
+        if changed != 0 {
+            storage(tx.execute(
+                "INSERT INTO audit_log(action,metadata) VALUES('tag_rules',?1)",
+                [&json],
+            ))?;
+        }
         storage(tx.commit())
     }
     pub fn recover_workflows(&mut self) -> Result<(), IngestError> {
@@ -331,8 +339,24 @@ impl SqliteCatalog {
         )
     }
     pub fn review_artifact(&mut self, id: i64, kind: &str) -> Result<(), IngestError> {
-        storage(self.connection.execute("UPDATE text_artifacts SET reviewed=1,state='complete' WHERE media_id=?1 AND kind=?2 AND is_current=1",params![id,kind]))?;
-        self.audit("review_text", &format!("media={id} kind={kind}"))
+        let tx = storage(
+            self.connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
+        )?;
+        crate::agent::recycle::require_active(&tx, id)?;
+        let changed = storage(tx.execute(
+            "UPDATE text_artifacts SET reviewed=1,state='complete'
+             WHERE media_id=?1 AND kind=?2 AND is_current=1
+               AND (reviewed IS NOT 1 OR state IS NOT 'complete')",
+            params![id, kind],
+        ))?;
+        if changed != 0 {
+            storage(tx.execute(
+                "INSERT INTO audit_log(action,metadata) VALUES('review_text',?1)",
+                [format!("media={id} kind={kind}")],
+            ))?;
+        }
+        storage(tx.commit())
     }
     pub fn write_artifact(
         &mut self,
@@ -362,14 +386,15 @@ impl SqliteCatalog {
     }
 
     pub fn save_annotation_details(
-        &mut self,
+        &self,
         media_id: i64,
         details: &crate::ai::AnnotationDetails,
     ) -> Result<(), IngestError> {
         let json = storage(serde_json::to_string(details))?;
         storage(self.connection.execute(
             "INSERT INTO media_quality(media_id,aesthetic,watermark_free,provenance) VALUES(?1,NULL,NULL,?2)
-             ON CONFLICT(media_id) DO UPDATE SET provenance=excluded.provenance",
+             ON CONFLICT(media_id) DO UPDATE SET provenance=excluded.provenance
+             WHERE media_quality.provenance IS NOT excluded.provenance",
             params![media_id, json],
         ))?;
         Ok(())
@@ -389,16 +414,8 @@ impl SqliteCatalog {
         )?;
         let mut out = std::collections::BTreeMap::new();
         for (media_id, provenance) in rows {
-            if let Ok(details) = serde_json::from_str::<crate::ai::AnnotationDetails>(&provenance) {
-                if !details.text_regions.is_empty()
-                    || !details.visual_regions.is_empty()
-                    || !details.review_reasons.is_empty()
-                    || !details.special_elements.is_empty()
-                    || details.user_hint.is_some()
-                    || !details.schema_version.is_empty()
-                {
-                    out.insert(media_id, details);
-                }
+            if let Some(details) = crate::catalog::projection::annotation_details(&provenance) {
+                out.insert(media_id, details);
             }
         }
         Ok(out)
@@ -474,6 +491,7 @@ impl SqliteCatalog {
         state: &str,
         reviewed: bool,
     ) -> Result<(tempfile::NamedTempFile, std::path::PathBuf), IngestError> {
+        crate::agent::recycle::require_active(tx, media.id)?;
         let held: bool = storage(tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM deletion_journal WHERE media_id=?1)",
             [media.id],
@@ -608,6 +626,7 @@ impl SqliteCatalog {
     ) -> Result<CharacterHierarchyCheck, IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        crate::agent::recycle::require_active(&self.connection, media_id)?;
         let mut media = self
             .media_by_id(media_id)?
             .ok_or(IngestError::InvalidMedia)?;
@@ -710,7 +729,18 @@ impl SqliteCatalog {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
         let media = self.list_media()?;
-        let held = self.held_deletion_ids()?;
+        // Never overwrite a manual sidecar while a logical hold is active.
+        // Keep the legacy deletion recovery queue independent of recycle holds.
+        let mut query = storage(self.connection.prepare(
+            "SELECT media_id FROM deletion_journal
+             UNION SELECT media_id FROM agent_reviews WHERE decision='recycled'
+             ORDER BY media_id",
+        ))?;
+        let held: Vec<i64> = storage(
+            query
+                .query_map([], |r| r.get(0))
+                .and_then(|rows| rows.collect()),
+        )?;
         for artifact in self.list_artifacts()? {
             if held.binary_search(&artifact.media_id).is_ok() {
                 continue;
@@ -1017,6 +1047,9 @@ impl SqliteCatalog {
         survivor: Option<i64>,
         reason: &str,
     ) -> Result<(), IngestError> {
+        for id in ids.iter().copied().chain(survivor) {
+            crate::agent::recycle::require_active(&self.connection, id)?;
+        }
         self.recover_overwrites_locked()?;
         let all = ids
             .iter()

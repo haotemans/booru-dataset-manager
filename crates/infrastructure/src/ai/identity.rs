@@ -58,6 +58,16 @@ pub(crate) fn verified_visual_tags(tags: &[String], rules: &TagRules) -> Vec<Str
 
 /// One deterministic check shared by validation, vocabulary hints and rejection reports.
 pub(crate) fn check_visual_tag(tag: &str, rules: &TagRules) -> Result<String, &'static str> {
+    check_visual_tag_with_source(tag, rules, &BTreeSet::new())
+}
+
+/// Reuse the local visual vocabulary for instance tags without cloning the full
+/// TagRules dictionary for each exported image. Catalog evidence has precedence.
+pub(super) fn check_visual_tag_with_source(
+    tag: &str,
+    rules: &TagRules,
+    source_general: &BTreeSet<&str>,
+) -> Result<String, &'static str> {
     let candidate = tag
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -93,6 +103,11 @@ pub(crate) fn check_visual_tag(tag: &str, rules: &TagRules) -> Result<String, &'
         Some(0) => Err("protected_tag"),
         Some(1 | 3 | 4) => Err("identity_merged_locally"),
         Some(_) => Err("not_general_category"),
+        None if source_general.contains(canonical.as_str())
+            && !rules.protected.contains(&canonical) =>
+        {
+            Ok(canonical.replace('_', " "))
+        }
         None => Err("unknown_category"),
     }
 }
@@ -117,20 +132,16 @@ pub(crate) fn caption_mentions_identity(
     rules: &TagRules,
     copyright_tags: &str,
 ) -> bool {
-    let lowercase = caption.to_lowercase();
-    if [
-        "artist:",
-        "character:",
-        "copyright:",
-        "franchise:",
-        "series:",
-        "@",
-    ]
-    .iter()
-    .any(|prefix| lowercase.contains(prefix))
-    {
-        return true;
-    }
+    captions_mention_identity(std::iter::once(caption), names, rules, copyright_tags)
+}
+
+/// Build one identity index per image, not once per caption or instance.
+pub(super) fn captions_mention_identity<'a>(
+    mut captions: impl Iterator<Item = &'a str>,
+    names: &NormalizedTags,
+    rules: &TagRules,
+    copyright_tags: &str,
+) -> bool {
     let mut identity = rules
         .categories
         .iter()
@@ -152,20 +163,36 @@ pub(crate) fn caption_mentions_identity(
             identity.insert(identity_key(alias));
         }
     }
-    let words = tokens(caption);
-    for start in 0..words.len() {
-        let mut phrase = String::new();
-        for word in words.iter().take((start + 12).min(words.len())).skip(start) {
-            if !phrase.is_empty() {
-                phrase.push('_');
-            }
-            phrase.push_str(word);
-            if identity.contains(&phrase) {
-                return true;
+    captions.any(|caption| {
+        let lowercase = caption.to_lowercase();
+        if [
+            "artist:",
+            "character:",
+            "copyright:",
+            "franchise:",
+            "series:",
+            "@",
+        ]
+        .iter()
+        .any(|prefix| lowercase.contains(prefix))
+        {
+            return true;
+        }
+        let words = tokens(caption);
+        for start in 0..words.len() {
+            let mut phrase = String::new();
+            for word in words.iter().take((start + 12).min(words.len())).skip(start) {
+                if !phrase.is_empty() {
+                    phrase.push('_');
+                }
+                phrase.push_str(word);
+                if identity.contains(&phrase) {
+                    return true;
+                }
             }
         }
-    }
-    false
+        false
+    })
 }
 
 #[cfg(test)]

@@ -38,6 +38,10 @@ use eframe::egui;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<_> = std::env::args().collect();
+    if args.get(1).is_some_and(|s| s == "--subscription-worker") {
+        let result = agent_board::subscriptions::run_daemon(&args);
+        std::process::exit(if result.is_ok() { 0 } else { 2 });
+    }
     let received = args.iter().position(|arg| arg == "--received-data");
     if let Some(index) = received {
         let result = args
@@ -133,6 +137,15 @@ fn main() -> eframe::Result<()> {
         "analysis_python program={:?}",
         bdm_infrastructure::visual::python_command().get_program()
     ));
+    let viewport = egui::ViewportBuilder::default();
+    #[cfg(bdm_brand_icon)]
+    let viewport = match eframe::icon_data::from_png_bytes(include_bytes!("../brand/64.png")) {
+        Ok(icon) => viewport.with_icon(icon),
+        Err(_) => {
+            diagnostics::event("invalid brand icon; keeping default window icon");
+            viewport
+        }
+    };
     let result = eframe::run_native(
         paths::window_title(),
         eframe::NativeOptions {
@@ -142,7 +155,7 @@ fn main() -> eframe::Result<()> {
                     .unwrap_or_else(|| paths::data_directory().join("app.ron")),
             ),
             persist_window: !capture && !compact,
-            viewport: egui::ViewportBuilder::default()
+            viewport: viewport
                 .with_decorations(!cfg!(target_os = "windows"))
                 .with_minimize_button(true)
                 .with_maximize_button(true)

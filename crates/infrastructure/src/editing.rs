@@ -1079,7 +1079,9 @@ pub fn model_ready(root: &Path, model: &str) -> bool {
     runtime(root).is_file() && model_directory(root).join(format!("{model}.pt")).is_file()
 }
 pub fn hash(path: &Path) -> Result<String, IngestError> {
-    Ok(format!("{:x}", Sha256::digest(storage(fs::read(path))?)))
+    let mut sha = Sha256::new();
+    storage(std::io::copy(&mut storage(fs::File::open(path))?, &mut sha))?;
+    Ok(format!("{:x}", sha.finalize()))
 }
 
 fn run(mut command: Command, cancel: &AtomicBool) -> Result<(), IngestError> {
@@ -1160,17 +1162,26 @@ pub fn crop_preview(
     if parent_sha256 != media.sha256 {
         return Err(IngestError::Integrity);
     }
-    let decoded = storage(image::open(&media.path))?;
-    if decoded.dimensions() != media.dimensions() || !crop.valid(decoded.dimensions()) {
+    if !crop.valid(media.dimensions()) {
         return Err(IngestError::InvalidMedia);
     }
+    let streamed = if media.current_extension() == "png" {
+        crate::ingest::large_png::native_crop(&media.path, media.dimensions(), crop, cancel)?
+    } else {
+        None
+    };
+    let selected = if let Some(image) = streamed {
+        image
+    } else {
+        let decoded = crate::ingest::open_bounded(&media.path)?;
+        if decoded.dimensions() != media.dimensions() {
+            return Err(IngestError::InvalidMedia);
+        }
+        decoded.crop_imm(crop.x, crop.y, crop.width, crop.height)
+    };
     let directory = storage(tempfile::Builder::new().prefix("bdm-crop-").tempdir())?;
     let output = directory.path().join("preview.png");
-    storage(
-        decoded
-            .crop_imm(crop.x, crop.y, crop.width, crop.height)
-            .save(&output),
-    )?;
+    storage(selected.save(&output))?;
     if cancel.load(Ordering::Relaxed) {
         return Err(IngestError::StorageDetails("任务已取消。".into()));
     }
@@ -1213,6 +1224,24 @@ fn planned_crop_preview(
     plan: bdm_domain::training::TrainingCrop,
     cancel: &AtomicBool,
 ) -> Result<RepairPreview, IngestError> {
+    // For native plans trim only once in source coordinates. Preserve the
+    // untrimmed request in the receipt for later verification and recovery.
+    if plan.native {
+        if !crop.valid(media.dimensions()) {
+            return Err(IngestError::InvalidMedia);
+        }
+        let aligned = CropRect {
+            x: crop.x + plan.offset[0],
+            y: crop.y + plan.offset[1],
+            width: plan.output[0],
+            height: plan.output[1],
+        };
+        let mut preview = crop_preview(media, aligned, cancel)?;
+        preview.crop = Some(crop);
+        preview.model = "local-training-crop-kohya32-v1".into();
+        preview.training = Some(plan);
+        return Ok(preview);
+    }
     let mut preview = crop_preview(media, crop, cancel)?;
     let image = storage(image::open(&preview.image))?;
     let resized = if image.dimensions() == (plan.resized[0], plan.resized[1]) {
@@ -1255,7 +1284,7 @@ pub fn preview(
     if parent_sha256 != media.sha256 {
         return Err(IngestError::Integrity);
     }
-    let decoded = storage(image::open(&media.path))?;
+    let decoded = crate::ingest::open_bounded(&media.path)?;
     let (width, height) = decoded.dimensions();
     let mask_image = mask::rasterize(width, height, &regions, cancel)?;
     if !mask_image.pixels().any(|p| p[0] > 0) {
@@ -1771,6 +1800,7 @@ impl SqliteCatalog {
         )?;
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        crate::agent::recycle::require_active(&self.connection, id)?;
         self.recover_overwrites_locked()?;
         let current = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
         if current.sha256 != media.sha256
@@ -1884,6 +1914,7 @@ impl SqliteCatalog {
     ) -> Result<StoredMedia, IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        crate::agent::recycle::require_active(&self.connection, id)?;
         self.recover_overwrites_locked()?;
         if cancel.load(Ordering::Relaxed) {
             return Err(IngestError::StorageDetails("任务已取消。".into()));
@@ -2187,6 +2218,7 @@ impl SqliteCatalog {
     fn restore_edit(&mut self, id: i64, original: bool) -> Result<StoredMedia, IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        crate::agent::recycle::require_active(&self.connection, id)?;
         self.recover_overwrites_locked()?;
         let mut media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
         let edit = media.edit.clone().ok_or(IngestError::InvalidMedia)?;
@@ -2220,10 +2252,27 @@ impl SqliteCatalog {
         {
             return Err(IngestError::Integrity);
         }
-        let restored = storage(image::load_from_memory(&bytes))?;
+        // On large downloads only the thumbnail may be reduced. The archive
+        // hash and original bytes, not a preview, govern the restored file.
+        let dims = (media.post.image_width, media.post.image_height);
+        let reduced = if archive.downloaded_original && source == archive.path {
+            match media.post.file_ext.as_str() {
+                "png" => crate::ingest::large_png::import_preview(&bytes, dims, 1, false)?,
+                "jpg" | "jpeg" => crate::ingest::large_jpeg::import_preview(&bytes, dims, 1)?,
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let (restored_dims, thumbnail) = if let Some(preview) = reduced {
+            (dims, preview.thumbnail(320, 320))
+        } else {
+            let decoded = storage(image::load_from_memory(&bytes))?;
+            (decoded.dimensions(), decoded.thumbnail(320, 320))
+        };
         let parent_path = directory.join(".edit-parent.json");
         let parent = if original {
-            if restored.dimensions() != (media.post.image_width, media.post.image_height) {
+            if restored_dims != (media.post.image_width, media.post.image_height) {
                 return Err(IngestError::Integrity);
             }
             let mut parent = media.clone();
@@ -2236,18 +2285,17 @@ impl SqliteCatalog {
                 storage(serde_json::from_slice(&storage(fs::read(&parent_path))?))?;
             if parent.id != media.id
                 || parent.sha256 != edit.parent_sha256
-                || parent.dimensions() != restored.dimensions()
+                || parent.dimensions() != restored_dims
             {
                 return Err(IngestError::Integrity);
             }
             Some(parent)
         } else {
-            if restored.dimensions() != (media.post.image_width, media.post.image_height) {
+            if restored_dims != (media.post.image_width, media.post.image_height) {
                 return Err(IngestError::Integrity);
             }
             None
         };
-        let thumbnail = restored.thumbnail(320, 320);
         // Restore has no durable journal referencing a fixed staging name.
         let pending = stage_in(&directory, &bytes)?;
         let mut thumb = std::io::Cursor::new(Vec::new());
@@ -2362,6 +2410,7 @@ impl SqliteCatalog {
     ) -> Result<StoredMedia, IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        crate::agent::recycle::require_active(&self.connection, id)?;
         self.recover_overwrites_locked()?;
         let mut media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
         let directory = media.path.parent().ok_or(IngestError::Storage)?.to_owned();
@@ -2377,7 +2426,7 @@ impl SqliteCatalog {
         if media.edit.is_none() && !downloaded.is_file() {
             return Err(IngestError::InvalidMedia);
         }
-        let image = storage(image::open(&media.path))?;
+        let image = crate::ingest::open_bounded(&media.path)?;
         let mut thumb_bytes = std::io::Cursor::new(Vec::new());
         storage(
             image
@@ -2446,6 +2495,7 @@ impl SqliteCatalog {
 
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        crate::agent::recycle::require_active(&self.connection, id)?;
         self.recover_overwrites_locked()?;
         let mut media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
         let directory = media.path.parent().ok_or(IngestError::Storage)?.to_owned();

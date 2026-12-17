@@ -145,6 +145,24 @@ class ModelScopeBackupTests(unittest.TestCase):
     def write(self):
         return backup.write_backup(self.data, [self.default_library, self.custom_library], self.remote)
 
+    def test_restore_clears_exact_schedule_schema_and_leaves_live_catalog_intact(self):
+        schema = PROJECT / 'crates/infrastructure/src/agent/downloads/schema.sql'
+        self.db.executescript(schema.read_text(encoding='utf-8'))
+        with self.db:
+            self.db.execute("INSERT INTO collections(id,tag,category) VALUES(4,'character',4)")
+            self.db.execute("INSERT INTO ingest_jobs VALUES(5,4,'{}')")
+            self.db.execute("INSERT INTO agent_downloads VALUES(5,'first','fingerprint','queued',0)")
+            self.db.execute("""INSERT INTO agent_refresh_subscriptions
+                VALUES(1,'scope',5,5,4,'safebooru',?,1800,0,'active',NULL)""", ('d' * 64,))
+        version = self.write()
+        target = self.root / 'restored-schedule'
+        backup.restore(target, self.remote, version)
+        with sqlite3.connect(target / backup.DATABASE) as copied:
+            self.assertEqual(copied.execute("SELECT count(*) FROM agent_refresh_subscriptions").fetchone(), (0,))
+            self.assertEqual(copied.execute("SELECT state FROM agent_downloads WHERE id=5").fetchone(), ('paused',))
+            self.assertEqual(copied.execute("SELECT json_extract(metadata,'$.state') FROM ingest_jobs WHERE id=5").fetchone(), ('paused',))
+        self.assertEqual(self.db.execute("SELECT state FROM agent_refresh_subscriptions").fetchone(), ('active',))
+
     def test_restore_and_reuse_objects(self):
         first = self.write()
         self.remote.uploads.clear()
@@ -164,6 +182,39 @@ class ModelScopeBackupTests(unittest.TestCase):
         self.assertEqual(Path(metadata['path']), restored_image)
         self.assertEqual(db.execute('SELECT embedding FROM visual_features').fetchone()[0], '[0.2]')
         self.assertEqual(db.execute('SELECT content FROM text_artifacts').fetchone()[0], 'caption')
+
+    def test_raw_backup_restore_rebases_held_image_without_lifting_guards(self):
+        self.db.executescript('''
+            CREATE TABLE agent_reviews(media_id INTEGER PRIMARY KEY REFERENCES media(id), decision TEXT, report TEXT);
+            INSERT INTO agent_reviews VALUES(1,'recycled','{"recycle":{"batch_id":"fixture"}}');
+        ''')
+        guard = PROJECT / 'crates/infrastructure/src/agent/recycle/guard.sql'
+        self.db.executescript(guard.read_text(encoding='utf-8'))
+        expected_guards = backup.recycle_objects(self.db)
+        version = self.write()
+        restored = self.root / 'restored-recycle'
+        self.assertEqual(backup.restore(restored, self.remote, version), version)
+        db = sqlite3.connect(restored / backup.DATABASE)
+        self.addCleanup(db.close)
+        restored_image = restored / 'library-1' / self.image.relative_to(self.custom_library)
+        self.assertEqual(Path(json.loads(db.execute('SELECT metadata FROM media').fetchone()[0])['path']),
+                         restored_image)
+        self.assertEqual(restored_image.read_bytes(), b'current')
+        self.assertEqual(db.execute('SELECT decision,report FROM agent_reviews WHERE media_id=1').fetchone(),
+                         ('recycled', '{"recycle":{"batch_id":"fixture"}}'))
+        self.assertCountEqual(backup.recycle_objects(db), expected_guards)
+        self.assertCountEqual(backup.recycle_objects(self.db), expected_guards)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'restore_recycled_media_first'):
+            db.execute("INSERT INTO deletion_journal VALUES(1,'legacy intent')")
+
+    def test_raw_backup_refuses_unguarded_recycle_catalog(self):
+        self.db.executescript('''
+            CREATE TABLE agent_reviews(media_id INTEGER PRIMARY KEY REFERENCES media(id), decision TEXT);
+            INSERT INTO agent_reviews VALUES(1,'recycled');
+        ''')
+        with self.assertRaisesRegex(backup.BackupError, 'Active recycle holds require'):
+            self.write()
+        self.assertEqual(self.remote.uploads, [])
 
     def test_failed_manifest_does_not_advance_latest(self):
         self.write()

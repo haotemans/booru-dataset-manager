@@ -8,7 +8,11 @@ use bdm_domain::ingest::StoredMedia;
 use eframe::egui::{self, vec2, Rect, RichText, Sense};
 use std::sync::mpsc::Receiver;
 
+mod training;
+
 pub struct ReviewState {
+    pub(crate) recycle: crate::review::RecyclePanel,
+    pub(crate) order_hint: std::cell::Cell<usize>,
     pub tab: usize,
     pub auto_advance: bool,
     pub refine_hint: String,
@@ -27,6 +31,8 @@ pub struct ReviewState {
     #[cfg(test)]
     reject_button: Option<Rect>,
     #[cfg(test)]
+    next_button: Option<Rect>,
+    #[cfg(test)]
     canvas: Option<Rect>,
     #[cfg(test)]
     pub(crate) load_original_button: Option<Rect>,
@@ -39,6 +45,8 @@ pub struct ReviewState {
 impl Default for ReviewState {
     fn default() -> Self {
         Self {
+            recycle: Default::default(),
+            order_hint: Default::default(),
             tab: 0,
             auto_advance: true,
             refine_hint: String::new(),
@@ -56,6 +64,8 @@ impl Default for ReviewState {
             keep_button: None,
             #[cfg(test)]
             reject_button: None,
+            #[cfg(test)]
+            next_button: None,
             #[cfg(test)]
             canvas: None,
             #[cfg(test)]
@@ -208,7 +218,7 @@ impl BdmApp {
     }
 
     pub(crate) fn show_media_review(&mut self, ctx: &egui::Context, id: usize) -> bool {
-        let Some(media) = self.library.media.iter().find(|m| m.id == id).cloned() else {
+        let Some(media) = self.review_media(id).cloned() else {
             return true;
         };
         if self.media_review.canvas_id != Some(id) {
@@ -252,7 +262,7 @@ impl BdmApp {
                         badge(
                             ui,
                             if self.pending_deletion.contains(&id) {
-                                "待删除"
+                                "待回收"
                             } else if media.keep {
                                 "已通过"
                             } else {
@@ -285,7 +295,7 @@ impl BdmApp {
                                     .add(
                                         egui::Button::new(
                                             RichText::new(format!(
-                                                "待删除 {}",
+                                                "待回收 {}",
                                                 self.pending_deletion.len()
                                             ))
                                             .color(DANGER),
@@ -341,7 +351,9 @@ impl BdmApp {
                     |ui| {
                         ui.spacing_mut().item_spacing.y = 6.0;
                         ui.horizontal(|ui| {
-                            for (value, label) in [(3, "通过"), (1, "拒绝")] {
+                            for (value, label, shortcut) in
+                                [(3, "通过", "W"), (1, "拒绝", "S"), (2, "待定", "E")]
+                            {
                                 let selected = match value {
                                     1 => self.pending_deletion.contains(&id),
                                     3 => media.keep && !self.pending_deletion.contains(&id),
@@ -350,7 +362,7 @@ impl BdmApp {
                                 let button = crate::review_ui::decision(
                                     ui,
                                     label,
-                                    &value.to_string(),
+                                    shortcut,
                                     selected,
                                     value == 3,
                                     value == 1,
@@ -372,14 +384,15 @@ impl BdmApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if icon_button(ui, "forward", "下一张 · →", false).clicked()
+                                    let next = icon_button(ui, "forward", "下一张 · D / →", false);
+                                    #[cfg(test)]
                                     {
+                                        self.media_review.next_button = Some(next.rect);
+                                    }
+                                    if next.clicked() {
                                         navigation = Some(true);
                                     }
-                                    let position = self
-                                        .review_order
-                                        .iter()
-                                        .position(|candidate| *candidate == id);
+                                    let position = self.review_position(id);
                                     ui.add_sized(
                                         [84.0, 40.0],
                                         egui::Label::new(
@@ -391,7 +404,7 @@ impl BdmApp {
                                             .size(13.0),
                                         ),
                                     );
-                                    if icon_button(ui, "back", "上一张 · ←", false).clicked()
+                                    if icon_button(ui, "back", "上一张 · A / ←", false).clicked()
                                     {
                                         navigation = Some(false);
                                     }
@@ -400,35 +413,48 @@ impl BdmApp {
                         });
                     },
                 );
-                if self.media_review.redownload_notice.is_none()
+                let review_keys = self.media_review.redownload_notice.is_none()
+                    && !self.image_editor.active()
+                    && !self.image_editor.visible
+                    && !self.image_editor.cropping
+                    && self.image_editor.preview.is_none()
                     && !ctx.wants_keyboard_input()
-                    && !ctx.input(|i| i.modifiers.any())
-                {
+                    && !ctx.memory(|m| m.any_popup_open());
+                if review_keys && !ctx.input(|i| i.modifiers.any()) {
                     ctx.input_mut(|i| {
-                        for (key, value) in [
-                            (egui::Key::Num1, 1),
-                            (egui::Key::Delete, 1),
-                            (egui::Key::Num3, 3),
-                        ] {
-                            if i.consume_key(egui::Modifiers::NONE, key) {
-                                decision = Some(value);
+                        i.events.retain(|event| {
+                            let egui::Event::Key {
+                                key,
+                                pressed: true,
+                                repeat: false,
+                                modifiers,
+                                ..
+                            } = event
+                            else {
+                                return true;
+                            };
+                            if modifiers.any() {
+                                return true;
                             }
-                        }
-                        if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
-                            navigation = Some(false);
-                        }
-                        if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
-                            navigation = Some(true);
-                        }
-                        if i.consume_key(egui::Modifiers::NONE, egui::Key::Space)
-                            && !self.selected_media.remove(&id)
-                        {
-                            self.selected_media.insert(id);
-                        }
+                            use egui::Key;
+                            match key {
+                                Key::W | Key::Num3 => decision = Some(3),
+                                Key::S | Key::Num1 | Key::Delete => decision = Some(1),
+                                Key::E => decision = Some(2),
+                                Key::A | Key::ArrowLeft => navigation = Some(false),
+                                Key::D | Key::ArrowRight => navigation = Some(true),
+                                Key::Space => {
+                                    if !self.selected_media.remove(&id) {
+                                        self.selected_media.insert(id);
+                                    }
+                                }
+                                _ => return true,
+                            }
+                            false
+                        });
                     });
                 }
-                if self.media_review.redownload_notice.is_none()
-                    && !ctx.wants_keyboard_input()
+                if review_keys
                     && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A))
                 {
                     self.selected_media
@@ -539,7 +565,7 @@ impl BdmApp {
                 });
                 ui.checkbox(&mut self.media_review.show_annotation_boxes, "显示标注框")
                     .on_hover_text(
-                        "文字、水印、贴纸等区域；仅显示与当前图片哈希一致的标注，不修改图片像素。",
+                        "人物、文字、水印、贴纸等区域；仅显示与当前图片哈希一致的标注，不修改图片像素。",
                     );
                 ui.label(
                     RichText::new("← → 切图 · 滚轮缩放 · 双击适应")
@@ -768,10 +794,7 @@ impl BdmApp {
         if !self.media_review.show_annotation_boxes {
             return;
         }
-        let Some(details) = self.workflows.annotation_details.get(&id) else {
-            return;
-        };
-        let Some(current) = self.ingest.stored.get(&id) else {
+        let Some(details) = self.current_review_details(id) else {
             return;
         };
         let draw = |bbox: [i64; 4], label: &str, color: egui::Color32| {
@@ -790,9 +813,26 @@ impl BdmApp {
             );
             painter.galley(at + vec2(2.0, 1.0), text, color);
         };
-        for (bbox, label, color) in annotation_boxes(details, &current.sha256) {
+        for (bbox, label, color) in annotation_boxes(details) {
             draw(bbox, label, color);
         }
+    }
+
+    fn current_review_details(
+        &self,
+        id: usize,
+    ) -> Option<&bdm_infrastructure::ai::AnnotationDetails> {
+        if self.image_editor.visible
+            && self.image_editor.show_preview
+            && (self.image_editor.preview.is_some() || self.image_editor.texture.is_some())
+        {
+            return None;
+        }
+        let sha = &self.ingest.stored.get(&id)?.sha256;
+        self.workflows
+            .annotation_details
+            .get(&id)
+            .filter(|d| !sha.is_empty() && d.image_sha256.as_ref() == Some(sha))
     }
 
     fn review_info(&mut self, ui: &mut egui::Ui, media: &Media, height: f32) {
@@ -891,7 +931,11 @@ impl BdmApp {
             .min_scrolled_height(body_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if content.is_empty() {
+                let details = self.current_review_details(id);
+                let training = details.and_then(|d| d.training.as_ref()).filter(|_| tab == 2);
+                if content.is_empty() && training.is_some() {
+                    ui.label(RichText::new("暂无独立 TXT 描述").size(12.0).color(MUTED));
+                } else if content.is_empty() {
                     ui.add_space((body_height * 0.23).max(12.0));
                     ui.vertical_centered(|ui| {
                         let (rect, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
@@ -1010,7 +1054,11 @@ impl BdmApp {
                         ui.add_space(16.0);
                     }
                 }
-                if let Some(details) = self.workflows.annotation_details.get(&id).cloned() {
+                let mut show_boxes = self.media_review.show_annotation_boxes;
+                if let Some(data) = training {
+                    training::section(ui, data, &mut show_boxes);
+                }
+                if let Some(details) = details {
                     if !details.text_regions.is_empty() || !details.special_elements.is_empty() {
                         ui.add_space(10.0);
                         egui::Frame::none()
@@ -1058,6 +1106,7 @@ impl BdmApp {
                             });
                     }
                 }
+                self.media_review.show_annotation_boxes = show_boxes;
                 if tab != 0 && !self.demo && !self.is_capture() {
                     ui.add_space(10.0);
                     egui::Frame::none()
@@ -1225,7 +1274,7 @@ impl BdmApp {
                                 .as_deref()
                                 .ok_or_else(|| "本地数据库未打开。".to_owned())
                                 .and_then(|p| {
-                                    bdm_infrastructure::catalog::SqliteCatalog::open(p)
+                                    bdm_infrastructure::catalog::SqliteCatalog::connect_existing(p, false)
                                         .map_err(|e| e.to_string())
                                 })
                                 .and_then(|mut repo| {
@@ -1245,7 +1294,9 @@ impl BdmApp {
                                         entry.character_override.keep_bases = keep_bases;
                                         entry.character_override.drop_bases = drop_bases;
                                     }
-                                    let _ = self.reload_workflow_data();
+                                    if let Err(error) = self.refresh_single_media(id) {
+                                        self.form_error = error;
+                                    }
                                 }
                                 Err(err) => self.form_error = err,
                             }
@@ -1282,7 +1333,8 @@ impl BdmApp {
                 .as_deref()
                 .ok_or_else(|| "本地数据库未打开。".to_owned())
                 .and_then(|p| {
-                    bdm_infrastructure::catalog::SqliteCatalog::open(p).map_err(|e| e.to_string())
+                    bdm_infrastructure::catalog::SqliteCatalog::connect_existing(p, false)
+                        .map_err(|e| e.to_string())
                 })
                 .and_then(|mut repo| {
                     repo.review_artifact(id as i64, kind)
@@ -1290,8 +1342,8 @@ impl BdmApp {
                 });
             if let Err(error) = result {
                 self.form_error = error;
-            } else {
-                let _ = self.reload_workflow_data();
+            } else if let Err(error) = self.refresh_single_media(id) {
+                self.form_error = error;
             }
         }
     }
@@ -1429,7 +1481,8 @@ impl BdmApp {
                 .as_deref()
                 .ok_or_else(|| "本地数据库未打开。".to_owned())
                 .and_then(|p| {
-                    bdm_infrastructure::catalog::SqliteCatalog::open(p).map_err(|e| e.to_string())
+                    bdm_infrastructure::catalog::SqliteCatalog::connect_existing(p, false)
+                        .map_err(|e| e.to_string())
                 })
                 .and_then(|mut repo| {
                     repo.set_media_keep(id as i64, keep)
@@ -1441,8 +1494,16 @@ impl BdmApp {
             }
         }
         self.pending_deletion.remove(&id);
-        if let Some(media) = self.library.media.iter_mut().find(|m| m.id == id) {
-            media.keep = keep;
+        if let Some(stored) = self.ingest.stored.get_mut(&id) {
+            stored.keep = keep;
+        }
+        let index = if self.demo || self.is_capture() {
+            self.library.media.iter().position(|m| m.id == id)
+        } else {
+            self.library.media.binary_search_by_key(&id, |m| m.id).ok()
+        };
+        if let Some(index) = index {
+            self.library.media[index].keep = keep;
         }
         self.log("INFO", "已修改图片审核状态。");
         true
@@ -1582,11 +1643,7 @@ fn raw_tag_groups(
 
 fn annotation_boxes(
     details: &bdm_infrastructure::ai::AnnotationDetails,
-    sha: &str,
-) -> Vec<([i64; 4], &'static str, egui::Color32)> {
-    if details.image_sha256.as_deref() != Some(sha) {
-        return Vec::new();
-    }
+) -> Vec<([i64; 4], &str, egui::Color32)> {
     let mut boxes = Vec::new();
     for region in details.text_regions.iter().filter(|r| r.is_valid()) {
         let watermark = region.kind == "watermark";
@@ -1614,6 +1671,15 @@ fn annotation_boxes(
                 AMBER
             },
         ));
+    }
+    if let Some(bundle) = &details.training {
+        for subject in training::subjects(bundle) {
+            boxes.push((
+                subject.bbox_1000_xyxy,
+                subject.instance_id.as_str(),
+                HOVER_LINE,
+            ));
+        }
     }
     boxes
 }
@@ -1645,12 +1711,134 @@ mod tests {
             }],
             ..Default::default()
         };
-        let boxes = annotation_boxes(&details, "current-sha");
+        let mut app = sample_with_source();
+        app.ingest.stored.get_mut(&3).unwrap().sha256 = "current-sha".into();
+        app.workflows.annotation_details.insert(3, details);
+        let boxes = annotation_boxes(app.current_review_details(3).unwrap());
         assert_eq!(boxes.len(), 2);
         assert_eq!(boxes[0].1, "水印");
         assert_eq!(boxes[1].1, "贴纸");
         assert_ne!(boxes[0].2, boxes[1].2);
-        assert!(annotation_boxes(&details, "new-crop-sha").is_empty());
+        app.ingest.stored.get_mut(&3).unwrap().sha256 = "new-crop-sha".into();
+        assert!(app.current_review_details(3).is_none());
+    }
+
+    #[test]
+    fn final_training_panel_and_overlay_bind_variants_and_hide_edited_pixels() {
+        use bdm_infrastructure::ai::{AnnotationDetails, SubjectInstance, TrainingAnnotation};
+        let mut app = sample_with_source();
+        app.demo = false;
+        app.media_review.tab = 2;
+        app.media_review.show_annotation_boxes = true;
+        app.workflows.artifacts.clear();
+        app.ingest.stored.get_mut(&3).unwrap().sha256 = "final-sha".into();
+        let subject = |id: &str, outfit: &str, bbox| SubjectInstance {
+            instance_id: id.into(),
+            character_tag: Some("alex".into()),
+            variant_tag: Some(outfit.into()),
+            bbox_1000_xyxy: bbox,
+            tags: vec!["hat".into()],
+            caption: format!("Visible {outfit}"),
+        };
+        app.workflows.annotation_details.insert(
+            3,
+            AnnotationDetails {
+                image_sha256: Some("final-sha".into()),
+                training: Some(TrainingAnnotation {
+                    short_caption: Some("Two versions".into()),
+                    long_caption: Some("Two versions of a character wearing hats.".into()),
+                    instances: vec![
+                        subject("left", "jacket", [0, 100, 490, 900]),
+                        subject("right", "coat", [510, 100, 1000, 900]),
+                        subject("invalid", "gloves", [10, 10, 1001, 80]),
+                        subject("duplicate", "hat_a", [10, 10, 100, 80]),
+                        subject("duplicate", "hat_b", [40, 10, 200, 80]),
+                        subject("ambiguous_a", "hat_c", [50, 10, 250, 80]),
+                        subject("ambiguous_b", "hat_d", [50, 10, 250, 80]),
+                    ],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let media = app
+            .library
+            .media
+            .iter()
+            .find(|m| m.id == 3)
+            .unwrap()
+            .clone();
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let render = |app: &mut BdmApp| {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(370.0, 1150.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.review_info(ui, &media, 1100.0);
+                        app.paint_annotation_boxes(
+                            ui.painter(),
+                            Rect::from_min_size(egui::pos2(10.0, 10.0), vec2(300.0, 300.0)),
+                            3,
+                        );
+                    });
+                },
+            );
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|shape| {
+                    if let egui::Shape::Text(t) = shape.shape {
+                        Some(t.galley.text().to_owned())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let visible = render(&mut app);
+        // The label appears once in the legend and once in the painter.
+        for id in ["left", "right"] {
+            assert_eq!(
+                visible.iter().filter(|s| s.as_str() == id).count(),
+                2,
+                "{visible:?}"
+            );
+        }
+        for s in [
+            "Two versions",
+            "Two versions of a character wearing hats.",
+            "变体：jacket",
+            "变体：coat",
+            "[510, 100, 1000, 900]",
+            "Visible coat",
+        ] {
+            assert!(visible.iter().any(|label| label == s), "{visible:?}");
+        }
+        assert!(!visible.iter().any(|s| matches!(
+            s.as_str(),
+            "invalid" | "duplicate" | "ambiguous_a" | "ambiguous_b"
+        ) || s.contains("gloves")
+            || s.contains("hat_")));
+        assert!(app.workflows.artifacts.is_empty());
+        app.image_editor.visible = true;
+        app.image_editor.show_preview = true;
+        app.image_editor.texture = Some(ctx.load_texture(
+            "changed-pixels",
+            egui::ColorImage::example(),
+            Default::default(),
+        ));
+        assert!(!render(&mut app)
+            .iter()
+            .any(|s| s == "left" || s == "Two versions"));
+        app.image_editor.visible = false;
+        app.ingest.stored.get_mut(&3).unwrap().sha256 = "replaced-sha".into();
+        assert!(!render(&mut app)
+            .iter()
+            .any(|s| s == "left" || s == "Two versions"));
     }
 
     fn sample() -> BdmApp {
@@ -1807,6 +1995,66 @@ mod tests {
             app.dialog.is_none(),
             "last kept image completes the session"
         );
+    }
+
+    #[test]
+    fn quick_review_preserves_scope_and_ignores_modified_repeated_and_editor_keys() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let mut app = sample();
+        app.review_order = vec![3, 99, 8, 11];
+        app.media_review.auto_advance = false;
+        frame(&ctx, &mut app, vec2(1050.0, 720.0), Vec::new());
+        key(&ctx, &mut app, egui::Key::D);
+        assert!(matches!(app.dialog, Some(Dialog::Media(8))));
+        key(&ctx, &mut app, egui::Key::A);
+        assert!(matches!(app.dialog, Some(Dialog::Media(3))));
+        // egui derives repeat from keys_down, not the event's supplied flag.
+        // Hold Ctrl+S, release Ctrl while S repeats, then release S.
+        for (pressed, modifiers) in [
+            (true, egui::Modifiers::CTRL),
+            (true, egui::Modifiers::NONE),
+            (false, egui::Modifiers::NONE),
+        ] {
+            frame(
+                &ctx,
+                &mut app,
+                vec2(1050.0, 720.0),
+                vec![egui::Event::Key {
+                    key: egui::Key::S,
+                    physical_key: Some(egui::Key::S),
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                }],
+            );
+            assert!(app.pending_deletion.is_empty());
+        }
+        app.image_editor.visible = true;
+        let kept = app.review_media(3).unwrap().keep;
+        let selected = app.selected_media.clone();
+        for shortcut in [
+            egui::Key::S,
+            egui::Key::Num1,
+            egui::Key::Delete,
+            egui::Key::Num3,
+            egui::Key::Space,
+            egui::Key::ArrowLeft,
+            egui::Key::ArrowRight,
+        ] {
+            key(&ctx, &mut app, shortcut);
+            assert!(app.pending_deletion.is_empty());
+            assert!(matches!(app.dialog, Some(Dialog::Media(3))));
+            assert_eq!(app.review_media(3).unwrap().keep, kept);
+            assert_eq!(app.selected_media, selected);
+        }
+        app.image_editor.visible = false;
+        key(&ctx, &mut app, egui::Key::S);
+        assert!(app.pending_deletion.contains(&3));
+        key(&ctx, &mut app, egui::Key::E);
+        assert!(!app.review_media(3).unwrap().keep && app.pending_deletion.is_empty());
+        key(&ctx, &mut app, egui::Key::W);
+        assert!(app.review_media(3).unwrap().keep);
     }
 
     #[test]
@@ -2180,6 +2428,28 @@ mod tests {
             assert_eq!(app.media_review.view.pan, egui::Vec2::ZERO);
             key(&ctx, &mut app, egui::Key::ArrowRight);
             frame(&ctx, &mut app, size, Vec::new());
+            assert!(matches!(app.dialog, Some(Dialog::Media(3))));
+            assert_eq!(app.image_editor.regions.len(), 1);
+            // Only deliberate on-screen navigation can discard the active region.
+            let next = app.media_review.next_button.unwrap().center();
+            for pressed in [true, false] {
+                frame(
+                    &ctx,
+                    &mut app,
+                    size,
+                    vec![
+                        egui::Event::PointerMoved(next),
+                        egui::Event::PointerButton {
+                            pos: next,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            frame(&ctx, &mut app, size, Vec::new());
+            assert!(matches!(app.dialog, Some(Dialog::Media(2))));
             assert!(app.image_editor.regions.is_empty());
             assert!(app.open_original(2).is_err()); // Synthetic capture must never launch the OS viewer.
         }
@@ -2278,8 +2548,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn original_tag_groups_use_source_categories_without_losing_tokens_or_copy_text() {
+    fn sample_with_source() -> BdmApp {
         let post = bdm_domain::ingest::SourcePost {
             provider: bdm_domain::sources::SourceProvider::Danbooru,
             id: 3,
@@ -2305,7 +2574,7 @@ mod tests {
                 artist_scope: Default::default(),
                 character_override: Default::default(),
                 id: 3,
-                post: post.clone(),
+                post,
                 path: Default::default(),
                 thumbnail: Default::default(),
                 sha256: String::new(),
@@ -2317,6 +2586,13 @@ mod tests {
                 edit: None,
             },
         );
+        app
+    }
+
+    #[test]
+    fn original_tag_groups_use_source_categories_without_losing_tokens_or_copy_text() {
+        let mut app = sample_with_source();
+        let post = app.ingest.stored[&3].post.clone();
         let media = app.library.media.iter().find(|m| m.id == 3).unwrap();
         assert_eq!(app.review_text(media, 0), post.tag_string);
         let groups = raw_tag_groups(&post.tag_string, Some(&post), &app.workflows.rules);

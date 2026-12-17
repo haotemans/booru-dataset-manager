@@ -1,3 +1,5 @@
+mod v2_noop;
+
 use crate::catalog::SqliteCatalog;
 use bdm_domain::{
     catalog::{CollectionKind, SourceTag},

@@ -40,7 +40,7 @@ fn flat_and_folder_refresh_images_preserve_text_bytes_and_reject_foreign_images(
                     root,
                     "media_1",
                     "media_1.png",
-                    bytes,
+                    std::io::Cursor::new(bytes),
                     "Generated text",
                     &manifest,
                 )
@@ -49,7 +49,7 @@ fn flat_and_folder_refresh_images_preserve_text_bytes_and_reject_foreign_images(
                     root,
                     "media_1",
                     "media_1.png",
-                    bytes,
+                    std::io::Cursor::new(bytes),
                     "Generated text",
                     &manifest,
                     &manifest_path,
@@ -88,7 +88,7 @@ fn jpeg_migration_removes_only_owned_images_and_matching_legacy_backups() {
         root,
         "media_1",
         "media_1.jpg",
-        &old,
+        std::io::Cursor::new(&old),
         "Original TXT",
         &receipt("media_1.jpg", &old),
     )
@@ -103,7 +103,7 @@ fn jpeg_migration_removes_only_owned_images_and_matching_legacy_backups() {
         root,
         "media_1",
         "media_1.png",
-        &new,
+        std::io::Cursor::new(&new),
         "New generated TXT",
         &receipt("media_1.png", &new),
     )
@@ -139,7 +139,7 @@ fn interrupted_replacement_resumes_without_old_image_backups_or_text_writes() {
             root,
             "media_1",
             &old_name,
-            &old,
+            std::io::Cursor::new(&old),
             "Original TXT",
             &receipt(&old_name, &old),
         )
@@ -166,7 +166,7 @@ fn interrupted_replacement_resumes_without_old_image_backups_or_text_writes() {
             root,
             "media_1",
             "media_1.png",
-            &new,
+            std::io::Cursor::new(&new),
             "New generated TXT",
             &next,
         )
@@ -192,7 +192,7 @@ fn unowned_png_collision_and_changed_source_do_not_erase_existing_files() {
             root,
             "media_1",
             "media_1.jpg",
-            &old,
+            std::io::Cursor::new(&old),
             "Original TXT",
             &receipt("media_1.jpg", &old),
         )
@@ -204,7 +204,14 @@ fn unowned_png_collision_and_changed_source_do_not_erase_existing_files() {
             fs::write(root.join("media_1.png"), b"Manual image").unwrap();
         }
         assert!(matches!(
-            write_flat_pair(root, "media_1", "media_1.png", &new, "New TXT", &next),
+            write_flat_pair(
+                root,
+                "media_1",
+                "media_1.png",
+                std::io::Cursor::new(&new),
+                "New TXT",
+                &next
+            ),
             Err(IngestError::Integrity)
         ));
         assert_eq!(fs::read(root.join("media_1.jpg")).unwrap(), old);
@@ -504,4 +511,484 @@ fn resumed_request_cannot_silently_accept_a_changed_caption() {
     assert_eq!(job.state, "failed");
     assert_eq!(fs::read(output).unwrap(), before);
     assert!(!root.join(format!("bdm-export-{}-1.json", job.id)).exists());
+}
+
+/// One selected, real imported synthetic PNG in a larger metadata-only catalog.
+/// This measures export planning, not image throughput or GUI responsiveness.
+#[test]
+#[ignore = "opt-in synthetic catalog benchmark; allow 3 GiB of temporary space for 1M"]
+fn selected_export_preview_scale() {
+    let count: i64 = std::env::var("BDM_EXPORT_BENCH_ROWS")
+        .unwrap_or_else(|_| "100000".to_owned())
+        .parse()
+        .unwrap();
+    assert!(matches!(count, 10_000 | 100_000 | 1_000_000));
+    let (f, job, root) = export_fixture();
+    let db = &f.repo.connection;
+    let metadata: String = db
+        .query_row(
+            "SELECT metadata FROM media WHERE id=?1",
+            [job.ids[0]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    for start in (2..=count).step_by(10_000) {
+        db.execute(
+            "WITH RECURSIVE ids(n) AS (
+                SELECT ?1 UNION ALL SELECT n+1 FROM ids WHERE n<?2
+             ) INSERT INTO media(md5,metadata) SELECT printf('%032x',n),?3 FROM ids",
+            rusqlite::params![start, (start + 9999).min(count), metadata],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM media", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        count
+    );
+    for pass in 1..=2 {
+        let start = std::time::Instant::now();
+        let result = preview(&f.repo, &job).unwrap();
+        let elapsed = start.elapsed();
+        assert!(result.summary.contains("新增 TXT 1"));
+        assert!(!root.exists());
+        eprintln!(
+            "synthetic rows={count} selected=1 pass={pass} elapsed_ms={}",
+            elapsed.as_millis()
+        );
+    }
+}
+
+#[test]
+fn stale_or_invalid_regions_and_pending_reviews_never_enter_a_training_pair() {
+    let (mut f, mut job, root) = export_fixture();
+    let media = f.repo.media_by_id(job.ids[0]).unwrap().unwrap();
+    let details = crate::ai::AnnotationDetails {
+        schema_version: "test".to_owned(),
+        image_sha256: Some(media.sha256.clone()),
+        ..Default::default()
+    };
+    let mut stale = details.clone();
+    stale.image_sha256 = Some("0".repeat(64));
+    let mut pending = details.clone();
+    pending
+        .review_reasons
+        .push("Human review required".to_owned());
+    let mut invalid = details.clone();
+    invalid.visual_regions.push(crate::ai::VisualRegion {
+        kind: "subject".into(),
+        bbox_1000_xyxy: [0, 10, 1001, 80],
+        description: "A tree".into(),
+        relation: "Foreground".into(),
+        ..Default::default()
+    });
+    for bad in [stale, pending, invalid] {
+        f.repo.save_annotation_details(media.id, &bad).unwrap();
+        assert!(preview(&f.repo, &job).is_err());
+        assert!(run(
+            &mut f.repo,
+            &mut job,
+            &root,
+            &AtomicBool::new(false),
+            |_| {}
+        )
+        .is_err());
+        assert_eq!(job.state, "failed");
+        assert!(!root.exists());
+    }
+    // A pre-hash legacy record must not be relabelled as a matching result.
+    let mut legacy = details;
+    legacy.image_sha256 = None;
+    f.repo.save_annotation_details(media.id, &legacy).unwrap();
+    run(
+        &mut f.repo,
+        &mut job,
+        &root,
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("annotations.jsonl")).unwrap()).unwrap();
+    assert!(record["annotation_matches_source_current"].is_null());
+}
+
+#[test]
+fn changed_region_metadata_invalidates_preview_and_paused_export() {
+    let (mut f, mut job, root) = export_fixture();
+    let media = f.repo.media_by_id(job.ids[0]).unwrap().unwrap();
+    let mut details = crate::ai::AnnotationDetails {
+        schema_version: "test".to_owned(),
+        image_sha256: Some(media.sha256.clone()),
+        user_hint: Some("First review".into()),
+        ..Default::default()
+    };
+    f.repo.save_annotation_details(media.id, &details).unwrap();
+    job.export_fingerprint = preview(&f.repo, &job).unwrap().fingerprint;
+    details.user_hint = Some("Revised after approval".into());
+    f.repo.save_annotation_details(media.id, &details).unwrap();
+    let cancel = AtomicBool::new(false);
+    assert!(run(&mut f.repo, &mut job, &root, &cancel, |_| {}).is_err());
+    assert!(!root.exists());
+    job.ids.push(media.id + 1);
+    job.export_fingerprint = preview(&f.repo, &job).unwrap().fingerprint;
+    run(&mut f.repo, &mut job, &root, &cancel, |j| {
+        if j.cursor == 1 {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    })
+    .unwrap();
+    assert_eq!(job.state, "paused");
+    let mut resumed = f.repo.list_workflows().unwrap().remove(0);
+    details.user_hint = Some("Edited during pause".into());
+    f.repo.save_annotation_details(media.id, &details).unwrap();
+    cancel.store(false, Ordering::Relaxed);
+    assert!(run(&mut f.repo, &mut resumed, &root, &cancel, |_| {}).is_err());
+    assert!(!root.join("annotations.jsonl").exists());
+    assert!(!root.join("dataset.toml").exists());
+}
+
+#[test]
+fn a_catalog_change_after_last_pair_does_not_publish_a_mixed_index() {
+    for change in [
+        "UPDATE text_artifacts SET content='Changed during export' WHERE kind='caption'",
+        "UPDATE media SET keep=0",
+        "INSERT INTO media_quality(media_id,provenance)
+         SELECT id,'{\"schema_version\":\"changed\"}' FROM media",
+    ] {
+        let (mut f, mut job, root) = export_fixture();
+        let other = rusqlite::Connection::open(f.directory.path().join("catalog.sqlite3")).unwrap();
+        let result = run(&mut f.repo, &mut job, &root, &AtomicBool::new(false), |j| {
+            if j.cursor == 1 && j.state == "running" {
+                assert_eq!(other.execute(change, []).unwrap(), 1);
+            }
+        });
+        assert!(result.is_err(), "{change}");
+        assert_eq!(job.state, "failed");
+        assert!(!root.join("annotations.jsonl").exists());
+        assert!(!root.join("dataset.toml").exists());
+        assert_eq!(
+            fs::read(root.join(format!("media_{}.txt", job.ids[0]))).unwrap(),
+            b"A landscape."
+        );
+    }
+}
+
+#[test]
+fn incremental_index_replaces_changed_extensions_and_preserves_other_layouts() {
+    let (mut f, mut job, root) = export_fixture();
+    let cancel = AtomicBool::new(false);
+    run(&mut f.repo, &mut job, &root, &cancel, |_| {}).unwrap();
+    let id = job.ids[0];
+    let index = root.join("annotations.jsonl");
+    let original = fs::read(&index).unwrap();
+    let mut old: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let folder = format!("media_{id}");
+    let name = format!("{folder}.png");
+    fs::create_dir(root.join(&folder)).unwrap();
+    fs::copy(root.join(&name), root.join(&folder).join(&name)).unwrap();
+    old["image"] = format!("{folder}/{name}").into();
+    let mut input = serde_json::to_vec(&old).unwrap();
+    input.push(b'\n');
+    old["image"] = format!("{folder}.jpg").into();
+    input.extend(serde_json::to_vec(&old).unwrap());
+    input.push(b'\n');
+    fs::write(&index, &input).unwrap();
+    let receipt = root.join(".bdm-manifests/annotations-index.json");
+    fs::write(
+        &receipt,
+        serde_json::to_vec(&serde_json::json!({
+            "schema":"bdm-annotation-index-receipt-v1",
+            "sha256":format!("{:x}", Sha256::digest(&input))
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    run(&mut f.repo, &mut job, &root, &cancel, |_| {}).unwrap();
+    let contents = fs::read_to_string(&index).unwrap();
+    let paths = contents
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["image"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(paths, vec![name.clone(), format!("{folder}/{name}")]);
+    let final_marker: serde_json::Value =
+        serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
+    assert_eq!(
+        final_marker["sha256"],
+        format!("{:x}", Sha256::digest(contents.as_bytes()))
+    );
+}
+
+#[test]
+fn structured_training_export_requires_current_image_and_valid_instances() {
+    let (mut f, mut job, root) = export_fixture();
+    let media = f.repo.media_by_id(job.ids[0]).unwrap().unwrap();
+    let mut details = crate::ai::AnnotationDetails {
+        training: Some(serde_json::from_value(serde_json::json!({
+            "short_caption":"Two people.",
+            "instances":[
+                {"instance_id":"left","bbox_1000_xyxy":[0,30,450,1000],"caption":"Wearing a blue coat."},
+                {"instance_id":"right","bbox_1000_xyxy":[510,0,990,920],"caption":"Wearing a white dress."}
+            ]
+        })).unwrap()),
+        ..Default::default()
+    };
+    f.repo.save_annotation_details(media.id, &details).unwrap();
+    assert!(preview(&f.repo, &job).is_err());
+    details.image_sha256 = Some(media.sha256);
+    details.training.as_mut().unwrap().instances[1].instance_id = "left".into();
+    f.repo.save_annotation_details(media.id, &details).unwrap();
+    assert!(preview(&f.repo, &job).is_err());
+    details.training.as_mut().unwrap().instances[1].instance_id = "right".into();
+    f.repo.save_annotation_details(media.id, &details).unwrap();
+    run(
+        &mut f.repo,
+        &mut job,
+        &root,
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    let row: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("annotations.jsonl")).unwrap()).unwrap();
+    assert_eq!(
+        row["annotation_details"]["training"]["instances"][1]["instance_id"],
+        "right"
+    );
+    assert_eq!(row["inline_bbox_caption"], "<box>0,30,450,1000</box> Wearing a blue coat.\n<box>510,0,990,920</box> Wearing a white dress.");
+}
+
+#[test]
+fn a_previous_machine_txt_cannot_authorize_pending_text_or_an_unrelated_crop() {
+    let (mut f, mut job, root) = export_fixture();
+    let cancel = AtomicBool::new(false);
+    let media = f.repo.media_by_id(job.ids[0]).unwrap().unwrap();
+    run(&mut f.repo, &mut job, &root, &cancel, |_| {}).unwrap();
+    let image = root.join(format!("media_{}.png", media.id));
+    let original = fs::read(&image).unwrap();
+    let first_index = fs::read(root.join("annotations.jsonl")).unwrap();
+    job.cursor = 0;
+    f.repo
+        .connection
+        .execute(
+            "UPDATE text_artifacts SET state='needs_review' WHERE kind='caption'",
+            [],
+        )
+        .unwrap();
+    assert!(preview(&f.repo, &job).is_err());
+    assert!(run(&mut f.repo, &mut job, &root, &cancel, |_| {}).is_err());
+    let crop = crate::editing::native_crop_preview(
+        &media,
+        bdm_domain::editing::CropRect {
+            x: 16,
+            y: 16,
+            width: 768,
+            height: 768,
+        },
+        &cancel,
+    )
+    .unwrap();
+    let updated = f.repo.commit_repair(media.id, &crop).unwrap();
+    f.repo.set_media_keep(media.id, true).unwrap();
+    f.repo
+        .write_artifact(&updated, "caption", "After the crop.", "test", "complete")
+        .unwrap();
+    assert!(preview(&f.repo, &job).is_err());
+    assert!(run(&mut f.repo, &mut job, &root, &cancel, |_| {}).is_err());
+    assert_eq!(fs::read(&image).unwrap(), original);
+    assert_eq!(
+        fs::read(image.with_extension("txt")).unwrap(),
+        b"A landscape."
+    );
+    assert_eq!(
+        fs::read(root.join("annotations.jsonl")).unwrap(),
+        first_index
+    );
+}
+
+#[test]
+fn offline_snapshot_real_export_pins_original_and_rejects_corruption() {
+    let (mut f, mut job, root) = export_fixture();
+    let id = job.ids[0];
+    // A realistic f64 input is bound by the producer's annotation digest,
+    // not by reparsing and reserializing annotations in the snapshot consumer.
+    let provenance = r#"{"schema_version":"fixture","aesthetics":{"model":"fixture",
+        "rating":{"aesthetic_score":0.9278548327875292652,"composition_score":1.7,
+        "detail_score":2.6,"completion_score":3.5,"is_sketch":false,
+        "is_comic":false,"watermark":false,"reason":"Synthetic test"}}}"#;
+    f.repo
+        .connection
+        .execute(
+            "INSERT INTO media_quality(media_id,provenance) VALUES(?1,?2)",
+            rusqlite::params![id, provenance],
+        )
+        .unwrap();
+    run(
+        &mut f.repo,
+        &mut job,
+        &root,
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    let store = f.directory.path().join("snapshot_store");
+    fs::create_dir(&store).unwrap();
+    let store_in_export = root.join("wrong_store");
+    fs::create_dir(&store_in_export).unwrap();
+    assert!(offline_snapshot::create(&root, &store_in_export).is_err());
+    assert_eq!(fs::read_dir(&store_in_export).unwrap().count(), 0);
+
+    let before_image = fs::read(root.join(format!("media_{id}.png"))).unwrap();
+    let before_index = fs::read(root.join("annotations.jsonl")).unwrap();
+    let index_entry: serde_json::Value = serde_json::from_slice(&before_index).unwrap();
+    let export_receipt: serde_json::Value = serde_json::from_slice(
+        &fs::read(root.join(format!(".bdm-manifests/media_{id}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert!(index_entry["annotation_sha256"].is_string());
+    assert_eq!(
+        index_entry["annotation_sha256"],
+        export_receipt["requested_annotation_sha256"]
+    );
+    let first = offline_snapshot::create(&root, &store).unwrap();
+    assert_eq!(first.asset_count, 1);
+    let second = offline_snapshot::create(&root, &store).unwrap();
+    assert_eq!(first.snapshot_sha256, second.snapshot_sha256);
+    assert_eq!(fs::read_dir(store.join("snapshots")).unwrap().count(), 1);
+    assert_eq!(
+        fs::read(root.join(format!("media_{id}.png"))).unwrap(),
+        before_image
+    );
+    assert_eq!(
+        fs::read(root.join("annotations.jsonl")).unwrap(),
+        before_index
+    );
+
+    fs::write(
+        root.join(format!("media_{id}.png")),
+        b"changed training image",
+    )
+    .unwrap();
+    assert!(offline_snapshot::create(&root, &store).is_err());
+    assert_eq!(fs::read_dir(store.join("snapshots")).unwrap().count(), 1);
+    // Store verification has no dependency on the export, project or catalog.
+    fs::remove_dir_all(&root).unwrap();
+    let verified = offline_snapshot::verify(&store, first.snapshot_sha256).unwrap();
+    assert_eq!(verified.asset_count, 1);
+
+    // Even a semantics-preserving rewrite must fail on manifest bytes.
+    let manifest = store
+        .join("snapshots")
+        .join(format!("{}.jsonl", first.snapshot_sha256));
+    let original_manifest = fs::read(&manifest).unwrap();
+    let mut nearly_same = original_manifest.clone();
+    let boundary = nearly_same.iter().position(|&byte| byte == b'\n').unwrap();
+    nearly_same.insert(boundary, b' ');
+    fs::write(&manifest, &nearly_same).unwrap();
+    assert!(offline_snapshot::verify(&store, first.snapshot_sha256).is_err());
+    fs::write(&manifest, &original_manifest).unwrap();
+    offline_snapshot::verify(&store, first.snapshot_sha256).unwrap();
+
+    let hash = format!("{:x}", Sha256::digest(&before_image));
+    let pinned_image = store.join("blobs").join(&hash[..2]).join(&hash[2..]);
+    assert_eq!(fs::read(&pinned_image).unwrap(), before_image);
+    fs::write(&pinned_image, b"corrupted snapshot data").unwrap();
+    assert!(offline_snapshot::verify(&store, first.snapshot_sha256).is_err());
+    fs::remove_file(&pinned_image).unwrap();
+    assert!(offline_snapshot::verify(&store, first.snapshot_sha256).is_err());
+}
+
+#[test]
+fn offline_snapshot_requires_finalized_index_and_approved_text() {
+    let (mut f, mut job, root) = export_fixture();
+    let id = job.ids[0];
+    run(
+        &mut f.repo,
+        &mut job,
+        &root,
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    let store = f.directory.path().join("snapshot_store");
+    fs::create_dir(&store).unwrap();
+    let marker_path = root.join(".bdm-manifests/annotations-index.json");
+    let marker = fs::read(&marker_path).unwrap();
+    let mut pending: serde_json::Value = serde_json::from_slice(&marker).unwrap();
+    pending["pending_sha256"] = pending["sha256"].clone();
+    fs::write(&marker_path, serde_json::to_vec(&pending).unwrap()).unwrap();
+    assert!(offline_snapshot::create(&root, &store).is_err());
+    assert!(!store.join("snapshots").exists());
+
+    fs::write(&marker_path, marker).unwrap();
+    let pair_receipt = root.join(format!(".bdm-manifests/media_{id}.json"));
+    let actual = fs::read(&pair_receipt).unwrap();
+    let mut mismatched: serde_json::Value = serde_json::from_slice(&actual).unwrap();
+    mismatched["requested_annotation_sha256"] = "dd".repeat(32).into();
+    fs::write(&pair_receipt, serde_json::to_vec(&mismatched).unwrap()).unwrap();
+    assert!(offline_snapshot::create(&root, &store).is_err());
+    assert_eq!(fs::read_dir(store.join("snapshots")).unwrap().count(), 0);
+    fs::write(pair_receipt, actual).unwrap();
+
+    let text = root.join(format!("media_{id}.txt"));
+    fs::write(&text, b"outside write").unwrap();
+    assert!(offline_snapshot::create(&root, &store).is_err());
+    assert_eq!(fs::read_dir(store.join("snapshots")).unwrap().count(), 0);
+    assert_eq!(fs::read(text).unwrap(), b"outside write");
+}
+
+#[test]
+fn offline_snapshot_new_caption_does_not_duplicate_shared_image() {
+    let (mut f, mut job, output) = export_fixture();
+    let store = f.directory.path().join("snapshot_store");
+    fs::create_dir(&store).unwrap();
+    let cancel = AtomicBool::new(false);
+    run(&mut f.repo, &mut job, &output, &cancel, |_| {}).unwrap();
+    let first = offline_snapshot::create(&output, &store).unwrap();
+    let image = f.repo.media_by_id(job.ids[0]).unwrap().unwrap();
+    let count_objects = || -> usize {
+        fs::read_dir(store.join("blobs"))
+            .unwrap()
+            .map(|shard| fs::read_dir(shard.unwrap().path()).unwrap().count())
+            .sum()
+    };
+    assert_eq!(count_objects(), 5);
+
+    f.repo
+        .write_artifact(
+            &image,
+            "caption",
+            "A new landscape description.",
+            "test",
+            "complete",
+        )
+        .unwrap();
+    // Reusing the export directory preserves existing text by design.
+    // A new snapshot must not quietly adopt that older TXT.
+    job.cursor = 0;
+    run(&mut f.repo, &mut job, &output, &cancel, |_| {}).unwrap();
+    assert!(offline_snapshot::create(&output, &store).is_err());
+    assert_eq!(fs::read_dir(store.join("snapshots")).unwrap().count(), 1);
+    let objects_before_revision = count_objects();
+    let revised = f.directory.path().join("revised-training");
+    job.destination = revised.display().to_string();
+    job.cursor = 0;
+    run(&mut f.repo, &mut job, &revised, &cancel, |_| {}).unwrap();
+    let second = offline_snapshot::create(&revised, &store).unwrap();
+    assert_ne!(first.snapshot_sha256, second.snapshot_sha256);
+    // New TXT, receipt, index, and index receipt; unchanged image is reused.
+    assert_eq!(count_objects(), objects_before_revision + 4);
+    for snapshot in [first, second] {
+        assert_eq!(
+            offline_snapshot::verify(&store, snapshot.snapshot_sha256)
+                .unwrap()
+                .asset_count,
+            1
+        );
+    }
 }

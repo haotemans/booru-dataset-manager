@@ -31,7 +31,7 @@ docs/             架构、功能、接入、数据和开发文档
 | 画师页、角色页、图库 | [gallery.rs](../apps/desktop/src/gallery.rs)；[collections.rs](../apps/desktop/src/collections.rs) | [收藏与下载](features/COLLECTION_CATALOG.md)、[UI 与交互](overview/UI_DESIGN.md) |
 | 质量中心、美学 | [quality.rs](../apps/desktop/src/quality.rs)；[Gemini 筛选适配](../crates/infrastructure/src/aesthetic_screen.rs) | [先筛图再标注](features/AESTHETIC_SCREENING.md) |
 | Agent / MCP | [CLI 入口](../apps/agent/src/main.rs)；[Agent 实现](../crates/infrastructure/src/agent)；[桌面工作台](../apps/desktop/src/agent_board.rs) | [控制面与租约](agent-control-plane.md)、[反重力接入](integrations/ANTIGRAVITY_MCP.md)、[审图技能](../.agents/skills/booru-visual-annotation/SKILL.md) |
-| SQLite、文件、迁移 | [迁移目录](../crates/infrastructure/src/migrations) | [数据结构](data/DATABASE_SCHEMA.md)、[迁移](data/DATA_MIGRATIONS.md)、[文件存储](data/FILE_STORAGE.md) |
+| SQLite、文件、迁移 | [迁移目录](../crates/infrastructure/src/migrations) | [数据结构](data/DATABASE_SCHEMA.md)、[迁移](data/DATA_MIGRATIONS.md)、[文件存储](data/FILE_STORAGE.md)、[按需图库健康统计](features/CATALOG_HEALTH.md) |
 | 来源、裁剪、导出、备份 | [来源适配](../crates/infrastructure/src/providers.rs)；[脚本](../scripts) | [来源站点](integrations/SOURCE_PROVIDERS.md)、[裁剪](features/TRAINING_CROPS.md)、[导出](features/DATASET_EXPORT.md)、[ModelScope](features/MODELSCOPE_BACKUP.md) |
 
 ## 开发与交付

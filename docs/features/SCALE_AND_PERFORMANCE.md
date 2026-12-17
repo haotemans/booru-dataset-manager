@@ -43,3 +43,32 @@ Gallery optimization (2026-10-23): only visible artwork schedules thumbnail deco
 - Embedding updates and bucket replacement commit in one bounded SQLite transaction per media item, eliminating repeated fsync/transaction overhead and stale bucket keys after re-analysis.
 
 This reduces CPU and SQL scheduling overhead but does not change CPU DINOv3 model throughput; further improvements should benchmark batched inference or an opt-in GPU runtime separately. Re-run labeled near-duplicate recall evaluations before interpreting the change as faster production throughput.
+
+## BDM Next: bounded metadata and sparse work queues
+
+`SqliteCatalog::media_page` returns 1–256 rows by ascending ID after the exclusive cursor
+and hydrates all collection links in the same SQLite statement. Collection requests
+seek by `(collection_id, media_id)`, then fetch just the matching media. Agent list
+continues to enforce its smaller 24-row and serialized-response budgets. This path
+does **not** eliminate legacy full-catalog desktop loads.
+
+The two `pending_analysis_batch` query shapes match separate partial indexes:
+only `pending` on the CPU-only path without the optional model, and
+`pending` plus `needs_model` when a model is available. A worker request cannot
+materialize more than 256 IDs. A third partial index narrows review polling to
+rejected IDs; the catalog change feed retains only a bounded tail.
+
+To measure on a test host with at least 2 GiB free on the temporary volume:
+
+```sh
+cargo test --locked -p bdm-infrastructure --lib catalog_scale_v7_to_change_feed -- --ignored --nocapture
+```
+
+The opt-in test generates 100k and 1M synthetic metadata rows, matching memberships,
+and a sparse queue with the last 64 jobs actionable. It measures the original list
+query plus per-row hydration against the new bounded query, v7 versus indexed ready
+work, the cost of 1000 updates in a rolled-back transaction, and upgrade including
+verified backup. Results are checked for equality and row counts. Each query has
+one initial observation and 20 subsequent samples (nearest-rank p50/p95).
+These timings do not include real image I/O, preview generation, Agent reasoning,
+Windows startup or GUI scrolling. Initial runs are not OS-cache-cold guarantees.

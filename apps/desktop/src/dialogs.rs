@@ -29,7 +29,14 @@ impl BdmApp {
             Dialog::CharacterRelations => "角色关系设置",
             Dialog::Similarity => "相似图审核",
             Dialog::Media(_) => "图片审核",
-            Dialog::Delete { .. } => "确认删除",
+            Dialog::Recycle => "回收站",
+            Dialog::Delete { .. } => {
+                if self.demo || self.is_capture() {
+                    "确认删除示例"
+                } else {
+                    "核对回收清单"
+                }
+            }
             Dialog::DeleteCollections(scope) => match scope.page {
                 Page::Downloads => "删除下载查询",
                 Page::Artist => "删除画师",
@@ -66,6 +73,7 @@ impl BdmApp {
                     Dialog::CharacterRelations => "character_relations_dialog",
                     Dialog::Similarity => "similarity_review_dialog",
                     Dialog::Media(_) => "media_dialog",
+                    Dialog::Recycle => "recycle_dialog",
                     Dialog::Delete { .. } => "delete_dialog",
                     Dialog::DeleteCollections(_) => "delete_collections_dialog",
                 }))
@@ -108,6 +116,7 @@ impl BdmApp {
                         Dialog::Action(kind) => self.action_dialog(ui, kind),
                         Dialog::Media(_) => unreachable!(),
                         Dialog::Similarity => unreachable!(),
+                        Dialog::Recycle => self.recycle_dialog(ui),
                         Dialog::Delete { return_media } => self.deletion_dialog(ui, *return_media),
                         Dialog::DeleteCollections(scope) => {
                             self.collection_deletion_dialog(ui, scope)
@@ -120,6 +129,12 @@ impl BdmApp {
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
         {
             close = true;
+        }
+        if matches!(dialog, Dialog::Delete { .. } | Dialog::Recycle)
+            && self.media_review.recycle.busy()
+        {
+            close = false;
+            open = true;
         }
         if open && !close && self.dialog.is_none() {
             self.dialog = Some(dialog);
@@ -149,9 +164,10 @@ impl BdmApp {
             }
             if let Dialog::Delete { return_media } = dialog {
                 // X and Escape have exactly the same non-destructive behavior as Cancel.
-                if self.dialog.is_none() {
+                if self.dialog.is_none() && !self.media_review.recycle.applied {
                     self.cancel_deletion(return_media);
                 }
+                self.media_review.recycle = Default::default();
             }
             if matches!(dialog, Dialog::Similarity) {
                 self.similarity_review.release();

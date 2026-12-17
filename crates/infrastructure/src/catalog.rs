@@ -3,7 +3,11 @@ use bdm_ports::{CatalogError, CollectionRepository};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{path::Path, time::Duration};
 
+mod changes;
 mod migration;
+mod page;
+pub mod projection;
+pub use changes::{CatalogChange, CatalogChanges};
 use migration::SCHEMA_VERSION;
 
 pub struct SqliteCatalog {
@@ -71,9 +75,9 @@ impl SqliteCatalog {
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| CatalogError::Storage)?;
-        migration::apply(&tx)?;
-        // Additive agent state: no schema-version bump or database snapshot is
-        // needed. Image files and immutable source metadata are untouched.
+        let install_changes = migration::apply(&tx)?;
+        // Base v7 stays compatible. The feed upgrade takes a rollback snapshot
+        // above before these tables and their change triggers are installed.
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS agent_reviews (
             media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
@@ -90,6 +94,9 @@ impl SqliteCatalog {
             .map_err(|_| CatalogError::Schema)?;
         tx.execute_batch(crate::agent::downloads::SCHEMA)
             .map_err(|_| CatalogError::Schema)?;
+        if install_changes {
+            changes::install(&tx)?;
+        }
         let broken: bool = tx
             .prepare("PRAGMA foreign_key_check")
             .and_then(|mut query| Ok(query.query([])?.next()?.is_some()))

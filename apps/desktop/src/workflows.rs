@@ -1519,7 +1519,7 @@ impl BdmApp {
             self.workflows.metadata_active = false;
         }
         if changed || done {
-            if let Err(e) = self.reload_media() {
+            if let Err(e) = self.sync_catalog(ctx) {
                 self.workflows.error = Some(e);
             }
         }
@@ -1958,7 +1958,7 @@ impl BdmApp {
         ui.add_space(12.0);
     }
 
-    fn pause_processing(&mut self) {
+    pub(crate) fn pause_processing(&mut self) {
         self.workflows.auto_analysis_enabled = false;
         self.workflows.auto_analysis_waiting = false;
         if let Some(signal) = &self.workflows.cancel {

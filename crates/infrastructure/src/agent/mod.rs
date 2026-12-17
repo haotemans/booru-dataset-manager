@@ -1,18 +1,25 @@
 //! Local stdio MCP adapter. The client supplies the vision/reasoning model.
+mod admission;
+mod changes;
 mod collection_scope;
 mod composite;
 pub mod contract;
 mod control_params;
 pub(crate) mod downloads;
+mod edit_pair;
+mod health;
 pub mod jobs;
 pub mod monitor;
 mod params;
 mod pipeline;
 mod preview;
+pub(crate) mod recycle;
 pub mod service;
 pub mod source_use;
 mod state;
 mod tools;
+mod vision;
+pub use edit_pair::isolated_edit_output;
 pub use service::{AgentService, ServiceReply};
 pub use state::{snapshot, AgentSnapshot, CatalogObserver};
 pub use tools::DeletionReview;
@@ -56,12 +63,23 @@ fn mcp_reply(reply: ServiceReply) -> CallToolResult {
     }
 }
 
+fn overloaded() -> CallToolResult {
+    mcp_reply(ServiceReply::error(json!({
+        "error": {
+            "code": "server_busy",
+            "message": "This request did not start. Retry after an in-flight BDM operation completes.",
+            "retryable": true
+        }
+    })))
+}
+
 pub const POLICY: &str = include_str!("policy.txt");
 
 #[derive(Clone)]
 pub struct AgentServer {
     service: AgentService,
     tool_router: ToolRouter<Self>,
+    admission: admission::Admission,
 }
 
 type CropPreviews = std::collections::BTreeMap<(i64, String, [u32; 4]), (String, String)>;
@@ -81,9 +99,19 @@ impl AgentServer {
         operation: String,
         input: serde_json::Value,
     ) -> CallToolResult {
+        let Some(permit) = self.admission.operation(&operation) else {
+            return overloaded();
+        };
         let service = self.service.clone();
-        match tokio::task::spawn_blocking(move || service.execute(&operation, input)).await {
-            Ok(reply) => mcp_reply(reply),
+        match tokio::task::spawn_blocking(move || {
+            // Dropping the caller future must not return capacity while
+            // the blocking worker still owns the underlying operation.
+            let _permit = permit;
+            mcp_reply(service.execute(&operation, input))
+        })
+        .await
+        {
+            Ok(reply) => reply,
             Err(_) => mcp_reply(ServiceReply::error(
                 json!({"error":{"code":"worker_failed","message":"Inspect job status before retrying a write"}}),
             )),
@@ -96,9 +124,32 @@ impl AgentServer {
         library_root: &Path,
         writes: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_with_resources(
+            catalog,
+            project_root,
+            library_root,
+            writes,
+            Default::default(),
+        )
+    }
+
+    fn open_with_resources(
+        catalog: &Path,
+        project_root: &Path,
+        library_root: &Path,
+        writes: bool,
+        resources: bdm_config::AgentResources,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         Ok(Self {
-            service: AgentService::open(catalog, project_root, library_root, writes)?,
+            service: AgentService::open_with_resources(
+                catalog,
+                project_root,
+                library_root,
+                writes,
+                resources,
+            )?,
             tool_router: Self::tool_router(),
+            admission: admission::Admission::new(resources),
         })
     }
 
@@ -108,8 +159,12 @@ impl AgentServer {
             + Send
             + 'static,
     {
+        let Some(permit) = self.admission.work() else {
+            return overloaded();
+        };
         let service = self.service.clone();
         let outcome = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let mut repo = service.connection(read_only)?;
             let settings = &service.settings;
             let outcome = task(&mut repo, settings);
@@ -123,11 +178,11 @@ impl AgentServer {
                     );
                 }
             }
-            outcome
+            outcome.map(mcp_reply)
         })
         .await;
         match outcome {
-            Ok(Ok(result)) => mcp_reply(result),
+            Ok(Ok(result)) => result,
             Ok(Err(error)) => mcp_reply(tools::error_result(error)),
             Err(_) => CallToolResult::error(vec![ContentBlock::text(
                 "Local tool failed; inspect the image again before retrying.",
@@ -140,6 +195,8 @@ fn operation_tool(operation: &str) -> &'static str {
     match operation {
         "pipeline" => "bdm_pipeline",
         "artist" => "bdm_artist",
+        "changes" => "bdm_changes",
+        "catalog_health" => "bdm_catalog_health",
         "quality_scan" => "bdm_quality_scan",
         "aesthetic_scan" => "bdm_aesthetic_scan",
         "work_next" => "bdm_work_next",
@@ -156,11 +213,15 @@ fn operation_tool(operation: &str) -> &'static str {
             "bdm_job"
         }
         "download_submit"
+        | "download_refresh"
+        | "download_subscription"
         | "download_query_submit"
         | "download_pixiv_submit"
         | "download_x_preflight"
         | "download_status"
         | "download_control" => "bdm_download",
+        "edit_pair" => "bdm_edit_pair",
+        "recycle" => "bdm_recycle",
         "delete_rejected" => "bdm_delete_rejected",
         "delete_media" => "bdm_delete_media",
         "overwrite_media" => "bdm_overwrite_media",
@@ -239,7 +300,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Submit/control source downloads; inspect progress by download_id. Use download_query_submit to create/reuse a Booru tag query collection (e.g. \"kay_(arknights)\"), download_submit for an existing collection_id, or download_pixiv_submit with the numeric artist user_id and optional max_works. download_x_preflight only checks X post links offline and never queues a transfer. Safebooru is the General-only Danbooru entrance. The daemon/jobs_tick runs queued transfers."
+        description = "Submit/control source downloads; inspect progress by download_id. Use download_query_submit to create/reuse a Booru tag query collection (e.g. \"kay_(arknights)\"), download_submit for an existing collection_id, or download_pixiv_submit with the numeric artist user_id and optional max_works. download_refresh queues only newer post IDs for the latest completed fixed-source Booru run. Use download_subscription to manage opt-in daemon schedules. download_x_preflight only checks X post links offline and never queues a transfer. Safebooru is the General-only Danbooru entrance. The daemon/jobs_tick runs queued transfers."
     )]
     async fn bdm_download(&self, Parameters(args): Parameters<DownloadRequest>) -> CallToolResult {
         let request = json!(args);
@@ -346,6 +407,8 @@ impl AgentServer {
             args.operation.as_str(),
             "describe"
                 | "dataset"
+                | "edit_pair"
+                | "recycle"
                 | "pipeline"
                 | "quality_scan"
                 | "aesthetic_scan"
@@ -354,8 +417,12 @@ impl AgentServer {
                 | "character_relations_discover"
                 | "character_relations_decide"
                 | "character_override"
+                | "changes"
+                | "catalog_health"
                 | "doctor"
                 | "download_submit"
+                | "download_refresh"
+                | "download_subscription"
                 | "download_query_submit"
                 | "download_status"
                 | "download_control"
@@ -399,6 +466,26 @@ impl AgentServer {
     )]
     fn bdm_policy(&self) -> CallToolResult {
         mcp_reply(self.service.policy())
+    }
+
+    #[tool(
+        description = "Read one page of committed local catalog invalidations, after an exclusive event ID. Refresh affected state before saving next_cursor. If snapshot_required, refresh the full state first and resume at the returned head. Do not reuse a cursor after changing/restoring catalogs.",
+        annotations(read_only_hint = true)
+    )]
+    async fn bdm_changes(
+        &self,
+        Parameters(args): Parameters<changes::ChangesArgs>,
+    ) -> CallToolResult {
+        self.execute_operation("changes".into(), json!(args)).await
+    }
+
+    #[tool(
+        description = "Scan local SQLite metadata once (up to 30 seconds) for image, review, source, annotation-presence and job counts. Does not read images or validate visual semantics.",
+        annotations(read_only_hint = true)
+    )]
+    async fn bdm_catalog_health(&self, Parameters(args): Parameters<EmptyArgs>) -> CallToolResult {
+        self.execute_operation("catalog_health".into(), json!(args))
+            .await
     }
 
     #[tool(
@@ -491,7 +578,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Resolve a visually inspected duplicate pair using both fresh image hashes. Select one survivor to queue the other, or null to keep both. Collection associations are preserved when queued duplicates are finally deleted."
+        description = "Resolve a pending scanned pair after viewing both current images. Only unedited pixel-identical originals without conflicting reviews are eligible to queue one for human deletion review. Use null to keep distinct variants; leave uncertain pairs pending."
     )]
     async fn bdm_resolve_duplicates(
         &self,
@@ -501,6 +588,24 @@ impl AgentServer {
             tools::pair(repo, settings, args)
         })
         .await
+    }
+
+    #[tool(
+        description = "Inspect one related ordered edit pair (left source, middle target, right absolute RGB difference). Inspect the real preview before describing changes. Only explicitly requested exports with host-reviewed semantics, unchanged evidence, eligible images and --allow-writes can publish a fresh package. Never modifies either image."
+    )]
+    async fn bdm_edit_pair(
+        &self,
+        Parameters(args): Parameters<edit_pair::Command>,
+    ) -> CallToolResult {
+        self.execute_operation("edit_pair".into(), json!(args))
+            .await
+    }
+
+    #[tool(
+        description = "List, preview or commit reversible logical quarantine of ordinary final rejects. Never purges files. Omit expected_plan_sha256 to preview stage/restore; echo the returned plan_sha256 to commit. Restore returns to deferred review."
+    )]
+    async fn bdm_recycle(&self, Parameters(args): Parameters<recycle::Command>) -> CallToolResult {
+        self.execute_operation("recycle".into(), json!(args)).await
     }
 
     #[tool(
@@ -566,7 +671,9 @@ pub fn serve_stdio(
     library_root: &Path,
     writes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let server = AgentServer::open(catalog, project_root, library_root, writes)?;
+    let resources = bdm_config::AgentResources::from_environment()?;
+    let server =
+        AgentServer::open_with_resources(catalog, project_root, library_root, writes, resources)?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?

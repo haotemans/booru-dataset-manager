@@ -18,3 +18,5 @@ __pycache__/
 /models/**/*.safetensors
 /models/**/*.partial
 !models/README.md
+
+/.bdm-preview-v1/

@@ -6,7 +6,7 @@ Saving runs off the UI thread: image decoding/encoding, thumbnails, hashes, file
 
 Image review and similarity review are separate. Grid and large-image views show source, artist/character, tags, caption and similarity candidates. States: pending, keep, unsatisfactory, needs review; ratings 1–5; quality flags include blurry, low resolution, compression, composition and content mismatch.
 
-The current review workspace occupies the app window with a persistent image canvas and an independent right text/editor panel. Originals load asynchronously on open; Open original launches the current managed image in the system viewer. Wheel zoom follows the pointer, dragging pans, double-click resets to fit, and 100% uses physical screen pixels. Switching images resets the viewport and disposes uncommitted edit previews. Fixed controls and implemented shortcuts: arrows navigate, 1/Delete queue rejection, 2 pending, 3 keep, Space toggles current selection, Ctrl+A selects the frozen review scope. Decision-and-next is enabled by default and can be disabled; failed saves do not advance, and the last decision completes the session through deletion confirmation when needed. Text confirmation is separate from image Keep. Ratings/quality flags, association/tag editing, AI region detection, prompt-based repainting and source re-fetch remain pending.
+The current review workspace occupies the app window with a persistent image canvas and an independent right text/editor panel. Originals load asynchronously on open; Open original launches the current managed image in the system viewer. Wheel zoom follows the pointer, dragging pans, double-click resets to fit, and 100% uses physical screen pixels. Switching images resets the viewport and disposes uncommitted edit previews. Fixed controls and implemented shortcuts: A/D or arrows navigate, S or 1/Delete queue rejection, E pending, W or 3 keep, Space toggles current selection, Ctrl+A selects the frozen review scope. Decision-and-next is enabled by default and can be disabled; failed saves do not advance, and the last decision completes the session through logical-hold confirmation when needed. Text confirmation is separate from image Keep. Ratings/quality flags, association/tag editing, AI region detection, prompt-based repainting and source re-fetch remain pending.
 
 Original tags are grouped by the source's artist, character, general, copyright and meta fields; unmatched terms remain in Other. Artist and Character appear before General so they remain visible with long general-tag lists. Tokens retain underscores, and Copy returns the exact complete source text. This display starts no optimization or metadata job.
 
@@ -16,7 +16,9 @@ Inpainting is integrated into the right panel (D-068–D-072). Select rectangle,
 
 Commit validates dimensions/format/hash and mask compatibility, retains the source format, saves the current mask/model/settings/source provenance, refreshes the thumbnail and invalidates visual-analysis caches. Crop stores its rectangle and output dimensions without a fabricated mask; a prior inpainting mask is removed after crop commit. A sibling repair journal makes a confirmed replacement recoverable after interruption between image promotion and SQLite metadata commit. Source-post metadata and text artifacts stay unchanged; the source hash remains available even after successive edits. There is one current local output, with no historical image archive. JPEG replacement includes JPEG re-encoding. Remote detection, remote backup and source re-fetch are outside this implementation.
 
-Rejection first queues an image for deletion; it does not immediately remove files or records. D-080–D-083 supersede the original quarantine/recycle proposal: the candidate list and impact preview require explicit confirmation; cancellation preserves the listed images and records, while confirmation immediately deletes the image and its owned data without an undo window or trash. Shared resources must be preserved and failures reported accurately. D-123–D-132 define the later automatic-deduplication exceptions and audit rules.
+**V2 desktop review and recovery** supersede the old irreversible ordinary review confirmation (D-080–D-083). In the gallery or single-image review, S or Reject adds a proposal. No file is deleted. In 核对回收清单, inspect up to 64 items per batch; skip an item to exclude it without altering the stored review. Choose 预检本批, inspect the verified scope, then 确认移入回收站. Esc or Cancel discards unconfirmed local proposals without changing another client's reviews. Persisted Agent proposals remain pending until you update their decision or quarantine them. New letter shortcuts ignore repeats, focused text inputs, modifiers, popups and the image editor.
+
+The desktop uses the same guarded plan as CLI/MCP, with a non-transport entry for a **human** rejection of an otherwise unreviewed, unprotected image. It records no synthetic model. A changed SHA, report, lease or annotation invalidates the plan. Already kept, edited, annotated, duplicate-linked, specialized or protected media are not eligible for this ordinary hold. This path never merges sources or falls back to physical deletion. On the dashboard use 回收站, choose 恢复此项 or 恢复整批, review the remaining IDs and 确认恢复. It restores the files in place to pending status. The sample-mode demonstration still changes in-memory rows only.
 
 Deleting an artist/character from its collection list means deleting that record and all canonical media associated with it (D-134). Images have one library identity across views: remove each affected image once, along with its owned text/review/analysis data and all references from other artist/character views. Other artist/character records remain, with updated counts/covers. Do not expand the deletion to those records' unrelated images or the image's entire visual identity group. Editing an association separately is not this delete action; shared tag definitions, models and other images' data survive.
 
@@ -25,3 +27,66 @@ The desktop provides one toolbar delete entry on both Artist and Character lists
 ## Production cleanup and remaining limits
 
 Production media cleanup is connected through SQLite and a durable deletion journal for originals, sidecars, owned artifacts/analysis and references. Active processing blocks deletion confirmation. If collection record deletion fails after media cleanup, the remaining records and error are retained for retry. Cross-process coordination and a complete partial-failure recovery UI remain pending. Sample cascades remain memory-only. See [workflow delivery](../planning/WORKFLOW_DELIVERY.md) and [collection workflow](COLLECTION_CATALOG.md).
+
+## Logical recycle (CLI and MCP)
+
+The separate `recycle` operation (`bdm_recycle`, see `bdm schema recycle`)
+can put an already rejected image on hold.
+It never purges, moves, renames or re-encodes a file, never restores an earlier
+physical deletion, and does not authorize the legacy deletion commands. It
+does not reclaim storage. Normal assessment alone does not stage anything.
+
+Example JSON inputs, in order:
+
+1. Preview a hold: `{"action":"stage","media_ids":[42],"actor":"review-desk","policy_version":"curation-v1"}`
+2. Inspect the returned IDs, model, reason and hashes. To commit, repeat the
+   same input with `"expected_plan_sha256":"<returned plan_sha256>"` on a
+   write-enabled host. A successful hold returns a `batch_id`.
+3. Inspect holds: `{"action":"list","after_id":0,"limit":24}`. Continue with
+   `next_after_id` until null. A `batch_id` filter is optional.
+4. Preview recovery: `{"action":"restore","batch_id":"<returned batch_id>","actor":"review-desk"}`.
+   Alternatively, replace `batch_id` with `"media_ids":[42]`. Review the
+   remaining scope, then repeat with its own plan SHA as in step 2.
+
+Both writes are atomic for 1–64 distinct IDs, including their audit entry.
+The actor and rule version are declared provenance, not authentication.
+The service checks the configured library, file hash, source references,
+sidecars, current review and annotation revision. It refuses active or
+unresolved Agent work. Staging is limited to ordinary final rejects: no
+current Keep, manual or AI text, character override, edit, annotation
+details, duplicate relation, virtual dataset membership or deletion journal.
+Changed evidence requires reinspection, not an overwrite. If a response is
+lost, check the list before retrying; repeating a committed plan cannot
+apply it again.
+
+The hold is stored with the review in SQLite. Files, annotations and
+associations remain in place. Held items leave the local pending-deletion
+queue, Agent lists, new work scopes and pending analysis. They remain
+unapproved for training export. They can still be inspected directly.
+Restore changes the decision to **defer** for fresh human review, not keep
+or reject. The pre-hold proposal and recycle history are retained in the
+report and audit trail. Restore before modifying or deleting a held item.
+Use only updated clients on a library with active holds. The dashboard and the CLI/MCP list and restore controls share the same holds.
+
+The first committed hold installs an independently pinned set of SQLite
+guards and a partial index in that same transaction. They prevent deletion
+journal inserts, media deletion or replacement (including MD5 conflicts),
+and overwriting or removing a held review. A verified restore temporarily
+suspends **only** the review update guard inside its immediate write
+transaction, reinstates it and rechecks the pinned schema before commit.
+Failure rolls the DDL back with the rows. This does not change the v1 event
+signature. These guards do not protect filesystem changes made outside BDM
+or by old clients before they attempt SQL. **Stop older clients before
+staging, and do not run them against a library with active holds.**
+
+ModelScope shared-catalog sync cannot represent logical holds. It refuses
+the initial snapshot if any hold exists and rechecks under a write lock
+before importing remote changes. Direct sharing of an individual held item
+is refused as well. A hold placed during network transfer blocks writeback;
+it does not retract an earlier snapshot already in transit.
+
+Startup defers artist-scope backfill, collection attachment, tag repair
+and sidecar materialization for held images. This preserves manual file
+changes for reconciliation instead of replacing them during startup.
+Normal backfill resumes after restore. The offline relocation script
+requires all holds to be restored before making a staging copy.

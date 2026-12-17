@@ -1,6 +1,7 @@
 //! Virtual training sets are references, never download collections or deletion marks.
 #[cfg(any(debug_assertions, test))]
 pub(crate) mod capture;
+mod recipe;
 #[cfg(test)]
 mod tests;
 
@@ -137,6 +138,7 @@ struct Review {
 
 pub(crate) struct Panel {
     scope: Scope,
+    recipe: recipe::Editor,
     name: String,
     view: Option<View>,
     busy: Option<Receiver<Result<Loaded>>>,
@@ -151,6 +153,7 @@ impl Panel {
     fn new(scope: Scope) -> Self {
         Self {
             scope,
+            recipe: recipe::Editor::default(),
             name: String::new(),
             view: None,
             busy: None,
@@ -210,6 +213,10 @@ impl Panel {
     }
 
     fn show(&mut self, app: &mut BdmApp, ui: &mut egui::Ui) {
+        if self.recipe.open {
+            self.recipe.show(app, &self.scope, ui);
+            return;
+        }
         self.poll();
         if self.busy.is_some() {
             ui.horizontal(|ui| {
@@ -481,17 +488,40 @@ impl BdmApp {
             self.dataset_panel = None;
         }
         ui.push_id("training-sets", |ui| {
-            if ui
-                .selectable_label(self.dataset_panel.is_some(), "虚拟训练集")
-                .on_hover_text("管理图片引用，不复制原图")
-                .clicked()
-            {
-                if self.dataset_panel.is_some() {
-                    self.dataset_panel = None;
-                } else {
-                    self.dataset_panel = Some(Panel::new(scope));
-                }
-            }
+            let exporting = self.dataset_panel.as_ref().is_some_and(|p| p.recipe.open);
+            let busy = self
+                .dataset_panel
+                .as_ref()
+                .is_some_and(|p| p.recipe.busy() || p.busy.is_some());
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .selectable_label(self.dataset_panel.is_some() && !exporting, "虚拟训练集")
+                        .on_hover_text("管理图片引用，不复制原图")
+                        .clicked()
+                    {
+                        if self.dataset_panel.is_some() && !exporting {
+                            self.dataset_panel = None;
+                        } else {
+                            self.dataset_panel = Some(Panel::new(scope.clone()));
+                        }
+                    }
+                    if (self.gallery || exporting)
+                        && ui
+                            .selectable_label(exporting, "配方导出")
+                            .on_hover_text("按图库所选图片制作训练包和离线快照")
+                            .clicked()
+                    {
+                        if exporting {
+                            self.dataset_panel = None;
+                        } else {
+                            let mut panel = Panel::new(scope);
+                            panel.recipe.open = true;
+                            self.dataset_panel = Some(panel);
+                        }
+                    }
+                });
+            });
             if let Some(mut panel) = self.dataset_panel.take() {
                 panel.show(self, ui);
                 self.dataset_panel = Some(panel);

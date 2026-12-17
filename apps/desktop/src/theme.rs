@@ -2,15 +2,16 @@ use eframe::egui::{self, Color32, FontFamily, FontId, Stroke, TextStyle};
 
 pub const BG: Color32 = Color32::WHITE;
 pub const PANEL: Color32 = Color32::WHITE;
-pub const INK: Color32 = Color32::from_rgb(24, 34, 52);
-pub const MUTED: Color32 = Color32::from_rgb(107, 119, 140);
-pub const LINE: Color32 = Color32::from_rgb(226, 234, 244);
-pub const ACCENT: Color32 = Color32::from_rgb(37, 99, 235);
-pub const SOFT: Color32 = Color32::from_rgb(239, 246, 255);
-pub const NAV: Color32 = Color32::from_rgb(245, 249, 255);
-pub const HOVER_LINE: Color32 = Color32::from_rgb(147, 197, 253);
-pub const AMBER: Color32 = Color32::from_rgb(148, 105, 43);
-pub const DANGER: Color32 = Color32::from_rgb(220, 68, 68);
+pub const INK: Color32 = Color32::from_rgb(48, 50, 60);
+pub const MUTED: Color32 = Color32::from_rgb(105, 110, 124);
+pub const LINE: Color32 = Color32::from_rgb(233, 235, 242);
+// Darken interactive blue and red for small text on white and selected cards.
+pub const ACCENT: Color32 = Color32::from_rgb(63, 110, 163);
+pub const SOFT: Color32 = Color32::from_rgb(232, 242, 254);
+pub const NAV: Color32 = Color32::from_rgb(247, 248, 252);
+pub const HOVER_LINE: Color32 = Color32::from_rgb(137, 185, 234);
+pub const AMBER: Color32 = Color32::from_rgb(144, 100, 42);
+pub const DANGER: Color32 = Color32::from_rgb(178, 66, 88);
 
 pub fn medium(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("medium".into()))
@@ -160,7 +161,7 @@ impl StatusTone {
         let rgb = Color32::from_rgb;
         match (dark, self) {
             (false, Self::Quiet) => (rgb(74, 89, 111), rgb(240, 244, 249)),
-            (false, Self::Active) => (rgb(31, 87, 202), SOFT),
+            (false, Self::Active) => (ACCENT, SOFT),
             (false, Self::Attention) => (rgb(131, 82, 14), rgb(255, 246, 224)),
             (false, Self::Failure) => (rgb(179, 39, 55), rgb(255, 239, 241)),
             (false, Self::Success) => (rgb(16, 106, 79), rgb(229, 248, 240)),
@@ -182,6 +183,12 @@ mod tests {
         fn luminance(color: Color32) -> f32 {
             let linear = egui::Rgba::from(color);
             0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b()
+        }
+        for ink in [INK, MUTED, ACCENT, AMBER, DANGER] {
+            for fill in [PANEL, NAV, SOFT] {
+                let contrast = (luminance(fill) + 0.05) / (luminance(ink) + 0.05);
+                assert!(contrast >= 4.5, "{ink:?} on {fill:?}: {contrast}");
+            }
         }
         for tone in [
             StatusTone::Quiet,

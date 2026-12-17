@@ -146,12 +146,32 @@ fn run_pages(
     if bdm_domain::catalog::normalize_download_query(&job.tag).as_deref() != Some(&job.tag) {
         return Err(bdm_ports::CatalogError::InvalidQuery.into());
     }
+    let floor = if let Some(window) = &job.progress.refresh {
+        if window.parent_download_id <= 0
+            || window.parent_download_id >= job.id
+            || !(0..i64::MAX).contains(&window.after_post_id)
+            || job.before_id.is_some_and(|id| id <= window.after_post_id)
+            || !matches!(
+                (job.source_mode, job.provider),
+                (
+                    DownloadSource::Danbooru | DownloadSource::Safebooru,
+                    SourceProvider::Danbooru
+                ) | (DownloadSource::Gelbooru, SourceProvider::Gelbooru)
+            )
+        {
+            return Err(bdm_ports::CatalogError::InvalidResponse.into());
+        }
+        Some(window.after_post_id)
+    } else {
+        None
+    };
     let pending = job.failed_posts.clone();
     if job.source_mode == DownloadSource::Safebooru && job.provider != SourceProvider::Danbooru {
         return Err(bdm_ports::CatalogError::InvalidResponse.into());
     }
     for post in pending {
-        if !bdm_domain::catalog::matches_download_query(&job.tag, &post.tag_string)
+        if floor.is_some_and(|after| post.provider != job.provider || post.id <= after)
+            || !bdm_domain::catalog::matches_download_query(&job.tag, &post.tag_string)
             || (job.source_mode == DownloadSource::Safebooru
                 && (post.provider != SourceProvider::Danbooru || post.rating != "g"))
         {
@@ -159,9 +179,6 @@ fn run_pages(
         }
         let outcome = process_post(provider, repo, job, &post, cancel).inspect_err(|error| {
             job.error = Some(format!("处理源图 {} 时失败：{error}", post.id));
-        })?;
-        retry(cancel, || {
-            repo.record_source_outcome(job.id, &post, outcome)
         })?;
         if outcome != "failed" {
             job.failed_posts
@@ -195,6 +212,12 @@ fn run_pages(
             if cancel.load(Ordering::Relaxed) {
                 return Err(IngestError::Cancelled);
             }
+            // Validate the whole page (ordering, scope and General-only policy)
+            // before stopping. A previously skipped or reused post is a boundary
+            // too. Never fetch its bytes or advance the descending resume cursor.
+            if floor.is_some_and(|after| post.id <= after) {
+                return Ok(());
+            }
             let outcome =
                 process_post(provider, repo, job, &post, cancel).inspect_err(|error| {
                     job.error = Some(format!("处理源图 {} 时失败：{error}", post.id));
@@ -208,9 +231,6 @@ fn run_pages(
                 job.failed_posts.push(post.clone());
                 job.progress.failed += 1;
             }
-            retry(cancel, || {
-                repo.record_source_outcome(job.id, &post, outcome)
-            })?;
             job.progress.examined += 1;
             job.before_id = Some(post.id);
             retry(cancel, || repo.save_job(job))?;
@@ -226,6 +246,7 @@ fn process_post(
     post: &bdm_domain::ingest::SourcePost,
     cancel: &AtomicBool,
 ) -> Result<&'static str, IngestError> {
+    let checkpoint = job.progress.clone();
     let outcome = if let Some(reason) = post.skip_reason_with_minimum(job.minimum_short_side) {
         job.progress.skipped += 1;
         reason
@@ -270,6 +291,11 @@ fn process_post(
             Err(error) => return Err(error),
         }
     };
+    // A file may already be committed if cancellation or storage failure
+    // interrupts the outcome write. Keep counters aligned with the saved cursor;
+    // on resume has_source verifies and reuses that file without a second transfer.
+    retry(cancel, || repo.record_source_outcome(job.id, post, outcome))
+        .inspect_err(|_| job.progress = checkpoint)?;
     Ok(outcome)
 }
 

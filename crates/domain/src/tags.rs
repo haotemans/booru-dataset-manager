@@ -439,7 +439,7 @@ pub fn minimum_depicted_people(raw_tags: &str) -> usize {
             others = others.max(n);
         }
     }
-    let total = girls + boys + others;
+    let total = girls.saturating_add(boys).saturating_add(others);
     if total == 0 && saw_solo {
         1
     } else {
@@ -818,6 +818,14 @@ fn normalize_with_redundant(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_person_counts_never_wrap_to_zero() {
+        assert_eq!(
+            minimum_depicted_people(&format!("{}girls 1boy", usize::MAX)),
+            usize::MAX
+        );
+    }
 
     #[test]
     fn explicit_artist_exclusions_preserve_other_artists_and_visual_prose() {

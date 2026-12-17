@@ -20,6 +20,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+mod crop_pair;
+
 pub(crate) const SCHEMA:&str="
 CREATE TABLE IF NOT EXISTS agent_jobs(id INTEGER PRIMARY KEY REFERENCES workflow_jobs(id),request_id TEXT UNIQUE NOT NULL,fingerprint TEXT NOT NULL,plan TEXT NOT NULL,options TEXT NOT NULL,state TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS agent_work(id INTEGER PRIMARY KEY,job_id INTEGER NOT NULL REFERENCES agent_jobs(id),media_id INTEGER NOT NULL REFERENCES media(id),sha TEXT NOT NULL,revision TEXT NOT NULL,stage TEXT NOT NULL,lease TEXT,owner TEXT,expires INTEGER NOT NULL DEFAULT 0,generation INTEGER NOT NULL DEFAULT 0,busy INTEGER NOT NULL DEFAULT 0,viewed TEXT,preview TEXT,last_error TEXT,result TEXT);
@@ -80,17 +82,20 @@ pub(crate) fn annotation_revision(
             Err(_) => Err(IngestError::Storage),
         }
     };
-    let regions: Option<String> = storage(
-        repo.connection
-            .query_row(
-                "SELECT provenance FROM media_quality WHERE media_id=?1",
-                [m.id],
-                |r| r.get(0),
-            )
-            .optional(),
-    )?
-    .flatten();
+    let (regions, correction): (Option<String>,Option<String>) = storage(repo.connection.query_row(
+        "SELECT (SELECT provenance FROM media_quality WHERE media_id=?1),
+                (SELECT CASE WHEN json_valid(report) THEN json_extract(report,'$.human_override') END
+                   FROM agent_reviews WHERE media_id=?1 AND image_sha256=?2)",
+        params![m.id,m.sha256], |r| Ok((r.get(0)?,r.get(1)?))))?;
     let mut revision = json!([artifacts, sidecar("txt")?, sidecar("tags.txt")?, regions]);
+    // A manual confirmation matters even if the underlying keep bit is unchanged.
+    // Preserve the exact revision shape of catalogs with no curated corrections.
+    if let Some(correction) = correction {
+        revision
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"curation_feedback":correction}));
+    }
     if !m.artist_scope.is_empty() {
         revision
             .as_array_mut()
@@ -166,6 +171,7 @@ pub fn plan(repo: &SqliteCatalog, input: &Value) -> Result<Value, IngestError> {
             ![
                 "mode",
                 "illustration_minimum",
+                "vision_agent",
                 "media_ids",
                 "collection",
                 "collection_id",
@@ -197,6 +203,16 @@ pub fn plan(repo: &SqliteCatalog, input: &Value) -> Result<Value, IngestError> {
                 "illustration_minimum requires curate and a number in 0..10",
             ));
         }
+    }
+    let vision = input
+        .get("vision_agent")
+        .map(super::vision::Profile::parse)
+        .transpose()?;
+    if vision.is_some() && !matches!(mode, "curate" | "annotate") {
+        return Err(error(
+            "invalid_arguments",
+            "vision_agent requires curate or annotate",
+        ));
     }
     let (ids, collection_id) = if let Some(media_ids) = input.get("media_ids") {
         if input.get("collection_id").is_some() || input.get("collection").is_some() {
@@ -246,6 +262,7 @@ pub fn plan(repo: &SqliteCatalog, input: &Value) -> Result<Value, IngestError> {
     }
     let mut items = Vec::new();
     for id in &ids {
+        super::recycle::require_active(&repo.connection, *id)?;
         let m = repo
             .media_by_id(*id)?
             .ok_or_else(|| error("media_not_found", "Scope contains missing media"))?;
@@ -277,6 +294,9 @@ pub fn plan(repo: &SqliteCatalog, input: &Value) -> Result<Value, IngestError> {
     }
     if let Some(minimum) = input.get("illustration_minimum") {
         result["illustration_minimum"] = minimum.clone();
+    }
+    if let Some(profile) = vision {
+        result["vision_agent"] = json!(profile);
     }
     Ok(result)
 }
@@ -375,6 +395,10 @@ fn submit(repo: &mut SqliteCatalog, input: Value) -> Result<ServiceReply, Ingest
         ],
     ))?;
     for item in plan["items"].as_array().unwrap() {
+        super::recycle::require_active(
+            &tx,
+            item["media_id"].as_i64().ok_or(IngestError::Integrity)?,
+        )?;
         storage(tx.execute(
             "INSERT INTO agent_work(job_id,media_id,sha,revision,stage) VALUES(?1,?2,?3,?4,'local')",
             params![id, item["media_id"].as_i64(), item["sha256"].as_str(),item["annotation_revision"].as_str()],
@@ -397,7 +421,7 @@ fn submit(repo: &mut SqliteCatalog, input: Value) -> Result<ServiceReply, Ingest
 }
 
 pub fn status(repo: &SqliteCatalog, id: i64) -> Result<Value, IngestError> {
-    status_page(repo, id, 0, 64, false)
+    status_page(repo, id, 0, 64, false, false)
 }
 fn status_page(
     repo: &SqliteCatalog,
@@ -405,6 +429,7 @@ fn status_page(
     after: i64,
     limit: u64,
     include_plan: bool,
+    include_usage: bool,
 ) -> Result<Value, IngestError> {
     // State, aggregate counts and the requested page must describe one snapshot.
     let tx = storage(repo.connection.unchecked_transaction())?;
@@ -453,9 +478,11 @@ fn status_page(
             progress.processed += n;
         }
     }
-    Ok(
-        json!({"job_id":id,"state":state,"progress":progress,"handoff":if human_turn(&repo.connection,id)? {"human"} else {"agent"},"plan":plan,"counts":counts,"items":items,"next_after_id":next}),
-    )
+    let mut result = json!({"job_id":id,"state":state,"progress":progress,"handoff":if human_turn(&tx,id)? {"human"} else {"agent"},"plan":plan,"counts":counts,"items":items,"next_after_id":next});
+    if include_usage {
+        result["host_usage"] = super::vision::usage(&tx, id)?;
+    }
+    Ok(result)
 }
 fn finish(repo: &mut SqliteCatalog, id: i64) -> Result<(), IngestError> {
     let tx = storage(
@@ -710,12 +737,43 @@ fn claim(repo: &mut SqliteCatalog, input: &Value) -> Result<ServiceReply, Ingest
     claim_for(repo, input, false)
 }
 
+pub(super) fn claim_query(job: i64) -> String {
+    let scope = if job == 0 { "?1=0" } else { "w.job_id=?1" };
+    // Count only live leases, under the same IMMEDIATE transaction as assignment.
+    // Filter saturated jobs before LIMIT so an unscoped claim can still advance
+    // another job. Unconfigured legacy jobs and human handoffs retain v3 behavior.
+    // Without these partial indexes SQLite can prefer scanning ALL historical
+    // rows to avoid a sort, even when only one lease is live. Submission
+    // appends each job's work in a single transaction, so (job,id) is FIFO.
+    format!("WITH occupied AS MATERIALIZED (
+         SELECT job_id,count(*) AS leases FROM agent_work INDEXED BY agent_expiry
+         WHERE lease IS NOT NULL AND (?1=0 OR job_id=?1) GROUP BY job_id
+         )
+         SELECT w.id,w.job_id,w.media_id,j.options,coalesce(o.leases,0)
+         FROM agent_work w INDEXED BY agent_claimable JOIN agent_jobs j ON j.id=w.job_id
+         LEFT JOIN occupied o ON o.job_id=w.job_id
+         WHERE j.state='running' AND w.stage IN ('triage','crop','final','annotation')
+         AND (NOT ?3 OR w.stage IN ('triage','final'))
+         AND coalesce((SELECT human FROM agent_handoffs WHERE job_id=w.job_id),0)=?3
+         AND w.lease IS NULL AND {scope}
+         AND (?3 OR o.leases IS NULL OR o.leases < coalesce(json_extract(j.options,'$.vision_agent.max_in_flight'),2147483647))
+         AND NOT EXISTS(SELECT 1 FROM agent_work active WHERE active.media_id=w.media_id AND active.lease IS NOT NULL)
+         ORDER BY w.job_id,w.id LIMIT ?2")
+}
+
 pub(super) fn claim_for(
     repo: &mut SqliteCatalog,
     input: &Value,
     human: bool,
 ) -> Result<ServiceReply, IngestError> {
     let owner = text(input, "owner")?;
+    // Never widen a malformed targeted CLI/legacy request to the whole queue.
+    // Typed optional fields are serialized as null when omitted.
+    let job = if input["job_id"].is_null() {
+        0
+    } else {
+        number(input, "job_id")?
+    };
     let limit = input["limit"].as_u64().unwrap_or(4).clamp(1, 16);
     let ttl = input["ttl_seconds"].as_i64().unwrap_or(600).clamp(30, 1800);
     let at = now();
@@ -728,12 +786,7 @@ pub(super) fn claim_for(
     } else {
         Some(text(input, "request_id")?)
     };
-    let fingerprint = digest(&json!([
-        owner,
-        input["job_id"].as_i64().unwrap_or(0),
-        limit,
-        ttl
-    ]));
+    let fingerprint = digest(&json!([owner, job, limit, ttl]));
     if let Some(request) = request {
         let receipt: Option<(String, String)> = storage(
             tx.query_row(
@@ -784,26 +837,28 @@ pub(super) fn claim_for(
     }
     storage(tx.execute("UPDATE agent_work SET stage='recovery_required',lease=NULL,owner=NULL,busy=0,last_error='Ambiguous interrupted write: inspect current artifacts before retry' WHERE busy=1 AND expires<?1",[at]))?;
     storage(tx.execute("UPDATE agent_work SET lease=NULL,owner=NULL,viewed=NULL,preview=NULL WHERE lease IS NOT NULL AND busy=0 AND expires<?1",[at]))?;
-    let job = input["job_id"].as_i64().unwrap_or(0);
-    let scope = if job == 0 { "?1=0" } else { "w.job_id=?1" };
-    let stage = if human {
-        "w.stage IN ('triage','final')"
-    } else {
-        "w.stage IN ('triage','crop','final','annotation')"
-    };
-    let sql = format!("SELECT w.id,w.job_id,w.media_id,j.options FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id WHERE j.state='running' AND {stage} AND coalesce((SELECT human FROM agent_handoffs WHERE job_id=w.job_id),0)=?3 AND w.lease IS NULL AND {scope} AND NOT EXISTS(SELECT 1 FROM agent_work active WHERE active.media_id=w.media_id AND active.lease IS NOT NULL) ORDER BY w.id LIMIT ?2");
+    let sql = claim_query(job);
     let mut q = storage(tx.prepare(&sql))?;
-    let candidates: Vec<(i64, i64, i64, String)> = storage(
+    let candidates: Vec<(i64, i64, i64, String, u64)> = storage(
         q.query_map(params![job, limit, human], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
         .and_then(|r| r.collect()),
     )?;
     drop(q);
     let mut items = Vec::new();
     let mut retired = BTreeSet::new();
-    for (id, job_id, media, raw) in candidates {
-        let options = serde_json::from_str(&raw).map_err(|_| IngestError::Storage)?;
+    let mut assigned = std::collections::BTreeMap::new();
+    for (id, job_id, media, raw, active) in candidates {
+        let options: Value = serde_json::from_str(&raw).map_err(|_| IngestError::Storage)?;
+        let leases = assigned.entry(job_id).or_insert(active);
+        if !human
+            && options["vision_agent"]["max_in_flight"]
+                .as_u64()
+                .is_some_and(|max| *leases >= max)
+        {
+            continue;
+        }
         if !collection_scope::still_member(&tx, &options, media)? {
             retire_scope(&tx, job_id, id, false)?;
             retired.insert(job_id);
@@ -821,6 +876,7 @@ pub(super) fn claim_for(
             Err(_) => return Err(IngestError::Storage),
         }
         let item=storage(tx.query_row("SELECT job_id,media_id,sha,stage,lease,generation,expires FROM agent_work WHERE id=?1",[id],|r|Ok(json!({"work_id":id,"job_id":r.get::<_,i64>(0)?,"media_id":r.get::<_,i64>(1)?,"expected_sha256":r.get::<_,String>(2)?,"stage":r.get::<_,String>(3)?,"lease_token":r.get::<_,String>(4)?,"generation":r.get::<_,i64>(5)?,"expires":r.get::<_,i64>(6)?}))))?;
+        *leases += 1;
         items.push(item);
     }
     for &job in &retired {
@@ -914,6 +970,7 @@ type WorkRecord = (
     Option<String>,
     String,
     String,
+    String,
 );
 
 fn work(
@@ -926,7 +983,7 @@ fn work(
     let token = text(&input, "lease_token")?;
     let generation = number(&input, "generation")?;
     let at = now();
-    let row:WorkRecord=storage(repo.connection.query_row("SELECT w.job_id,w.media_id,w.sha,w.stage,w.lease,w.generation,w.expires,w.busy,w.viewed,w.preview,j.options,j.state FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id WHERE w.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?,r.get(11)?))))?;
+    let row:WorkRecord=storage(repo.connection.query_row("SELECT w.job_id,w.media_id,w.sha,w.stage,w.lease,w.generation,w.expires,w.busy,w.viewed,w.preview,j.options,j.state,w.revision FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id WHERE w.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?,r.get(11)?,r.get(12)?))))?;
     let (
         job_id,
         media_id,
@@ -940,6 +997,7 @@ fn work(
         preview,
         plan_raw,
         job_state,
+        work_revision,
     ) = row;
     let request = input["request_id"].as_str();
     let proof = digest(&json!([token, generation]));
@@ -1008,6 +1066,18 @@ fn work(
     if viewed.as_deref() == Some(&sha) {
         settings.seen.lock().unwrap().insert(sha.clone());
     }
+    let profile = plan
+        .get("vision_agent")
+        .map(super::vision::Profile::parse)
+        .transpose()?
+        .unwrap_or_default();
+    let context = super::vision::Context {
+        profile: &profile,
+        plan: &plan,
+        stage: &stage,
+        media: &media,
+        revision: &work_revision,
+    };
     let mut payload = input["payload"].clone();
     if !payload.is_object() {
         payload = json!({});
@@ -1024,6 +1094,9 @@ fn work(
         })?;
         let full = !args.original && args.bbox_1000_xyxy.is_none();
         let mut result = tools::view(repo, &settings, args)?;
+        if full {
+            result.metadata["vision_context"] = context.view();
+        }
         if stage == "triage" && plan["illustration_minimum"].is_number() {
             let score: Option<f64> = storage(repo.connection.query_row(
                 "SELECT json_extract(i.result,'$.score') FROM agent_pipeline_items i JOIN agent_pipelines p ON p.download_id=i.run WHERE p.job_id=?1 AND i.media=?2 AND i.sha=?3",
@@ -1071,6 +1144,7 @@ fn work(
             "Submit the inspected expected_sha256",
         ));
     }
+    let pair = crop_pair::Pair::read(preview.as_deref(), media_id, &sha)?;
     if action == "preview" {
         if stage != "crop" {
             return Err(error(
@@ -1078,6 +1152,7 @@ fn work(
                 "Crop previews require a crop candidate",
             ));
         }
+        let composition = super::control_params::CropComposition::take(&mut payload)?;
         payload["apply"] = json!(false);
         let args: CropArgs = serde_json::from_value(payload.clone()).map_err(|_| {
             error(
@@ -1086,27 +1161,38 @@ fn work(
             )
         })?;
         let mut result = tools::crop(repo, &settings, args)?;
-        payload["preview_sha256"] = result.metadata["preview_sha256"].clone();
+        let candidates = crop_pair::Pair::record(
+            pair,
+            payload,
+            &mut result.metadata,
+            composition,
+            media.dimensions(),
+        )?;
+        let encoded = storage(serde_json::to_string(&candidates))?;
         let tx = scoped_tx(repo, &plan, media_id, id, token, generation)?;
-        let changed=storage(tx.execute("UPDATE agent_work SET preview=?5,expires=?6 WHERE id=?1 AND lease=?2 AND generation=?3 AND expires>?4 AND EXISTS(SELECT 1 FROM agent_jobs WHERE id=job_id AND state='running')",params![id,token,generation,now(),payload.to_string(),now()+600]))?;
+        // Reject a late preview if another request replaced a receipt or moved
+        // past this stage during native decoding, even on the very same lease.
+        let changed = storage(tx.execute(
+            "UPDATE agent_work SET preview=?5,expires=?6
+             WHERE id=?1 AND lease=?2 AND generation=?3 AND expires>?4
+             AND stage='crop' AND sha=?7 AND viewed=?7 AND preview IS ?8",
+            params![
+                id,
+                token,
+                generation,
+                now(),
+                encoded,
+                now() + 600,
+                sha,
+                preview
+            ],
+        ))?;
         if changed != 1 {
             return Err(error("lease_lost", "Ownership changed during preview"));
         }
         storage(tx.commit())?;
         route(&mut result, id, &stage, "work_apply");
         return Ok(result);
-    }
-    if let Some(preview) = preview.as_ref() {
-        let p: Value = serde_json::from_str(preview).map_err(|_| IngestError::Storage)?;
-        let bbox: [u32; 4] = serde_json::from_value(p["bbox_1000_xyxy"].clone())
-            .map_err(|_| IngestError::Storage)?;
-        settings.previews.lock().unwrap().insert(
-            (media_id, sha.clone(), bbox),
-            (
-                p["ratio"].as_str().unwrap_or("").to_owned(),
-                p["preview_sha256"].as_str().unwrap_or("").to_owned(),
-            ),
-        );
     }
     let allowed = match action {
         "apply" => stage == "crop",
@@ -1120,9 +1206,15 @@ fn work(
             "Operation not allowed by the server-owned task stage",
         ));
     }
+    let usage = context.take_usage(&mut payload)?;
     let request = text(&input, "request_id")?;
     let tx = scoped_tx(repo, &plan, media_id, id, token, generation)?;
-    let claimed=storage(tx.execute("UPDATE agent_work SET busy=1,expires=?4 WHERE id=?1 AND lease=?2 AND generation=?3 AND busy=0 AND expires>?5 AND EXISTS(SELECT 1 FROM agent_jobs WHERE id=agent_work.job_id AND state='running')",params![id,token,generation,at+300,at]))?;
+    let claimed = storage(tx.execute(
+        "UPDATE agent_work SET busy=1,expires=?4
+         WHERE id=?1 AND lease=?2 AND generation=?3 AND busy=0 AND expires>?5
+         AND stage=?6 AND sha=?7 AND viewed=?7 AND preview IS ?8",
+        params![id, token, generation, at + 300, at, stage, sha, preview],
+    ))?;
     if claimed != 1 {
         return Err(error("lease_lost", "Ownership changed before commit"));
     }
@@ -1133,21 +1225,14 @@ fn work(
     storage(tx.commit())?;
     let outcome: Result<(ServiceReply, String, String), IngestError> = (|| match action {
         "apply" => {
-            let previous: Value = serde_json::from_str(
-                preview
-                    .as_ref()
-                    .ok_or_else(|| error("preview_required", "Preview the exact crop first"))?,
-            )
-            .map_err(|_| IngestError::Storage)?;
-            if previous["bbox_1000_xyxy"] != payload["bbox_1000_xyxy"]
-                || previous["ratio"] != payload["ratio"]
-                || previous["preview_sha256"]
-                    .as_str()
-                    .is_none_or(|sha| Some(sha) != payload["preview_sha256"].as_str())
-            {
+            let pair = pair
+                .as_ref()
+                .ok_or_else(|| error("preview_required", "Preview the exact crop first"))?;
+            let selected = pair.restore(&settings, Some(&payload))?;
+            if payload["overwrite_original"] == true {
                 return Err(error(
-                    "preview_required",
-                    "Echo the exact inspected proposal's bbox, ratio and preview_sha256 before applying",
+                    "invalid_arguments",
+                    "Leased crops always preserve the verified original",
                 ));
             }
             payload["apply"] = json!(true);
@@ -1157,7 +1242,9 @@ fn work(
                     "Invalid payload; check the published schema",
                 )
             })?;
-            let result = tools::crop(repo, &settings, args)?;
+            let mut result = tools::crop(repo, &settings, args)?;
+            result.metadata["selected_crop"] = selected;
+            result.metadata["crop_comparison"] = pair.comparison();
             let updated = repo
                 .media_by_id(media_id)?
                 .ok_or(IngestError::InvalidMedia)?;
@@ -1180,7 +1267,11 @@ fn work(
                     .and_then(Value::as_str)
                     .unwrap_or("uncertain");
                 let reason = match verdict {
-                    "pass" => match args.aesthetic {
+                    "pass" => match args.aesthetic.or_else(|| {
+                        args.curation
+                            .as_ref()
+                            .and_then(tools::curation::Assessment::aesthetic)
+                    }) {
                         Some(score) if (minimum..=10.0).contains(&score) => None,
                         Some(score) if (0.0..minimum).contains(&score) => Some("美学分不足"),
                         _ => Some("评分待复核"),
@@ -1225,7 +1316,14 @@ fn work(
                     return Err(error("regions_output_required","Retained text/watermarks/stickers require a plan with regions output; preserve the image and submit a reviewed new plan"));
                 }
             }
-            let result = tools::assess(repo, &settings, args)?;
+            if let Some(pair) = &pair {
+                pair.restore(&settings, None)?;
+            }
+            let mut result = tools::assess(repo, &settings, args)?;
+            if let Some(pair) = &pair {
+                result.metadata["selected_crop"] = json!("ORIGINAL");
+                result.metadata["crop_comparison"] = pair.comparison();
+            }
             let next = if result.metadata["stage"] == "preliminary" {
                 "crop"
             } else {
@@ -1245,6 +1343,8 @@ fn work(
                 ("text_regions", "regions"),
                 ("visual_regions", "regions"),
                 ("special_elements", "regions"),
+                ("training", "caption"),
+                ("training", "regions"),
             ] {
                 if !payload[field].is_null() && !outputs.contains(&json!(target)) {
                     return Err(error("output_not_requested", field));
@@ -1310,10 +1410,25 @@ fn work(
                 _ => "work_claim",
             };
             route(&mut reply, id, &next, operation);
+            if let Some(usage) = usage {
+                reply.metadata["host_usage"] = usage;
+            }
             let current = repo
                 .media_by_id(media_id)?
                 .ok_or(IngestError::InvalidMedia)?;
             let revision = annotation_revision(repo, &current)?;
+            if matches!(next.as_str(), "crop" | "annotation")
+                && (plan.get("vision_agent").is_some()
+                    || reply.metadata.get("host_usage").is_some())
+            {
+                reply.metadata["vision_context"] = super::vision::Context {
+                    stage: &next,
+                    media: &current,
+                    revision: &revision,
+                    ..context
+                }
+                .view();
+            }
             let summary = json!({"stage":next,"status":reply.metadata["status"],"handoff_actor":if human_turn(&repo.connection,job_id)? {"human"} else {"agent"},"screening_reason":reply.metadata["screening_reason"],"aesthetic":reply.metadata["aesthetic"],"saved":reply.metadata["saved"],"preserved":reply.metadata["preserved"],"warning":reply.metadata["warning"],"bucket_plan":reply.metadata["bucket_plan"],"sha256":new_sha});
             let tx = storage(
                 repo.connection
@@ -1347,12 +1462,14 @@ fn work(
                     | "invalid_provenance"
                     | "invalid_text_regions"
                     | "invalid_visual_regions"
+                    | "invalid_training"
                     | "invalid_special_elements"
                     | "invalid_review_reasons"
                     | "stale_annotation_details"
                     | "final_assessment_required"
                     | "crop_pending"
                     | "inspection_required"
+                    | "invalid_curation"
                     | "invalid_assessment_stage"
                     | "crop_first_required"
                     | "crop_preview_required"
@@ -1677,6 +1794,7 @@ pub(super) fn dispatch(
             input["after_id"].as_i64().unwrap_or(0),
             input["limit"].as_u64().unwrap_or(64).clamp(1, 128),
             input["include_plan"].as_bool().unwrap_or(false),
+            input["include_usage"].as_bool().unwrap_or(false),
         )?));
     }
     if operation == "jobs_list" {
@@ -1830,6 +1948,13 @@ fn stop_daemon(
 }
 
 pub fn serve_daemon(service: AgentService) -> Result<(), Box<dyn std::error::Error>> {
+    serve_daemon_with_refresh_schedules(service, false)
+}
+
+pub fn serve_daemon_with_refresh_schedules(
+    service: AgentService,
+    enable_refresh_schedules: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     use fs2::FileExt;
     if !service.settings.writes {
         return Err("Daemon requires --allow-writes".into());
@@ -1854,7 +1979,16 @@ pub fn serve_daemon(service: AgentService) -> Result<(), Box<dyn std::error::Err
         retries -= 1;
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    let schedule_binding = enable_refresh_schedules
+        .then(|| super::downloads::subscription::Binding::open(&service))
+        .transpose()?;
     let mut repo = service.connection(false)?;
+    if schedule_binding
+        .as_ref()
+        .is_some_and(|b| !b.matches_file(&service))
+    {
+        return Err("Catalog file was replaced during daemon startup".into());
+    }
     let pid = std::process::id();
     repo.connection.execute(
         "INSERT INTO agent_daemon(id,pid,heartbeat,stop) VALUES(1,?1,?2,0)
@@ -1863,7 +1997,7 @@ pub fn serve_daemon(service: AgentService) -> Result<(), Box<dyn std::error::Err
     )?;
     // Keep the lock until the owner-scoped exit marker is committed, including
     // when a tick fails. A crash is handled by the read-only lock probe above.
-    let outcome = daemon_loop(&service, &mut repo, pid);
+    let outcome = daemon_loop(&service, &mut repo, pid, schedule_binding.as_ref());
     let cleanup = repo.connection.execute(
         "UPDATE agent_daemon SET heartbeat=0 WHERE id=1 AND pid=?1",
         [pid],
@@ -1877,9 +2011,12 @@ fn daemon_loop(
     service: &AgentService,
     repo: &mut SqliteCatalog,
     pid: u32,
+    schedule_binding: Option<&super::downloads::subscription::Binding>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::time::{Duration, Instant};
     let mut last_heartbeat = Instant::now();
+    let mut next_schedule_poll = Instant::now();
+    let mut idle = idle_poll::IdlePoll::default();
     loop {
         let stop: Option<bool> = repo
             .connection
@@ -1894,8 +2031,8 @@ fn daemon_loop(
             Some(false) => {}
             None => return Err("Daemon lost its catalog registration".into()),
         }
-        // Keep the 250 ms drain/queue poll, not a heartbeat write on every poll.
-        if last_heartbeat.elapsed() >= Duration::from_secs(3) {
+        // Idle queue polling never postpones the independent heartbeat.
+        if last_heartbeat.elapsed() >= idle_poll::HEARTBEAT_INTERVAL {
             let updated = repo.connection.execute(
                 "UPDATE agent_daemon SET heartbeat=?1 WHERE id=1 AND pid=?2 AND stop=0 AND heartbeat>0",
                 params![now(),pid],
@@ -1906,10 +2043,27 @@ fn daemon_loop(
             last_heartbeat = Instant::now();
         }
         if tick(service, repo)?["processed"] == 0 {
-            std::thread::sleep(Duration::from_millis(250));
+            if let Some(binding) = schedule_binding.filter(|_| Instant::now() >= next_schedule_poll)
+            {
+                // Check only on idle ticks; never catch up missed poll intervals.
+                match super::downloads::subscription::tick(service, repo, binding) {
+                    Ok(()) | Err(IngestError::DatabaseBusy) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                next_schedule_poll = Instant::now() + Duration::from_secs(15);
+            }
+            std::thread::sleep(idle.delay(
+                Instant::now(),
+                last_heartbeat + idle_poll::HEARTBEAT_INTERVAL,
+                schedule_binding.map(|_| next_schedule_poll),
+            ));
+        } else {
+            idle.worked();
         }
     }
 }
+
+mod idle_poll;
 
 #[cfg(test)]
 mod daemon_tests;
