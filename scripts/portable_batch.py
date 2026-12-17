@@ -210,7 +210,7 @@ def media_paths(item):
     archive = edit.get("source_archive")
     if archive:
         yield archive, "path", Path(windows_path_spelling(archive["path"])), archive["sha256"], False
-    else:
+    elif not item.get("training_master"):
         ext = item["post"]["file_ext"]
         if ext in {"png", "jpg", "jpeg", "webp"}:
             source_sha = item.get("source_sha256")

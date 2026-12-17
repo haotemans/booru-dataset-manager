@@ -2640,6 +2640,7 @@ mod tests {
                 thumbnail: Default::default(),
                 sha256: String::new(),
                 source_sha256: String::new(),
+                training_master: None,
                 collections: Default::default(),
                 keep: false,
                 minimum_short_side: 800,

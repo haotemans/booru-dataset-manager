@@ -99,6 +99,14 @@ impl CharacterHierarchyOverride {
     }
 }
 
+/// A derived file was intentionally admitted without a retained raw download.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrainingMaster {
+    pub dimensions: [u32; 2],
+    pub sha256: String,
+    pub transform: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StoredMedia {
     pub id: i64,
@@ -109,6 +117,8 @@ pub struct StoredMedia {
     /// SHA-256 of the downloaded source bytes, before optional normalization.
     #[serde(default)]
     pub source_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub training_master: Option<TrainingMaster>,
     pub collections: BTreeSet<i64>,
     /// Explicit artist download targets. Empty keeps source-driven attribution
     /// for character/query imports. Raw source artist metadata is never replaced.
@@ -165,6 +175,11 @@ impl StoredMedia {
         self.edit
             .as_ref()
             .and_then(|e| e.dimensions)
+            .or_else(|| {
+                self.training_master
+                    .as_ref()
+                    .map(|master| master.dimensions)
+            })
             .map_or((self.post.image_width, self.post.image_height), |d| {
                 (d[0], d[1])
             })

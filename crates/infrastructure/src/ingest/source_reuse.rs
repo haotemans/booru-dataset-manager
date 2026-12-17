@@ -40,6 +40,29 @@ pub(super) fn verify(
         .nth(3)
         .ok_or(IngestError::Integrity)?;
     let expected = media.source_digest().ok_or(IngestError::Integrity)?;
+    if media.training_master.is_some() {
+        let source_len = media.post.file_size;
+        crate::agent::recycle::require_active(&repo.connection, media.id)?;
+        super::publication::target(media)?;
+        if !(1..=64 * 1024 * 1024).contains(&source_len)
+            || [post.file_size, source.file_size]
+                .into_iter()
+                .any(|n| n != 0 && n != source_len)
+            || storage(repo.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM deletion_journal WHERE media_id=?1)",
+                [media.id],
+                |row| row.get::<_, bool>(0),
+            ))?
+            || incoming.is_some_and(|bytes| {
+                bytes.len() as u64 != source_len
+                    || format!("{:x}", Sha256::digest(bytes)) != expected
+                    || format!("{:x}", Md5::digest(bytes)) != source.md5
+            })
+        {
+            return Err(IngestError::Integrity);
+        }
+        return super::training_master::verify(media, &media.path);
+    }
     let path = local_preflight::managed_source(repo, root, media, expected, &source.md5)?;
     let mut file = storage(File::open(path))?;
     let len = storage(file.metadata())?.len();

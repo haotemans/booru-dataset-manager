@@ -101,6 +101,11 @@ pub(super) fn managed_source(
     source_sha256: &str,
     md5: &str,
 ) -> Result<PathBuf, IngestError> {
+    if media.training_master.is_some() {
+        // A verified derivative must not authorize attaching and removing
+        // a user's only available full-resolution source.
+        return Err(IngestError::Integrity);
+    }
     if md5.len() != 32
         || !md5.bytes().all(|b| b.is_ascii_hexdigit())
         || media.post.md5 != md5

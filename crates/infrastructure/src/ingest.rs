@@ -28,6 +28,7 @@ pub struct ImportRecovery {
 }
 mod source_identity;
 mod source_reuse;
+mod training_master;
 
 pub(crate) fn storage<T, E: std::fmt::Debug + 'static>(
     result: Result<T, E>,
@@ -1071,6 +1072,8 @@ impl SqliteCatalog {
             spec.flatten_transparency,
             spec.keep,
             true,
+            false,
+            None,
         )?;
         Ok(LocalImportOutcome { media, imported })
     }
@@ -1086,6 +1089,30 @@ impl SqliteCatalog {
         flatten_transparency: bool,
         cancel: &AtomicBool,
         provider: &dyn MediaProvider,
+    ) -> Result<bool, IngestError> {
+        self.import_post_with_master(
+            post,
+            root,
+            collection,
+            minimum_short_side,
+            flatten_transparency,
+            cancel,
+            provider,
+            training_master::enabled(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn import_post_with_master(
+        &mut self,
+        post: &SourcePost,
+        root: &Path,
+        collection: i64,
+        minimum_short_side: u32,
+        flatten_transparency: bool,
+        cancel: &AtomicBool,
+        provider: &dyn MediaProvider,
+        build_master: bool,
     ) -> Result<bool, IngestError> {
         if post.skip_reason_with_minimum(minimum_short_side).is_some() {
             return Err(IngestError::InvalidMedia);
@@ -1139,6 +1166,8 @@ impl SqliteCatalog {
             flatten_transparency,
             false,
             false,
+            build_master,
+            Some(cancel),
         )?;
         Ok(imported)
     }
@@ -1155,6 +1184,8 @@ impl SqliteCatalog {
         flatten_transparency: bool,
         keep: bool,
         preserve_existing_post: bool,
+        build_master: bool,
+        cancel: Option<&AtomicBool>,
     ) -> Result<(StoredMedia, bool), IngestError> {
         let root = storage(std::path::absolute(root))?;
         storage(fs::create_dir_all(root.join("originals")))?;
@@ -1168,9 +1199,7 @@ impl SqliteCatalog {
             )?,
         };
         let filename = format!("original.{}", post.file_ext);
-        let original = staging.path().join(&filename);
-        // Only preview.png may come from this reduced image. The source
-        // filename/bytes/hash are never inferred from display pixels.
+        // Display fallback pixels never become the working master.
         let dims = (post.image_width, post.image_height);
         let reduced = match post.file_ext.as_str() {
             "png" => {
@@ -1186,47 +1215,80 @@ impl SqliteCatalog {
             None => validate(&bytes, post, minimum_short_side)?,
         };
         let source_sha256 = format!("{:x}", Sha256::digest(&bytes));
-        let (stored_image, stored_bytes) =
-            if !streamed && flatten_transparency && has_transparency(&decoded) {
-                let flattened = flatten_on_white(&decoded);
-                let format = match post.file_ext.as_str() {
-                    "png" => image::ImageFormat::Png,
-                    "webp" => image::ImageFormat::WebP,
-                    _ => image::ImageFormat::Jpeg,
-                };
-                let mut encoded = Cursor::new(Vec::new());
-                flattened
-                    .write_to(&mut encoded, format)
-                    .map_err(|_| IngestError::InvalidMedia)?;
-                let stored_bytes = encoded.into_inner();
-                if wrote_original {
-                    // Never truncate the provider's file in place. A different
-                    // name could reference that inode even in a private stage.
-                    use std::io::Write;
-                    let mut temp = storage(tempfile::NamedTempFile::new_in(staging.path()))?;
-                    storage(temp.write_all(&stored_bytes))?;
-                    storage(temp.as_file().sync_all())?;
-                    storage(temp.persist(&original))?;
-                } else {
-                    durable_write(&original, &stored_bytes)?;
-                }
-                (flattened, std::borrow::Cow::Owned(stored_bytes))
-            } else {
-                if !wrote_original {
-                    durable_write(&original, &bytes)?;
-                } else {
-                    // A provider may have completed its write without flushing to disk.
-                    storage(
-                        fs::OpenOptions::new()
-                            .write(true)
-                            .open(&original)
-                            .and_then(|f| f.sync_all()),
-                    )?;
-                }
-                (decoded, std::borrow::Cow::Borrowed(bytes.as_slice()))
+        let master = if build_master && wrote_original && !streamed && post.source_key().is_some() {
+            training_master::prepare(&bytes, post, &decoded, minimum_short_side)?
+        } else {
+            None
+        };
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(IngestError::Cancelled);
+        }
+        // Pin the same volume until the smaller package is published. Keep
+        // the downloaded file private and distinct; it is never renamed onto
+        // a managed file or released before publication.
+        let master_stage = if let Some(ref master) = master {
+            let lease = storage(crate::volume_budget::reserve_existing(
+                &root,
+                master.bytes.len() as u64 + 4 * 1024 * 1024,
+            ))?;
+            let directory = storage(
+                tempfile::Builder::new()
+                    .prefix(".import-")
+                    .tempdir_in(&root),
+            )?;
+            Some((lease, directory))
+        } else {
+            None
+        };
+        let package = master_stage
+            .as_ref()
+            .map_or(staging.path(), |(_, part)| part.path());
+        let original = package.join(&filename);
+        let mut master_record = None;
+        let (stored_image, stored_bytes) = if let Some(master) = master {
+            durable_write(&original, &master.bytes)?;
+            master_record = Some(master.record);
+            (master.pixels, std::borrow::Cow::Owned(master.bytes))
+        } else if !streamed && flatten_transparency && has_transparency(&decoded) {
+            let flattened = flatten_on_white(&decoded);
+            let format = match post.file_ext.as_str() {
+                "png" => image::ImageFormat::Png,
+                "webp" => image::ImageFormat::WebP,
+                _ => image::ImageFormat::Jpeg,
             };
+            let mut encoded = Cursor::new(Vec::new());
+            flattened
+                .write_to(&mut encoded, format)
+                .map_err(|_| IngestError::InvalidMedia)?;
+            let stored_bytes = encoded.into_inner();
+            if wrote_original {
+                // Never truncate the provider's file in place. A different
+                // name could reference that inode even in a private stage.
+                use std::io::Write;
+                let mut temp = storage(tempfile::NamedTempFile::new_in(staging.path()))?;
+                storage(temp.write_all(&stored_bytes))?;
+                storage(temp.as_file().sync_all())?;
+                storage(temp.persist(&original))?;
+            } else {
+                durable_write(&original, &stored_bytes)?;
+            }
+            (flattened, std::borrow::Cow::Owned(stored_bytes))
+        } else {
+            if !wrote_original {
+                durable_write(&original, &bytes)?;
+            } else {
+                // A provider may have completed its write without flushing to disk.
+                storage(
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(&original)
+                        .and_then(|f| f.sync_all()),
+                )?;
+            }
+            (decoded, std::borrow::Cow::Borrowed(bytes.as_slice()))
+        };
         // Prepare files privately before locking promotion/commit against dedup deletion.
-        let mut preview = storage(fs::File::create_new(staging.path().join("preview.png")))?;
+        let mut preview = storage(fs::File::create_new(package.join("preview.png")))?;
         storage(
             stored_image
                 .thumbnail(384, 384)
@@ -1235,22 +1297,23 @@ impl SqliteCatalog {
         storage(preview.sync_all())?;
         drop(preview);
         // The working file already is the full download unless normalization changed it.
-        if bytes.as_slice() != stored_bytes.as_ref() {
+        if master_record.is_none() && bytes.as_slice() != stored_bytes.as_ref() {
             durable_write(
-                &staging
-                    .path()
-                    .join(format!("downloaded-original.{}", post.file_ext)),
+                &package.join(format!("downloaded-original.{}", post.file_ext)),
                 &bytes,
             )?;
         }
         durable_write(
-            &staging.path().join("original.raw_tags.txt"),
+            &package.join("original.raw_tags.txt"),
             post.tag_string.as_bytes(),
         )?;
-        durable_write(&staging.path().join("original.tags.txt"), b"")?;
-        durable_write(&staging.path().join("original.txt"), b"")?;
+        durable_write(&package.join("original.tags.txt"), b"")?;
+        durable_write(&package.join("original.txt"), b"")?;
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(IngestError::Cancelled);
+        }
         if post.id != 0 {
             if let Some(MediaId(id)) = self.has_source_locked(post, collection, Some(&bytes))? {
                 let media = self.media_by_id(id)?.ok_or(IngestError::Storage)?;
@@ -1281,7 +1344,28 @@ impl SqliteCatalog {
             if !matches {
                 return Err(IngestError::Integrity);
             }
-            local_preflight::verify_reuse(self, &root, &media, &bytes, &source_sha256, &post.md5)?;
+            if media.training_master.is_some() && !preserve_existing_post {
+                let registered_root = media
+                    .path
+                    .ancestors()
+                    .nth(3)
+                    .ok_or(IngestError::Integrity)?;
+                if storage(fs::canonicalize(registered_root))? != storage(fs::canonicalize(&root))?
+                {
+                    return Err(IngestError::Integrity);
+                }
+                source_reuse::verify(self, &media, &media.post, post, Some(&bytes))?;
+            } else {
+                local_preflight::verify_reuse(
+                    self,
+                    &root,
+                    &media,
+                    &bytes,
+                    &source_sha256,
+                    &post.md5,
+                )?;
+            }
+
             if preserve_existing_post {
                 let tx = storage(
                     self.connection
@@ -1314,6 +1398,7 @@ impl SqliteCatalog {
             thumbnail: directory.join("preview.png"),
             sha256: format!("{:x}", Sha256::digest(&stored_bytes)),
             source_sha256,
+            training_master: master_record,
             collections: self.associations(post, collection, &artist_scope)?,
             artist_scope,
             character_override: Default::default(),
@@ -1322,7 +1407,12 @@ impl SqliteCatalog {
             flatten_transparency,
             edit: None,
         };
-        self.publish_import(&media, staging)?;
+        if let Some((lease, package)) = master_stage {
+            storage(lease.check(&root))?;
+            self.publish_import(&media, package)?;
+        } else {
+            self.publish_import(&media, staging)?;
+        }
         let json: String = storage(self.connection.query_row(
             "SELECT metadata FROM media WHERE md5=?1",
             [&post.md5],

@@ -90,20 +90,23 @@ fn verify_package(directory: &Path, media: &StoredMedia, preview: &str) -> Resul
     let original = directory.join(name);
     let empty = format!("{:x}", Sha256::digest(b""));
     let raw = format!("{:x}", Sha256::digest(media.post.tag_string.as_bytes()));
-    let normalized = media.sha256 != media.source_sha256;
+    let retained_download = media.sha256 != media.source_sha256 && media.training_master.is_none();
+    if media.training_master.is_some() {
+        super::training_master::verify(media, &original)?;
+    }
     if hash(&original)? != media.sha256
         || hash(&directory.join("preview.png"))? != preview
         || hash(&original.with_extension("raw_tags.txt"))? != raw
         || hash(&original.with_extension("tags.txt"))? != empty
         || hash(&original.with_extension("txt"))? != empty
-        || (normalized
+        || (retained_download
             && hash(&directory.join(format!("downloaded-original.{}", media.post.file_ext)))?
                 != media.source_sha256)
     {
         return Err(IngestError::Integrity);
     }
     // Unknown extras must not be moved, registered, or removed automatically.
-    if storage(fs::read_dir(directory))?.count() != 5 + usize::from(normalized) {
+    if storage(fs::read_dir(directory))?.count() != 5 + usize::from(retained_download) {
         return Err(IngestError::Integrity);
     }
     Ok(())
@@ -136,7 +139,7 @@ fn verify_legacy_package(directory: &Path, media: &StoredMedia) -> Result<(), In
     Ok(())
 }
 
-fn target(media: &StoredMedia) -> Result<&Path, IngestError> {
+pub(super) fn target(media: &StoredMedia) -> Result<&Path, IngestError> {
     let directory = media.path.parent().ok_or(IngestError::Integrity)?;
     let originals = directory.parent().ok_or(IngestError::Integrity)?;
     let root = originals.parent().ok_or(IngestError::Integrity)?;
