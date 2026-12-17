@@ -157,14 +157,47 @@ def failure_receipt(root, started, context, error):
             )
         except OSError as inspection:
             details["export_state_errno"] = inspection.errno
+    work_id = context.pop("finish_work_id", None)
+    if type(work_id) is int:
+        details["finish_state"] = finish_state(root / "db.sqlite3", work_id)
     emit("failure", elapsed_seconds=time.monotonic() - started, **{**context, **details})
+
+
+def finish_state(db, work_id):
+    """Read only the failed synthetic work row, never lease values or raw text."""
+    try:
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as con:
+            row = con.execute("""
+                SELECT w.stage, w.busy, w.lease IS NOT NULL, j.state
+                FROM agent_work w JOIN agent_jobs j ON j.id = w.job_id
+                WHERE w.id = ?
+            """, (work_id,)).fetchone()
+            if row is None:
+                return {"readback": "missing_work"}
+            receipts = dict(con.execute("""
+                SELECT state, count(*) FROM agent_receipts WHERE work_id = ?
+                GROUP BY state
+            """, (work_id,)).fetchall())
+            return {
+                "readback": "ok",
+                "stage": row[0] if row[0] in {"triage", "crop", "final", "annotation", "completed", "failed", "cancelled"} else "other",
+                "busy": bool(row[1]),
+                "has_lease": bool(row[2]),
+                "job_state": row[3] if row[3] in {"queued", "running", "paused", "completed", "failed", "cancelled"} else "other",
+                "bundle_receipts": receipts.get("bundle", 0),
+                "complete_receipts": receipts.get("complete", 0),
+            }
+    except sqlite3.Error as e:
+        code = getattr(e, "sqlite_errorcode", None)
+        return {"readback": "sqlite_error", "sqlite_errorcode": code if type(code) is int else None}
+
 
 
 def image_hash(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def handle(cli, root, media, serial, *, generate_tags):
+def handle(cli, root, media, serial, *, generate_tags, context):
     job = cli("job_submit", {"media_ids": [media["id"]], "mode": "curate", "outputs": ["caption", "tags"] if generate_tags else ["caption"],
                              "request_id": f"mixed-{serial}"}, write=True)["job_id"]
     mark = time.monotonic()
@@ -201,10 +234,15 @@ def handle(cli, root, media, serial, *, generate_tags):
                              "reason": "Scripted fixture"}}
     if generate_tags:
         finish["annotation"]["tags"] = ["abstract", "gradient"]
+    context["finish_phase"] = "first_submit"
+    context["finish_work_id"] = result["work"]["work_id"]
     final = leased("work_finish", result["work"], finish)
     require(final["next_stage"] == "completed", f"Curation did not complete: {final.get('annotation', final)}")
+    context["finish_phase"] = "identical_replay"
     replay = leased("work_finish", result["work"], finish)
     require(final == replay, "Curation replay was not idempotent")
+    context.pop("finish_phase")
+    context.pop("finish_work_id")
     return time.monotonic() - mark
 
 
@@ -350,7 +388,7 @@ def measure(exe, root, args, cores, context):
                                    next_import_joined=False)
                     pending = pool.submit(ingest, serial + 1)
                     processed_id = media["id"]
-                    production_seconds = handle(cli, root, media, serial, generate_tags=args.export_every > 0)
+                    production_seconds = handle(cli, root, media, serial, generate_tags=args.export_every > 0, context=context)
                     context["stage"] = "join_next_import"
                     media = pending.result(timeout=35)
                     # The async import overlaps production, never publication.
