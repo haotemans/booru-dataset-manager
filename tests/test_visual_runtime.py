@@ -1,16 +1,75 @@
 """Opt-in trusted BDM binary checks. No actual image judgments or external services."""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 
 from scripts.bdm_core_smoke import png
+from scripts.bdm_mixed_soak import CliFailure, publish_recipe
 from scripts.bdm_verify_mixed_soak import verify
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+
+
+class FailureEvidence(unittest.TestCase):
+    def test_diagnostic_uses_only_allowlisted_public_ids(self):
+        secret = "donotpublish_secret"
+        rejected = subprocess.CompletedProcess(
+            [], 2, json.dumps(dict(status="error", code=secret, error_kind=secret,
+                                   message="not for publication")), secret)
+        error = CliFailure("gallery_recipe", rejected)
+        self.assertEqual(error.fields, dict(operation="gallery_recipe", returncode=2))
+        self.assertNotIn(secret, str(error))
+        self.assertNotIn("not for publication", str(error))
+        for code in ("tool_failed", "recipe_final_revision_changed"):
+            recognized = subprocess.CompletedProcess(
+                [], 2, json.dumps(dict(status="error", code=code, error_kind="conflict")), "")
+            self.assertEqual(CliFailure("gallery_recipe", recognized).fields["code"], code)
+
+    def test_failed_publication_observes_commit_without_second_attempt(self):
+        with tempfile.TemporaryDirectory() as temp:
+            db = Path(temp).resolve() / "fixture.sqlite"
+            with closing(sqlite3.connect(db)) as writer:
+                writer.executescript("CREATE TABLE agent_daemon(id INTEGER, heartbeat INTEGER);"
+                                     "INSERT INTO agent_daemon VALUES(1,100);")
+                calls = []
+                failure = CliFailure("gallery_recipe", subprocess.CompletedProcess([], 2, "", ""))
+
+                def reject_once(operation, request, *, write):
+                    calls.append((operation, request, write))
+                    # A second connection commits while publish_recipe is in
+                    # flight. No sleeps, background process or production DB.
+                    writer.execute("UPDATE agent_daemon SET heartbeat=103")
+                    writer.commit()
+                    raise failure
+
+                context = {}
+                with self.assertRaises(CliFailure) as raised:
+                    publish_recipe(reject_once, {"action": "export"}, db, context)
+                self.assertIs(raised.exception, failure)
+                self.assertEqual(calls, [("gallery_recipe", {"action": "export"}, True)])
+                self.assertEqual(context, {"export_observation": {
+                    "catalog_changed_during_call": True,
+                    "daemon_heartbeat_changed_during_call": True,
+                }})
+
+    def test_unavailable_observer_does_not_create_catalog_or_mask_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            db = Path(temp).resolve() / "missing.sqlite"
+            context = {}
+
+            def reject(*args, **kwargs):
+                raise RuntimeError("original failure")
+
+            with self.assertRaisesRegex(RuntimeError, "original failure"):
+                publish_recipe(reject, {}, db, context)
+            self.assertEqual(context, {})
+            self.assertFalse(db.exists())
 
 
 @unittest.skipUnless(os.getenv("BDM_TEST_BIN"), "set BDM_TEST_BIN to a trusted BDM agent")
@@ -102,6 +161,7 @@ class Runtime(unittest.TestCase):
         self.assertEqual(end["stage"], "export_publish")
         self.assertEqual(end["operation"], "gallery_recipe")
         self.assertEqual((end["code"], end["error_kind"]), ("tool_failed", "storage"))
+        self.assertTrue(end["next_import_joined"])
         self.assertEqual(end["cycle"], 1)
         self.assertEqual(end["completed_exports"], 0)
         self.assertFalse(end["export_state"]["plan"])
@@ -111,6 +171,7 @@ class Runtime(unittest.TestCase):
         self.assertIn("available_bytes", end["space_before_export"])
         self.assertIn("available_inodes", end["space_after"])
         self.assertNotIn(str(self.root).encode(), result.stdout)
+        self.assertEqual(result.stderr, b"")
         with self.assertRaises(ValueError):
             verify(result.stdout.splitlines(), 1, rows[0]["binary_sha256"], 1)
 

@@ -13,7 +13,6 @@ import json
 import os
 from pathlib import Path
 import re
-import resource
 import sqlite3
 import struct
 import subprocess
@@ -22,11 +21,33 @@ import tempfile
 import time
 import zlib
 
-from bdm_daemon_soak import emit, proc_sample
+if sys.platform == "linux":
+    import resource
+
+if __package__:
+    from .bdm_daemon_soak import emit, proc_sample
+else:
+    from bdm_daemon_soak import emit, proc_sample
 
 
 MODEL = "offline_mixed_fixture"
 CAPTION = "A flat patterned square."
+# Fixed protocol identifiers only. Neither a free-form error message nor an
+# identifier-shaped string supplied by a child process belongs in the receipt.
+PUBLIC_FAILURES = {
+    "code": frozenset({
+        "tool_failed", "invalid_arguments", "plan_changed", "read_only",
+        "stale_image", "annotation_conflict", "lease_lost", "media_leased",
+        "recovery_required", "invalid_transition", "idempotency_conflict",
+        "stale_annotation_details", "permission_denied", "confirmation_required",
+        "recipe_final_revision_changed",
+    }),
+    "error_kind": frozenset({
+        "permission_denied", "authentication", "invalid_request", "conflict", "disk_full",
+        "network", "timeout", "rate_limited", "cancelled", "database_busy",
+        "incompatible_schema", "integrity", "analysis", "storage",
+    }),
+}
 
 
 def fixture(serial):
@@ -51,16 +72,22 @@ class CliFailure(RuntimeError):
         self.fields = dict(operation=operation, returncode=result.returncode)
         try:
             reply = json.loads(result.stdout) if len(result.stdout) <= 16384 else None
-        except ValueError:
+        except (ValueError, RecursionError):
             reply = None
         if isinstance(reply, dict) and reply.get("status") == "error":
-            for key in ("code", "error_kind"):
+            for key, allowed in PUBLIC_FAILURES.items():
                 value = reply.get(key)
-                if isinstance(value, str) and re.fullmatch("[a-z][a-z0-9_]{0,47}", value):
+                if isinstance(value, str) and value in allowed:
                     self.fields[key] = value
         super().__init__(f"{operation}: CLI exited {result.returncode}, "
                          f"{self.fields.get('code', 'no_public_error_code')}/"
                          f"{self.fields.get('error_kind', 'unknown_error_kind')}")
+
+
+class CliTimeout(RuntimeError):
+    def __init__(self, operation):
+        self.fields = dict(operation=operation, error_kind="timeout")
+        super().__init__(f"{operation}: CLI timed out")
 
 
 def space_sample(path):
@@ -71,10 +98,50 @@ def space_sample(path):
         return None
 
 
+def export_observation(db):
+    """Sample on the same read-only connection; not an internal export fence."""
+    try:
+        return sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.05)
+    except sqlite3.Error:
+        return None
+
+
+def catalog_signals(observer):
+    if observer is not None:
+        try:
+            # Exhaust both cursors; don't hold any read lock across publication.
+            (version,), = observer.execute("PRAGMA data_version").fetchall()
+            heartbeat = observer.execute("SELECT heartbeat FROM agent_daemon WHERE id=1").fetchall()
+            return version, heartbeat
+        except (sqlite3.Error, ValueError):
+            pass  # Bounded diagnostics must not alter the original failure.
+    return None
+
+
+def publish_recipe(cli, request, db, context):
+    observer = export_observation(db)
+    try:
+        before = catalog_signals(observer)
+        return cli("gallery_recipe", request, write=True)
+    except Exception:
+        after = catalog_signals(observer)
+        # These are whole-call observations, not an assertion of why the CLI
+        # refused publication or when, within the call, the commit occurred.
+        if before is not None and after is not None:
+            context["export_observation"] = {
+                "catalog_changed_during_call": before[0] != after[0],
+                "daemon_heartbeat_changed_during_call": before[1] != after[1],
+            }
+        raise
+    finally:
+        if observer is not None:
+            observer.close()
+
+
 def failure_receipt(root, started, context, error):
     path = context.pop("export_path", None)
     details = dict(failure_type=type(error).__name__, space_after=space_sample(root))
-    if isinstance(error, CliFailure):
+    if isinstance(error, (CliFailure, CliTimeout)):
         details.update(error.fields)
     if isinstance(error, OSError):
         details["errno"] = error.errno
@@ -154,8 +221,9 @@ def export_recipe(cli, root, ids, serial, context):
     preview = cli("gallery_recipe", request)
     require(preview["planned"] == len(ids), "Recipe preflight lost known approved fixture IDs")
     context["stage"] = "export_publish"
-    delivered = cli("gallery_recipe", dict(request, action="export",
-                    expected_selection_sha256=preview["selection_sha256"]), write=True)
+    delivered = publish_recipe(cli, dict(request, action="export",
+                               expected_selection_sha256=preview["selection_sha256"]),
+                               root / "db.sqlite3", context)
     context["stage"] = "export_verify"
     require(Path(delivered["manifest"]) == output / "manifest.json", "Unexpected recipe manifest")
     require((output / "manifest.json").is_file(), "Export did not publish its final manifest")
@@ -232,8 +300,7 @@ def measure(exe, root, args, cores, context):
             result = subprocess.run(command, input=json.dumps(data or {}), capture_output=True,
                                     timeout=30, **params)
         except subprocess.TimeoutExpired:
-            context["operation"] = operation
-            raise RuntimeError(f"{operation}: CLI timed out") from None
+            raise CliTimeout(operation) from None
         if result.returncode != 0:
             raise CliFailure(operation, result)
         return json.loads(result.stdout)
@@ -252,7 +319,7 @@ def measure(exe, root, args, cores, context):
     require(cli("init", write=True)["initialized"], "Initialization failed")
     context["stage"] = "daemon_ready"
     with subprocess.Popen([exe, "daemon-serve", *common, "--allow-writes"],
-                          stdout=subprocess.DEVNULL, **params) as child:
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **params) as child:
         try:
             ready = time.monotonic()
             while True:
@@ -279,11 +346,15 @@ def measure(exe, root, args, cores, context):
                     cycle = time.monotonic()
                     serial = counters["crops"] + 1
                     context.update(stage="produce", cycle=serial,
-                                   completed_crops=counters["crops"], completed_exports=counters["exports"])
+                                   completed_crops=counters["crops"], completed_exports=counters["exports"],
+                                   next_import_joined=False)
                     pending = pool.submit(ingest, serial + 1)
                     processed_id = media["id"]
                     production_seconds = handle(cli, root, media, serial, generate_tags=args.export_every > 0)
+                    context["stage"] = "join_next_import"
                     media = pending.result(timeout=35)
+                    # The async import overlaps production, never publication.
+                    context["next_import_joined"] = True
                     if args.export_every:
                         export_ids.append(processed_id)
                         if len(export_ids) == args.export_every:
@@ -372,7 +443,9 @@ def main():
             measure(exe, root, args, cores, context)
         except Exception as error:
             failure_receipt(root, started, context, error)
-            raise
+            # No raw traceback or subprocess output in the captured receipt.
+            # Incomplete or failed runs still return nonzero and never verify.
+            raise SystemExit(1) from None
 
 
 if __name__ == "__main__":
