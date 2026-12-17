@@ -1031,6 +1031,7 @@ mod tests {
                     thumbnail: directory.path().join("missing-preview.png"),
                     sha256: format!("hash-{id}"),
                     source_sha256: String::new(),
+                    training_master: None,
                     collections: Default::default(),
                     keep: false,
                     minimum_short_side: 1,

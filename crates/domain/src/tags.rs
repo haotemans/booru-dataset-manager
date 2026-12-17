@@ -1297,6 +1297,7 @@ mod tests {
             thumbnail: Default::default(),
             sha256: "sha".into(),
             source_sha256: "src".into(),
+            training_master: None,
             collections: Default::default(),
             artist_scope: Default::default(),
             character_override: Default::default(),

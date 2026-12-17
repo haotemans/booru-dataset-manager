@@ -2019,6 +2019,7 @@ impl SqliteCatalog {
         updated.edit = None;
         updated.sha256 = expected;
         updated.source_sha256 = source_sha256;
+        updated.training_master = None;
         let tx = storage(
             self.connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
@@ -2475,6 +2476,7 @@ impl SqliteCatalog {
             }
             let mut parent = media.clone();
             parent.edit = None;
+            parent.training_master = None;
             parent.path = media.path.with_extension(&media.post.file_ext);
             parent.sha256 = expected_sha.clone();
             Some(parent)
@@ -2713,6 +2715,7 @@ impl SqliteCatalog {
         )?;
         let previous = media.clone();
         media.source_sha256 = media.sha256.clone();
+        media.training_master = None;
         if let Some(edit) = &mut media.edit {
             edit.source_archive = None;
             edit.source_crop = None;
@@ -2818,6 +2821,7 @@ impl SqliteCatalog {
         media.path = target_path;
         media.sha256 = new_sha256.clone();
         media.source_sha256 = new_sha256.clone();
+        media.training_master = None;
         media.flatten_transparency = flatten_transparency;
         media.edit = Some(EditRecord {
             operation: "overwrite".into(),

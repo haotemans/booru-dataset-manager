@@ -43,6 +43,7 @@ mod tests {
                 thumbnail,
                 sha256: String::new(),
                 source_sha256: String::new(),
+                training_master: None,
                 collections: BTreeSet::new(),
                 keep: false,
                 minimum_short_side: 1,
