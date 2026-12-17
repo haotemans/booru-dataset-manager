@@ -48,8 +48,8 @@ def image_hash(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def handle(cli, root, media, serial):
-    job = cli("job_submit", {"media_ids": [media["id"]], "mode": "curate", "outputs": ["caption"],
+def handle(cli, root, media, serial, *, generate_tags):
+    job = cli("job_submit", {"media_ids": [media["id"]], "mode": "curate", "outputs": ["caption", "tags"] if generate_tags else ["caption"],
                              "request_id": f"mixed-{serial}"}, write=True)["job_id"]
     mark = time.monotonic()
     current = root / "current.jpg"
@@ -83,11 +83,32 @@ def handle(cli, root, media, serial):
     finish = {"assessment": dict(report, crop_outcome="applied"),
               "annotation": {"caption": "A flat patterned square.", "model": MODEL,
                              "reason": "Scripted fixture"}}
+    if generate_tags:
+        finish["annotation"]["tags"] = ["abstract", "gradient"]
     final = leased("work_finish", result["work"], finish)
     require(final["next_stage"] == "completed", "Curation did not complete")
     replay = leased("work_finish", result["work"], finish)
     require(final == replay, "Curation replay was not idempotent")
     return time.monotonic() - mark
+
+
+def export_recipe(cli, root, ids, serial):
+    output = root / f"training-{serial:05}"
+    output.mkdir()
+    request = {"action": "inspect", "media_ids": ids, "batch_size": 2, "output": str(output),
+               "recipe": {"schema": "bdm-dataset-recipe-v1", "name": "synthetic mixed soak",
+                          "version": 1, "seed": 42, "validation_basis_points": 200,
+                          "caption_basis_points": {"tags_only": 10000}}}
+    preview = cli("gallery_recipe", request)
+    require(preview["planned"] == len(ids), "Recipe preflight lost known approved fixture IDs")
+    delivered = cli("gallery_recipe", dict(request, action="export",
+                    expected_selection_sha256=preview["selection_sha256"]), write=True)
+    require(Path(delivered["manifest"]) == output / "manifest.json", "Unexpected recipe manifest")
+    require((output / "manifest.json").is_file(), "Export did not publish its final manifest")
+    required_parts = (len(ids) + 1) // 2
+    require(len(list(output.glob("part-*"))) == required_parts, "Missing verified export shards")
+    return len(ids)
+
 
 
 def measure(exe, root, args, cores):
@@ -132,7 +153,8 @@ def measure(exe, root, args, cores):
             media = ingest(1)
             begin = time.monotonic()
             baseline = proc_sample(child.pid, db)
-            counters = dict(crops=0, event_pages=0, generated_images=1)
+            counters = dict(crops=0, event_pages=0, generated_images=1, exports=0, exported_images=0)
+            export_ids = []
             latest = dict(baseline)
             max_rss = baseline["high_water_kib"]
             max_fd = baseline["descriptors"]
@@ -144,7 +166,13 @@ def measure(exe, root, args, cores):
                     cycle = time.monotonic()
                     serial = counters["crops"] + 1
                     pending = pool.submit(ingest, serial + 1)
-                    production_seconds = handle(cli, root, media, serial)
+                    production_seconds = handle(cli, root, media, serial, generate_tags=args.export_every > 0)
+                    if args.export_every:
+                        export_ids.append(media["id"])
+                        if len(export_ids) == args.export_every:
+                            counters["exported_images"] += export_recipe(cli, root, export_ids, serial)
+                            counters["exports"] += 1
+                            export_ids.clear()
                     media = pending.result(timeout=35)
                     counters["generated_images"] += 1
                     counters["crops"] += 1
@@ -195,6 +223,8 @@ def main():
     parser.add_argument("--bdm", required=True, type=Path)
     parser.add_argument("--seconds", type=int, default=1800)
     parser.add_argument("--interval", type=int, default=15)
+    parser.add_argument("--export-every", type=int, default=0, choices=range(0, 17),
+                        help="also verify a native V3 recipe every N images (0 disables)")
     args = parser.parse_args()
     if sys.platform != "linux" or not 1 <= args.seconds <= 86400 or not 1 <= args.interval <= 60:
         parser.error("Linux only; duration 1..86400s, interval 1..60s")
