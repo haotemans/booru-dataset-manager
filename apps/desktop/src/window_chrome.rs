@@ -4,6 +4,30 @@ use eframe::egui::{self, pos2, vec2, Align2, Rect, Sense, Stroke, ViewportComman
 
 const TITLE_HEIGHT: f32 = 40.0;
 const BUTTON_WIDTH: f32 = 48.0;
+const BRAND_SIZE: f32 = 24.0;
+
+#[cfg(bdm_brand_icon)]
+fn brand_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let large = BRAND_SIZE * ctx.pixels_per_point() > 32.0;
+    let id = egui::Id::new(("bdm-titlebar-brand", large));
+    if let Some(cached) = ctx.data(|data| data.get_temp::<Option<egui::TextureHandle>>(id)) {
+        return cached;
+    }
+    let png = if large {
+        include_bytes!("../brand/64.png").as_slice()
+    } else {
+        include_bytes!("../brand/32.png").as_slice()
+    };
+    let texture = eframe::icon_data::from_png_bytes(png).ok().map(|icon| {
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [icon.width as usize, icon.height as usize],
+            &icon.rgba,
+        );
+        ctx.load_texture("BDM · 云团", image, egui::TextureOptions::LINEAR)
+    });
+    ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
+    texture
+}
 
 pub fn content_rect(ctx: &egui::Context) -> Rect {
     let mut rect = ctx.screen_rect();
@@ -34,17 +58,40 @@ pub fn show(ctx: &egui::Context) {
             } else if drag.drag_started_by(egui::PointerButton::Primary) {
                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);
             }
-            let brand =
-                Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), vec2(22.0, 22.0));
-            ui.painter().rect_filled(brand, 5.0, ACCENT);
-            crate::widgets::icon(ui, brand.shrink(4.0), "image", egui::Color32::WHITE);
-            ui.painter().text(
-                pos2(rect.left() + 44.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                crate::paths::window_title(),
-                medium(13.0),
-                INK,
+            let brand = Rect::from_center_size(
+                pos2(rect.left() + 24.0, rect.center().y),
+                vec2(BRAND_SIZE, BRAND_SIZE),
             );
+            #[cfg(bdm_brand_icon)]
+            if let Some(texture) = brand_texture(ctx) {
+                ui.painter().image(
+                    texture.id(),
+                    brand,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            }
+            let over_brand = drag
+                .hover_pos()
+                .is_some_and(|pos| brand.expand(4.0).contains(pos));
+            let reveal = ctx.animate_bool(ui.id().with("brand-reveal"), over_brand);
+            // This is painted inside the existing drag target, not a second hit target.
+            if reveal > 0.0 {
+                ui.painter().text(
+                    pos2(rect.left() + 41.0 + reveal * 3.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "BDM",
+                    medium(13.0),
+                    INK.gamma_multiply(reveal),
+                );
+            }
+            if crate::paths::viewing_received_catalog() {
+                ui.painter().circle_filled(
+                    pos2(brand.right() + 5.0, brand.center().y),
+                    2.5,
+                    ACCENT,
+                );
+            }
 
             for (index, label) in [
                 "最小化",
@@ -422,5 +469,25 @@ mod tests {
         assert!(output.viewport_output[&egui::ViewportId::ROOT]
             .commands
             .contains(&ViewportCommand::StartDrag));
+    }
+}
+
+#[cfg(all(test, bdm_brand_icon))]
+#[test]
+fn titlebar_reuses_brand_texture_at_each_pixel_density() {
+    let ctx = egui::Context::default();
+    for scale in [1.0, 2.0, 1.0, 2.0] {
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(scale);
+        let _ = ctx.run(input, |_| {});
+        let first = brand_texture(&ctx).expect("packaged brand PNG must decode");
+        let second = brand_texture(&ctx).unwrap();
+        let expected = if scale == 1.0 { 32 } else { 64 };
+        assert_eq!(first.size(), [expected, expected]);
+        assert_eq!(first.id(), second.id());
     }
 }

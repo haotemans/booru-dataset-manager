@@ -148,11 +148,7 @@ impl BdmApp {
             tag_tab: 0,
             tags: crate::tags::TagPageState::default(),
             log_filter: 0,
-            logs: vec![LogEntry {
-                time: "本次启动".into(),
-                level: "INFO",
-                message: "工作台已启动。".into(),
-            }],
+            logs: Vec::new(),
             dialog: None,
             input_tag: String::new(),
             form_error: String::new(),
@@ -234,7 +230,7 @@ impl BdmApp {
 
     pub fn log(&mut self, level: &'static str, text: &str) {
         self.logs.push(LogEntry {
-            time: format!("会话 #{:03}", self.logs.len() + 1),
+            time: crate::diagnostics::utc_time_label(),
             level,
             message: text.to_owned(),
         });
@@ -426,19 +422,7 @@ impl BdmApp {
                                             Page::Api => "添加 API 配置",
                                             _ => "添加画师",
                                         };
-                                        if primary(
-                                            ui,
-                                            match self.prefs.page {
-                                                Page::Artist => "+ 添加画师",
-                                                Page::Character => "+ 添加角色",
-                                                Page::Downloads => "+ 添加合集",
-                                                Page::Api => "+ 添加配置",
-                                                _ => "+ 添加收藏",
-                                            },
-                                        )
-                                        .on_hover_text(label)
-                                        .clicked()
-                                        {
+                                        if tool_icon(ui, "plus", label, false).clicked() {
                                             if self.prefs.page == Page::Api {
                                                 self.begin_api_profile(None);
                                             } else {
@@ -452,12 +436,12 @@ impl BdmApp {
                                     }
                                     if self.gallery || self.prefs.page == Page::Dashboard {
                                         if !self.gallery
-                                            && tool_button(ui, "spark", "Agent 工作台", false)
+                                            && tool_icon(ui, "spark", "Agent 工作台", false)
                                                 .clicked()
                                         {
                                             self.open_board();
                                         }
-                                        let button = tool_button(ui, "check", "质量中心", false);
+                                        let button = tool_icon(ui, "quality", "质量中心", false);
                                         if button.clicked() {
                                             self.open_quality(ctx);
                                         }

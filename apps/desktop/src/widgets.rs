@@ -699,6 +699,13 @@ pub fn icon(ui: &Ui, rect: Rect, kind: &str, color: Color32) {
                 line((0.25, y), (0.75, y));
             }
         }
+        "quality" => {
+            line((0.12, 0.12), (0.12, 0.88));
+            line((0.12, 0.88), (0.88, 0.88));
+            line((0.32, 0.70), (0.32, 0.50));
+            line((0.54, 0.70), (0.54, 0.25));
+            line((0.76, 0.70), (0.76, 0.38));
+        }
         "image" => {
             p.rect_stroke(rect.shrink(1.0), 3.0, Stroke::new(1.5_f32, color));
             p.circle_filled(at(0.7, 0.3), 2.5, color);
