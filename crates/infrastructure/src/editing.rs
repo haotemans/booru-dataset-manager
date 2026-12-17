@@ -558,6 +558,72 @@ mod tests {
         assert_eq!(edited.post, media.post);
     }
     #[test]
+    fn repair_cursor_retries_temporarily_offline_media_after_cold_and_warm_open() {
+        for warm in [false, true] {
+            let mut f = imported();
+            if warm {
+                f.repo.recover_desktop_repairs().unwrap();
+            }
+            let media = f.repo.list_media().unwrap().remove(0);
+            let preview = crop_preview(
+                &media,
+                CropRect {
+                    x: 20,
+                    y: 30,
+                    width: 300,
+                    height: 500,
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            f.repo
+                .connection
+                .execute_batch(
+                    "CREATE TRIGGER fail_crop BEFORE UPDATE OF metadata ON media
+                 BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;",
+                )
+                .unwrap();
+            assert!(f.repo.commit_repair(media.id, &preview).is_err());
+            f.repo
+                .connection
+                .execute_batch("DROP TRIGGER fail_crop;")
+                .unwrap();
+            drop(preview);
+
+            let directory = media.path.parent().unwrap();
+            let journal = directory.join(".repair-journal.json");
+            assert!(journal.is_file());
+            let offline = f.directory.path().join("unmounted");
+            fs::rename(directory, &offline).unwrap();
+            f.repo.recover_desktop_repairs().unwrap();
+            assert_eq!(
+                f.repo.media_by_id(media.id).unwrap().unwrap().sha256,
+                media.sha256
+            );
+            fs::rename(&offline, directory).unwrap();
+            f.repo.recover_desktop_repairs().unwrap();
+            f.repo.recover_desktop_repairs().unwrap();
+            assert!(
+                !journal.exists(),
+                "recovery skipped a pending journal (warm={warm})"
+            );
+            let current = f.repo.media_by_id(media.id).unwrap().unwrap();
+            assert_eq!(current.dimensions(), (300, 500));
+            assert_eq!(hash(&current.path).unwrap(), current.sha256);
+            let count: i64 = f
+                .repo
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM audit_log WHERE action='crop_commit'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+    }
+
+    #[test]
     fn cancellation_stale_preview_and_confirmed_edit_preserve_source_text_and_identity() {
         let mut f = imported();
         let media = f.repo.list_media().unwrap().remove(0);
@@ -2537,7 +2603,37 @@ impl SqliteCatalog {
         } else {
             0
         };
-        if let Some(mut after) = bookmark.filter(|after| *after <= through) {
+        let bookmark = bookmark.filter(|after| *after <= through);
+        if bookmark.is_none() {
+            let mut after = 0_i64;
+            loop {
+                let rows: Vec<(i64, String)> = {
+                    let mut query = storage(self.connection.prepare_cached(
+                        "SELECT id,metadata FROM media WHERE id>?1 ORDER BY id LIMIT 128",
+                    ))?;
+                    storage(
+                        query
+                            .query_map([after], |r| Ok((r.get(0)?, r.get(1)?)))
+                            .and_then(|rows| rows.collect()),
+                    )?
+                };
+                if rows.is_empty() {
+                    break;
+                }
+                for (id, row) in rows {
+                    after = id;
+                    let media: StoredMedia = storage(serde_json::from_str(&row))?;
+                    self.recover_one_repair(&media, false)?;
+                }
+            }
+        }
+        if indexed {
+            // A missing journal only proves publication finished if its parent
+            // was reachable. Check audited intents even after the legacy sweep:
+            // a removable library may be offline at the very first V3 open.
+            // Keep the earliest unresolved intent in the next replay window.
+            let mut after = bookmark.unwrap_or(0);
+            let mut checkpoint = through;
             loop {
                 let rows: Vec<(i64, i64)> = {
                     let mut query = storage(self.connection.prepare_cached(
@@ -2557,61 +2653,46 @@ impl SqliteCatalog {
                 for (audit_id, id) in rows {
                     after = audit_id;
                     if let Some(media) = self.media_by_id(id)? {
-                        self.recover_one_repair(&media)?;
+                        if !self.recover_one_repair(&media, true)? {
+                            checkpoint = checkpoint.min(audit_id - 1);
+                        }
                     }
                 }
             }
-        } else {
-            let mut after = 0_i64;
-            loop {
-                let rows: Vec<(i64, String)> = {
-                    let mut query = storage(self.connection.prepare_cached(
-                        "SELECT id,metadata FROM media WHERE id>?1 ORDER BY id LIMIT 128",
-                    ))?;
-                    storage(
-                        query
-                            .query_map([after], |r| Ok((r.get(0)?, r.get(1)?)))
-                            .and_then(|rows| rows.collect()),
-                    )?
-                };
-                if rows.is_empty() {
-                    break;
-                }
-                for (id, row) in rows {
-                    after = id;
-                    let media: StoredMedia = storage(serde_json::from_str(&row))?;
-                    self.recover_one_repair(&media)?;
-                }
-            }
-        }
-        if indexed {
             storage(self.connection.execute(
                 "INSERT INTO desktop_repair_cursor VALUES(1,?1)
                  ON CONFLICT(id) DO UPDATE SET audit_id=excluded.audit_id
                  WHERE audit_id IS NOT excluded.audit_id",
-                [through],
+                [checkpoint],
             ))?;
         }
         Ok(())
     }
 
-    fn recover_one_repair(&mut self, media: &StoredMedia) -> Result<(), IngestError> {
-        let intent = media
-            .path
-            .parent()
-            .ok_or(IngestError::Storage)?
-            .join(".repair-journal.json");
-        if intent.is_file() {
-            let journal: Journal = storage(serde_json::from_slice(&storage(fs::read(&intent))?))?;
-            if journal.media.id != media.id
-                || (journal.media.path != media.path
-                    && journal.parent.as_ref().map(|parent| &parent.path) != Some(&media.path))
-            {
-                return Err(IngestError::Integrity);
+    fn recover_one_repair(
+        &mut self,
+        media: &StoredMedia,
+        audited: bool,
+    ) -> Result<bool, IngestError> {
+        let parent = media.path.parent().ok_or(IngestError::Storage)?;
+        let intent = parent.join(".repair-journal.json");
+        match fs::symlink_metadata(&intent) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err(IngestError::Integrity),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(!audited || storage(parent.try_exists())?);
             }
-            self.finish_repair(&journal)?;
+            Err(error) => return storage(Err(error)),
         }
-        Ok(())
+        let journal: Journal = storage(serde_json::from_slice(&storage(fs::read(&intent))?))?;
+        if journal.media.id != media.id
+            || (journal.media.path != media.path
+                && journal.parent.as_ref().map(|parent| &parent.path) != Some(&media.path))
+        {
+            return Err(IngestError::Integrity);
+        }
+        self.finish_repair(&journal)?;
+        Ok(true)
     }
 
     pub fn commit_current_edit_overwrite(
