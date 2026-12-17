@@ -46,3 +46,22 @@
 | 14 集成与交付 | 已建立 V5 基线证据和 #108 候选。 |
 
 后续先检查当前远端及草稿，核对 SHA、差异、实测与审查再合入 V5。不同候选和旧产物不得混算。当前不能推荐合入 main 或在生产图库使用。
+
+## 第二轮进展和首轮负载结果
+
+14 路岗位已经分别实际接单，模型均为 Astra 6.2 Ultra，按最多 6 路并发滚动，未将启动计为验收。
+
+| PR | 增量状态 |
+|---|---|
+| [#109](https://github.com/haotemans/booru-dataset-manager/pull/109) | A01 桌面构建 SHA 修复，Git/Cargo 合成 4/4，Windows 实机待验。 |
+| [#111](https://github.com/haotemans/booru-dataset-manager/pull/111) | A09 过期预览 8 次解码减至 1 次，独立复核；worker 时间非 GUI 帧时间。 |
+| [#112](https://github.com/haotemans/booru-dataset-manager/pull/112) | A07 观察器、MCP 页与宿主截止修复，复现 SQLite 忙被错误标为普通存储错误；未知 Schema 继续拒绝。读路径修复不代表审核写失败已修。 |
+| [#113](https://github.com/haotemans/booru-dataset-manager/pull/113) | A03 原图 SHA 和确认身份防线，12/12 Linux；独立审查要求保留同图未提交草稿，补丁依赖 #114，组合 6/6 尚未合并。 |
+| [#114](https://github.com/haotemans/booru-dataset-manager/pull/114) | A02 编辑草稿确认与 Ctrl 多选。首次整包因只读存储失败，使用合成可写 HOME 的同树复跑 200 项通过、6 项既有跳过。 |
+| [#115](https://github.com/haotemans/booru-dataset-manager/pull/115) | A10 两份实际 Windows 包逐字节 PE 图标验证；1024×768 100% 托管 runner 截图不是实体 Windows 高 DPI、输入法或 shell。 |
+| [#116](https://github.com/haotemans/booru-dataset-manager/pull/116) | A08 过期卷账本发布保护、桌面繁忙后显式重预检；Linux 真实跨文件系统 4/4、合成桌面 196 项通过、6 项既有跳过。不能结案 Windows 历史失败。 |
+| [#117](https://github.com/haotemans/booru-dataset-manager/pull/117) | A04 可复用 JSON 配方预检和任务绑定；本地 CLI/MCP 互通，无图像外发。Windows 待验。 |
+
+**两小时门槛未通过。** [首轮原始回执](evidence/soak-01.jsonl) 来自 `bf3cfeeae17a6d9b437e74c6c86fc88a29429304`（树 `956569dc97790699390217daf340a16de24aaf37`，Linux Python 3.12.16，二进制 SHA-256 `281a11bbadb8732b8d8b82cdc0a1b16633200925bbabd439126787dd604f390d`）。命令 `python3 scripts/bdm_mixed_soak.py --bdm <合成验收用 CLI> --seconds 7200 --interval 10 --export-every 4`。在 532.0487 秒、第 54 轮 `work_assess` 返回 `database_busy`，之前 53 次裁剪、13 批导出（52 张）。进程返回 1；守护进程 -9 为验收工具清理所致，不能认定守护进程自身崩溃。未生成成功终态，因此不报告完整性或恢复通过。不使用硬重试掩盖可能已发生的写入。
+
+以上是工程中间版，不是最终候选。不得据此合并 main。
