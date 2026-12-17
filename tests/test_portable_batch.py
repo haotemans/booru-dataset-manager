@@ -245,6 +245,21 @@ class PortableBatchTests(unittest.TestCase):
         repository_import(repository, manifest["id"], received, selection)
         self.assert_restored(received)
 
+    def test_unsafe_manifest_stops_before_any_payload_transfer(self):
+        manifest = export_batch(self.data, 9, self.bundle)
+        repository = FakeRepository()
+        key = f"portable-batches/{manifest['id']}/{MANIFEST}"
+        manifest["files"]["library/COM¹ .txt"] = manifest["files"].pop("library/1/current.txt")
+        repository.objects[key] = json.dumps(manifest).encode()
+        destination = self.root / "received"
+        with patch.object(repository, "fetch", wraps=repository.fetch) as fetch:
+            with self.assertRaisesRegex(BackupError, "Unsafe path"):
+                repository_import(repository, manifest["id"], destination)
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(fetch.call_args.args[0], key)
+        self.assertFalse(destination.exists())
+        self.assertFalse(list(self.root.glob(".bdm-batch-*")))
+
     def test_tamper_rejected_without_partial_import_or_overwrite(self):
         export_batch(self.data, 9, self.bundle)
         (self.bundle / "library/1/current.png").write_bytes(b"wrong pixels")
