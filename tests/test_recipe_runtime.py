@@ -132,6 +132,38 @@ class RecipeRuntime(unittest.TestCase):
             self.assertGreaterEqual(free, 0)
         return preview
 
+    def test_training_bucket_projection_requires_opt_in_without_changing_frozen_plan(self):
+        schema = json.loads(subprocess.check_output([self.command[0], "schema", "gallery_recipe"],
+                                                    **self.environment, timeout=60))
+        flag = schema["input_schema"]["properties"]["include_training_buckets"]
+        self.assertEqual(flag["type"], "boolean")
+        self.assertIs(flag["default"], False)
+
+        preview = self.cli("gallery_recipe", self.request)
+        self.assertNotIn("training_bucket_projection", preview)
+        request = dict(self.request, include_training_buckets=True)
+        projected = self.cli("gallery_recipe", request)
+        tiers = projected.pop("training_bucket_projection")
+        # Changing free space is not part of the approved plan.
+        del projected["available_bytes_at_preflight"], preview["available_bytes_at_preflight"]
+        self.assertEqual(projected, preview)
+        self.assertFalse(list(self.output.iterdir()))
+        self.assertEqual([tier["resolution"] for tier in tiers], [768, 1024, 1536, 2048])
+        for tier in tiers:
+            self.assertEqual(tier["unbucketed"], 0)
+            self.assertEqual(tier["trainer_trimmed"], 0)
+            bucket, = tier["bins"]
+            self.assertEqual((bucket["width"], bucket["height"]), (768, 768))
+            self.assertEqual(bucket["train"] + bucket["validation"], preview["planned"])
+            self.assertEqual(bucket["validation"], preview["validation"])
+
+        export = dict(request, action="export",
+                      expected_selection_sha256=preview["selection_sha256"])
+        result = self.cli("gallery_recipe", export, write=True)
+        self.assertNotIn("training_bucket_projection", result["summary"])
+        self.assertEqual(json.loads((self.output / "manifest.json").read_bytes())["summary"],
+                         preview)
+
     def test_training_consumer_can_edit_a_shard_without_changing_managed_pixels_or_tags(self):
         preview = self.frozen_plan()
         self.cli("gallery_recipe", dict(self.request, action="export",

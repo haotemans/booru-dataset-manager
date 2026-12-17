@@ -761,3 +761,47 @@ fn final_receipt_sustained_catalog_writes_leave_a_recoverable_terminal_conflict(
     ));
     assert_complete_shards_but_no_final_receipt(&root);
 }
+
+#[test]
+fn bucket_projection_counts_only_final_split_members_across_parts_without_rewriting_v1() {
+    let (mut f, s) = batch_fixture(3);
+    f.repo.set_media_keep(3, false).unwrap();
+    let out = s.output.clone();
+    let preflight = s
+        .inspect_batches_with_training_buckets(&f.repo, true, 1, MissingScore::Exclude)
+        .unwrap();
+    let expected_split = preflight
+        .selected
+        .iter()
+        .find(|m| m.split.asset_id == 1)
+        .unwrap()
+        .split
+        .partition;
+    assert_eq!(preflight.summary().planned, 2);
+    for t in preflight.training_buckets().unwrap() {
+        // The 16x16 source is still exported at native size, but never upscaled
+        // just to fill a training bucket. The non-kept row must not be counted.
+        assert_eq!(t.unbucketed, 1);
+        assert_eq!(t.bins.len(), 1);
+        let size = if t.resolution == 768 { 768 } else { 800 };
+        let b = &t.bins[&(size, size)];
+        assert_eq!(
+            b.train,
+            usize::from(expected_split == bdm_domain::dataset_split::Partition::Train)
+        );
+        assert_eq!(
+            b.validation,
+            usize::from(expected_split == bdm_domain::dataset_split::Partition::Validation)
+        );
+        assert_eq!(t.trainer_trimmed, 0);
+    }
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+    preflight
+        .export(&mut f.repo, &AtomicBool::new(false), |_, _| {})
+        .unwrap();
+    let header: Value = serde_json::from_slice(&fs::read(out.join("plan.json")).unwrap()).unwrap();
+    assert!(header["summary"]
+        .get("training_bucket_projection")
+        .is_none());
+    assert!(out.join("manifest.json").is_file());
+}

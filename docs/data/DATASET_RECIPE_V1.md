@@ -177,3 +177,19 @@ After a crash, an unpublished `.bdm-part-*`
 directory may remain. It is never included or deleted automatically. Inspect
 unexpected files rather than treating them as export data. To abandon an
 interrupted export, retain it for inspection and use a new empty directory.
+
+### 预检训练桶分布（只读）
+
+在 CLI 的 `gallery_recipe` 或 MCP 的 `bdm_gallery_recipe` 调用中使用
+`action: "inspect"`，并在请求顶层添加 `"include_training_buckets": true`。
+`bdm schema gallery_recipe` 可查看请求 Schema。该字段默认为 `false`，默认预检
+响应不变，导出会忽略该字段。可选的响应 `training_bucket_projection` 对
+768、1024、1536、2048
+四个**备选**训练分辨率分别统计。它使用通过预检的工作图在图库登记的当前尺寸
+（已编辑时取编辑尺寸），套用现有 no-upscale、32 像素对齐的训练器算法，
+不解码、裁剪、缩放、复制图片，也不重新选择构图。
+
+- `bins` 按实际计算的 `width`、`height` 排序，每桶的 `train`、`validation` 沿用全库关系图冻结的划分。
+- `unbucketed` 是该档位下因尺寸、最低短边、最低像素数或二次分桶复核等约束不能投桶的已入选图片数。它不是导出失败数，不会过滤原尺寸导出。
+- `trainer_trimmed` 是几何计算中训练器还需要裁去边缘像素的图片数；它是已入桶图片的子集，不代表允许执行裁剪。
+- 每档的桶内总数加 `unbucketed` 等于 `planned`。不要将四档相加，也不要将预测当作实际训练批次利用率或性能。结果不改变 V1 冻结摘要、分片、重启回执或文件布局。

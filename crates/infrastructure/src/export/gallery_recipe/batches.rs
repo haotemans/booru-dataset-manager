@@ -35,6 +35,7 @@ pub struct BatchProposal {
     directory: (u64, u64),
     resume: bool,
     available_bytes: Option<u64>,
+    buckets: Option<Projections>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -257,7 +258,25 @@ impl Selection {
         batch_size: usize,
         missing: MissingScore,
     ) -> Result<BatchProposal> {
-        self.inspect_verified(repo, all_kept, batch_size, missing, None)
+        self.inspect_verified(repo, all_kept, batch_size, missing, None, None)
+    }
+
+    /// Same frozen plan, with an extra read-only projection for the preview.
+    pub fn inspect_batches_with_training_buckets(
+        self,
+        repo: &SqliteCatalog,
+        all_kept: bool,
+        batch_size: usize,
+        missing: MissingScore,
+    ) -> Result<BatchProposal> {
+        self.inspect_verified(
+            repo,
+            all_kept,
+            batch_size,
+            missing,
+            None,
+            Some(Projections::default()),
+        )
     }
 
     fn inspect_verified(
@@ -267,6 +286,7 @@ impl Selection {
         batch_size: usize,
         missing: MissingScore,
         receipts: Option<&[Part]>,
+        mut buckets: Option<Projections>,
     ) -> Result<BatchProposal> {
         if !(1..=MAX_PART).contains(&batch_size) {
             return Err(problem("批次大小须为 1 至 256。"));
@@ -303,6 +323,9 @@ impl Selection {
                 if receipts.get(parts) != Some(&actual) {
                     return Err(conflict());
                 }
+            }
+            if let Some(buckets) = &mut buckets {
+                buckets.add(&data);
             }
             fingerprints.push(data.fingerprint);
             parts += usize::from(!data.plan.assignments.is_empty());
@@ -344,6 +367,7 @@ impl Selection {
             &excluded,
         ))?;
         let plan = BatchProposal {
+            buckets,
             available_bytes: fs2::available_space(&self.output).ok(),
             request: self,
             catalog,
@@ -382,6 +406,10 @@ struct Part {
 }
 
 impl BatchProposal {
+    /// Advisory only, independent of the resumable v1 package header.
+    pub fn training_buckets(&self) -> Option<&[TierProjection]> {
+        self.buckets.as_ref().map(|buckets| buckets.0.as_slice())
+    }
     pub fn summary(&self) -> &BatchSummary {
         &self.summary
     }
@@ -519,6 +547,7 @@ impl BatchProposal {
                 self.summary.batch_size,
                 self.summary.missing,
                 Some(&parts),
+                None,
             )?;
             if current.summary.selection_sha256 != self.summary.selection_sha256 {
                 return Err(conflict());
