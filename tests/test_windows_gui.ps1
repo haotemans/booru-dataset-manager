@@ -31,3 +31,24 @@ Assert-Blocked @($start, $adapter, ($dx.Replace('pid=7', 'pid=8')), $stop)
 Assert-Blocked @(($start.Replace($commit, 'b' * 40)), $adapter, $dx, $stop)
 Assert-Blocked @($start, $adapter, $dx, 'unix_ms=4 pid=7 shutdown result=error', $stop)
 'Offline desktop log validation: 2 positive and 8 negative fixtures passed.'
+
+
+# The PNG dimensions are physical render pixels, not the logical screen size.
+$dpi = 'unix_ms=5 pid=7 gui_capture_geometry={"name":"agent-board.png","render_size_px":[1365,768],"screen_size_points":[910,512],"monitor_size_points":[910.6667,512],"native_pixels_per_point":1.5,"effective_pixels_per_point":1.5,"app_zoom_factor":1}'
+$receipt = Get-CaptureGeometry @($dpi) 7 'agent-board.png' 1365 768
+if ($receipt.native_pixels_per_point -ne 1.5 -or $receipt.screen_size_points[0] -ne 910) {
+    throw 'Geometry evidence conflates logical and physical dimensions.'
+}
+
+function Assert-GeometryBlocked([string[]]$Lines, [int]$ExpectedWidth) {
+    try { Get-CaptureGeometry $Lines 7 'agent-board.png' $ExpectedWidth 768 | Out-Null }
+    catch { return }
+    throw 'Invalid capture geometry was accepted.'
+}
+Assert-GeometryBlocked @($dpi) 1366
+Assert-GeometryBlocked @(($dpi.Replace('pid=7', 'pid=8'))) 1365
+Assert-GeometryBlocked @($dpi, $dpi) 1365
+Assert-GeometryBlocked @(($dpi.Replace('"app_zoom_factor":1', '"app_zoom_factor":0'))) 1365
+Assert-GeometryBlocked @(($dpi.Replace('"native_pixels_per_point":1.5', '"native_pixels_per_point":"1.5"'))) 1365
+Assert-GeometryBlocked @(($dpi.Replace('[910.6667,512]', '[910.6667,-1]'))) 1365
+'Capture geometry validation: 1 positive and 6 negative fixtures passed.'
