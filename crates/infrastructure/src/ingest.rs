@@ -597,24 +597,33 @@ impl SqliteCatalog {
     pub fn recover_import_tags(&mut self) -> Result<(), IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
-        let ids: Vec<i64> = {
-            let mut query = storage(self.connection.prepare(
-                // A pending legacy delete may already have moved its text rows.
-                // Its remaining sidecars may now be the only copy of manual edits.
-                "SELECT m.id FROM media m
-                 WHERE NOT EXISTS (SELECT 1 FROM deletion_journal j WHERE j.media_id=m.id)
-                   AND NOT EXISTS (SELECT 1 FROM agent_reviews r WHERE r.media_id=m.id AND r.decision='recycled')
-                   AND NOT EXISTS (SELECT 1 FROM text_artifacts a WHERE a.media_id=m.id AND a.kind='tags' AND a.is_current=1)",
-            ))?;
-            storage(
-                query
-                    .query_map([], |row| row.get(0))
-                    .and_then(|rows| rows.collect()),
-            )?
-        };
-        for id in ids {
-            if let Some(media) = self.media_by_id(id)? {
-                self.finish_import_tags(&media)?;
+        let mut after = 0_i64;
+        loop {
+            let ids: Vec<i64> = {
+                let mut query = storage(self.connection.prepare_cached(
+                    // A pending legacy delete may already have moved its text rows.
+                    // Its remaining sidecars may now be the only copy of manual edits.
+                    "SELECT m.id FROM media m
+                     WHERE m.id>?1
+                       AND NOT EXISTS (SELECT 1 FROM deletion_journal j WHERE j.media_id=m.id)
+                       AND NOT EXISTS (SELECT 1 FROM agent_reviews r WHERE r.media_id=m.id AND r.decision='recycled')
+                       AND NOT EXISTS (SELECT 1 FROM text_artifacts a WHERE a.media_id=m.id AND a.kind='tags' AND a.is_current=1)
+                     ORDER BY m.id LIMIT 128",
+                ))?;
+                storage(
+                    query
+                        .query_map([after], |row| row.get(0))
+                        .and_then(|rows| rows.collect()),
+                )?
+            };
+            if ids.is_empty() {
+                break;
+            }
+            for id in ids {
+                after = id;
+                if let Some(media) = self.media_by_id(id)? {
+                    self.finish_import_tags(&media)?;
+                }
             }
         }
         Ok(())
