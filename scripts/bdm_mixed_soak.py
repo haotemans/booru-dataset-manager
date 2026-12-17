@@ -87,7 +87,7 @@ def handle(cli, root, media, serial, *, generate_tags):
     if generate_tags:
         finish["annotation"]["tags"] = ["abstract", "gradient"]
     final = leased("work_finish", result["work"], finish)
-    require(final["next_stage"] == "completed", "Curation did not complete")
+    require(final["next_stage"] == "completed", f"Curation did not complete: {final.get('annotation', final)}")
     replay = leased("work_finish", result["work"], finish)
     require(final == replay, "Curation replay was not idempotent")
     return time.monotonic() - mark
@@ -181,8 +181,11 @@ def measure(exe, root, args, cores):
     def ingest(serial):
         source = root / "next-source.png"
         source.write_bytes(fixture(serial))
-        report = cli("import_local", {"paths": [str(source)], "collection": "mixed_fixture",
-                                      "reason": "offline mixed load", "model": MODEL}, write=True)
+        request = {"paths": [str(source)], "collection": "mixed_fixture",
+                   "reason": "offline mixed load", "model": MODEL}
+        if args.export_every:
+            request["general_tags"] = "abstract gradient"
+        report = cli("import_local", request, write=True)
         require(report["imported_count"] == 1, "Fixture did not import exactly once")
         return report["items"][0]
 
@@ -216,13 +219,13 @@ def measure(exe, root, args, cores):
                     pending = pool.submit(ingest, serial + 1)
                     processed_id = media["id"]
                     production_seconds = handle(cli, root, media, serial, generate_tags=args.export_every > 0)
+                    media = pending.result(timeout=35)
                     if args.export_every:
-                        export_ids.append(media["id"])
+                        export_ids.append(processed_id)
                         if len(export_ids) == args.export_every:
                             counters["exported_images"] += export_recipe(cli, root, export_ids, serial)
                             counters["exports"] += 1
                             export_ids.clear()
-                    media = pending.result(timeout=35)
                     counters["generated_images"] += 1
                     counters["crops"] += 1
                     cursor, pages = verify_changes(cli, cursor, processed_id)
