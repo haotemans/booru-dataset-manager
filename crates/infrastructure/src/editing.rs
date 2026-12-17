@@ -31,6 +31,7 @@ pub fn model_directory(root: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    mod deletion_hold;
     use super::*;
     use bdm_ports::IngestRepository;
     fn imported() -> crate::workflow_tests::Fixture {
