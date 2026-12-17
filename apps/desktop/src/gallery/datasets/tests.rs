@@ -60,14 +60,23 @@ fn click(f: &mut Fixture, ctx: &egui::Context, label: &str) {
         }
         frame(f, ctx, events);
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(5);
     while f
         .app
         .dataset_panel
         .as_ref()
         .is_some_and(|p| p.busy.is_some() || p.recipe.busy())
     {
-        assert!(Instant::now() < deadline, "dataset worker stalled");
+        assert!(
+            Instant::now() < deadline,
+            "dataset worker stalled; action={label:?} elapsed_ms={} recipe_worker={:?}",
+            started.elapsed().as_millis(),
+            f.app
+                .dataset_panel
+                .as_ref()
+                .and_then(|p| p.recipe.worker_diagnostic()),
+        );
         frame(f, ctx, vec![]);
         std::thread::sleep(Duration::from_millis(5));
     }
