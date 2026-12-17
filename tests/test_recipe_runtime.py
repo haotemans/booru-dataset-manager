@@ -82,6 +82,33 @@ class RecipeRuntime(unittest.TestCase):
             self.assertGreaterEqual(free, 0)
         return preview
 
+    def test_training_consumer_can_edit_a_shard_without_changing_managed_pixels_or_tags(self):
+        preview = self.frozen_plan()
+        self.cli("gallery_recipe", dict(self.request, action="export",
+                 expected_selection_sha256=preview["selection_sha256"]), write=True)
+        package = json.loads((self.output / "manifest.json").read_bytes())
+        part = package["parts"][0]
+        folder = self.output / f"part-{part['ordinal']:06}"
+        receipt = folder / "snapshot" / f"recipe-{part['receipt_sha256']}.json"
+        sample, = json.loads(receipt.read_bytes())["samples"]
+        media_id = sample["assignment"]["asset_id"]
+        image = folder / "images" / sample["image"]
+        sidecar = image.with_suffix(".txt")
+
+        with closing(sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True)) as db:
+            raw, = db.execute("SELECT metadata FROM media WHERE id=?", (media_id,)).fetchone()
+        master = Path(json.loads(raw)["path"])
+        reviewed = master.with_suffix(".tags.txt")
+        original_tags = reviewed.read_bytes()
+        self.assertEqual(hashlib.sha256(image.read_bytes()).hexdigest(), self.originals[media_id])
+        self.assertEqual(sidecar.read_text().strip(), original_tags.decode().strip())
+        self.assertFalse(image.samefile(master))
+        self.assertFalse(sidecar.samefile(reviewed))
+        image.write_bytes(b"training-side replacement")
+        sidecar.write_text("独立训练副本", encoding="utf-8")
+        self.assertEqual(hashlib.sha256(master.read_bytes()).hexdigest(), self.originals[media_id])
+        self.assertEqual(reviewed.read_bytes(), original_tags)
+
     def test_v317_process_kill_preserves_first_shard_and_resumes_without_leakage(self):
         preview = self.frozen_plan()
         self.assertEqual(preview["planned"], 15)
