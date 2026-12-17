@@ -2496,10 +2496,10 @@ fn desktop_artifact_recovery_only_rewrites_changed_rows_until_event_gap() {
         .unwrap();
     f.repo.materialize_desktop_artifacts().unwrap();
     let caption = media.path.with_extension("txt");
-    fs::write(&caption, "Local unrelated edit.").unwrap();
+    std::fs::write(&caption, "Local unrelated edit.").unwrap();
     f.repo.materialize_desktop_artifacts().unwrap();
     assert_eq!(
-        fs::read_to_string(&caption).unwrap(),
+        std::fs::read_to_string(&caption).unwrap(),
         "Local unrelated edit."
     );
     f.repo
@@ -2511,10 +2511,10 @@ fn desktop_artifact_recovery_only_rewrites_changed_rows_until_event_gap() {
             "complete",
         )
         .unwrap();
-    fs::remove_file(&caption).unwrap();
+    std::fs::remove_file(&caption).unwrap();
     f.repo.materialize_desktop_artifacts().unwrap();
     assert_eq!(
-        fs::read_to_string(&caption).unwrap(),
+        std::fs::read_to_string(&caption).unwrap(),
         "New confirmed caption."
     );
     // Simulate restored/compacted event history older than the saved cursor.
