@@ -3,6 +3,7 @@ import argparse
 from collections import Counter
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -14,10 +15,17 @@ TARGETS = {
     "complex_watermark": 30, "multi_character_variant": 50, "expression_variation": 40,
     "outfit_variation": 40, "oversize_or_extreme": 30,
 }
+V3_GROUPS = {
+    "premium_illustration": 250, "ordinary_illustration": 100, "low_completion": 80,
+    "comic": 80, "watermark_or_text": 100, "multi_character_variant": 100,
+    "expression_sheet": 50, "variation": 120, "character_sheet": 50,
+    "oversize_or_extreme": 70,
+}
 KINDS = ("synthetic", "authorized_test_images")
 DECISIONS = ("keep", "reject", "defer")
 DIMENSIONS = {"decision", "watermark", "eligible_for", "instances"}
 GOLD = {"schema", "sample_kind", "image", "image_sha256", "groups", "accepted_crop_sha256"} | DIMENSIONS
+OPTIONAL_GOLD = {"improved_crop_sha256"}
 MAX_IMAGES = 4096
 MAX_LINE = 4 << 20
 MAX_INPUT = 64 << 20
@@ -52,7 +60,7 @@ def image_digest(root, name):
     return digest.hexdigest()
 
 
-def prepare(root, kind, destination):
+def inventory(root):
     samples = {}
     for path in root.iterdir():
         if path.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp"):
@@ -62,6 +70,11 @@ def prepare(root, kind, destination):
         require(digest not in samples, "duplicate image bytes; use multiple groups for one image")
         samples[digest] = path.name
     require(samples, "no eligible files in sample directory")
+    return samples
+
+
+def prepare(root, kind, destination, *, selection=None):
+    samples = inventory(root) if selection is None else selection
     with destination.open("x", encoding="utf-8") as out:
         for digest, name in sorted(samples.items()):
             row = dict(schema="bdm-human-gold-v1", sample_kind=kind, image=name,
@@ -123,6 +136,10 @@ def validate_labels(row):
     require(row.get("watermark") is None or type(row["watermark"]) is bool, "invalid watermark")
     if row.get("eligible_for") is not None:
         require(valid_terms(row["eligible_for"]), "invalid eligibility list")
+    if row.get("confidence") is not None:
+        value = row["confidence"]
+        require(type(value) in (float, int) and 0 <= value <= 1 and row.get("decision") is not None,
+                "confidence must accompany a decision and be in 0..1")
     if row.get("instances") is None:
         return
     items = row["instances"]
@@ -186,11 +203,13 @@ def observation(row):
                     "invalid feedback binding")
             fields["decision"] = feedback["original_decision"]
         if row.get("curation") is not None:
+            if row["curation"].get("confidence") is not None:
+                fields["confidence"] = row["curation"]["confidence"]
             fields["watermark"] = watermark_presence(row["curation"].get("watermarks"))
         if row.get("curation_route") is not None:
             fields["eligible_for"] = row["curation_route"]["eligible_for"]
     else:
-        require(set(row) <= DIMENSIONS | {"image_sha256", "crop_sha256"}, "unknown result field")
+        require(set(row) <= DIMENSIONS | {"image_sha256", "crop_sha256", "confidence"}, "unknown result field")
         fields = {k: v for k, v in row.items() if k != "image_sha256"}
     require(fields, "no observed dimensions")
     validate_labels(fields)
@@ -200,18 +219,23 @@ def observation(row):
 
 
 def validate_gold_labels(row):
-    require(valid_terms(row["groups"]) and set(row["groups"]) <= TARGETS.keys(),
+    require(valid_terms(row["groups"]) and set(row["groups"]) <= (TARGETS.keys() | V3_GROUPS.keys()),
             "unknown or duplicate sample group")
     validate_labels(row)
     approved = row["accepted_crop_sha256"]
     require(approved is None or (valid_terms(approved) and all(map(is_sha, approved))),
             "invalid accepted native preview hashes")
+    improved = row.get("improved_crop_sha256")
+    if improved is not None:
+        require(approved is not None and valid_terms(improved)
+                and set(improved) <= set(approved) and row["image_sha256"] not in improved,
+                "improved crops must be accepted native crops, not the original")
 
 
 def load_gold(root, gold_file, fingerprints, budget):
     gold = {}
     for row in rows(gold_file, fingerprints, budget):
-        require(set(row) == GOLD and row["schema"] == "bdm-human-gold-v1"
+        require(set(row) - OPTIONAL_GOLD == GOLD and row["schema"] == "bdm-human-gold-v1"
                 and row["sample_kind"] in KINDS, "bad gold row")
         digest = image_digest(root, row["image"])
         require(digest == row["image_sha256"] and digest not in gold, "changed or duplicate sample")
@@ -225,7 +249,7 @@ def load_gold(root, gold_file, fingerprints, budget):
 def label(root, gold_file, output):
     gold = load_gold(root, gold_file, [], [MAX_INPUT])
     print("Enter a JSON object with changed labels; Enter skips, q saves and stops.", file=sys.stderr)
-    print("Groups:", ", ".join(TARGETS), file=sys.stderr)
+    print("Groups:", ", ".join(sorted(TARGETS.keys() | V3_GROUPS.keys())), file=sys.stderr)
     updated = 0
     for row in gold.values():
         print(json.dumps(row, ensure_ascii=False), file=sys.stderr, flush=True)
@@ -236,7 +260,7 @@ def label(root, gold_file, output):
         if not data.strip():
             continue
         fields = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object)
-        require(isinstance(fields, dict) and set(fields) <= DIMENSIONS | {"accepted_crop_sha256", "groups"},
+        require(isinstance(fields, dict) and set(fields) <= DIMENSIONS | OPTIONAL_GOLD | {"accepted_crop_sha256", "groups"},
                 "change labels only, not sample identity")
         row.update(fields)
         validate_gold_labels(row)
@@ -302,6 +326,7 @@ def score_instances(gold, observed, counts):
     for i in range(len(labels)):
         assign(i, set())
     paired = {i: predictions[j] for j, i in owners.items()}
+    counts["count_hits"] += int(observed is not None and len(labels) == len(predictions))
     counts["people"] += len(labels)
     counts["predicted_people"] += len(predictions)
     counts["localized"] += len(paired)
@@ -319,7 +344,20 @@ def score_instances(gold, observed, counts):
         if "tags" in expected or "variant_tag" in expected:
             counts["bindings"] += 1
             variant_ok = "variant_tag" not in expected or actual.get("variant_tag") == expected["variant_tag"]
+            if "variant_tag" in expected:
+                counts["variants"] += 1
+                counts["variant_hits"] += int(bool(actual) and identity_ok and variant_ok)
             tags_ok = "tags" not in expected or set(expected["tags"]) == set(actual.get("tags", []))
+            if "tags" in expected:
+                wanted, got = set(expected["tags"]), set(actual.get("tags", []))
+                counts["expected_attributes"] += len(wanted)
+                counts["missing_attributes"] += len(wanted - got)
+                # A wrong tag is not necessarily a swap. Count only unmatched
+                # extras belonging to another independently labeled instance.
+                if actual and len(labels) > 1 and all("tags" in person for person in labels):
+                    others = {tag for j, person in enumerate(labels) if j != i for tag in person["tags"]}
+                    counts["transfer_candidates"] += 1
+                    counts["suspected_transfers"] += int(bool((got - wanted) & others))
             if actual and identity_ok and variant_ok and tags_ok:
                 counts["bound"] += 1
             else:
@@ -329,6 +367,37 @@ def score_instances(gold, observed, counts):
 
 def rate(num, den):
     return dict(numerator=num, denominator=den, rate=num / den if den else None)
+
+
+def wilson95(num, den):
+    """Descriptive score interval, not an independence claim for related images."""
+    if not den:
+        return None
+    z = 1.959963984540054
+    p = num / den
+    shift = z*z / den
+    center = (p + shift / 2) / (1 + shift)
+    radius = z * math.sqrt((p * (1-p) + shift / 4) / den) / (1 + shift)
+    return [0.0 if not num else center - radius, 1.0 if num == den else center + radius]
+
+
+def calibration(samples):
+    # Compare the final pipeline recommendation, *not* any human override,
+    # to independent gold. Confidence is self-reported, not probabilistic.
+    bins = [[] for _ in range(10)]
+    for g, o in samples:
+        confidence = o.get("confidence")
+        if confidence is not None and g["decision"] and o.get("decision"):
+            bins[min(9, int(confidence * 10))].append((confidence, g["decision"] == o["decision"]))
+    table = []
+    for index, bucket in enumerate(bins):
+        if not bucket:
+            continue
+        total = len(bucket)
+        hits = sum(hit for _, hit in bucket)
+        table.append(dict(bin_lower=index / 10, mean_confidence=sum(v for v, _ in bucket) / total,
+                          agreement=rate(hits, total), interval95=wilson95(hits, total)))
+    return dict(scored=sum(map(len, bins)), bins=table, automatic_policy_change=False)
 
 
 def metrics(samples):
@@ -352,6 +421,7 @@ def metrics(samples):
                 problems.append("decision")
         if g["watermark"] is not None:
             present = o.get("watermark")
+            c["mark_correct"] += int(present is g["watermark"])
             c["mark"] += int(g["watermark"])
             c["predicted_mark"] += int(present is True)
             c["mark_hit"] += int(g["watermark"] and present is True)
@@ -374,11 +444,14 @@ def metrics(samples):
                 c["accepted"] += 1
             else:
                 problems.append("crop")
+        if g.get("improved_crop_sha256") is not None and o.get("crop_sha256") is not None:
+            c["compared_crops"] += 1
+            c["improved"] += int(o["crop_sha256"] in g["improved_crop_sha256"])
         if g["instances"] is not None:
             problems += score_instances(g["instances"], o.get("instances"), c)
         if problems:
             errors[g["image_sha256"]] = sorted(set(problems))
-    return dict(
+    report = dict(
         samples=len(samples),
         labeled_images=sum(any(g[key] is not None for key in DIMENSIONS | {"accepted_crop_sha256"})
                            for g, _ in samples),
@@ -391,16 +464,27 @@ def metrics(samples):
             false_keep=rate(confusion["reject:keep"], c["reject_observed"]),
             false_reject_recommendation=rate(confusion["keep:reject"], c["keep_observed"]),
             deferred=rate(c["deferred"], len(samples)), unknown_decision=rate(c["unknown"], len(samples)),
+            watermark_accuracy=rate(c["mark_correct"], c["watermark_gold"] - c["watermark_unknown"]),
             watermark_precision=rate(c["mark_hit"], c["predicted_mark"]),
             watermark_recall=rate(c["mark_hit"], c["mark"]),
             special_use_precision=rate(c["special_hit"], c["predicted_special"]),
             special_use_recall=rate(c["special_hit"], c["special"]),
             crop_acceptance=rate(c["accepted"], c["crop_gold"] - c["crop_unknown"]),
+            crop_improvement=rate(c["improved"], c["compared_crops"]),
+            person_count_accuracy=rate(c["count_hits"], c["instances_gold"]),
+            variant_accuracy=rate(c["variant_hits"], c["variants"]),
+            instance_attribute_omission=rate(c["missing_attributes"], c["expected_attributes"]),
+            suspected_attribute_transfer=rate(c["suspected_transfers"], c["transfer_candidates"]),
             person_precision=rate(c["localized"], c["predicted_people"]),
             person_recall=rate(c["localized"], c["people"]),
             identity_accuracy=rate(c["identified"], c["identities"]),
             attribute_binding_accuracy=rate(c["bound"], c["bindings"])),
         review_by_image_sha256=errors)
+    # Keep the V2 rate objects byte-schema compatible for downstream users.
+    report["wilson95"] = {k: wilson95(v["numerator"], v["denominator"])
+                          for k, v in report["rates"].items()}
+    report["confidence_diagnostic"] = calibration(samples)
+    return report
 
 
 def score(root, gold_file, results):
@@ -410,15 +494,21 @@ def score(root, gold_file, results):
     report.update(schema="bdm-visual-evaluation-v1", sample_kind=pairs[0][0]["sample_kind"],
                   gold_sha256=fingerprints[0], observation_files_sha256=fingerprints[1:],
                   host_execution_verified=False, human_provenance_verified=False,
-                  observed_images=len(observed), groups={})
-    for group, target in TARGETS.items():
+                  observed_images=len(observed), groups={}, v3_groups={},
+                  interval_method="Wilson 95%, per measured unit; related units may not be independent")
+    for group, target in (V3_GROUPS | TARGETS).items():
         subset = [pair for pair in pairs if group in pair[0]["groups"]]
         entry = dict(samples=len(subset), target=target, missing=max(0, target - len(subset)))
         if subset:
             summary = metrics(subset)
             entry.update(labeled_images=summary["labeled_images"], rates=summary["rates"],
-                         coverage=summary["coverage"])
-        report["groups"][group] = entry
+                         coverage=summary["coverage"], wilson95=summary["wilson95"],
+                         confidence_diagnostic=summary["confidence_diagnostic"])
+        if group in TARGETS:
+            report["groups"][group] = entry
+        if group in V3_GROUPS:
+            quota = V3_GROUPS[group]
+            report["v3_groups"][group] = dict(entry, target=quota, missing=max(0, quota-len(subset)))
     return report
 
 

@@ -59,7 +59,9 @@ class PackageTests(unittest.TestCase):
         self.verify()
         self.assertFalse((self.copy / ".env").exists())
         self.assertEqual(json.loads((self.copy / "BUILD.json").read_bytes()), self.build)
-        self.assertEqual(len((self.copy / "SHA256SUMS").read_text().splitlines()), 9)
+        self.assertEqual(len((self.copy / "SHA256SUMS").read_text().splitlines()), 11)
+        for name in ("bdm_visual_eval.py", "bdm_visual_trial.py"):
+            self.assertTrue((self.copy / "scripts" / name).is_file())
         self.assertTrue((self.copy / "scripts" / "portable_batch.py").is_file())
 
     def test_wrong_attempt_rejected_even_for_same_commit(self):
