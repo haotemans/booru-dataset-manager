@@ -153,9 +153,29 @@ jobs:
         run: python scripts/bdm_windows_package.py verify
       - name: Verify batch transfer with the downloaded Windows package
         env:
+          PYTHONDONTWRITEBYTECODE: '1'
           BDM_TEST_BIN: ${{ runner.temp }}/bdm-windows-downloaded/bdm.exe
           BDM_TEST_SCRIPTS: ${{ runner.temp }}/bdm-windows-downloaded/scripts
-        run: python -m unittest discover -s tests -p 'test_portable_batch.py' -v
+        run: |
+          python --version
+          python -m unittest discover -s tests -p 'test_portable_batch.py' -v
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.15'
+      - name: Verify batch transfer with the downloaded Windows package on Python 3.15
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+          BDM_TEST_BIN: ${{ runner.temp }}/bdm-windows-downloaded/bdm.exe
+          BDM_TEST_SCRIPTS: ${{ runner.temp }}/bdm-windows-downloaded/scripts
+        run: |
+          python --version
+          python -m unittest discover -s tests -p 'test_portable_batch.py' -v
+      - name: Reverify Windows package after both Python versions
+        env:
+          BDM_CHECKSUMS_SHA256: ${{ steps.package.outputs.checksums_sha256 }}
+          BDM_ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+          BDM_ARTIFACT_SHA256: ${{ steps.upload.outputs.artifact-digest }}
+        run: python scripts/bdm_windows_package.py verify
   windows-gui:
     needs: build-windows
     runs-on: windows-latest
