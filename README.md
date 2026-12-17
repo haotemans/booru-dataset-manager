@@ -10,6 +10,8 @@ A Windows desktop application for managing booru-sourced image datasets, visual 
 
 > **Project status:** Danbooru static-original download, SQLite v3 media/source persistence, character hierarchy, protected tag normalization, text-only AI optimization, local pHash/DINOv3 candidate analysis and dual-signal deduplication, coordinated deletion and basic dataset export are connected. See [implementation status](docs/planning/IMPLEMENTATION_STATUS.md) for verification and remaining work.
 
+V4 开发和独立验收见 [V4 工程账本](docs/v4/PROGRESS.md)。未通过最终验收前，仅使用隔离测试图库。
+
 ## Run the desktop UI
 
 Crop confirmation preserves the selection at native scale, aligns dimensions to 32 by edge trimming, and never resizes it. The toolbar shows the approximate tier and actual save dimensions without requiring a manual tier choice. Default flat export copies all eligible tiers at their current resolution, with matching TXT files and a 1024 training reference; the trainer handles any necessary scaling. Optional multi-resolution copies are explicitly enabled. Original downloads remain archived. See [training crops](docs/features/TRAINING_CROPS.md).
