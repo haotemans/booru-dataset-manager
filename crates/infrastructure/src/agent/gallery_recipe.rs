@@ -133,3 +133,75 @@ pub(super) fn run(service: &AgentService, request: Request) -> Result<ServiceRep
         json!({"manifest":manifest,"summary":summary}),
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::{tests::fixture, AgentServer};
+    use rmcp::handler::server::wrapper::Parameters;
+
+    #[test]
+    fn read_only_inspection_and_digest_guarded_mcp_publication_share_recipe() {
+        let (mut f, _, m) = fixture();
+        f.repo.set_media_keep(m.id, true).unwrap();
+        f.repo
+            .write_artifact(&m, "tags", "cloud, water", "fixture", "complete")
+            .unwrap();
+        f.repo.review_artifact(m.id, "tags").unwrap();
+        let root = f.directory.path();
+        let output = root.join("new-training-output");
+        std::fs::create_dir(&output).unwrap();
+        let readonly = AgentService::open(
+            &root.join("catalog.sqlite3"),
+            root,
+            &root.join("library"),
+            false,
+        )
+        .unwrap();
+        let mut input = json!({
+            "action":"inspect",
+            "all_kept":true,
+            "batch_size":1,
+            "output":output,
+            "recipe":{
+                "schema":"bdm-dataset-recipe-v1",
+                "name":"foundation",
+                "version":1,
+                "seed":42,
+                "validation_basis_points":200,
+                "caption_basis_points":{"tags_only":10000}
+            }
+        });
+        let preview = readonly.execute("gallery_recipe", input.clone());
+        assert!(!preview.is_error, "{}", preview.metadata);
+        assert_eq!(preview.metadata["planned"], 1);
+        assert!(output.read_dir().unwrap().next().is_none());
+        input["action"] = json!("export");
+        input["expected_selection_sha256"] = json!("0".repeat(64));
+        assert!(readonly.execute("gallery_recipe", input.clone()).is_error);
+        let server = AgentServer::open(
+            &root.join("catalog.sqlite3"),
+            root,
+            &root.join("library"),
+            true,
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let call = |parameters: Value| {
+            rt.block_on(
+                server.bdm_gallery_recipe(Parameters(serde_json::from_value(parameters).unwrap())),
+            )
+        };
+        let changed = call(input.clone());
+        assert_eq!(changed.is_error, Some(true));
+        assert!(output.read_dir().unwrap().next().is_none());
+        input["expected_selection_sha256"] = preview.metadata["selection_sha256"].clone();
+        let result = call(input);
+        assert_ne!(result.is_error, Some(true), "{:?}", result.content);
+        assert!(output.join("manifest.json").is_file());
+        assert!(output.join("part-000000").is_dir());
+    }
+}
