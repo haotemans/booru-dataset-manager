@@ -645,6 +645,7 @@ pub fn run(
         .map(|m| (m.id, m))
         .collect::<BTreeMap<_, _>>();
     let mut rules = repo.tag_rules()?;
+    let private_keys = rules.private_visual_keys();
     let rules_digest = format!("{:x}", Sha256::digest(storage(serde_json::to_vec(&rules))?));
     let schema = if mode == "joint" {
         "bdm-v4-joint-v1"
@@ -756,9 +757,14 @@ pub fn run(
                         let paired_txt = if send_images {
                             match std::fs::read_to_string(media.path.with_extension("raw_tags.txt"))
                             {
-                                Ok(raw) if raw.len() <= 64 * 1024 && !raw.contains('\0') => Some(
-                                    identity::generic_metadata_prior(&raw, &normalized, &rules),
-                                ),
+                                Ok(raw) if raw.len() <= 64 * 1024 && !raw.contains('\0') => {
+                                    Some(identity::generic_metadata_prior(
+                                        &raw,
+                                        &normalized,
+                                        &rules,
+                                        &private_keys,
+                                    ))
+                                }
                                 _ => {
                                     job.analysis_errors.entry(*id).or_default().push(
                                         "Danbooru 原始元数据 TXT 无法读取或内容无效；未发送图片。"
@@ -836,6 +842,10 @@ pub fn run(
                         let space_tags: Vec<String> = normalized
                             .ordinary
                             .iter()
+                            .filter(|tag| {
+                                rules.categories.get(*tag) == Some(&0)
+                                    && !private_keys.contains(*tag)
+                            })
                             .map(|t| t.replace('_', " "))
                             .collect();
                         let mut item_json = if let Some(txt) = paired_txt {
@@ -1040,7 +1050,9 @@ pub fn run(
                                         continue;
                                     }
                                     let canonical = rules.canonical(&name);
-                                    if !rules.categories.contains_key(&canonical) {
+                                    if !rules.categories.contains_key(&canonical)
+                                        && !private_keys.contains(&canonical)
+                                    {
                                         unknown.insert(canonical);
                                     }
                                 }

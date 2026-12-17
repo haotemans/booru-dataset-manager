@@ -25,6 +25,15 @@ fn bytes(hex: &str) -> Vec<u8> {
 
 impl Fixture {
     fn new(mode: &str, count: usize, cap: u8) -> Self {
+        Self::with_setup(mode, count, cap, |_, _, _| {})
+    }
+
+    fn with_setup(
+        mode: &str,
+        count: usize,
+        cap: u8,
+        setup: impl FnOnce(&std::path::Path, &AgentService, &[Value]),
+    ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let db = root.path().join("catalog.sqlite3");
         let library = root.path().join("library");
@@ -52,6 +61,7 @@ impl Fixture {
             assert!(!imported.is_error, "{}", imported.metadata);
             ids.push(imported.metadata["items"][0]["id"].clone());
         }
+        setup(&db, &service, &ids);
         let submitted = service.execute(
             "job_submit",
             json!({"request_id":"vision-fixture","mode":mode,
@@ -531,4 +541,88 @@ fn abrupt_exit_keeps_dispatch_and_requires_exact_reconciliation_before_retry() {
     assert_eq!(d["unconfirmed"], 1);
     assert_eq!(d["accepted"], 1);
     assert_eq!(d["pending_sample"], json!([]));
+}
+
+#[test]
+fn external_host_frame_does_not_disclose_private_visual_words_or_alias_targets() {
+    let f = Fixture::with_setup("annotate", 1, 1, |db, service, ids| {
+        let id = ids[0].as_i64().unwrap();
+        let mut catalog = SqliteCatalog::open(db).unwrap();
+        for term in ["secret_纸纹", "old_sealed_alias"] {
+            catalog.set_private_visual_tag(term, true).unwrap();
+        }
+        let mut rules = catalog.tag_rules().unwrap();
+        rules.categories.insert("scenery".into(), 0);
+        rules
+            .categories
+            .insert("visible_new_alias_target".into(), 0);
+        rules
+            .aliases
+            .insert("old_sealed_alias".into(), "visible_new_alias_target".into());
+        catalog.save_tag_rules(&rules).unwrap();
+        let inspected = service.execute("view", json!({"media_id":id}));
+        assert!(!inspected.is_error, "{}", inspected.metadata);
+        let saved = service.execute(
+            "annotate",
+            json!({
+                "media_id":id,"expected_sha256":inspected.metadata["sha256"],
+                "tags":["secret 纸纹", "old sealed alias", "scenery"],
+                "reason":"synthetic private-vocabulary fixture","model":"fixture"
+            }),
+        );
+        assert!(!saved.is_error, "{}", saved.metadata);
+        assert_eq!(saved.metadata["saved"], json!(["tags"]));
+        let local = service.execute("view", json!({"media_id":id}));
+        assert_eq!(
+            local.metadata["tag_vocabulary"]["baseline_tags"],
+            json!(["secret 纸纹", "visible new alias target", "scenery"])
+        );
+        drop(catalog);
+    });
+
+    let mut host = Host::start(&f, 1, 1);
+    let infer = host.get("infer");
+    assert_eq!(infer["tag_vocabulary"]["baseline_tags"], json!(["scenery"]));
+    let referents = infer.to_string();
+    for secret in [
+        "secret 纸纹",
+        "secret_纸纹",
+        "old sealed alias",
+        "old_sealed_alias",
+        "visible new alias target",
+        "visible_new_alias_target",
+    ] {
+        assert!(!referents.contains(secret), "{secret}");
+    }
+    host.send(Host::caption(&infer));
+    let receipt = host.get("receipt");
+    assert_eq!(receipt["stage"], "completed");
+    assert_eq!(host.finish(true)["completed_items"], 1);
+    let retained = f
+        .service
+        .execute("view", json!({"media_id":infer["media_id"]}));
+    assert_eq!(
+        retained.metadata["tag_vocabulary"]["baseline_tags"],
+        json!(["secret 纸纹", "visible new alias target", "scenery"])
+    );
+    let mut catalog = SqliteCatalog::open(&f.root.path().join("catalog.sqlite3")).unwrap();
+    let mut newer = catalog.tag_rules().unwrap();
+    newer
+        .aliases
+        .insert("old_sealed_alias".into(), "replacement_target".into());
+    newer.categories.insert("replacement_target".into(), 0);
+    // The old snapshot still has a visible-new-alias-target in its local
+    // metadata. Rebuilding from the fresh rules would accidentally release it.
+    newer.categories.remove("scenery");
+    catalog.save_tag_rules(&newer).unwrap();
+    assert_eq!(
+        f.service.vision_host_tag_vocabulary(&retained).unwrap()["baseline_tags"],
+        json!(["scenery"])
+    );
+    // A grant created after the preview can only remove another word.
+    catalog.set_private_visual_tag("scenery", true).unwrap();
+    assert_eq!(
+        f.service.vision_host_tag_vocabulary(&retained).unwrap()["baseline_tags"],
+        json!([])
+    );
 }

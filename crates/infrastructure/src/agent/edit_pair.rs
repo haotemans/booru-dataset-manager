@@ -415,6 +415,7 @@ fn process(service: &AgentService, pair: Pair, export: Option<Export>) -> Result
                 mime_type: "image/png",
             }),
             is_error: false,
+            vision_tag_vocabulary: None,
         });
     };
     if expected_plan_sha256 != fingerprint || expected_preview_sha256 != preview_sha {
