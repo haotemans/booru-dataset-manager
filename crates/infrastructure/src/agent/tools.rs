@@ -979,6 +979,12 @@ pub(super) fn annotate(
                 json!({"tool":"bdm_view_image","args":{"media_id":m.id,"original":false}}),
             ));
         }
+        if details.image_sha256.as_ref() == Some(&m.sha256) {
+            manual_regions::respect_locks(&details, &training)?;
+        } else {
+            details.locked_instances.clear();
+            details.manual_region_revision = None;
+        }
         if let Err(reason) = training.validate(&m, &rules) {
             return Err(guidance_error("invalid_training", "Invalid training bundle. Check final-image boxes, distinct instance IDs, locally verified names, variants and visual tags.",
                 json!({"tool":"bdm_save_annotation","field":"training","reason":reason})));
@@ -1109,7 +1115,7 @@ pub(super) fn annotate(
         details.user_hint = Some(args.reason.clone());
     } else {
         // Do not report unsaved proposed regions as if they were persisted.
-        details = previous_details;
+        details = previous_details.clone();
     }
     for (kind, content) in &mut outputs {
         *content = ai::format_caption(content, &normalized, "at", "plain");
@@ -1154,6 +1160,8 @@ pub(super) fn annotate(
             .to_string(),
         )?;
         details.training = None;
+        details.locked_instances.clear();
+        details.manual_region_revision = None;
         details.projected_caption_sha256 = None;
         if !persist_regions && details.aesthetics.is_none() {
             // The stale region guard above excludes any nonempty, omitted boxes.
@@ -1163,7 +1171,17 @@ pub(super) fn annotate(
     let details_saved =
         persist_regions || args.review_reasons.is_some() || tags_saved || invalidate;
     if details_saved && !training_requested {
+        // Never write a stale copy of the training bundle over an intervening
+        // manual correction made from another catalog connection.
+        let tx = storage(rusqlite::Transaction::new_unchecked(
+            &repo.connection,
+            rusqlite::TransactionBehavior::Immediate,
+        ))?;
+        if annotation_details(repo, m.id)? != previous_details {
+            return Err(manual_regions::conflict());
+        }
         repo.save_annotation_details(m.id, &details)?;
+        storage(tx.commit())?;
     }
     let mut verified = true;
     for a in current.iter().filter(|a| saved.contains(&a.kind.as_str())) {
@@ -1238,6 +1256,7 @@ pub(super) fn annotate(
 }
 
 pub(super) mod curation;
+mod manual_regions;
 
 pub(super) fn assess(
     repo: &mut SqliteCatalog,

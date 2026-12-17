@@ -602,3 +602,66 @@ fn irregular_expression_sheet_preserves_uncertainty_and_rejects_unlinked_prose()
         Err("invalid_or_duplicate_expression_cell")
     );
 }
+
+#[test]
+fn manual_instances_fence_stale_humans_agents_and_preserve_locked_people() {
+    let (mut f, settings, m) = fixture();
+    view(&mut f.repo, &settings, m.id);
+    tools::assess(&mut f.repo, &settings, assessment(&m, Decision::Keep)).unwrap();
+    let mut args = annotation_args(&m);
+    args.caption = None;
+    args.tags = None;
+    args.training = Some(serde_json::from_value(bundle()).unwrap());
+    tools::annotate(&mut f.repo, &settings, args.clone()).unwrap();
+    let before = tools::annotation_details(&f.repo, m.id).unwrap();
+    let rev = f.repo.region_revision(m.id, &before).unwrap();
+    let mut rows = before.training.as_ref().unwrap().instances.clone();
+    rows[0].bbox_1000_xyxy = [0, 12, 470, 1000];
+    let save = |rows| {
+        f.repo
+            .commit_manual_regions(m.id, &m.sha256, &rev, rows, vec!["left".into()])
+    };
+    let mut invalid = rows.clone();
+    invalid[1].bbox_1000_xyxy = invalid[0].bbox_1000_xyxy;
+    assert!(save(invalid).is_err());
+    assert_eq!(tools::annotation_details(&f.repo, m.id).unwrap(), before);
+    let manual = save(rows.clone()).unwrap();
+    assert!(save(rows).is_err());
+    assert!(f.repo.region_revision(m.id, &before).is_err());
+    assert_eq!(manual.manual_region_revision, Some(1));
+    assert_eq!(manual.locked_instances, ["left"]);
+    let rev2 = f.repo.region_revision(m.id, &manual).unwrap();
+    assert_ne!(rev, rev2);
+    args.overwrite = true;
+    args.expected_annotation_revision = Some(rev);
+    let e = tools::annotate(&mut f.repo, &settings, args.clone()).unwrap_err();
+    assert_eq!(
+        tools::error_result(e).metadata["code"],
+        "annotation_conflict"
+    );
+    args.expected_annotation_revision = Some(rev2);
+    let e = tools::annotate(&mut f.repo, &settings, args.clone()).unwrap_err();
+    assert_eq!(
+        tools::error_result(e).metadata["code"],
+        "human_review_required"
+    );
+    args.training = manual.training.clone();
+    args.training.as_mut().unwrap().instances[1].caption = "A figure in a light dress.".into();
+    tools::annotate(&mut f.repo, &settings, args).unwrap();
+    let updated = tools::annotation_details(&f.repo, m.id).unwrap();
+    assert_eq!(updated.locked_instances, ["left"]);
+    assert_eq!(
+        updated.training.unwrap().instances[0],
+        manual.training.unwrap().instances[0]
+    );
+    let n: i64 = f
+        .repo
+        .connection
+        .query_row(
+            "SELECT count(*) FROM audit_log WHERE action='manual_region_edit'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+}

@@ -164,3 +164,22 @@ identities, not appearance or count, and is null if any identity is unknown.
 The export keeps the whole image; no automatic pixel detection, emotion
 classification or single-cell slicing is implied. Check the actual picture
 before using any inferred grid for further processing.
+
+### Local, per-instance correction (V3)
+
+On a final KEEP image with retained elements and a current training bundle,
+open 图片审核 → 自然语言 → 编辑人物区域与服装. Select a box, move it or drag
+its corners, or enter normalized integer edges. The right mouse button pans;
+the wheel zooms. Keep names in the identity fields, not in prose. For a
+repeated character use separate boxes and verified source variants. Swapping
+bindings keeps the IDs and geometry in place. Expression sheets keep their
+cell membership; edit the corresponding rows without deleting cells.
+
+Save rechecks the pixels, sidecars, current assessment, active status,
+revision, vocabulary, exclusions and full bundle. It does not rewrite TXT,
+source names, short or long captions. Recheck global captions and counts
+after changing membership. The local audit records the previous and new
+instances. New and changed rows lock by default; unlock explicitly in this
+panel. A new Agent revision can change other rows but must preserve locked
+instances and their expression cells. Locks belong to the current image,
+not to unseen pixels after a crop. This control is not a model invocation.

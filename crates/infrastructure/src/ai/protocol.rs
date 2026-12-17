@@ -140,6 +140,12 @@ pub struct AnnotationDetails {
     /// Additional visual descriptions bound to image_sha256; absent on legacy records.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub training: Option<TrainingAnnotation>,
+    /// Desktop review only; not writable through the model output schema.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub locked_instances: Vec<String>,
+    /// Monotone across manual corrections on these pixels (including undo).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manual_region_revision: Option<u64>,
     pub review_reasons: Vec<String>,
     /// All boxes and decisions refer to this current image, never silently to a later crop.
     pub image_sha256: Option<String>,
