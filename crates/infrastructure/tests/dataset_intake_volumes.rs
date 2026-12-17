@@ -12,7 +12,7 @@ use bdm_infrastructure::{
 use bdm_ports::IngestError;
 use md5::{Digest, Md5};
 use rusqlite::{Connection, OpenFlags};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::Sha256;
 use std::{
     env, fs,
@@ -263,11 +263,9 @@ fn cross_volume_copy_retains_pairs_rejects_changed_review_and_keeps_captions_ind
         media.sha256,
         format!("{:x}", Sha256::digest(&final_sources[0][0].1))
     );
-    assert!(
-        fs::read(media.path.with_extension("txt"))
-            .unwrap()
-            .is_empty()
-    );
+    assert!(fs::read(media.path.with_extension("txt"))
+        .unwrap()
+        .is_empty());
     f.check_db();
 }
 
