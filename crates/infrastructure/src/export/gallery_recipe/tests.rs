@@ -805,3 +805,27 @@ fn bucket_projection_counts_only_final_split_members_across_parts_without_rewrit
         .is_none());
     assert!(out.join("manifest.json").is_file());
 }
+
+#[test]
+fn export_phase_added_only_to_detailed_file_failures() {
+    use std::io::{Error, ErrorKind};
+    let error = super::in_export_phase(
+        "预留配方凭据空间",
+        super::storage(Err::<(), _>(Error::from(ErrorKind::WouldBlock))),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        super::IngestError::StorageDetails(details)
+            if details.starts_with("预留配方凭据空间：") && details.contains("WouldBlock")
+    ));
+    for error in [
+        super::IngestError::DatabaseBusy,
+        super::IngestError::DiskFull,
+        super::IngestError::Integrity,
+    ] {
+        let expected = std::mem::discriminant(&error);
+        let actual = super::in_export_phase("生成冻结快照", Err::<(), _>(error)).unwrap_err();
+        assert_eq!(std::mem::discriminant(&actual), expected);
+    }
+}
