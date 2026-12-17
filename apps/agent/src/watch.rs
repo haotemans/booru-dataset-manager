@@ -1,6 +1,6 @@
 //! JSONL tail of a single local catalog. Keep no unbounded channel or write
 //! transaction: the synchronous output consumed by this client is the queue.
-use bdm_infrastructure::agent::{AgentService, CatalogObserver};
+use bdm_infrastructure::agent::{contract::ErrorKind, AgentService, CatalogObserver};
 use serde_json::Value;
 use std::{
     error::Error,
@@ -22,8 +22,23 @@ pub(super) fn run(
     let mut output = io::stdout().lock();
     let mut last_revision = None;
     let mut last_emit = Instant::now();
+    let mut busy_since: Option<Instant> = None;
     loop {
-        let revision = observer.revision()?;
+        let revision = match observer.revision() {
+            Ok(revision) => revision,
+            Err(error) if ErrorKind::classify(&error) == ErrorKind::DatabaseBusy => {
+                // SQLite's short observer timeout protects the desktop polling
+                // loop. A CLI subscription should survive ordinary writer
+                // contention without emitting an error as its next page.
+                if busy_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(3) {
+                    return Err(error.into());
+                }
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        busy_since = None;
         let keepalive = last_emit.elapsed() >= Duration::from_secs(30);
         if last_revision == Some(revision) && !keepalive {
             thread::sleep(Duration::from_millis(500));
