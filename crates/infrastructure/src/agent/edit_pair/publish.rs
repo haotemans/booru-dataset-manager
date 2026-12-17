@@ -24,12 +24,14 @@ pub(super) fn stage(
     plan: &Value,
     review: &Review,
     images: &pixels::Images,
+    resume: bool,
 ) -> Result<Staged> {
     let package = format!("edit-{}", jobs::digest(&json!([plan, review])));
-    if store
-        .join(&package)
-        .try_exists()
-        .map_err(|_| IngestError::Storage)?
+    if !resume
+        && store
+            .join(&package)
+            .try_exists()
+            .map_err(|_| IngestError::Storage)?
     {
         return Err(feedback(
             "idempotency_conflict",
@@ -77,8 +79,8 @@ pub(super) fn stage(
     })
 }
 impl Staged {
-    fn verify(&self) -> Result<()> {
-        if storage(fs::read_dir(self.dir.path()))?.take(4).count() != 3 {
+    fn verify(&self, dir: &Path) -> Result<()> {
+        if storage(fs::read_dir(dir))?.take(4).count() != 3 {
             return Err(conflict());
         }
         for (name, expected) in [
@@ -87,7 +89,7 @@ impl Staged {
             ("edit_pairs.jsonl", &self.manifest_sha),
         ] {
             let mut digest = Sha256::new();
-            let file = offline_snapshot::read_file(&self.dir.path().join(name))?;
+            let file = offline_snapshot::read_file(&dir.join(name))?;
             const MAX: u64 = 64 * 1024 * 1024;
             let size = storage(std::io::copy(&mut file.take(MAX + 1), &mut digest))?;
             if size > MAX || format!("{:x}", digest.finalize()) != *expected {
@@ -103,10 +105,21 @@ impl Staged {
         store: &Path,
         fingerprint: &str,
         ids: [i64; 2],
+        resume: bool,
     ) -> Result<Value> {
-        let receipt = json!({"package":self.package,"manifest_sha256":self.manifest_sha,
+        let mut receipt = json!({"package":self.package,"manifest_sha256":self.manifest_sha,
             "plan_sha256":fingerprint,"media_ids":ids,"files_exported":3,"originals_modified":false});
-        self.verify()?;
+        if resume && storage(store.join(&self.package).try_exists())? {
+            // Re-encoded both images and the approved manifest. Never trust
+            // a previous attempt based only on its name or its own checksums.
+            let existing = offline_snapshot::directory(&store.join(&self.package))?;
+            self.verify(&existing)?;
+            receipt["reused"] = json!(true);
+            receipt["files_exported"] = json!(0);
+            repo.audit("edit_pair_reuse", &receipt.to_string())?;
+            return Ok(receipt);
+        }
+        self.verify(self.dir.path())?;
         // Record only the package identity, not the user's training text.
         repo.audit("edit_pair_export", &receipt.to_string())?;
         storage(self.lease.check(store))?;
@@ -141,7 +154,7 @@ fn tampered_staging_is_not_promoted() {
         image_shas: [sha(b"approved bytes"), sha(b"approved bytes")],
         manifest_sha: sha(b"approved bytes"),
     };
-    staged.verify().unwrap();
+    staged.verify(staged.dir.path()).unwrap();
     fs::write(staged.dir.path().join("source.png"), b"not approved").unwrap();
-    assert!(staged.verify().is_err());
+    assert!(staged.verify(staged.dir.path()).is_err());
 }

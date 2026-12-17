@@ -293,3 +293,133 @@ fn process_sample_needs_explicitly_eligible_edit_purpose_without_changing_keep()
     ok(&f.host, "edit_pair", request);
     assert!(!f.project.repo.media_by_id(id).unwrap().unwrap().keep);
 }
+
+#[test]
+fn discover_needs_visual_or_metadata_evidence_and_supported_pixels() {
+    let f = fixture();
+    let db = &f.project.repo.connection;
+    let ids: [i64; 2] = serde_json::from_value(f.pair["media_ids"].clone()).unwrap();
+    let [a, b] = ids;
+    let discover = |source| {
+        ok(
+            &f.host,
+            "edit_pair",
+            json!({"action":"discover","source":source,"limit":1}),
+        )
+    };
+    assert_eq!(discover("indexed")["scanned"], 0);
+    assert_eq!(discover("neighbors")["groups"], json!([]));
+    db.execute("INSERT INTO duplicate_candidates VALUES(?1,?2,json_object('first',?1,'second',?2,'state','pending','phash_distance',2))",ids).unwrap();
+    let result = discover("indexed");
+    assert_eq!(result["groups"][0]["media_ids"], json!([a, b]));
+    assert_eq!(
+        result["groups"][0]["proposals"][0]["signal"]["difference"]["supported_pixels"],
+        96 * 80
+    );
+    assert_eq!(result["next_after"], Value::Null);
+    assert_eq!(result["semantics_verified"], false);
+    assert_eq!(result["files_exported"], 0);
+    assert_eq!(f.store.read_dir().unwrap().count(), 0);
+    db.execute("DELETE FROM duplicate_candidates", []).unwrap();
+    db.execute("UPDATE media SET metadata=json_set(metadata,'$.post.tag_string_artist','artist_demo','$.post.tag_string_character','hero')",[]).unwrap();
+    assert_eq!(
+        discover("neighbors")["groups"][0]["media_ids"],
+        json!([a, b])
+    );
+    db.execute("UPDATE media SET keep=0 WHERE id=?1", [a])
+        .unwrap();
+    assert_eq!(discover("neighbors")["groups"], json!([]));
+    for bad in [
+        json!({"limit":0}),
+        json!({"limit":9}),
+        json!({"limit":2,"after":[1,1]}),
+    ] {
+        let mut bad = bad;
+        bad["action"] = json!("discover");
+        assert!(f.host.execute("edit_pair", bad).is_error);
+    }
+}
+
+#[test]
+fn discovery_groups_a_triangle_without_expanding_all_pairs_and_can_resume() {
+    let mut f = fixture();
+    let c_path = f.project.directory.path().join("c.png");
+    RgbImage::from_fn(1536, 768, |x, y| {
+        if (800..832).contains(&x) && (320..384).contains(&y) {
+            Rgb([65, 5, 25])
+        } else {
+            drawing(x, y)
+        }
+    })
+    .save(&c_path)
+    .unwrap();
+    let rows = ok(
+        &f.host,
+        "import_local",
+        json!({"paths":[c_path],"collection":"pair_fixture","minimum_short_side":1,
+        "reason":"synthetic local pair","model":"test"}),
+    );
+    let c = rows["items"][0]["id"].as_i64().unwrap();
+    f.project.repo.set_media_keep(c, true).unwrap();
+    let [a, b]: [i64; 2] = serde_json::from_value(f.pair["media_ids"].clone()).unwrap();
+    let db = &f.project.repo.connection;
+    for ids in [[a, b], [a, c], [b, c]] {
+        db.execute("INSERT INTO duplicate_candidates VALUES(?1,?2,json_object('first',?1,'second',?2,'state','rejected','phash_distance',1))",ids).unwrap();
+    }
+    let result = ok(&f.host, "edit_pair", json!({"action":"discover","limit":8}));
+    assert_eq!(result["scanned"], 3);
+    assert_eq!(result["groups"][0]["media_ids"], json!([a, b, c]));
+    assert_eq!(
+        result["groups"][0]["proposals"].as_array().unwrap().len(),
+        2
+    );
+    let first = ok(&f.host, "edit_pair", json!({"action":"discover","limit":1}));
+    assert_eq!(first["next_after"], json!([a, b]));
+    let second = ok(
+        &f.host,
+        "edit_pair",
+        json!({"action":"discover","limit":1,"after":first["next_after"]}),
+    );
+    assert_eq!(second["next_after"], json!([a, c]));
+    assert_eq!(second["groups"][0]["media_ids"], json!([a, c]));
+}
+
+#[test]
+fn batch_preflights_duplicate_or_incomplete_directions_and_refuses_to_replace_a_damaged_package() {
+    let f = fixture();
+    let mut item = f.request();
+    item.as_object_mut()
+        .unwrap()
+        .retain(|k, _| k != "store" && k != "action");
+    let batch = |items: Vec<Value>| json!({"action":"export_batch","store":f.store,"items":items});
+    let mut bad = item.clone();
+    bad["review"]["inspected_and_aligned"] = json!(false);
+    for invalid in [
+        batch(vec![item.clone(), item.clone()]),
+        batch(vec![]),
+        batch(vec![bad]),
+    ] {
+        assert!(f.host.execute("edit_pair", invalid).is_error);
+    }
+    assert_eq!(f.store.read_dir().unwrap().count(), 0);
+    let req = batch(vec![item]);
+    let published = ok(&f.host, "edit_pair", req.clone());
+    assert_eq!(published["published"], 1);
+    assert_eq!(published["files_exported"], 3);
+    let resumed = ok(&f.host, "edit_pair", req.clone());
+    assert_eq!(resumed["published"], 0);
+    assert_eq!(resumed["reused"], 1);
+    let saved = f
+        .store
+        .join(
+            published["completed"][0]["receipt"]["package"]
+                .as_str()
+                .unwrap(),
+        )
+        .join("edit_pairs.jsonl");
+    fs::write(&saved, b"tampered").unwrap();
+    let refused = f.host.execute("edit_pair", req);
+    assert!(refused.is_error);
+    assert_eq!(refused.metadata["failed"][0]["index"], 0);
+    assert_eq!(fs::read(&saved).unwrap(), b"tampered");
+}

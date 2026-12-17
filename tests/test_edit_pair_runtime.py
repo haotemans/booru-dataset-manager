@@ -118,8 +118,15 @@ class EditPair(unittest.TestCase):
         first, second = sorted(pair["media_ids"])
         with sqlite3.connect(root / "catalog.sqlite3") as db:
             db.execute("INSERT INTO duplicate_candidates VALUES(?,?,?)",
-                       (first, second, json.dumps(dict(first=first, second=second, state="pending"))))
+                       (first, second, json.dumps(dict(first=first, second=second, state="pending", phash_distance=2))))
         db.close()
+        discovered = call("edit_pair", dict(action="discover", limit=1))
+        self.assertIsNone(discovered["next_after"])
+        self.assertEqual(discovered["groups"][0]["media_ids"], pair["media_ids"])
+        proposal = discovered["groups"][0]["proposals"][0]
+        self.assertEqual(proposal["signal"]["difference"]["bbox_pixels_xyxy"], [160, 240, 224, 304])
+        self.assertFalse(discovered["semantics_verified"])
+        self.assertEqual(mcp([("bdm_edit_pair", dict(action="discover", limit=1))])[0], discovered)
         sampled = mcp([("bdm_edit_pair", dict(action="sample", media_ids=pair["media_ids"], limit=1))])[0]
         self.assertEqual(sampled["candidate_probes"], 1)
         self.assertTrue(sampled["catalog_hints_only"])
@@ -153,5 +160,38 @@ class EditPair(unittest.TestCase):
         self.assertIsNone(row["mask"])
         self.assertEqual(call("edit_pair", request, "--allow-writes", code=2)["code"], "idempotency_conflict")
         self.assertEqual(result["manifest_sha256"], digest(manifest))
+        # Deliberate reverse review uses its own pixels and SHA evidence.
+        backwards = dict(media_ids=pair["media_ids"][::-1], expected_sha256=pair["expected_sha256"][::-1], ratio="1:1")
+        reverse = call("edit_pair", dict(action="inspect", pair=backwards), "--output", previews / "reverse.png")
+        self.assertNotEqual(reverse["plan_sha256"], proof["plan_sha256"])
+        first_item = {k: v for k, v in request.items() if k not in ("action", "store")}
+        second_item = dict(first_item, pair=backwards, review=dict(
+            review, edit_types=["object_remove"], instruction_short="Remove the blue block.",
+            instruction_long="Remove the blue square on the left and keep the white background.",
+            changed_regions=[dict(bbox=reverse["plan"]["difference"]["bbox"], description="The blue block disappears.")]))
+        batch = dict(action="export_batch", store=str(store), items=[first_item, second_item])
+        self.assertEqual(call("edit_pair", batch, code=2)["code"], "read_only")
+        failed = call("edit_pair", batch, "--allow-writes", code=2)
+        self.assertEqual(failed["status"], "incomplete")
+        self.assertEqual(failed["reused"], 1)
+        self.assertEqual(failed["failed"][0]["error"]["code"], "annotation_conflict")
+        self.assertEqual(len(list(store.iterdir())), 1)
+        second_item.update(expected_plan_sha256=reverse["plan_sha256"], expected_preview_sha256=reverse["preview_sha256"])
+        done, = mcp([("bdm_edit_pair", batch)])
+        self.assertEqual((done["published"], done["reused"], done["files_exported"]), (1, 1, 3))
+        self.assertTrue(done["completed"][1]["instruction_grounded"].startswith("<box>"))
+        reverse_receipt = done["completed"][1]["receipt"]
+        reverse_dir = store / reverse_receipt["package"]
+        self.assertEqual(reverse_receipt["manifest_sha256"], digest(reverse_dir / "edit_pairs.jsonl"))
+        self.assertEqual(digest(output / "source.png"), digest(reverse_dir / "target.png"))
+        self.assertEqual(digest(output / "target.png"), digest(reverse_dir / "source.png"))
+        resumed = call("edit_pair", batch, "--allow-writes")
+        self.assertEqual((resumed["published"], resumed["reused"], resumed["files_exported"]), (0, 2, 0))
+        self.assertEqual(len(list(store.iterdir())), 2)
+        # Even a plausible manifest cannot authorize reuse of corrupted pixels.
+        (reverse_dir / "target.png").write_bytes(b"corrupt")
+        damaged = call("edit_pair", batch, "--allow-writes", code=2)
+        self.assertEqual(damaged["failed"][0]["index"], 1)
+        self.assertEqual((reverse_dir / "target.png").read_bytes(), b"corrupt")
         for idx, path in enumerate(paths):
             self.assertEqual(path.read_bytes(), drawing(idx))
