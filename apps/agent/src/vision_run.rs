@@ -347,7 +347,7 @@ impl Runner<'_> {
         );
         let tag_vocabulary = self
             .service
-            .vision_host_tag_vocabulary(&m["tag_vocabulary"])
+            .vision_host_tag_vocabulary(view)
             .map_err(|_| "private_vocabulary_unavailable")?;
         // Particularly important after waiting in the ready slot: a pause,
         // human handoff or revoked scope must prevent a new dispatch.

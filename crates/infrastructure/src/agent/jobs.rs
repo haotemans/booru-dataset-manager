@@ -1085,7 +1085,7 @@ fn work(
         if let Some((fp,response,state,receipt_proof))=storage(repo.connection.query_row("SELECT fingerprint,response,state,lease_proof FROM agent_receipts WHERE work_id=?1 AND request_id=?2",params![id,request],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).optional())?{
             if proof!=receipt_proof{return Err(error("lease_lost","Receipt belongs to another lease"));}
             if fp!=fingerprint{return Err(error("idempotency_conflict","Use a new request_id for a correction"));}
-            if state=="complete"{let metadata:Value=serde_json::from_str(&response.unwrap()).map_err(|_|IngestError::Storage)?;let is_error=metadata["status"]=="error"||metadata.get("error").is_some();return Ok(ServiceReply{metadata,is_error,image:None});}
+            if state=="complete"{let metadata:Value=serde_json::from_str(&response.unwrap()).map_err(|_|IngestError::Storage)?;let is_error=metadata["status"]=="error"||metadata.get("error").is_some();return Ok(ServiceReply{metadata,is_error,image:None,vision_tag_vocabulary:None});}
             if state=="intent"{return Err(error("recovery_required","Previous write outcome is ambiguous; never blindly replay"));}
         }
     }

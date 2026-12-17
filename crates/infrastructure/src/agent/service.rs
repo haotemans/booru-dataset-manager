@@ -20,6 +20,9 @@ pub struct ServiceReply {
     pub metadata: Value,
     pub image: Option<ServiceImage>,
     pub is_error: bool,
+    /// Sanitized source-snapshot metadata for the trusted vision bridge only.
+    /// Not serialized as part of CLI or MCP response metadata.
+    pub(super) vision_tag_vocabulary: Option<Value>,
 }
 impl ServiceReply {
     pub fn success(metadata: Value) -> Self {
@@ -27,6 +30,7 @@ impl ServiceReply {
             metadata,
             image: None,
             is_error: false,
+            vision_tag_vocabulary: None,
         }
     }
     pub fn error(metadata: Value) -> Self {
@@ -34,6 +38,7 @@ impl ServiceReply {
             metadata,
             image: None,
             is_error: true,
+            vision_tag_vocabulary: None,
         }
     }
 }

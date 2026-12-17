@@ -15,40 +15,44 @@ use std::{
 const SCHEMA: &str = "bdm-agent-v3/vision-1";
 
 impl super::AgentService {
-    /// The local view includes user-approved terms for training and coverage.
-    /// A visual host is not that view: copy only the fixed vocabulary fields,
-    /// with local words (including their current public aliases) removed.
-    pub fn vision_host_tag_vocabulary(&self, view: &Value) -> Result<Value, IngestError> {
-        let Some(source) = view.as_object() else {
+    /// Filter the already-safe view snapshot once more with current rules.
+    /// A new grant can only remove another term, never recover old metadata.
+    pub fn vision_host_tag_vocabulary(
+        &self,
+        view: &super::ServiceReply,
+    ) -> Result<Value, IngestError> {
+        let Some(snapshot) = &view.vision_tag_vocabulary else {
             return Ok(Value::Null);
         };
-        let rules = self.connection(true)?.tag_rules()?;
-        let private = rules.private_visual_keys();
-        let mut wire = serde_json::Map::new();
-        for field in ["rule", "reduction_guard", "retention_rule"] {
-            if let Some(value) = source.get(field) {
-                wire.insert(field.into(), value.clone());
-            }
-        }
-        for field in ["source_general", "baseline_tags"] {
-            if let Some(values) = source.get(field).and_then(Value::as_array) {
-                let public = values
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .filter(|word| {
-                        let key = word
-                            .split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join("_")
-                            .to_lowercase();
-                        !private.contains(&key) && !private.contains(&rules.canonical(&key))
-                    })
-                    .collect::<Vec<_>>();
-                wire.insert(field.into(), json!(public));
-            }
-        }
-        Ok(Value::Object(wire))
+        Ok(public_tag_vocabulary(
+            snapshot,
+            &self.connection(true)?.tag_rules()?,
+        ))
     }
+}
+
+pub(super) fn public_tag_vocabulary(view: &Value, rules: &bdm_domain::tags::TagRules) -> Value {
+    let mut wire = json!({"rule":super::tools::TAG_VOCABULARY_RULE});
+    super::tools::tag_coverage_guidance(&mut wire);
+    let private = rules.private_visual_keys();
+    for field in ["source_general", "baseline_tags"] {
+        if let Some(values) = view.get(field).and_then(Value::as_array) {
+            let public = values
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|word| {
+                    let key = word
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join("_")
+                        .to_lowercase();
+                    !private.contains(&key) && !private.contains(&rules.canonical(&key))
+                })
+                .collect::<Vec<_>>();
+            wire[field] = json!(public);
+        }
+    }
+    wire
 }
 
 fn prefix() -> &'static str {
@@ -362,3 +366,26 @@ pub(super) use accounting::usage;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod host_vocabulary_tests {
+    use super::*;
+
+    #[test]
+    fn host_vocabulary_regenerates_static_controls_and_discards_unknown_json() {
+        let raw = json!({
+            "rule":["malformed-local-context"],
+            "retention_rule":"malformed-local-context",
+            "reduction_guard":{"hidden":"malformed-local-context","minimum_removed":0},
+            "source_general":[{"hidden":"malformed-local-context"},"scenery"],
+            "baseline_tags": {"first":"malformed-local-context"},
+            "some_future_field":"malformed-local-context"
+        });
+        let public = public_tag_vocabulary(&raw, &Default::default());
+        assert_eq!(public["source_general"], json!(["scenery"]));
+        assert_eq!(public["reduction_guard"]["minimum_removed"], 5);
+        assert_eq!(public["rule"], super::super::tools::TAG_VOCABULARY_RULE);
+        assert!(!public.to_string().contains("malformed-local-context"));
+        assert!(public.get("baseline_tags").is_none());
+    }
+}

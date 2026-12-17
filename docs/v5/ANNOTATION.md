@@ -12,3 +12,5 @@
 **出站回归**：`cargo test --locked -p bdm-infrastructure --lib vision_tagging_uses_danbooru_prior` 只使用合成图和本地回环 HTTP 接收端，检查发送给模型的实际 JSON（不是真实模型联调）。初次复验证明，仅过滤 `paired_txt` 不够，`items[].tags` 原来还包含本地词、后来取得公共分类的私人词，以及别名指向的公共词。两处均须屏蔽并只保留公开的 `scenery`；本地原文与正常训练结果仍可读。
 
 **外部视觉宿主**：`vision-run` 写入实际 `infer` 帧前，给宿主的 `tag_vocabulary` 两个词列表再次经过目录本地过滤。现有人工查看与内部覆盖检查仍使用完整词汇；宿主只收到公开子集，不会因获准看预览图片而取得私人词。真实子进程管道的合成回归：`cargo test --locked -p bdm-agent --test vision_run external_host_frame`；它同时检查本地内容在接力后不变。宿主不是可信的训练文件导出入口。
+
+宿主上下文与本地查看分别生成：准备预览时先用**同一份规则快照**生成可公开词汇，随私有进程字段传递，不附加到普通 CLI/MCP JSON；实际派发前再用当前规则收窄。这样后台更新别名不会把已从预览遮蔽的旧目标重新纳入，新批准的私人词也不会借旧预览发送。模型收到的规则说明由应用静态生成，不从自由 JSON 复制。

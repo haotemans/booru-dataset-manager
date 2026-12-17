@@ -163,6 +163,7 @@ fn begin_finish(
                 metadata,
                 image: None,
                 is_error,
+                vision_tag_vocabulary: None,
             }));
         }
         if state != "bundle" {
@@ -304,6 +305,7 @@ fn finish(
         metadata,
         image: None,
         is_error,
+        vision_tag_vocabulary: None,
     })
 }
 

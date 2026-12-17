@@ -217,6 +217,7 @@ impl Prepared {
             metadata,
             image: if same { None } else { Some(self.value.image) },
             is_error: false,
+            vision_tag_vocabulary: None,
         }
     }
 }

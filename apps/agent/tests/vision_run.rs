@@ -598,4 +598,24 @@ fn external_host_frame_does_not_disclose_private_visual_words_or_alias_targets()
         retained.metadata["tag_vocabulary"]["baseline_tags"],
         json!(["secret 纸纹", "visible new alias target", "scenery"])
     );
+    let mut catalog = SqliteCatalog::open(&f.root.path().join("catalog.sqlite3")).unwrap();
+    let mut newer = catalog.tag_rules().unwrap();
+    newer
+        .aliases
+        .insert("old_sealed_alias".into(), "replacement_target".into());
+    newer.categories.insert("replacement_target".into(), 0);
+    // The old snapshot still has a visible-new-alias-target in its local
+    // metadata. Rebuilding from the fresh rules would accidentally release it.
+    newer.categories.remove("scenery");
+    catalog.save_tag_rules(&newer).unwrap();
+    assert_eq!(
+        f.service.vision_host_tag_vocabulary(&retained).unwrap()["baseline_tags"],
+        json!(["scenery"])
+    );
+    // A grant created after the preview can only remove another word.
+    catalog.set_private_visual_tag("scenery", true).unwrap();
+    assert_eq!(
+        f.service.vision_host_tag_vocabulary(&retained).unwrap()["baseline_tags"],
+        json!([])
+    );
 }
