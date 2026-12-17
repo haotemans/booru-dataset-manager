@@ -118,3 +118,81 @@ fn idle_claims_do_not_republish_historical_recovery_events() {
         "recovery_required"
     );
 }
+
+#[test]
+fn another_job_waits_for_a_busy_writer_but_not_its_revoked_idle_lease() {
+    let (f, _, m) = fixture();
+    let s = service(&f, true);
+    let submit = |input| {
+        let id = ok(&s, "job_submit", input)["job_id"].clone();
+        ok(&s, "jobs_tick", json!({}));
+        id
+    };
+    let collection = submit(
+        json!({"request_id":"collection","collection_id":f.collection,
+        "mode":"annotate","outputs":["caption"]}),
+    );
+    let initial = json!({"owner":"old","request_id":"old-claim","job_id":collection});
+    let item = ok(&s, "work_claim", initial.clone())["items"][0].clone();
+    let other = submit(json!({"request_id":"direct","media_ids":[m.id],
+        "mode":"annotate","outputs":["caption"]}));
+    let claim = json!({"owner":"new","job_id":other});
+    assert_eq!(ok(&s, "work_claim", claim.clone())["items"], json!([]));
+
+    // Inject a concurrent membership edit while the first owner has an active write.
+    let db = &f.repo.connection;
+    let work = item["work_id"].as_i64().unwrap();
+    db.execute("UPDATE agent_work SET busy=1 WHERE id=?1", [work])
+        .unwrap();
+    db.execute(
+        "DELETE FROM collection_media WHERE collection_id=?1 AND media_id=?2",
+        [f.collection, m.id],
+    )
+    .unwrap();
+    assert_eq!(
+        s.execute("work_claim", initial).metadata["code"],
+        "collection_scope_changed"
+    );
+    assert_eq!(ok(&s, "work_claim", claim.clone())["items"], json!([]));
+    db.execute("UPDATE agent_work SET busy=0 WHERE id=?1", [work])
+        .unwrap();
+    let result = ok(&s, "work_claim", claim);
+    assert_eq!(result["items"][0]["media_id"], m.id);
+    assert!(result.get("scope_changed_jobs").is_none());
+    assert_eq!(
+        ok(&s, "job_status", json!({"job_id":collection}))["state"],
+        "failed"
+    );
+    assert_eq!(
+        s.execute("work_heartbeat", item).metadata["code"],
+        "lease_lost"
+    );
+}
+
+#[test]
+fn recovery_and_progress_roll_back_together_and_tick_can_resume() {
+    let (f, _, m) = fixture();
+    let (s, _, job) = start_work(&f, m.id, "annotate");
+    let db = &f.repo.connection;
+    db.execute_batch(
+        "UPDATE agent_work SET busy=1,expires=1;
+        CREATE TRIGGER fail_event BEFORE INSERT ON audit_log WHEN NEW.action='agent_job_event'
+        BEGIN SELECT RAISE(ABORT,'simulated event write failure'); END;",
+    )
+    .unwrap();
+    let input = json!({"owner":"waiting","request_id":"interrupted"});
+    assert!(s.execute("work_claim", input.clone()).is_error);
+    let status = || ok(&s, "job_status", json!({"job_id":job}));
+    assert_eq!(status()["items"][0]["owner"], "test");
+    db.execute_batch("DROP TRIGGER fail_event").unwrap();
+    ok(&s, "jobs_tick", json!({}));
+    assert_eq!(status()["state"], "failed");
+    assert_eq!(status()["counts"]["recovery_required"], 1);
+    assert_eq!(ok(&s, "work_claim", input)["replayed"], false);
+
+    // Simulate a legacy crash after persisting recovery but before finish().
+    db.execute("UPDATE agent_jobs SET state='running' WHERE id=?1", [job])
+        .unwrap();
+    ok(&s, "work_claim", json!({"owner":"waiting"}));
+    assert_eq!(status()["state"], "failed");
+}
