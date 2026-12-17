@@ -181,3 +181,89 @@ fn workbench_reads_frozen_recipe_and_only_copies_server_validated_json() {
     assert_eq!(std::fs::read_dir(library).unwrap().count(), 0);
     assert_eq!(std::fs::read(db).unwrap(), before);
 }
+
+#[test]
+fn same_path_and_reused_batch_id_cannot_load_or_copy_a_stale_recipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join("catalog.sqlite3");
+    let held = dir.path().join("held.sqlite3");
+    let replacement = dir.path().join("replacement.sqlite3");
+    let library = dir.path().join("library");
+    std::fs::create_dir(&library).unwrap();
+    let enqueue = |db: &Path, tag: &str, side: u32| {
+        drop(SqliteCatalog::open(db).unwrap());
+        let service = AgentService::open(db, dir.path(), &library, true).unwrap();
+        let reply = service.execute(
+            "pipeline",
+            json!({
+                "action":"submit","query":tag,"request_id":"fixture-replace",
+                "recipe":{"version":1,"minimum_short_side":side,"illustration_minimum":7.0}
+            }),
+        );
+        assert!(!reply.is_error, "{}", reply.metadata);
+        // Switch fresh fixtures to rollback journals before exchanging only the
+        // SQLite files. No WAL from one catalog may ever be attached to another.
+        drop(service);
+        let db = rusqlite::Connection::open(db).unwrap();
+        let mode: String = db
+            .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        reply.metadata["download_id"].as_i64().unwrap()
+    };
+    let id = enqueue(&active, "catalog_a", 768);
+    assert_eq!(enqueue(&replacement, "catalog_b", 1234), id);
+
+    let mut app = BdmApp::from_preferences(
+        crate::model::Preferences {
+            root: library.display().to_string(),
+            ..Default::default()
+        },
+        false,
+        None,
+    );
+    app.catalog.path = Some(active.clone());
+    app.open_board();
+    let ctx = egui::Context::default();
+    crate::theme::setup(&ctx);
+    let shows = |app: &BdmApp, tag: &str| {
+        app.board
+            .as_ref()
+            .unwrap()
+            .data
+            .batches
+            .iter()
+            .any(|b| b.key == id && b.label == tag)
+    };
+    wait(&mut app, &ctx, |app| shows(app, "catalog_a"));
+    app.board.as_mut().unwrap().last = Some(Instant::now());
+    std::fs::rename(&active, &held).unwrap();
+    std::fs::rename(&replacement, &active).unwrap();
+    let output = button(&mut app, &ctx, "筛选配方");
+    assert!(output.platform_output.copied_text.is_empty());
+    let board = app.board.as_ref().unwrap();
+    assert!(
+        board.recipe.is_none(),
+        "stale A selection read B at the same path"
+    );
+    assert_eq!(board.control_error.as_deref(), Some(REFRESH_CATALOG));
+
+    // Refresh loads B's own identity and selection, which the user can now view.
+    wait(&mut app, &ctx, |app| shows(app, "catalog_b"));
+    button(&mut app, &ctx, "筛选配方");
+    wait(&mut app, &ctx, |app| panel(app).pending.is_none());
+    assert_eq!(
+        serde_json::from_str::<Value>(&panel(&app).text).unwrap()["minimum_short_side"],
+        1234,
+    );
+    std::fs::rename(&active, &replacement).unwrap();
+    std::fs::rename(&held, &active).unwrap();
+
+    // Even an already-validated payload cannot be copied after a catalog swap.
+    let output = button(&mut app, &ctx, "复制配方");
+    assert!(output.platform_output.copied_text.is_empty());
+    assert!(!panel(&app).validated);
+    assert!(panel(&app).text.is_empty());
+    assert_eq!(panel(&app).error.as_deref(), Some(REFRESH_CATALOG));
+    assert_eq!(std::fs::read_dir(library).unwrap().count(), 0);
+}
