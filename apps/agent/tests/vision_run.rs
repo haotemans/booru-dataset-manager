@@ -476,7 +476,7 @@ fn failed_host_usage_distinguishes_partial_reports_from_unknown_and_receipts() {
 #[test]
 fn abrupt_exit_keeps_dispatch_and_requires_exact_reconciliation_before_retry() {
     let f = Fixture::new("annotate", 1, 1);
-    let mut host = Host::start(&f, 1, 1);
+    let host = Host::start(&f, 1, 1);
     let frame = host.get("infer");
     drop(host); // Actual process kill, no summary and no final receipt.
     let status = f.status();
