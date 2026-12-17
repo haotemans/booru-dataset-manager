@@ -61,6 +61,17 @@ def run(*, bdm, catalog, project_root, library_root, job_id, run_id, model,
     exe, db, root, library = map(_absolute, (bdm, catalog, project_root, library_root))
     if not exe.is_file() or not db.is_file() or not root.is_dir() or not library.is_dir():
         raise ValueError("Invalid BDM paths")
+    # A user may switch, restore or relocate a gallery while the confirmation
+    # dialog is open. The same job number in a different catalog is not consent.
+    resources = (exe, db, root, library)
+    identities = tuple(path.stat() for path in resources)
+
+    def confirm_identity():
+        for path, original in zip(resources, identities):
+            if (not original.st_ino or path.resolve(strict=True) != path
+                    or not os.path.samestat(original, path.stat())):
+                raise PermissionError("BDM scope changed; obtain fresh batch approval")
+
     args = ["--catalog", db, "--project-root", root, "--library-root", library]
     env = {k: os.environ[k] for k in ("SystemRoot", "TEMP", "TMP") if k in os.environ}
     probe = subprocess.run([exe, "job_status", *args, "--input", "-"],
@@ -71,14 +82,17 @@ def run(*, bdm, catalog, project_root, library_root, job_id, run_id, model,
             or status.get("handoff") != "agent"
             or status["plan"]["mode"] not in ("curate", "annotate")):
         raise ValueError("A running Agent-owned visual job is required")
+    confirm_identity()
     scope = dict(job_id=job_id, run_id=run_id, catalog=str(db), model=model,
                  max_calls=max_calls, joint_finish=joint_finish, cost=None,
                  purpose=status["plan"]["mode"], outputs=status["plan"]["outputs"],
-                 job_images=status["progress"]["total"],
+                 overwrite=status["plan"]["overwrite"], effects=status["plan"]["effects"],
+                 library_root=str(library), job_images=status["progress"]["total"],
                  data="Current JPEG, task context, source tag vocabulary and identities")
     if approve(scope) is not True:
         raise PermissionError("Batch not approved; no preview dispatched")
 
+    confirm_identity()
     config = dict(job_id=job_id, run_id=run_id, max_calls=max_calls,
                   allow_local_host=True, workers=1, timeout_seconds=timeout_seconds,
                   joint_finish=joint_finish)
@@ -121,7 +135,9 @@ def run(*, bdm, catalog, project_root, library_root, job_id, run_id, model,
                             or hashlib.sha256(jpeg).hexdigest() != preview["sha256"]):
                         raise RuntimeError("Preview integrity failure")
                     # No synthesized usage, model, request ID or image inspection.
+                    confirm_identity()
                     reply = infer(policy, header, jpeg)
+                    confirm_identity()
                     if reply["request_id"] != header["request_id"]:
                         raise RuntimeError("Provider reply belongs to another request")
                     _send(child.stdin, reply)

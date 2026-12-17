@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -75,6 +76,21 @@ class HostRuntime(unittest.TestCase):
         self.assertEqual(usage["reports"], 1)
         self.assertEqual(usage["dispatches"]["accepted"], 1)
         self.assertIsNone(usage["dispatches"]["metrics"]["cost_microusd"])
+
+    def test_replaced_catalog_with_same_job_number_requires_new_approval(self):
+        def approve(scope):
+            self.assertFalse(scope["overwrite"])
+            self.assertEqual(scope["library_root"], str(self.config["library_root"]))
+            db = self.config["catalog"]
+            copy = db.with_name("restored.sqlite3")
+            shutil.copyfile(db, copy)
+            copy.replace(db)
+            return True
+
+        with self.assertRaisesRegex(PermissionError, "scope changed"):
+            host.run(**self.config, approve=approve, infer=lambda *_: self.fail("not authorized"))
+        state = self.cli("job_status", {"job_id": self.config["job_id"]})
+        self.assertEqual(state["items"][0]["generation"], 0)
 
     def test_sdk_abort_is_not_retried_or_converted_to_a_success(self):
         calls = []
