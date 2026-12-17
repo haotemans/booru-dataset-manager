@@ -11,6 +11,7 @@ use serde_json::json;
 use std::{io::Read, sync::atomic::Ordering};
 
 pub(super) const MAX_PART: usize = 256;
+const FINAL_REVISION_CHANGED: &str = "recipe_final_revision_changed";
 
 #[derive(Debug, Serialize)]
 pub struct BatchSummary {
@@ -417,7 +418,17 @@ impl BatchProposal {
         self,
         repo: &mut SqliteCatalog,
         pause: &AtomicBool,
+        progress: impl FnMut(usize, usize),
+    ) -> Result<PathBuf> {
+        self.export_with_final_probe(repo, pause, progress, || {})
+    }
+
+    pub(super) fn export_with_final_probe(
+        self,
+        repo: &mut SqliteCatalog,
+        pause: &AtomicBool,
         mut progress: impl FnMut(usize, usize),
+        mut before_final_publish: impl FnMut(),
     ) -> Result<PathBuf> {
         if self.summary.planned == 0 {
             return Err(problem("没有符合配方的已审核图片。"));
@@ -498,23 +509,40 @@ impl BatchProposal {
         drop(index);
         drop(self.selected);
         drop(self.fingerprints);
-        let revision = catalog_revision(repo)?;
-        let current = self.request.inspect_verified(
-            repo,
-            self.summary.all_kept,
-            self.summary.batch_size,
-            self.summary.missing,
-            Some(&parts),
-        )?;
-        if current.summary.selection_sha256 != self.summary.selection_sha256 {
-            return Err(conflict());
+        let mut request = self.request;
+        let mut may_reinspect = true;
+        loop {
+            let revision = catalog_revision(repo)?;
+            let current = request.inspect_verified(
+                repo,
+                self.summary.all_kept,
+                self.summary.batch_size,
+                self.summary.missing,
+                Some(&parts),
+            )?;
+            if current.summary.selection_sha256 != self.summary.selection_sha256 {
+                return Err(conflict());
+            }
+            let receipt = json!({"schema":"bdm-global-package-v1","summary":self.summary,"recipe":current.request.recipe,
+                "parts":parts,"plan_sha256":format!("{:x}",Sha256::digest(&header)),
+                "part_layout":"part-{ordinal:06}/images + snapshot/recipe-{receipt_sha256}.json"});
+            let receipt = storage(serde_json::to_vec_pretty(&receipt))?;
+            before_final_publish();
+            match publish_verified(repo, &current, revision, &manifest, &receipt) {
+                Ok(()) => return Ok(manifest),
+                Err(IngestError::Feedback {
+                    code: FINAL_REVISION_CHANGED,
+                    ..
+                }) if may_reinspect => {
+                    // The first writer fence ended before any receipt write.
+                    // A heartbeat can advance data_version. Re-run *all* checks
+                    // once outside the writer lock; any real change still fences.
+                    may_reinspect = false;
+                    request = current.request;
+                }
+                Err(error) => return Err(error),
+            }
         }
-        let receipt = json!({"schema":"bdm-global-package-v1","summary":self.summary,"recipe":current.request.recipe,
-            "parts":parts,"plan_sha256":format!("{:x}",Sha256::digest(&header)),
-            "part_layout":"part-{ordinal:06}/images + snapshot/recipe-{receipt_sha256}.json"});
-        let receipt = storage(serde_json::to_vec_pretty(&receipt))?;
-        publish_verified(repo, &current, revision, &manifest, &receipt)?;
-        Ok(manifest)
     }
 }
 
@@ -541,9 +569,11 @@ pub(super) fn publish_verified(
         rusqlite::TransactionBehavior::Immediate,
     ))?;
     if catalog_revision(repo)? != revision {
-        return Err(problem(
-            "最终校验期间图库有新提交。已校验分片保留，请重新预检续传。",
-        ));
+        return Err(IngestError::Feedback {
+            code: FINAL_REVISION_CHANGED,
+            message: "最终校验期间图库有新提交。已校验分片保留，请重新预检后续传。",
+            next: None,
+        });
     }
     proposal.current(repo)?;
     publish(manifest, receipt)?;

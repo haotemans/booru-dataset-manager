@@ -609,3 +609,155 @@ fn v316_unexpected_image_in_part_blocks_completion() {
     assert!(result.is_err());
     assert!(!output.join("manifest.json").exists());
 }
+
+#[test]
+fn final_receipt_heartbeat_only_advances_the_writer_fence() {
+    let (f, s) = batch_fixture(3);
+    let proposal = s
+        .inspect_batches(&f.repo, true, 2, MissingScore::Exclude)
+        .unwrap();
+    let db = f.directory.path().join("catalog.sqlite3");
+    let writer = SqliteCatalog::connect_existing(&db, false).unwrap();
+    writer
+        .connection
+        .execute(
+            "INSERT INTO agent_daemon(id,pid,heartbeat,stop) VALUES(1,12345,1,0)",
+            [],
+        )
+        .unwrap();
+    let before = batches::catalog_revision(&f.repo).unwrap();
+    writer.connection.execute("UPDATE agent_daemon SET heartbeat=2 WHERE id=1 AND pid=12345 AND stop=0 AND heartbeat>0", []).unwrap();
+    assert_ne!(batches::catalog_revision(&f.repo).unwrap(), before);
+    let manifest = proposal.request().output.join("manifest.json");
+    let error =
+        batches::publish_verified(&f.repo, &proposal, before, &manifest, b"{}").unwrap_err();
+    assert!(
+        matches!(
+            error,
+            IngestError::Feedback {
+                code: "recipe_final_revision_changed",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(!manifest.exists());
+}
+
+fn assert_complete_shards_but_no_final_receipt(root: &Path) {
+    assert!(root.join("plan.json").is_file());
+    for dir in ["part-000000", "part-000001"] {
+        assert!(root.join(dir).join("part.json").is_file());
+    }
+    assert!(!root.join("manifest.json").exists());
+}
+
+fn isolated_heartbeat_writer(f: &Fixture) -> SqliteCatalog {
+    let writer =
+        SqliteCatalog::connect_existing(&f.directory.path().join("catalog.sqlite3"), false)
+            .unwrap();
+    writer
+        .connection
+        .execute(
+            "INSERT INTO agent_daemon(id,pid,heartbeat,stop) VALUES(1,12345,1,0)",
+            [],
+        )
+        .unwrap();
+    writer
+}
+
+fn synthetic_daemon_heartbeat(writer: &SqliteCatalog) {
+    assert_eq!(writer.connection.execute(
+        "UPDATE agent_daemon SET heartbeat=heartbeat+1 WHERE id=1 AND pid=12345 AND stop=0 AND heartbeat>0", [],
+    ).unwrap(), 1);
+}
+
+#[test]
+fn final_receipt_rechecks_verified_shards_after_one_heartbeat() {
+    let (mut f, s) = batch_fixture(4);
+    let root = s.output.clone();
+    let writer = isolated_heartbeat_writer(&f);
+    let plan = s
+        .inspect_batches(&f.repo, true, 2, MissingScore::Exclude)
+        .unwrap();
+    let mut attempts = 0;
+    let manifest = plan
+        .export_with_final_probe(
+            &mut f.repo,
+            &AtomicBool::new(false),
+            |_, _| {},
+            || {
+                assert_complete_shards_but_no_final_receipt(&root);
+                attempts += 1;
+                if attempts == 1 {
+                    synthetic_daemon_heartbeat(&writer);
+                }
+            },
+        )
+        .unwrap();
+    assert_eq!(attempts, 2);
+    assert_eq!(manifest, root.join("manifest.json"));
+    let package: Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+    assert_eq!(package["summary"]["planned"], 4);
+    assert_eq!(package["parts"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn final_receipt_does_not_publish_after_cohort_changes_during_verification() {
+    let (mut f, s) = batch_fixture(4);
+    let root = s.output.clone();
+    let writer = isolated_heartbeat_writer(&f);
+    let plan = s
+        .inspect_batches(&f.repo, true, 2, MissingScore::Exclude)
+        .unwrap();
+    let mut attempts = 0;
+    let result = plan.export_with_final_probe(
+        &mut f.repo,
+        &AtomicBool::new(false),
+        |_, _| {},
+        || {
+            assert_complete_shards_but_no_final_receipt(&root);
+            attempts += 1;
+            assert_eq!(attempts, 1);
+            writer
+                .connection
+                .execute("INSERT INTO duplicate_candidates VALUES(1,3,'{}')", [])
+                .unwrap();
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(attempts, 1, "changed graph must fail during reinspection");
+    assert_complete_shards_but_no_final_receipt(&root);
+}
+
+#[test]
+fn final_receipt_sustained_catalog_writes_leave_a_recoverable_terminal_conflict() {
+    let (mut f, s) = batch_fixture(4);
+    let root = s.output.clone();
+    let writer = isolated_heartbeat_writer(&f);
+    let plan = s
+        .inspect_batches(&f.repo, true, 2, MissingScore::Exclude)
+        .unwrap();
+    let mut attempts = 0;
+    let error = plan
+        .export_with_final_probe(
+            &mut f.repo,
+            &AtomicBool::new(false),
+            |_, _| {},
+            || {
+                assert_complete_shards_but_no_final_receipt(&root);
+                attempts += 1;
+                synthetic_daemon_heartbeat(&writer);
+            },
+        )
+        .unwrap_err();
+    assert_eq!(attempts, 2);
+    assert!(matches!(
+        error,
+        IngestError::Feedback {
+            code: "recipe_final_revision_changed",
+            ..
+        }
+    ));
+    assert_complete_shards_but_no_final_receipt(&root);
+}
