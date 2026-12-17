@@ -20,7 +20,7 @@ def finite(value):
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
-def verify(lines, seconds, digest, every):
+def verify(lines, seconds, digest, every, *, require_integrity=False):
     require(type(seconds) is int and seconds > 0, "invalid duration")
     rows = iter(lines)
 
@@ -65,6 +65,8 @@ def verify(lines, seconds, digest, every):
             "shutdown or duration mismatch")
     require(end["quick_check"] == "ok" and end["foreign_key_errors"] == 0 and end["outstanding_leases"] == 0,
             "integrity failure or leaked lease")
+    if require_integrity or "integrity_check" in end:
+        require(end.get("integrity_check") == "ok", "missing or failed full SQLite integrity check")
     require(end["verified_jobs"] == n and end["exports"] > 0 and end["event_pages"] >= n,
             "missing verified jobs, replay or exports")
     for field in ("crops", "generated_images", "event_pages", "exports", "exported_images"):
@@ -81,10 +83,13 @@ def main():
     parser.add_argument("--seconds", type=int, required=True, choices=(1800, 7200, 28800))
     parser.add_argument("--binary-sha256", required=True)
     parser.add_argument("--export-every", type=int, required=True)
+    parser.add_argument("--require-integrity", action="store_true",
+                        help="require full final SQLite integrity_check (V5 release gate)")
     args = parser.parse_args()
     try:
         with args.receipt.open(encoding="utf-8") as lines:
-            report = verify(lines, args.seconds, args.binary_sha256, args.export_every)
+            report = verify(lines, args.seconds, args.binary_sha256, args.export_every,
+                            require_integrity=args.require_integrity)
     except (OSError, KeyError, TypeError, ValueError, OverflowError) as error:
         parser.error(f"invalid mixed soak: {error}")
     print(json.dumps(report, sort_keys=True, allow_nan=False))

@@ -1,22 +1,55 @@
 fn main() {
     brand();
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");
-    println!("cargo:rerun-if-changed=../../.git/HEAD");
-    println!("cargo:rerun-if-changed=../../.git/refs/heads/main");
     let revision = std::env::var("GITHUB_SHA")
         .ok()
-        .or_else(|| {
-            let output = std::process::Command::new("git")
-                .args(["rev-parse", "HEAD"])
-                .output()
-                .ok()?;
-            output
-                .status
-                .success()
-                .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        })
+        .or_else(checkout_revision)
         .unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=BDM_GIT_REVISION={revision}");
+}
+
+// Ask Git where it stores the checked-out ref. A linked worktree has
+// its own HEAD but usually keeps refs and packed-refs in the common dir.
+fn checkout_revision() -> Option<String> {
+    use std::{path::Path, process::Command};
+
+    // A source archive may itself be unpacked inside some unrelated checkout.
+    if !Path::new("../../.git").exists() {
+        return None;
+    }
+    let git = |args: &[&str]| -> Option<String> {
+        let output = Command::new("git").args(args).output().ok()?;
+        output.status.success().then_some(())?;
+        Some(String::from_utf8(output.stdout).ok()?.trim_end().to_owned())
+    };
+    let git_path = |name: &str| git(&["rev-parse", "--git-path", name]);
+    let watch = |path: &Path| println!("cargo:rerun-if-changed={}", path.display());
+    watch(Path::new(&git_path("HEAD")?));
+    let reftable = "reftable/tables.list";
+    if let Some(tables) = git_path(reftable).filter(|p| Path::new(p).is_file()) {
+        let tables = Path::new(&tables);
+        watch(tables);
+        // Linked worktrees have private ref tables; moving a branch updates
+        // the common ref table even when the worktree's table is unchanged.
+        if let Some(common) = git(&["rev-parse", "--git-common-dir"]) {
+            let shared = Path::new(&common).join(reftable);
+            if shared != tables && shared.is_file() {
+                watch(&shared);
+            }
+        }
+    } else if let Some(branch) = git(&["symbolic-ref", "--quiet", "HEAD"]) {
+        let loose = git_path(&branch)?;
+        let loose = Path::new(&loose);
+        if !loose.exists() {
+            if let Some(packed) = git_path("packed-refs").filter(|p| Path::new(p).is_file()) {
+                watch(Path::new(&packed));
+            }
+        }
+        // A commit on a packed branch creates a loose ref without changing
+        // packed-refs. Watch its closest existing directory in the interim.
+        watch(loose.ancestors().find(|p| p.exists())?);
+    }
+    git(&["rev-parse", "--verify", "HEAD"])
 }
 
 mod brand_icon;

@@ -268,6 +268,12 @@ Use these typed MCP tools with direct arguments. The service operations are `pip
 | bdm_quality_scan | `{"media_ids":[7,9]}` | 1–64 local images, integrity, existing duplicate and rejection flags, short side, contrast and exact exclusion tags. No DINO run here. |
 | bdm_aesthetic_scan | `{"media_ids":[7,9],"illustration_minimum":7}` | 1–20 images, local gates then cached results. allow_google_upload=true 只是意向，不授予外发权限。 |
 
+### 复用筛选阈值（v1）
+
+`bdm_pipeline` / CLI `bdm pipeline ... --input request.json` 共用同一输入。只读预检 `{"action":"preview_recipe"}` 返回默认值；自定义时传 `{"action":"preview_recipe","recipe":{"version":1,"minimum_short_side":1024,"illustration_minimum":8.5}}`。本地保存其 `recipe` 对象即可命名、复制、修改和导入。预检既不登记下载也不调用模型。
+
+正式运行时另行明确范围，例如 `{"action":"submit","query":"blue_archive","request_id":"batch-002","recipe":{"version":1,"minimum_short_side":1024,"illustration_minimum":8.5}}`。CLI 提交需要 `--allow-writes`。短边取 1–16384，美学阈值 0–10。状态查询返回提交时冻结的 `recipe`，重启后用原 `download_id` 继续。旧版顶层阈值和既有任务仍可用；不能同时给出两套阈值。配方不携带查询范围、上传权限、预算或覆盖已有标注的授权，导出也不会复制这些字段。此接口不是通用工作流编辑器，不修改内置八项排除规则。
+
 Pipeline preparation selects new imported records bound to the download, provider, post and collection, up to 10000. It excludes earlier collection members and linked duplicates. For multiple imports it runs non-deleting agent-dedup over the new batch. Missing model or incomplete scans block preparation. Only passing IDs enter a protected curate job. The default score threshold is 7, default short side 800. No automatic crop, annotation overwrite, deletion or export. Job completion can include deferred results.
 
 By default the Agent screens actual pixels during triage. 流水线申请外发仍需同时声明 allow_google_upload=true 与 max_uploads (1–10000)，但本身不构成授权。 The executing process needs GEMINI_API_KEY. The budget reserves attempts before transmission and includes failed attempts. Over-budget cache misses are held. Cached decisions use the image SHA and model/rubric revision, independent of the score threshold. The desktop session cache remains separate. Use action=retry only after resolving a preparation failure. Download control and job control remain separate. Check the supplied screened_score on work_next, inspect pixels, and submit normal screening/assessment fields. Do not charge for the same score twice.
