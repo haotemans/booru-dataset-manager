@@ -54,12 +54,23 @@ fn invalid() -> IngestError {
 }
 
 pub(crate) fn require_active(db: &Connection, id: i64) -> Result<()> {
-    let held: bool = storage(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agent_reviews WHERE media_id=?1 AND decision='recycled')",
+    // A deletion hold is independent of reversible review quarantine. Both
+    // checks use primary keys and one SQLite snapshot, including old intents
+    // not yet converted to ReviewRequiredV1 by startup recovery.
+    let (recycled, interrupted): (bool, bool) = storage(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_reviews WHERE media_id=?1 AND decision='recycled'),
+                EXISTS(SELECT 1 FROM deletion_journal WHERE media_id=?1)",
         [id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     ))?;
-    if held {
+    if interrupted {
+        return Err(feedback(
+            "recovery_required",
+            "图片有中断的删除记录。请先核对原图、来源和文本，再解除挂起。",
+            Some(json!({"reason":"deletion_review_required"})),
+        ));
+    }
+    if recycled {
         return Err(feedback(
             "invalid_transition",
             "Restore the recycled image before editing, queuing or deleting it.",

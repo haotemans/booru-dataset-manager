@@ -73,22 +73,51 @@ pub(super) fn enqueue_restore(
     )
 }
 
+// Never replay a legacy conflicting write into a held directory. Keep both
+// intents intact for reconciliation without blocking unrelated catalog opens.
+const REPLAYABLE: &str = "SELECT o.media_id FROM overwrite_journal o
+    WHERE NOT EXISTS(SELECT 1 FROM deletion_journal d WHERE d.media_id=o.media_id)";
+
 impl SqliteCatalog {
-    fn pending_overwrites(&self) -> Result<bool, IngestError> {
-        let exists: bool = storage(self.connection.query_row(
+    fn has_overwrite_journal(&self) -> Result<bool, IngestError> {
+        storage(self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master
              WHERE type='table' AND name='overwrite_journal')",
             [],
             |row| row.get(0),
-        ))?;
-        if !exists {
+        ))
+    }
+
+    /// Caller holds the cross-process media lock. Never follow a link when
+    /// checking for recovery data; an unexpected entry is also a conflict.
+    pub(crate) fn require_no_pending_edit(&self, media: &StoredMedia) -> Result<(), IngestError> {
+        match fs::symlink_metadata(media.path.with_file_name(".repair-journal.json")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return storage(Err(e)),
+            Ok(_) => return Err(IngestError::Integrity),
+        }
+        if self.has_overwrite_journal()?
+            && storage(self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM overwrite_journal WHERE media_id=?1)",
+                [media.id],
+                |row| row.get::<_, bool>(0),
+            ))?
+        {
+            return Err(IngestError::Integrity);
+        }
+        Ok(())
+    }
+
+    fn pending_overwrites(&self) -> Result<bool, IngestError> {
+        if !self.has_overwrite_journal()? {
             return Ok(false);
         }
-        storage(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM overwrite_journal)",
-            [],
-            |row| row.get(0),
-        ))
+        storage(
+            self.connection
+                .query_row(&format!("SELECT EXISTS({REPLAYABLE})"), [], |row| {
+                    row.get(0)
+                }),
+        )
     }
 
     pub(crate) fn recover_overwrites_on_open(&self, read_only: bool) -> Result<(), CatalogError> {
@@ -111,8 +140,7 @@ impl SqliteCatalog {
             return Ok(());
         }
         let ids: Vec<i64> = {
-            let sql = "SELECT media_id FROM overwrite_journal";
-            let mut stmt = storage(self.connection.prepare(sql))?;
+            let mut stmt = storage(self.connection.prepare(REPLAYABLE))?;
             let rows = storage(stmt.query_map([], |row| row.get(0)))?;
             storage(rows.collect::<rusqlite::Result<Vec<_>>>())?
         };

@@ -507,20 +507,6 @@ impl SqliteCatalog {
         reviewed: bool,
     ) -> Result<(tempfile::NamedTempFile, std::path::PathBuf), IngestError> {
         crate::agent::recycle::require_active(tx, media.id)?;
-        let held: bool = storage(tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM deletion_journal WHERE media_id=?1)",
-            [media.id],
-            |row| row.get(0),
-        ))?;
-        if held {
-            return Err(IngestError::StorageDetails(
-                serde_json::json!({
-                    "code":"deletion_review_required",
-                    "message":"Keep existing sidecars until the interrupted deletion is reconciled"
-                })
-                .to_string(),
-            ));
-        }
         let target = media
             .path
             .with_extension(if kind == "tags" { "tags.txt" } else { "txt" });
@@ -1322,6 +1308,9 @@ impl SqliteCatalog {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
         let current = self.media_by_id(id)?.ok_or(IngestError::Integrity)?;
+        // A matching working image cannot authorize an older pending write,
+        // which could discard the archive on the very next open.
+        self.require_no_pending_edit(&current)?;
         let tx = storage(
             self.connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),

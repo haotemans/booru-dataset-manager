@@ -14,9 +14,52 @@ pub fn content_rect(ctx: &egui::Context) -> Rect {
 }
 
 pub fn show(ctx: &egui::Context) {
-    if !cfg!(target_os = "windows") {
+    if cfg!(target_os = "windows") {
+        show_windows(ctx);
+    }
+}
+
+#[cfg(bdm_brand_icon)]
+type BrandTexture = std::sync::Arc<egui::TextureHandle>;
+
+#[cfg(bdm_brand_icon)]
+fn brand_texture(ctx: &egui::Context, pixels: f32) -> Option<BrandTexture> {
+    // Use the simplified artwork at small sizes; keep at most three textures
+    // per renderer, even when moving the window between different DPI monitors.
+    let (edge, png): (usize, &[u8]) = if pixels <= 32.0 {
+        (32, include_bytes!("../brand/32.png"))
+    } else if pixels <= 48.0 {
+        (48, include_bytes!("../brand/48.png"))
+    } else {
+        (64, include_bytes!("../brand/64.png"))
+    };
+    let id = egui::Id::new(("titlebar-yuntuan", edge));
+    if let Some(cached) = ctx.data(|data| data.get_temp::<Option<BrandTexture>>(id)) {
+        return cached;
+    }
+    // Do not call load_texture under the context's data lock. Cache failures too.
+    let texture = eframe::icon_data::from_png_bytes(png).ok().map(|icon| {
+        let image = egui::ColorImage::from_rgba_unmultiplied([edge, edge], &icon.rgba);
+        BrandTexture::new(ctx.load_texture("titlebar-yuntuan", image, egui::TextureOptions::LINEAR))
+    });
+    ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
+    texture
+}
+
+fn paint_brand(ui: &egui::Ui, rect: Rect) {
+    #[cfg(bdm_brand_icon)]
+    if let Some(texture) = brand_texture(ui.ctx(), rect.width() * ui.ctx().pixels_per_point()) {
+        let uv = Rect::from_min_max(egui::Pos2::ZERO, pos2(1., 1.));
+        ui.painter()
+            .image(texture.id(), rect, uv, egui::Color32::WHITE);
         return;
     }
+    // Preserve unbranded builds and the invalid-asset fallback.
+    ui.painter().rect_filled(rect, 5.0, ACCENT);
+    crate::widgets::icon(ui, rect.shrink(4.0), "image", egui::Color32::WHITE);
+}
+
+fn show_windows(ctx: &egui::Context) {
     let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
     egui::TopBottomPanel::top("window_titlebar")
         .exact_height(TITLE_HEIGHT)
@@ -36,8 +79,7 @@ pub fn show(ctx: &egui::Context) {
             }
             let brand =
                 Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), vec2(22.0, 22.0));
-            ui.painter().rect_filled(brand, 5.0, ACCENT);
-            crate::widgets::icon(ui, brand.shrink(4.0), "image", egui::Color32::WHITE);
+            paint_brand(ui, brand);
             ui.painter().text(
                 pos2(rect.left() + 44.0, rect.center().y),
                 Align2::LEFT_CENTER,
@@ -217,7 +259,7 @@ fn resize_edges(ctx: &egui::Context) {
     }
 }
 
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -238,9 +280,84 @@ mod tests {
             .unwrap()
             .maximized = Some(maximized);
         ctx.run(input, |ctx| {
-            show(ctx);
+            show_windows(ctx);
             egui::CentralPanel::default().show(ctx, |_| {});
         })
+    }
+
+    #[cfg(bdm_brand_icon)]
+    #[test]
+    fn titlebar_paints_approved_pixels_and_reuses_textures_across_dpi_changes() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let mut seen = std::collections::BTreeMap::new();
+        for (scale, edge) in [(1., 32), (1., 32), (1.5, 48), (2., 48), (2.5, 64), (1., 32)] {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1050., 720.))),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let output = ctx.run(input, show_windows);
+            let texture = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Mesh(mesh)
+                        if mesh.calc_bounds()
+                            == Rect::from_center_size(pos2(24., 20.), vec2(22., 22.)) =>
+                    {
+                        Some(mesh.texture_id)
+                    }
+                    _ => None,
+                })
+                .expect("brand not drawn in Windows title bar");
+            let upload = output
+                .textures_delta
+                .set
+                .iter()
+                .find(|(id, _)| *id == texture);
+            if let Some(previous) = seen.insert(edge, texture) {
+                assert_eq!(texture, previous);
+                assert!(upload.is_none(), "re-uploaded the same brand texture");
+            } else {
+                let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join(format!("brand/{edge}.png"));
+                let png = image::open(path).unwrap().into_rgba8();
+                let expected = egui::ColorImage::from_rgba_unmultiplied([edge, edge], png.as_raw());
+                let egui::ImageData::Color(actual) = &upload.unwrap().1.image else {
+                    panic!("expected an RGBA brand texture");
+                };
+                assert_eq!(actual.pixels, expected.pixels);
+            }
+        }
+    }
+
+    #[test]
+    fn double_click_over_brand_preserves_maximize_and_restore() {
+        let size = vec2(1050., 720.);
+        let pos = pos2(24., 20.);
+        for maximized in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::setup(&ctx);
+            frame(&ctx, size, vec![egui::Event::PointerMoved(pos)], maximized);
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            for pressed in [true, false, true] {
+                frame(&ctx, size, vec![button(pressed)], maximized);
+            }
+            let output = frame(&ctx, size, vec![button(false)], maximized);
+            assert!(output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&ViewportCommand::Maximized(!maximized)));
+        }
     }
 
     #[test]
@@ -293,11 +410,16 @@ mod tests {
                         .contains(&expected),
                     "missing {expected:?}"
                 );
-                assert_eq!(content_rect(&ctx).top(), TITLE_HEIGHT);
+                if cfg!(target_os = "windows") {
+                    assert_eq!(content_rect(&ctx).top(), TITLE_HEIGHT);
+                } else {
+                    assert_eq!(content_rect(&ctx).top(), 0.0);
+                }
             }
         }
     }
 
+    #[cfg(target_os = "windows")]
     #[test]
     fn modal_review_keeps_minimize_control_clickable() {
         use crate::{

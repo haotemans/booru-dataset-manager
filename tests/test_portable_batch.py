@@ -119,6 +119,29 @@ class PortableBatchTests(unittest.TestCase):
             export_batch(self.data, 9, self.bundle)
         self.assertFalse(self.bundle.exists())
 
+    def test_overwrite_journal_requires_matching_schema_and_no_pending_media(self):
+        with closing(sqlite3.connect(self.catalog)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS overwrite_journal(
+                media_id INTEGER PRIMARY KEY REFERENCES media(id),
+                previous TEXT NOT NULL, image BLOB, thumbnail BLOB NOT NULL)""")
+            db.execute("INSERT INTO overwrite_journal SELECT id,metadata,NULL,x'01' FROM media WHERE id=3")
+        # A pending overwrite outside the selected job is still a live file transaction.
+        with self.assertRaisesRegex(BackupError, "overwrite_journal"):
+            export_batch(self.data, 9, self.bundle)
+        self.assertFalse(self.bundle.exists())
+        with closing(sqlite3.connect(self.catalog)) as db, db:
+            self.assertEqual(db.execute("SELECT media_id FROM overwrite_journal").fetchall(), [(3,)])
+            db.execute("DELETE FROM overwrite_journal")
+        export_batch(self.data, 9, self.bundle)
+        received = self.root / "received"
+        import_batch(self.bundle, received)
+        self.assert_restored(received)
+        with closing(sqlite3.connect(self.catalog)) as db, db:
+            db.execute("DROP TABLE overwrite_journal")
+            db.execute("CREATE TABLE overwrite_journal (media_id INTEGER PRIMARY KEY, arbitrary TEXT)")
+        with self.assertRaisesRegex(BackupError, "Unknown"):
+            export_batch(self.data, 9, self.root / "imitation")
+
     def assert_restored(self, received):
         with closing(sqlite3.connect(received / DATABASE)) as db, db:
             self.assertEqual(db.execute("SELECT id FROM media ORDER BY id").fetchall(), [(1,), (2,)])
@@ -244,6 +267,21 @@ class PortableBatchTests(unittest.TestCase):
         received = self.root / "new-machine"
         repository_import(repository, manifest["id"], received, selection)
         self.assert_restored(received)
+
+    def test_unsafe_manifest_stops_before_any_payload_transfer(self):
+        manifest = export_batch(self.data, 9, self.bundle)
+        repository = FakeRepository()
+        key = f"portable-batches/{manifest['id']}/{MANIFEST}"
+        manifest["files"]["library/COM¹ .txt"] = manifest["files"].pop("library/1/current.txt")
+        repository.objects[key] = json.dumps(manifest).encode()
+        destination = self.root / "received"
+        with patch.object(repository, "fetch", wraps=repository.fetch) as fetch:
+            with self.assertRaisesRegex(BackupError, "Unsafe path"):
+                repository_import(repository, manifest["id"], destination)
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(fetch.call_args.args[0], key)
+        self.assertFalse(destination.exists())
+        self.assertFalse(list(self.root.glob(".bdm-batch-*")))
 
     def test_tamper_rejected_without_partial_import_or_overwrite(self):
         export_batch(self.data, 9, self.bundle)

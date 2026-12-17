@@ -34,6 +34,7 @@ pub fn model_directory(root: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    mod deletion_hold;
     use super::*;
     use bdm_ports::IngestRepository;
     fn imported() -> crate::workflow_tests::Fixture {
@@ -2655,6 +2656,15 @@ impl SqliteCatalog {
                 return Ok(!audited || storage(parent.try_exists())?);
             }
             Err(error) => return storage(Err(error)),
+        }
+        // Legacy catalogs may contain both intents. Do not publish an edit
+        // into a held folder, and do not advance the desktop cursor past it.
+        if storage(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deletion_journal WHERE media_id=?1)",
+            [media.id],
+            |row| row.get::<_, bool>(0),
+        ))? {
+            return Ok(false);
         }
         let journal: Journal = storage(serde_json::from_slice(&storage(fs::read(&intent))?))?;
         if journal.media.id != media.id

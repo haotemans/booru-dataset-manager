@@ -44,6 +44,26 @@ class WindowsReadbackTests(unittest.TestCase):
         self.assertIn("run: python scripts/bdm_windows_package.py verify", WORKFLOW)
         self.assertIn("discover -s tests -p 'test_portable_batch.py' -v", WORKFLOW)
 
+    def test_both_python_versions_run_against_the_same_verified_package(self):
+        build = WORKFLOW.split("\n  build-windows:\n", 1)[1].split("\n  windows-gui:", 1)[0]
+        first = build.index("Verify batch transfer with the downloaded Windows package\n")
+        second = build.index("Verify batch transfer with the downloaded Windows package on Python 3.15")
+        before = build.index("Verify retrieved payload and run the packaged CLI offline")
+        after = build.index("Reverify Windows package after both Python versions")
+        self.assertLess(before, first)
+        self.assertLess(first, second)
+        self.assertLess(second, after)
+        self.assertIn("python-version: '3.12'", build[:before])
+        self.assertIn("python-version: '3.15'", build[first:second])
+        for stage in (build[first:second], build[second:after]):
+            self.assertIn("BDM_TEST_BIN: ${{ runner.temp }}/bdm-windows-downloaded/bdm.exe", stage)
+            self.assertIn("BDM_TEST_SCRIPTS: ${{ runner.temp }}/bdm-windows-downloaded/scripts", stage)
+            self.assertIn("PYTHONDONTWRITEBYTECODE: '1'", stage)
+            self.assertIn("discover -s tests -p 'test_portable_batch.py' -v", stage)
+            self.assertNotIn("continue-on-error:", stage)
+        self.assertIn("BDM_CHECKSUMS_SHA256: ${{ steps.package.outputs.checksums_sha256 }}", build[after:])
+        self.assertIn("run: python scripts/bdm_windows_package.py verify", build[after:])
+
     def test_only_successful_slot_is_published(self):
         for slot in ("first", "retry"):
             with self.subTest(slot=slot), tempfile.TemporaryDirectory() as tmp:
