@@ -1,3 +1,4 @@
+pub(crate) mod remote;
 use crate::{
     app::{BdmApp, Dialog},
     model::*,
@@ -415,6 +416,10 @@ impl BdmApp {
             egui::Layout::top_down(egui::Align::LEFT),
             |ui| {
                 ui.set_width(max_width);
+                if !self.demo && !self.is_capture() {
+                    self.remote.card(ui);
+                    ui.add_space(12.0);
+                }
                 self.modelscope_settings_card(ui);
                 ui.add_space(12.0);
                 self.gelbooru_settings_card(ui);

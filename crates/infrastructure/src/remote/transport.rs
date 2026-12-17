@@ -46,6 +46,13 @@ fn ssh(alias: &str) -> Result<Command> {
         return Err(FAILED);
     }
     let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        // A background thumbnail request must not open or focus a console.
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     command.args([
         "-T",
         "-oBatchMode=yes",
