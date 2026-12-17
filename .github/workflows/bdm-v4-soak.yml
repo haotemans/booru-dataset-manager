@@ -1,0 +1,74 @@
+name: BDM V4 continuous mixed soak
+on:
+  push:
+    branches: ['feature/bdm-v4-hosted-soak']
+    paths: ['.github/workflows/bdm-v4-soak.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bdm-v4-hosted-soak
+  cancel-in-progress: false
+
+jobs:
+  mixed-soak-7200:
+    if: github.repository == 'haotemans/booru-dataset-manager'
+    runs-on: ubuntu-latest
+    timeout-minutes: 160
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: 'e53ead2741da502196761de6df97aee3281bdf6d'
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: '3a7f55fc7445bc5e8376f0c3cb9e1935038a10b1'
+          path: harness
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Record provenance before building
+        env:
+          EVIDENCE: ${{ runner.temp }}/bdm-v4-soak-receipts
+        run: |
+          mkdir -p "$EVIDENCE"
+          test "$(git -C candidate rev-parse HEAD^{tree})" = a35804e5b10e512e02ee5f449b602f239e2ef6f4
+          test "$(git -C harness rev-parse HEAD^{tree})" = 87fd07cc2c737745263ee7b9a16f855e9897347c
+          {
+            git -C candidate log -1 --format='candidate=%H tree=%T'
+            git -C harness log -1 --format='harness=%H tree=%T'
+            rustc -Vv
+            python3 -V
+            uname -a
+            lscpu
+            free -b
+            df -T "$RUNNER_TEMP"
+            sha256sum harness/scripts/bdm{_mixed,_daemon}_soak.py harness/scripts/bdm_verify_mixed_soak.py
+          } > "$EVIDENCE/provenance.txt"
+      - name: Build candidate CLI
+        working-directory: candidate
+        run: cargo build --locked -p bdm-agent
+      - name: Run one uninterrupted 7200-second mixed load
+        env:
+          EVIDENCE: ${{ runner.temp }}/bdm-v4-soak-receipts
+        run: |
+          set -euo pipefail
+          export TMPDIR="$RUNNER_TEMP/bdm-v4-synthetic"
+          mkdir -p "$TMPDIR"
+          sha256sum candidate/target/debug/bdm >> "$EVIDENCE/provenance.txt"
+          python3 harness/scripts/bdm_mixed_soak.py \
+            --bdm "$PWD/candidate/target/debug/bdm" \
+            --seconds 7200 --interval 10 --export-every 4 \
+            2> >(tee "$EVIDENCE/stderr.txt" >&2) | tee "$EVIDENCE/run.jsonl"
+          binary_sha="$(sha256sum candidate/target/debug/bdm | cut -d " " -f1)"
+          python3 harness/scripts/bdm_verify_mixed_soak.py "$EVIDENCE/run.jsonl" \
+            --seconds 7200 --export-every 4 --binary-sha256 "$binary_sha" \
+            | tee "$EVIDENCE/verified.json"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: bdm-v4-mixed-soak-7200-receipts
+          retention-days: 1
+          path: ${{ runner.temp }}/bdm-v4-soak-receipts/
+          if-no-files-found: error
