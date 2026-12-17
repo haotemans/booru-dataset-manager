@@ -72,8 +72,18 @@ class RecipeRuntime(unittest.TestCase):
         if not expect_error:
             return json.loads(result.stdout)
 
-    def test_v317_process_kill_preserves_first_shard_and_resumes_without_leakage(self):
+    def frozen_plan(self):
         preview = self.cli("gallery_recipe", self.request)
+        # Free bytes legitimately decrease after the first shard, and are
+        # not part of the signed-off immutable selection or package summary.
+        free = preview.pop("available_bytes_at_preflight")
+        if free is not None:
+            self.assertIs(type(free), int)
+            self.assertGreaterEqual(free, 0)
+        return preview
+
+    def test_v317_process_kill_preserves_first_shard_and_resumes_without_leakage(self):
+        preview = self.frozen_plan()
         self.assertEqual(preview["planned"], 15)
         self.assertFalse(list(self.output.iterdir()))
         request = dict(self.request, action="export",
@@ -100,7 +110,7 @@ class RecipeRuntime(unittest.TestCase):
         changed = dict(request, related=[])
         self.cli("gallery_recipe", changed, write=True, expect_error=True)
         self.assertFalse(manifest.exists())
-        self.assertEqual(self.cli("gallery_recipe", self.request), preview)
+        self.assertEqual(self.frozen_plan(), preview)
         self.cli("gallery_recipe", request, write=True)
         self.assertTrue(os.path.samestat(before, first.stat()))
         self.assertEqual(before.st_mtime_ns, first.stat().st_mtime_ns)
