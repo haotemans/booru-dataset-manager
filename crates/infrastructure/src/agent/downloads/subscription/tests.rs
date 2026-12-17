@@ -310,3 +310,54 @@ fn subscription_dashboard_downloads_are_keyset_paged_and_do_not_join_pipelines()
     assert_eq!(page["downloads"][0]["download_id"], first);
     assert!(page["next_before_download_id"].is_null());
 }
+
+#[test]
+fn interrupted_refresh_does_not_consume_another_sources_due_poll() {
+    let (mut f, s, _, input) = setup();
+    let second = ok(
+        &s,
+        "download_submit",
+        json!({"collection_id":f.collection,"source":"danbooru","request_id":"second"}),
+    )["download_id"]
+        .as_i64()
+        .unwrap();
+    complete(&mut f, second);
+    let first = ok(&s, "download_subscription", input);
+    let other = ok(
+        &s,
+        "download_subscription",
+        json!({
+            "action":"create","download_id":second,"source":"danbooru",
+            "collection_id":f.collection,"request_id":"subscribe-other","interval_seconds":3600
+        }),
+    );
+    let binding = Binding::open(&s).unwrap();
+    let due = first["next_due_unix"].as_i64().unwrap();
+    let interrupted = claim(&s, &mut f.repo, &binding, due).unwrap().unwrap();
+    // Simulate worker loss before its transfer starts. Let the normal worker
+    // expire the lease; no live provider request is needed in this fixture.
+    f.repo
+        .connection
+        .execute(
+            "UPDATE agent_downloads SET expires=0 WHERE id=?1",
+            [interrupted.id],
+        )
+        .unwrap();
+    assert_eq!(ok(&s, "jobs_tick", json!({}))["processed"], 0);
+
+    let at = other["next_due_unix"].as_i64().unwrap();
+    let next = claim(&s, &mut f.repo, &binding, at)
+        .unwrap()
+        .expect("a blocked Safebooru head must not defer a due Danbooru refresh");
+    assert_eq!(next.progress.refresh.unwrap().parent_download_id, second);
+    let blocked = read_one(&f.repo.connection, 1, &binding).unwrap();
+    assert_eq!(blocked["state"], "blocked");
+    assert_eq!(blocked["head_download_id"], interrupted.id);
+    assert_eq!(blocked["head_state"], "paused");
+    assert_eq!(
+        read_one(&f.repo.connection, 2, &binding).unwrap()["head_download_id"],
+        next.id
+    );
+    assert!(claim(&s, &mut f.repo, &binding, at).unwrap().is_none());
+    assert_eq!(f.repo.list_jobs().unwrap().len(), 4);
+}
