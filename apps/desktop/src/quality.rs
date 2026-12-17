@@ -569,7 +569,9 @@ impl BdmApp {
         ui.horizontal(|ui| {
             exit = icon_button(ui, "back", "返回", false).clicked();
             ui.heading("数据集质量中心");
-            let scope = if self.gallery {
+            let scope = if self.ingest.pages.is_some() {
+                "已加载窗口（非全库）"
+            } else if self.gallery {
                 "图库筛选结果"
             } else {
                 "全库"

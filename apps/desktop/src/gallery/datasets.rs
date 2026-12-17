@@ -331,6 +331,16 @@ impl Panel {
                 if media_ids.is_empty() {
                     ui.colored_label(MUTED, "暂无成员。进入图库勾选图片后加入。");
                 } else {
+                    if let Some(pages) = &app.ingest.pages {
+                        let active: Vec<_> = media_ids
+                            .iter()
+                            .copied()
+                            .filter(|id| pages.has(*id))
+                            .collect();
+                        if let Err(error) = app.cache_rows(&active) {
+                            ui.colored_label(DANGER, error);
+                        }
+                    }
                     egui::ScrollArea::horizontal()
                         .id_salt(("members", id, media_ids[0]))
                         .show(ui, |ui| {
@@ -420,7 +430,12 @@ impl Panel {
                     ui.horizontal_wrapped(|ui| {
                         let can_add = app.gallery
                             && (1..=256).contains(&selected.len())
-                            && selected.iter().all(|id| app.ingest.stored.contains_key(id));
+                            && selected.iter().all(|id| {
+                                app.ingest.pages.as_ref().map_or_else(
+                                    || app.ingest.stored.contains_key(id),
+                                    |p| p.has(*id),
+                                )
+                            });
                         if ui
                             .add_enabled(
                                 can_add,

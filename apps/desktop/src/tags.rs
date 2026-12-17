@@ -187,6 +187,9 @@ fn tag_pagination(ui: &mut egui::Ui, total: usize, size: usize, page: &mut usize
 
 impl BdmApp {
     pub fn tags_page(&mut self, ui: &mut egui::Ui) {
+        if self.ingest.pages.is_some() {
+            ui.label("标签频次仅统计已加载的图片窗口。");
+        }
         #[cfg(test)]
         {
             self.tags.rendered_rows = 0;

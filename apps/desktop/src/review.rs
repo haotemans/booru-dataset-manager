@@ -23,11 +23,7 @@ impl BdmApp {
     }
 
     pub fn open_media(&mut self, id: usize) {
-        let order = if self.gallery {
-            self.filtered_media().iter().map(|m| m.id).collect()
-        } else {
-            self.library.media.iter().rev().map(|m| m.id).collect()
-        };
+        let order = self.ordered_gallery_ids();
         self.open_review_order(id, order);
     }
 
@@ -63,7 +59,7 @@ impl BdmApp {
         Some(current)
     }
 
-    pub fn review_neighbor(&self, id: usize, forward: bool) -> Option<usize> {
+    pub fn review_neighbor(&mut self, id: usize, forward: bool) -> Option<usize> {
         self.review_media(id)?;
         let mut position = self.review_position(id)?;
         for _ in 0..self.review_order.len() {
@@ -75,6 +71,12 @@ impl BdmApp {
                 position - 1
             };
             let candidate = self.review_order[position];
+            if self.ingest.pages.as_ref().is_some_and(|p| p.has(candidate)) {
+                if let Err(e) = self.cache_rows(&[id, candidate]) {
+                    self.form_error = e;
+                    return None;
+                }
+            }
             if self.review_media(candidate).is_some() {
                 self.media_review.order_hint.set(position);
                 return Some(candidate);

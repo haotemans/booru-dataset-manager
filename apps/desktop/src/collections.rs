@@ -33,11 +33,14 @@ impl BdmApp {
         if ids.is_empty() {
             return None;
         }
-        let media_ids = self
-            .associated_media(page, &ids)
-            .into_iter()
-            .map(|media| media.id)
-            .collect();
+        let media_ids = if self.ingest.pages.is_some() {
+            self.scoped_gallery_ids(&ids).ok()?.into_iter().collect()
+        } else {
+            self.associated_media(page, &ids)
+                .into_iter()
+                .map(|media| media.id)
+                .collect()
+        };
         Some(CollectionDeletion {
             page,
             ids,

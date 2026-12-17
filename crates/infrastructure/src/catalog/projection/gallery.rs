@@ -1,0 +1,203 @@
+//! A compact rank directory for desktop random jumps. Never transfer original
+//! metadata or artifact bodies while building the directory.
+use super::{current_media, DesktopMedia, SqliteCatalog};
+use crate::ingest::storage;
+use bdm_ports::IngestError;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+
+#[derive(Default, Clone, PartialEq, Eq, Debug)]
+pub struct GalleryQuery {
+    pub collection: Option<usize>,
+    pub source: Option<&'static str>,
+    pub tokens: Vec<String>,
+    pub review: usize,
+    pub minimum: bool,
+    pub area: bool,
+    pub rating: bool,
+}
+
+// Explicit order chooses the compact covering index; normalize once in memory.
+// Reading in rowid order here can force SQLite to walk gigabytes of payload.
+const DIRECTORY: &str = "SELECT id FROM media WHERE id NOT IN
+     (SELECT media_id FROM agent_reviews WHERE decision='recycled') ORDER BY md5";
+const DIM_W: &str = "coalesce(json_extract(m.metadata,'$.edit.dimensions[0]'),json_extract(m.metadata,'$.post.image_width'))";
+const DIM_H: &str = "coalesce(json_extract(m.metadata,'$.edit.dimensions[1]'),json_extract(m.metadata,'$.post.image_height'))";
+
+fn generated(kind: &str) -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM text_artifacts a WHERE a.media_id=m.id
+             AND a.is_current=1 AND a.kind='{kind}'
+             AND a.state IN ('complete','needs_review')
+             AND a.provenance NOT IN ('','local-normalization-v1')
+             AND trim(a.content,char(9,10,11,12,13,32))<>'')"
+    )
+}
+
+impl SqliteCatalog {
+    pub fn gallery_directory(&self) -> Result<Vec<usize>, IngestError> {
+        let mut stmt = storage(self.connection.prepare(DIRECTORY))?;
+        let mut rows = storage(stmt.query([]))?;
+        let mut ids = Vec::new();
+        while let Some(row) = storage(rows.next())? {
+            ids.push(storage(row.get(0))?);
+        }
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
+    pub fn desktop_rows(
+        &self,
+        ids: &BTreeSet<usize>,
+    ) -> Result<BTreeMap<usize, Option<DesktopMedia>>, IngestError> {
+        if ids.len() > 256 {
+            return Err(IngestError::InvalidMedia);
+        }
+        let tx = storage(self.connection.unchecked_transaction())?;
+        self.recover_overwrites_on_open(true)?;
+        let result = current_media(&tx, ids)?;
+        storage(tx.commit())?;
+        Ok(result)
+    }
+
+    pub fn gallery_members(
+        &self,
+        collections: &BTreeSet<usize>,
+    ) -> Result<Vec<usize>, IngestError> {
+        let mut stmt = storage(self.connection.prepare(
+            "SELECT DISTINCT cm.media_id FROM json_each(?1) ids
+             CROSS JOIN collection_media cm ON cm.collection_id=ids.value
+             WHERE NOT EXISTS(SELECT 1 FROM agent_reviews r
+                              WHERE r.media_id=cm.media_id AND r.decision='recycled')
+             ORDER BY cm.media_id",
+        ))?;
+        let json = storage(serde_json::to_string(collections))?;
+        storage(
+            stmt.query_map([json], |r| r.get(0))
+                .and_then(|r| r.collect()),
+        )
+    }
+
+    pub fn gallery_summary(
+        &self,
+        collection: usize,
+    ) -> Result<(usize, Option<usize>), IngestError> {
+        storage(self.connection.query_row(
+            "SELECT count(*),max(media_id) FROM collection_media cm
+             WHERE cm.collection_id=?1 AND NOT EXISTS(SELECT 1 FROM agent_reviews r
+             WHERE r.media_id=cm.media_id AND r.decision='recycled')",
+            [collection],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ))
+    }
+
+    /// Dedicated worker connection only. Cancel superseded filters during
+    /// SQLite's scan even if not one row has matched yet.
+    pub fn gallery_search(
+        &self,
+        query: &GalleryQuery,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Vec<(i64, usize)>, IngestError> {
+        self.connection
+            .progress_handler(2048, Some(move || cancel.load(Ordering::Relaxed)));
+        let result = self.gallery_search_rows(query, None);
+        self.connection.progress_handler(0, None::<fn() -> bool>);
+        result
+    }
+
+    /// Passing IDs drives at most one current delta page of rowid seeks.
+    pub fn gallery_search_rows(
+        &self,
+        query: &GalleryQuery,
+        changed: Option<&BTreeSet<usize>>,
+    ) -> Result<Vec<(i64, usize)>, IngestError> {
+        if changed.is_some_and(|ids| ids.len() > 256) || query.tokens.len() > 128 {
+            return Err(IngestError::InvalidMedia);
+        }
+        let order = if query.area {
+            format!("{DIM_W}*{DIM_H}")
+        } else if query.rating {
+            "coalesce((SELECT cast(q.aesthetic*1000 AS integer) FROM media_quality q WHERE q.media_id=m.id),-1)".to_owned()
+        } else {
+            "0".to_owned()
+        };
+        let mut sql = format!("SELECT {order}, m.id FROM ");
+        let mut args: Vec<rusqlite::types::Value> = vec![];
+        if let Some(ids) = changed {
+            sql.push_str("json_each(?) ids CROSS JOIN media m ON m.id=ids.value ");
+            args.push(storage(serde_json::to_string(ids))?.into());
+        } else if let Some(collection) = query.collection {
+            sql.push_str("collection_media cm CROSS JOIN media m ON m.id=cm.media_id AND cm.collection_id=? ");
+            args.push((collection as i64).into());
+        } else {
+            sql.push_str("media m ");
+        }
+        sql.push_str("WHERE NOT EXISTS(SELECT 1 FROM agent_reviews r WHERE r.media_id=m.id AND r.decision='recycled')");
+        if let (Some(_), Some(collection)) = (changed, query.collection) {
+            sql.push_str(" AND EXISTS(SELECT 1 FROM collection_media cm WHERE cm.media_id=m.id AND cm.collection_id=?)");
+            args.push((collection as i64).into());
+        }
+        if let Some(source) = query.source {
+            sql.push_str(
+                " AND EXISTS(SELECT 1 FROM media_sources s WHERE s.media_id=m.id AND s.provider=?)",
+            );
+            args.push(source.to_owned().into());
+        }
+        if query.minimum {
+            sql.push_str(&format!(" AND {DIM_W}>=1600 AND {DIM_H}>=1600"));
+        }
+        for token in &query.tokens {
+            sql.push_str(" AND instr(json_extract(m.metadata,'$.post.tag_string'),?)>0");
+            args.push(token.clone().into());
+        }
+        let condition = match query.review {
+            0 => "1".to_owned(),
+            1 => "m.keep=1".to_owned(),
+            2 => "m.keep=0".to_owned(),
+            3 => format!("NOT {}", generated("tags")),
+            4 => format!("NOT {}", generated("caption")),
+            5 => generated("tags"),
+            6 => generated("caption"),
+            7 => format!("{} AND {}", generated("tags"), generated("caption")),
+            _ => return Err(IngestError::InvalidMedia),
+        };
+        sql.push_str(" AND ");
+        sql.push_str(&condition);
+        sql.push_str(" ORDER BY 1,2");
+        let mut stmt = storage(self.connection.prepare(&sql))?;
+        storage(
+            stmt.query_map(rusqlite::params_from_iter(args), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .and_then(|r| r.collect()),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn directory_uses_covering_index_not_metadata() {
+        let db = SqliteCatalog::in_memory().unwrap();
+        let mut q = db
+            .connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {DIRECTORY}"))
+            .unwrap();
+        let rows = q
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            rows.iter()
+                .any(|s| s.contains("media USING COVERING INDEX")),
+            "{rows:?}"
+        );
+    }
+}

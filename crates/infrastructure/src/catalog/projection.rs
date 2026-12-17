@@ -18,6 +18,8 @@ use bdm_ports::IngestError;
 use rusqlite::{params, Connection};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod gallery;
+pub use gallery::GalleryQuery;
 const PAGE: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +37,7 @@ pub struct DesktopMedia {
 }
 
 pub struct DesktopDelta {
+    pub links_changed: bool,
     pub next: DesktopCursor,
     pub more: bool,
     /// Missing IDs are tombstones, including logical quarantine.
@@ -228,8 +231,10 @@ impl SqliteCatalog {
         let mut jobs = BTreeSet::new();
         let mut downloads = BTreeSet::new();
         let mut rules = false;
+        let mut links_changed = false;
         for event in page.events {
             let id = event.entity_id;
+            links_changed |= event.topic == "membership";
             match event.topic.as_str() {
                 "media" | "source" | "membership" | "annotation" | "quality" | "review" => {
                     media.insert(storage(usize::try_from(id))?);
@@ -292,6 +297,7 @@ impl SqliteCatalog {
         let candidates = pairs.then(|| self.list_candidates()).transpose()?;
         storage(tx.commit())?;
         Ok(Some(DesktopDelta {
+            links_changed,
             next: DesktopCursor {
                 event: page.next_cursor,
                 audit,

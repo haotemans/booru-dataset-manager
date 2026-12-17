@@ -210,6 +210,7 @@ impl BdmApp {
         self.tags.invalidate();
         self.pending_deletion.clear();
         self.review_order.clear();
+        self.ingest.pages = None;
         self.demo = !self.demo;
         self.library = if self.demo {
             Library::demo()
@@ -249,7 +250,32 @@ impl BdmApp {
         self.action_mode = if kind == "优化" { 2 } else { 0 };
         self.action_selected = false;
         self.workflows.optimize_hint.clear();
-        self.action_snapshot = if self.gallery {
+        self.action_snapshot = if let Some(pages) = &self.ingest.pages {
+            let scope = if self.gallery {
+                self.context.map(|id| BTreeSet::from([id]))
+            } else if !self.selected.is_empty() {
+                Some(self.selected.clone())
+            } else {
+                Some(
+                    self.library
+                        .collections(self.prefs.page)
+                        .iter()
+                        .map(|c| c.id)
+                        .collect(),
+                )
+            };
+            if let Some(scope) = scope {
+                match self.scoped_gallery_ids(&scope) {
+                    Ok(ids) => ids,
+                    Err(e) => {
+                        self.form_error = e;
+                        return;
+                    }
+                }
+            } else {
+                pages.active.clone()
+            }
+        } else if self.gallery {
             self.scope_media().iter().map(|m| m.id).collect()
         } else if !self.selected.is_empty() {
             self.associated_media(self.prefs.page, &self.selected)

@@ -3,6 +3,7 @@ use eframe::egui::{self, vec2, RichText, Sense, Stroke};
 use std::collections::BTreeSet;
 
 pub(crate) mod datasets;
+pub(crate) mod paged;
 
 fn collection_search_key(value: &str) -> String {
     value
@@ -128,6 +129,12 @@ impl BdmApp {
                 .skip(self.page_number * self.prefs.page_size)
                 .take(self.prefs.page_size)
                 .collect();
+            if let Err(error) =
+                self.collection_window(&visible.iter().map(|c| c.id).collect::<Vec<_>>())
+            {
+                ui.colored_label(DANGER, error);
+                return;
+            }
             for row in visible.chunks(cols) {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
@@ -475,6 +482,9 @@ impl BdmApp {
         egui::Frame::none().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if search(ui, &mut self.query, "Tag", 260.0).changed() {
+                    if let Some(p) = &mut self.ingest.pages {
+                        p.debounce();
+                    }
                     self.page_number = 0;
                 }
                 egui::ComboBox::from_id_salt("review_filter")
@@ -543,13 +553,30 @@ impl BdmApp {
         });
         ui.add_space(12.0);
         self.training_sets(ui);
-        let (scope_count, total, page, visible) = self.gallery_window();
+        let (scope_count, total, page, visible) = if self.ingest.pages.is_some() {
+            match self.database_window(ui.ctx()) {
+                Ok(Some(w)) => w,
+                Ok(None) => {
+                    ui.colored_label(MUTED, "正在筛选…");
+                    return;
+                }
+                Err(e) => {
+                    ui.colored_label(DANGER, e);
+                    return;
+                }
+            }
+        } else {
+            self.gallery_window()
+        };
         self.page_number = page;
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("{total} / {scope_count}")).color(MUTED));
             if icon_button(ui, "check", "选择筛选结果", false).clicked() {
-                let ids: Vec<_> = self.filtered_media().into_iter().map(|m| m.id).collect();
+                let ids = self.ordered_gallery_ids();
                 self.selected_media.extend(ids);
+            }
+            if self.ingest.pages.is_some() && ui.button("选本页").clicked() {
+                self.selected_media.extend(visible.iter().map(|m| m.id));
             }
             if !self.selected_media.is_empty() {
                 ui.colored_label(ACCENT, format!("已选 {}", self.selected_media.len()));
@@ -557,8 +584,13 @@ impl BdmApp {
                     self.selected_media.clear();
                 }
                 if icon_button(ui, "trash", "移入回收站：先核对清单", false).clicked() {
-                    for id in self.selected_media.clone() {
-                        self.reject_media(id);
+                    if self.ingest.pages.is_some() {
+                        self.pending_deletion
+                            .extend(self.selected_media.iter().copied());
+                    } else {
+                        for id in self.selected_media.clone() {
+                            self.reject_media(id);
+                        }
                     }
                     self.open_deletion_review(None);
                 }
@@ -642,6 +674,7 @@ impl BdmApp {
         }
         ui.add_space(14.0);
         self.pagination(ui, total, "media_pagination");
+        ui.horizontal(|ui| self.jump_id(ui));
     }
 
     fn media_card(&mut self, ui: &mut egui::Ui, m: &Media, width: f32, height: f32) {

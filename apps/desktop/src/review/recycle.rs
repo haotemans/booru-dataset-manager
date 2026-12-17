@@ -165,6 +165,16 @@ impl BdmApp {
         }
         ui.label("保留原件、来源和标注。可从总览的回收站恢复为待定。");
         let busy = self.media_review.recycle.busy();
+        let displayed = self
+            .pending_deletion
+            .iter()
+            .filter(|id| !self.media_review.recycle.skip.contains(id))
+            .copied()
+            .take(64)
+            .collect::<Vec<_>>();
+        if let Err(error) = self.cache_rows(&displayed) {
+            self.media_review.recycle.error = Some(error);
+        }
         let current = self.hold_scope();
         if self
             .media_review

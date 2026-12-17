@@ -996,6 +996,18 @@ impl BdmApp {
             self.workflows.rules = rules;
         }
         self.workflows.candidates = repo.list_candidates().map_err(|e| e.to_string())?;
+        if self.ingest.pages.is_some() {
+            let keys: Vec<_> = self.ingest.stored.keys().copied().collect();
+            for chunk in keys.chunks(256) {
+                let rows = repo
+                    .desktop_rows(&chunk.iter().copied().collect())
+                    .map_err(|e| e.to_string())?;
+                // Apply the regular SHA/texture/manual-review invalidation rules even
+                // when a workflow finishes before another writer's delta is polled.
+                self.apply_rows(rows, Default::default());
+            }
+            return Ok(());
+        }
         self.workflows.artifacts = repo
             .list_artifacts()
             .map_err(|e| e.to_string())?
