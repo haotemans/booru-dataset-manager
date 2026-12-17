@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 import zlib
@@ -188,6 +189,36 @@ class EditPair(unittest.TestCase):
         resumed = call("edit_pair", batch, "--allow-writes")
         self.assertEqual((resumed["published"], resumed["reused"], resumed["files_exported"]), (0, 2, 0))
         self.assertEqual(len(list(store.iterdir())), 2)
+        # Exercise the offline inbox on a real CLI. Preparing never authorizes
+        # semantic output, and changing the operator's saved preview blocks replay.
+        script = Path(__file__).resolve().parents[1] / "scripts/bdm_edit_review.py"
+        inbox, other = root / "inbox", root / "other"
+        inbox.mkdir()
+        other.mkdir()
+
+        def run_queue(command, *flags, code=0):
+            proc = subprocess.run([sys.executable, script, command, "--bdm", bdm, *common, "--queue", inbox,
+                                   *flags], capture_output=True, cwd=root, env=env, timeout=30)
+            self.assertEqual(proc.returncode, code, (proc.stdout[:200], proc.stderr[:200]))
+            return json.loads(proc.stdout) if proc.stdout else None
+
+        prepared = run_queue("prepare")
+        self.assertEqual(prepared["prepared"], 1)
+        self.assertEqual(prepared["files_exported"], 0)
+        publish = ("publish", "--store", other, "--allow-writes")
+        run_queue(*publish, code=2)
+        self.assertEqual(list(other.iterdir()), [])
+        queue_path = inbox / "review.json"
+        queue = json.loads(queue_path.read_bytes())
+        task = queue["tasks"][0]
+        task.update(decision="approved", review=review)
+        queue_path.write_text(json.dumps(queue), encoding="utf-8")
+        self.assertEqual(run_queue(*publish)["published"], 1)
+        self.assertEqual(run_queue(*publish)["reused"], 1)
+        (inbox / task["preview"]).write_bytes(b"modified after review")
+        run_queue(*publish, code=2)
+        self.assertEqual(len(list(other.iterdir())), 1)
+
         # Even a plausible manifest cannot authorize reuse of corrupted pixels.
         (reverse_dir / "target.png").write_bytes(b"corrupt")
         damaged = call("edit_pair", batch, "--allow-writes", code=2)

@@ -66,9 +66,21 @@ bdm edit_pair ... --input inspect.json --output /data/review/comparison.png
 
 ## 批量发布与恢复
 
-同一命令/工具，需启用写入。把上面各条通过审核的 `export` 输入去掉 `action` 和 `store` 放入 `items`，外层为 `{"action":"export_batch","store":"/data/edit-exports","items":[…]}`。每次 1–8 个不同方向，逐对串行处理。重复有向 ID、缺少明确审核等结构错误会拒绝整批。运行期逐项复查图片、审核、预览及计划；部分失败退出 2（MCP isError），读取 `completed`、`failed` 和原始 `index`，已成功项不会回滚。`completed[].instruction_grounded` 是把审核过的区域 `<box>…</box>` 和长指令组合而成，不新增未经核实的描述。
+同一命令/工具，需启用写入。把上面各条通过审核的 `export` 输入去掉 `action` 和 `store` 放入 `items`，外层为 `{"action":"export_batch","store":"/data/edit-exports","items":[…]}`。每次 1–8 个不同方向，逐对串行处理。重复有向 ID、缺少明确审核等结构错误会拒绝整批。运行期逐项复查图片、审核、预览及计划；部分失败退出 2（MCP isError），读取 `completed`、`failed` 和原始 `index`，已成功项不会回滚。`completed[].instruction_grounded` 是把审核过的区域 `<box>…</box>` 和长指令组合而成，只在批量回执里返回，不改变原有 `edit_pairs.jsonl` 格式，不新增未经核实的描述。
 
 原请求重放会重新计算证据，按当前原图再编码，逐个校验已存在的两图和清单，匹配才记为 `reused` 并审计；`published` 只计新增包。需要重新编码所需的临时空间。损坏、缺件、附加文件、链接及证据冲突均不覆盖；改动来源或审核后先重新查看，不可将旧指令自动套用到新版本。普通单条 `export` 仍拒绝重名。训练集划分要全局关联所有来源和已导出的有向对。
+
+### 本地送审收件箱（可选，无网络及模型调用）
+
+使用可信 `bdm`，另建一个空的私有送审目录和一个独立的导出父目录；全部路径均为绝对路径。下例中两步之间**必须实际看图并独立复核语义**。
+
+```sh
+python scripts/bdm_edit_review.py prepare --bdm /opt/bdm --catalog /data/catalog.sqlite3 --project-root /data --library-root /data/library --queue /data/review-01 --source indexed --limit 4
+# 人工或获准宿主完成 /data/review-01/review.json 中的审核，再执行：
+python scripts/bdm_edit_review.py publish --bdm /opt/bdm --catalog /data/catalog.sqlite3 --project-root /data --library-root /data/library --queue /data/review-01 --store /data/edit-exports --allow-writes
+```
+
+`prepare` 只读图库，自动发现一页并逐对保存三联 PNG 和 `review.json`。按每行 `preview` 文件实际查看；不适合或无法确认的设 `decision:"skip"`。通过的设 `decision:"approved"`，并按单条示例填写 `review`，不要更改其余证据。存在 pending 项会拒绝发布。预览损坏请在新的空目录重做；发布中断可复用原送审目录。下一页在新目录加 `--after A B`，A、B 来自 `next_after`。反向需用相同页起点、新目录和 `--reverse` 重新出图。脚本不发送素材、不会自行批准任何候选；外部调用需要另行授权。
 
 ## 边界与复验
 
