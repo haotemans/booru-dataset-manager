@@ -600,7 +600,11 @@ impl BdmApp {
         if matches!(self.dialog,Some(crate::app::Dialog::Media(id)) if !exists(&id)) {
             self.dialog = None;
         }
-        self.ingest.pages = paged.then(|| Pages::from_ids(ids));
+        self.ingest.pages = if paged {
+            Some(Pages::load_or_build(&path, &repo, cursor.event, ids)?)
+        } else {
+            None
+        };
         self.cache_projection(rows);
         for (id, old) in previous {
             if self.ingest.stored.get(&id).is_none_or(|new| {

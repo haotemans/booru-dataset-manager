@@ -10,8 +10,11 @@ use bdm_infrastructure::catalog::{
     SqliteCatalog,
 };
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::Write,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, TryRecvError},
@@ -21,6 +24,10 @@ use std::{
 };
 
 pub(crate) const LIMIT: usize = 256;
+const KEEP_BIT: u8 = 1;
+const OPT_BIT: u8 = 2;
+const CAP_BIT: u8 = 4;
+const BOTH_BITS: u8 = OPT_BIT | CAP_BIT;
 type Rank = (i64, usize);
 type Window = (usize, usize, usize, Vec<Media>);
 struct Pending {
@@ -38,11 +45,104 @@ impl Drop for Pending {
 
 #[derive(Default)]
 pub(crate) struct Pages {
-    pub(crate) active: Vec<usize>,
+    pub(crate) active: Arc<Vec<usize>>,
+    flags: Vec<u8>,
+    pending_total: usize,
+    optimized_total: usize,
+    caption_total: usize,
+    both_total: usize,
+    stats_dirty: bool,
+    last_stats_save: Option<Instant>,
     results: Option<(GalleryQuery, Vec<Rank>)>,
     pending: Option<Pending>,
     debounce: Option<Instant>,
     jump: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StatsCacheFile {
+    version: u32,
+    event_cursor: i64,
+    ids_sha256: String,
+    total: usize,
+    pending: usize,
+    raw_tags: usize,
+    optimized_tags: usize,
+    caption: usize,
+    complete_all_three: usize,
+    flags_rle: String,
+}
+
+pub(crate) fn stats_cache_path(catalog_path: &Path) -> PathBuf {
+    let mut name = catalog_path
+        .file_stem()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| "catalog".into());
+    name.push(".stats.json");
+    catalog_path.with_file_name(name)
+}
+
+fn media_flag(keep: bool, optimized: bool, caption: bool) -> u8 {
+    u8::from(keep) | (u8::from(optimized) * OPT_BIT) | (u8::from(caption) * CAP_BIT)
+}
+
+fn desktop_row_flag(row: &DesktopMedia) -> u8 {
+    let mut opt = false;
+    let mut cap = false;
+    for a in &row.artifacts {
+        match a.kind.as_str() {
+            "tags" => opt = a.is_generated_output(),
+            "caption" => cap = a.is_generated_output(),
+            _ => {}
+        }
+    }
+    media_flag(row.stored.keep, opt, cap)
+}
+
+fn encode_rle(flags: &[u8]) -> String {
+    let mut out = String::new();
+    let mut iter = flags.iter().copied();
+    let Some(mut cur) = iter.next() else {
+        return out;
+    };
+    let mut run = 1_usize;
+    for f in iter {
+        if f == cur {
+            run += 1;
+        } else {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push_str(&format!("{cur}*{run}"));
+            cur = f;
+            run = 1;
+        }
+    }
+    if !out.is_empty() {
+        out.push(',');
+    }
+    out.push_str(&format!("{cur}*{run}"));
+    out
+}
+
+fn decode_rle(rle: &str, expected: usize) -> Option<Vec<u8>> {
+    if expected == 0 {
+        return rle.is_empty().then(Vec::new);
+    }
+    if rle.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(expected);
+    for part in rle.split(',') {
+        let (val_str, count_str) = part.split_once('*')?;
+        let val: u8 = val_str.parse().ok()?;
+        let count: usize = count_str.parse().ok()?;
+        if val > 7 || count == 0 || out.len().checked_add(count)? > expected {
+            return None;
+        }
+        out.resize(out.len() + count, val);
+    }
+    (out.len() == expected).then_some(out)
 }
 
 fn patch(
@@ -76,13 +176,244 @@ fn patch(
     Ok(())
 }
 
+fn write_stats_file(target: &Path, payload: &StatsCacheFile) -> Option<()> {
+    let parent = target.parent()?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).ok()?;
+    serde_json::to_writer_pretty(&mut temp, payload).ok()?;
+    temp.write_all(b"\n").ok()?;
+    temp.persist(target).ok()?;
+    Some(())
+}
+
 impl Pages {
-    pub(crate) fn from_ids(active: Vec<usize>) -> Self {
+    fn from_flags(active: Vec<usize>, flags: Vec<u8>, stats_dirty: bool) -> Self {
+        let mut pending_total = 0;
+        let mut optimized_total = 0;
+        let mut caption_total = 0;
+        let mut both_total = 0;
+        for &f in &flags {
+            if f & KEEP_BIT == 0 {
+                pending_total += 1;
+            }
+            if f & OPT_BIT != 0 {
+                optimized_total += 1;
+            }
+            if f & CAP_BIT != 0 {
+                caption_total += 1;
+            }
+            if f & BOTH_BITS == BOTH_BITS {
+                both_total += 1;
+            }
+        }
         Self {
-            active,
+            active: Arc::new(active),
+            flags,
+            pending_total,
+            optimized_total,
+            caption_total,
+            both_total,
+            stats_dirty,
             ..Default::default()
         }
     }
+
+    pub(crate) fn from_media(media: &[Media]) -> Self {
+        let mut active = Vec::with_capacity(media.len());
+        let mut flags = Vec::with_capacity(media.len());
+        for m in media {
+            active.push(m.id);
+            flags.push(media_flag(m.keep, m.optimized, m.caption));
+        }
+        Self::from_flags(active, flags, true)
+    }
+
+    fn try_cached_flags(
+        catalog_path: &Path,
+        repo: &SqliteCatalog,
+        cursor_event: i64,
+        active: &[usize],
+    ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        let cache_path = stats_cache_path(catalog_path);
+        let Ok(raw) = std::fs::read_to_string(cache_path) else {
+            return Ok(None);
+        };
+        let Ok(cached) = serde_json::from_str::<StatsCacheFile>(&raw) else {
+            return Ok(None);
+        };
+        if cached.version != 1 || cached.ids_sha256 != SqliteCatalog::gallery_ids_digest(active) {
+            return Ok(None);
+        }
+        let Some(mut flags) = decode_rle(&cached.flags_rle, active.len()) else {
+            return Ok(None);
+        };
+        if cached.event_cursor == cursor_event {
+            return Ok(Some((flags, false)));
+        }
+        if cached.event_cursor > cursor_event {
+            return Ok(None);
+        }
+        let Some(updates) = repo
+            .gallery_changed_flags_since(cached.event_cursor, active)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        for (idx, flag) in updates {
+            flags[idx] = flag;
+        }
+        Ok(Some((flags, true)))
+    }
+
+    pub(crate) fn load_or_build(
+        catalog_path: &Path,
+        repo: &SqliteCatalog,
+        cursor_event: i64,
+        active: Vec<usize>,
+    ) -> Result<Self, String> {
+        if let Some((flags, dirty)) =
+            Self::try_cached_flags(catalog_path, repo, cursor_event, &active)?
+        {
+            let mut pages = Self::from_flags(active, flags, dirty);
+            if dirty {
+                pages.flush_stats(catalog_path, cursor_event);
+            } else {
+                pages.last_stats_save = Some(Instant::now());
+            }
+            return Ok(pages);
+        }
+        let flags = repo
+            .gallery_coverage_flags(&active)
+            .map_err(|e| e.to_string())?;
+        let mut pages = Self::from_flags(active, flags, true);
+        pages.flush_stats(catalog_path, cursor_event);
+        Ok(pages)
+    }
+
+    pub(crate) fn coverage(&self) -> [usize; 4] {
+        [
+            self.active.len(),
+            self.optimized_total,
+            self.caption_total,
+            self.both_total,
+        ]
+    }
+
+    pub(crate) fn pending_count(&self) -> usize {
+        self.pending_total
+    }
+
+    fn add_flag(&mut self, f: u8) {
+        if f & KEEP_BIT == 0 {
+            self.pending_total += 1;
+        }
+        if f & OPT_BIT != 0 {
+            self.optimized_total += 1;
+        }
+        if f & CAP_BIT != 0 {
+            self.caption_total += 1;
+        }
+        if f & BOTH_BITS == BOTH_BITS {
+            self.both_total += 1;
+        }
+    }
+
+    fn sub_flag(&mut self, f: u8) {
+        if f & KEEP_BIT == 0 {
+            self.pending_total = self.pending_total.saturating_sub(1);
+        }
+        if f & OPT_BIT != 0 {
+            self.optimized_total = self.optimized_total.saturating_sub(1);
+        }
+        if f & CAP_BIT != 0 {
+            self.caption_total = self.caption_total.saturating_sub(1);
+        }
+        if f & BOTH_BITS == BOTH_BITS {
+            self.both_total = self.both_total.saturating_sub(1);
+        }
+    }
+
+    fn replace_flag(&mut self, idx: usize, next: u8) {
+        let prev = self.flags[idx];
+        if prev != next {
+            self.sub_flag(prev);
+            self.add_flag(next);
+            self.flags[idx] = next;
+            self.stats_dirty = true;
+        }
+    }
+
+    pub(crate) fn set_keep(&mut self, id: usize, keep: bool) {
+        if let Ok(idx) = self.active.binary_search(&id) {
+            let next = if keep {
+                self.flags[idx] | KEEP_BIT
+            } else {
+                self.flags[idx] & !KEEP_BIT
+            };
+            self.replace_flag(idx, next);
+        }
+    }
+
+    pub(crate) fn sync_row(&mut self, id: usize, row: Option<&DesktopMedia>) -> bool {
+        match (self.active.binary_search(&id), row) {
+            (Ok(idx), Some(media)) => {
+                self.replace_flag(idx, desktop_row_flag(media));
+                false
+            }
+            (Ok(idx), None) => {
+                Arc::make_mut(&mut self.active).remove(idx);
+                let old = self.flags.remove(idx);
+                self.sub_flag(old);
+                self.stats_dirty = true;
+                true
+            }
+            (Err(idx), Some(media)) => {
+                let flag = desktop_row_flag(media);
+                Arc::make_mut(&mut self.active).insert(idx, id);
+                self.flags.insert(idx, flag);
+                self.add_flag(flag);
+                self.stats_dirty = true;
+                true
+            }
+            (Err(_), None) => false,
+        }
+    }
+
+    pub(crate) fn flush_stats(&mut self, catalog_path: &Path, cursor_event: i64) {
+        let target = stats_cache_path(catalog_path);
+        let payload = StatsCacheFile {
+            version: 1,
+            event_cursor: cursor_event,
+            ids_sha256: SqliteCatalog::gallery_ids_digest(&self.active),
+            total: self.active.len(),
+            pending: self.pending_total,
+            raw_tags: self.active.len(),
+            optimized_tags: self.optimized_total,
+            caption: self.caption_total,
+            complete_all_three: self.both_total,
+            flags_rle: encode_rle(&self.flags),
+        };
+        if write_stats_file(&target, &payload).is_some() {
+            self.stats_dirty = false;
+            self.last_stats_save = Some(Instant::now());
+        }
+    }
+
+    pub(crate) fn maybe_flush_stats(
+        &mut self,
+        catalog_path: &Path,
+        cursor_event: i64,
+        force: bool,
+    ) {
+        if self.stats_dirty
+            && (force
+                || self
+                    .last_stats_save
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(1)))
+        {
+            self.flush_stats(catalog_path, cursor_event);
+        }
+    }
+
     pub(crate) fn has(&self, id: usize) -> bool {
         self.active.binary_search(&id).is_ok()
     }
@@ -94,6 +425,7 @@ impl Pages {
         if rows.is_empty() {
             return Ok(false);
         }
+        self.stats_dirty = true;
         let changed = rows.keys().copied().collect::<BTreeSet<_>>();
         if let Some((query, results)) = &mut self.results {
             patch(repo, query, results, &changed)?;
@@ -106,17 +438,7 @@ impl Pages {
         }
         let mut membership_changed = false;
         for (&id, row) in rows {
-            match (self.active.binary_search(&id), row.is_some()) {
-                (Ok(i), false) => {
-                    self.active.remove(i);
-                    membership_changed = true;
-                }
-                (Err(i), true) => {
-                    self.active.insert(i, id);
-                    membership_changed = true;
-                }
-                _ => {}
-            }
+            membership_changed |= self.sync_row(id, row.as_ref());
         }
         Ok(membership_changed)
     }
@@ -359,6 +681,32 @@ impl BdmApp {
         Some(p.window_ids(page * size, size, self.sort == 1))
     }
 
+    /// The toolbar adds the exact installed result to the current selection.
+    /// Never resolve a pending filter against the unfiltered directory.
+    pub(super) fn select_gallery_results(&mut self) {
+        let Some(pages) = &self.ingest.pages else {
+            self.selected_media.extend(self.ordered_gallery_ids());
+            return;
+        };
+        if !self.gallery || pages.pending.is_some() {
+            return;
+        }
+        let query = self.gallery_query();
+        let ids = match &pages.results {
+            None if query == GalleryQuery::default() => Arc::clone(&pages.active),
+            Some((installed, ranks)) if installed == &query => {
+                let mut ids: Vec<_> = ranks.iter().map(|&(_, id)| id).collect();
+                if query.area || query.rating {
+                    ids.sort_unstable();
+                }
+                ids.dedup();
+                Arc::new(ids)
+            }
+            _ => return,
+        };
+        self.selected_media.include_directory(ids);
+    }
+
     pub(crate) fn ordered_gallery_ids(&self) -> Vec<usize> {
         if let Some(pages) = &self.ingest.pages {
             if self.gallery {
@@ -436,5 +784,94 @@ impl BdmApp {
             .filter_map(|id| self.review_media(id).cloned())
             .collect();
         Ok(Some((scope, total, page, cards)))
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    fn projection(ids: Vec<usize>) -> BdmApp {
+        let mut app = BdmApp::from_preferences(Default::default(), false, None);
+        app.gallery = true;
+        let flags = vec![0; ids.len()];
+        app.ingest.pages = Some(Pages::from_flags(ids, flags, false));
+        app
+    }
+
+    #[test]
+    fn full_scope_is_frozen_until_the_next_explicit_select() {
+        let mut app = projection(vec![1, 3, 5, 7]);
+        app.selected_media.insert(3);
+        app.select_gallery_results();
+        assert_eq!(app.selected_media, BTreeSet::from([1, 3, 5, 7]));
+        assert!(app.selected_media.remove(&5));
+        // Insertions must not join either the live selection or a previously
+        // inspected set. Incremental removals go through apply_rows.
+        let active = Arc::make_mut(&mut app.ingest.pages.as_mut().unwrap().active);
+        active.push(9);
+        active.remove(1);
+        app.apply_rows(BTreeMap::from([(3, None)]), BTreeMap::new());
+        assert_eq!(app.selected_media, BTreeSet::from([1, 7]));
+        assert!(!app.selected_media.contains(&9));
+        app.pending_deletion
+            .extend(app.selected_media.iter().copied());
+        app.select_gallery_results();
+        assert_eq!(app.pending_deletion, BTreeSet::from([1, 7]));
+        assert!(app.selected_media.contains(&9));
+        assert!(app.selected_media.contains(&5));
+    }
+
+    #[test]
+    fn rank_order_is_not_identity_and_pending_filters_never_select_the_entire_library() {
+        let mut app = projection(vec![1, 3, 5, 7, 9]);
+        app.selected_media.insert(1);
+        app.sort = 2;
+        app.query = "blue".into();
+        app.select_gallery_results();
+        assert_eq!(app.selected_media, BTreeSet::from([1]));
+        let query = app.gallery_query();
+        app.ingest.pages.as_mut().unwrap().results = Some((query, vec![(10, 7), (20, 5), (20, 9)]));
+        app.select_gallery_results();
+        assert_eq!(app.selected_media, BTreeSet::from([1, 5, 7, 9]));
+        app.selected_media.remove(&5);
+        app.query = "orange".into();
+        app.select_gallery_results();
+        assert_eq!(app.selected_media, BTreeSet::from([1, 7, 9]));
+        let query = app.gallery_query();
+        app.ingest.pages.as_mut().unwrap().results = Some((query, vec![(10, 3), (20, 9)]));
+        app.select_gallery_results();
+        assert_eq!(app.selected_media, BTreeSet::from([1, 3, 7, 9]));
+    }
+
+    #[test]
+    #[ignore = "explicit multi-size selection benchmark, controller only"]
+    fn million_selection_comparison() {
+        for n in [1_000, 10_000, 50_000, 100_000, 500_000, 1_000_000] {
+            let mut app = projection((1..=n).collect());
+            for round in 0..=20 {
+                app.selected_media.clear();
+                let mut previous = BTreeSet::new();
+                let start = Instant::now();
+                previous.extend(app.ordered_gallery_ids());
+                let old = start.elapsed();
+                let start = Instant::now();
+                app.select_gallery_results();
+                let new = start.elapsed();
+                // Do not include downstream export or deletion materialization
+                // in the controller latency sample; compare every ID afterwards.
+                assert_eq!(app.selected_media, previous);
+                assert!(app.ingest.stored.is_empty());
+                assert_eq!(
+                    Arc::strong_count(&app.ingest.pages.as_ref().unwrap().active),
+                    2
+                );
+                println!(
+                    "selected={n} round={round} old_ns={} new_ns={}",
+                    old.as_nanos(),
+                    new.as_nanos()
+                );
+            }
+        }
     }
 }

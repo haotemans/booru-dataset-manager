@@ -156,6 +156,20 @@ fn original(m: &StoredMedia, settings: &Settings) -> Result<PathBuf, IngestError
     }
     Ok(path)
 }
+fn artifact_from_row(
+    r: &rusqlite::Row<'_>,
+    id: i64,
+) -> rusqlite::Result<crate::workflows::TextArtifact> {
+    Ok(crate::workflows::TextArtifact {
+        media_id: id,
+        kind: r.get(0)?,
+        content: r.get(1)?,
+        state: r.get(2)?,
+        reviewed: r.get(3)?,
+        provenance: r.get(4)?,
+    })
+}
+
 fn artifacts(
     repo: &SqliteCatalog,
     id: i64,
@@ -163,16 +177,7 @@ fn artifacts(
     let mut query = storage(repo.connection.prepare("SELECT kind,content,state,reviewed,provenance FROM text_artifacts WHERE media_id=?1 AND is_current=1"))?;
     storage(
         query
-            .query_map([id], |r| {
-                Ok(crate::workflows::TextArtifact {
-                    media_id: id,
-                    kind: r.get(0)?,
-                    content: r.get(1)?,
-                    state: r.get(2)?,
-                    reviewed: r.get(3)?,
-                    provenance: r.get(4)?,
-                })
-            })
+            .query_map([id], |r| artifact_from_row(r, id))
             .and_then(|rows| rows.collect()),
     )
 }
@@ -284,9 +289,14 @@ fn review_summary(repo: &SqliteCatalog, m: &StoredMedia) -> Result<Value, Ingest
     let Some(review) = repo.agent_review_value(m.id)? else {
         return Ok(Value::Null);
     };
-    let report = &review["report"];
-    let current = review["image_sha256"] == m.sha256;
-    let mut summary = json!({"decision":review["decision"],"current":current,"stage":report["stage"],
+    Ok(summarize_review(
+        review["image_sha256"] == m.sha256,
+        &review["decision"],
+        &review["report"],
+    ))
+}
+fn summarize_review(current: bool, decision: &Value, report: &Value) -> Value {
+    let mut summary = json!({"decision":decision,"current":current,"stage":report["stage"],
         "crop_candidate":report["crop_candidate"],"requires_final_assessment":report["stage"]=="preliminary",
         "aesthetic":report["aesthetic"],"training_suitability":report["training_suitability"],
         "reason":report["reason"].as_str().unwrap_or("").chars().take(160).collect::<String>()});
@@ -295,7 +305,7 @@ fn review_summary(repo: &SqliteCatalog, m: &StoredMedia) -> Result<Value, Ingest
         summary["human_override"] = report["human_override"].clone();
         summary["annotation_hold"] = json!(report["annotation_hold"].is_object());
     }
-    Ok(summary)
+    summary
 }
 fn page(mut rows: Vec<Value>, field: &str) -> ServiceReply {
     // Serialize each row once, counting the array brackets and commas.
@@ -388,6 +398,9 @@ pub(super) fn collections(
     )?;
     Ok(page(rows, "collections"))
 }
+mod list_page;
+#[cfg(test)]
+mod list_tests;
 pub(super) fn list(
     repo: &mut SqliteCatalog,
     settings: &Settings,
@@ -402,15 +415,10 @@ pub(super) fn list(
     } else {
         None
     };
-    let mut rows = Vec::new();
     if let Some(queue) = args.curation_queue {
         return curation::page(repo, queue, collection, args.after_id, limit);
     }
-    for m in repo.media_page(collection, args.after_id, limit)? {
-        let id = m.id;
-        let existing = artifacts(repo, id)?;
-        rows.push(json!({"id":m.id,"sha256":m.sha256,"dimensions":m.dimensions(),"keep":m.keep,"artist":m.post.tag_string_artist,"in_configured_library":checked_path(&m.path,settings).is_ok(),"caption_complete":existing.iter().any(|a|a.kind=="caption"&&a.state=="complete"&&!a.content.is_empty()),"tags_generated":existing.iter().any(|a|a.kind=="tags"&&a.is_generated_output()),"tags_complete":existing.iter().any(|a|a.kind=="tags"&&a.state=="complete"&&a.is_generated_output()),"agent_review":review_summary(repo,&m)?}));
-    }
+    let rows = list_page::rows(repo, settings, collection, args.after_id, limit)?;
     Ok(page(rows, "images"))
 }
 

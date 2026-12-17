@@ -1,6 +1,7 @@
 //! Virtual training sets are references, never download collections or deletion marks.
 #[cfg(any(debug_assertions, test))]
 pub(crate) mod capture;
+mod intake;
 mod recipe;
 #[cfg(test)]
 mod tests;
@@ -139,6 +140,7 @@ struct Review {
 pub(crate) struct Panel {
     scope: Scope,
     recipe: recipe::Editor,
+    intake: Option<intake::Editor>,
     name: String,
     view: Option<View>,
     busy: Option<Receiver<Result<Loaded>>>,
@@ -154,6 +156,7 @@ impl Panel {
         Self {
             scope,
             recipe: recipe::Editor::default(),
+            intake: None,
             name: String::new(),
             view: None,
             busy: None,
@@ -213,6 +216,14 @@ impl Panel {
     }
 
     fn show(&mut self, app: &mut BdmApp, ui: &mut egui::Ui) {
+        if let Some(editor) = &mut self.intake {
+            if editor.show(app, &self.scope, ui) {
+                let id = editor.dataset_id();
+                self.intake = None;
+                self.start(ui.ctx(), detail(id, None, 0));
+            }
+            return;
+        }
         if self.recipe.open {
             self.recipe.show(app, &self.scope, ui);
             return;
@@ -317,6 +328,13 @@ impl Panel {
                         action = Some(first());
                     }
                     ui.strong(format!("#{id} · {} 张 · v{rev}", dataset.member_count));
+                    if ui
+                        .button("本地导入")
+                        .on_hover_text("预检图像，可选同名 TXT；确认后保留源文件")
+                        .clicked()
+                    {
+                        self.intake = Some(intake::Editor::new(id, rev));
+                    }
                     if ui.button("刷新成员").clicked() {
                         action = Some(detail(id, None, 0));
                     }
@@ -381,12 +399,12 @@ impl Panel {
                 }
                 let selected = &app.selected_media;
                 if let Some(review) = &self.review {
-                    let source = if review.adding {
-                        selected
+                    let changed = if review.adding {
+                        selected != &review.ids
                     } else {
-                        &self.marked
+                        self.marked != review.ids
                     };
-                    if &review.ids != source {
+                    if changed {
                         self.review = None;
                         ui.colored_label(DANGER, "选择已变化，已取消确认。");
                     } else {
@@ -394,12 +412,12 @@ impl Panel {
                         let op = if adding { "加入" } else { "移出" };
                         ui.label(format!(
                             "训练集 #{id}：{op} {} 张，仅修改引用，原图不变。",
-                            source.len()
+                            review.ids.len()
                         ));
                         if !adding
                             && dataset
                                 .cover_media_id
-                                .is_some_and(|c| source.contains(&(c as usize)))
+                                .is_some_and(|c| review.ids.contains(&(c as usize)))
                         {
                             ui.colored_label(DANGER, "本次移出含封面，训练集封面会被清空。");
                         }
@@ -446,7 +464,7 @@ impl Panel {
                         {
                             self.review = Some(Review {
                                 adding: true,
-                                ids: selected.clone(),
+                                ids: selected.iter().copied().collect(),
                             });
                         }
                         if ui
@@ -504,10 +522,11 @@ impl BdmApp {
         }
         ui.push_id("training-sets", |ui| {
             let exporting = self.dataset_panel.as_ref().is_some_and(|p| p.recipe.open);
-            let busy = self
-                .dataset_panel
-                .as_ref()
-                .is_some_and(|p| p.recipe.busy() || p.busy.is_some());
+            let busy = self.dataset_panel.as_ref().is_some_and(|p| {
+                p.recipe.busy()
+                    || p.busy.is_some()
+                    || p.intake.as_ref().is_some_and(intake::Editor::busy)
+            });
             ui.add_enabled_ui(!busy, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if ui

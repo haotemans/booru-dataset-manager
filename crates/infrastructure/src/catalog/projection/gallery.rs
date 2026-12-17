@@ -1,8 +1,9 @@
 //! A compact rank directory for desktop random jumps. Never transfer original
 //! metadata or artifact bodies while building the directory.
-use super::{current_media, DesktopMedia, SqliteCatalog};
+use super::{changes, current_media, DesktopMedia, SqliteCatalog};
 use crate::ingest::storage;
 use bdm_ports::IngestError;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -116,6 +117,119 @@ impl SqliteCatalog {
         }
         ids.sort_unstable();
         Ok(ids)
+    }
+
+    pub fn gallery_ids_digest(ids: &[usize]) -> String {
+        let mut hasher = Sha256::new();
+        for &id in ids {
+            hasher.update((id as u64).to_le_bytes());
+        }
+        format!("{:x}", hasher.finalize())
+    }
+
+    /// Bitmask flags aligned 1:1 with `ids` (sorted ascending):
+    /// bit 0 (`1`) = `keep`, bit 1 (`2`) = generated `tags`, bit 2 (`4`) = generated `caption`.
+    pub fn gallery_coverage_flags(&self, ids: &[usize]) -> Result<Vec<u8>, IngestError> {
+        let mut flags = vec![0_u8; ids.len()];
+        if ids.is_empty() {
+            return Ok(flags);
+        }
+        let mut stmt = storage(
+            self.connection
+                .prepare("SELECT id FROM media WHERE keep != 0"),
+        )?;
+        let mut rows = storage(stmt.query([]))?;
+        while let Some(row) = storage(rows.next())? {
+            let id: usize = storage(row.get(0))?;
+            if let Ok(index) = ids.binary_search(&id) {
+                flags[index] |= 1;
+            }
+        }
+        let mut stmt = storage(self.connection.prepare(
+            "SELECT media_id, kind FROM text_artifacts
+             WHERE is_current = 1
+               AND kind IN ('tags', 'caption')
+               AND state IN ('complete', 'needs_review')
+               AND provenance NOT IN ('', 'local-normalization-v1')
+               AND trim(content, char(9, 10, 11, 12, 13, 32)) <> ''",
+        ))?;
+        let mut rows = storage(stmt.query([]))?;
+        while let Some(row) = storage(rows.next())? {
+            let id: usize = storage(row.get(0))?;
+            if let Ok(index) = ids.binary_search(&id) {
+                let kind: String = storage(row.get(1))?;
+                flags[index] |= if kind == "tags" { 2 } else { 4 };
+            }
+        }
+        Ok(flags)
+    }
+
+    /// Incremental flag updates for active `ids` when `ids_digest` has not changed.
+    pub fn gallery_changed_flags_since(
+        &self,
+        after_event: i64,
+        ids: &[usize],
+    ) -> Result<Option<Vec<(usize, u8)>>, IngestError> {
+        if after_event < 0 {
+            return Ok(None);
+        }
+        let tx = storage(self.connection.unchecked_transaction())?;
+        let mut cursor = after_event;
+        let mut touched = BTreeSet::new();
+        loop {
+            let page = changes::read_page(&tx, cursor, 256)?;
+            if page.snapshot_required {
+                return Ok(None);
+            }
+            for event in page.events {
+                match event.topic.as_str() {
+                    "media" | "annotation" | "review" => {
+                        if let Ok(id) = usize::try_from(event.entity_id) {
+                            let _ = ids.binary_search(&id).map(|_| touched.insert(id));
+                        }
+                    }
+                    "source" | "membership" | "quality" | "collection" | "download" | "job"
+                    | "tag_rules" | "handoff" | "work" => {}
+                    _ => return Ok(None),
+                }
+            }
+            cursor = page.next_cursor;
+            if cursor >= page.head {
+                break;
+            }
+        }
+        if touched.is_empty() {
+            storage(tx.commit())?;
+            return Ok(Some(Vec::new()));
+        }
+        let sql = format!(
+            "SELECT m.id, m.keep, {}, {}
+             FROM json_each(?1) ids CROSS JOIN media m ON m.id=ids.value
+             WHERE NOT EXISTS(SELECT 1 FROM agent_reviews r
+                              WHERE r.media_id=m.id AND r.decision='recycled')",
+            generated("tags"),
+            generated("caption")
+        );
+        let mut stmt = storage(tx.prepare(&sql))?;
+        let mut updates = Vec::with_capacity(touched.len());
+        let list: Vec<_> = touched.into_iter().collect();
+        for chunk in list.chunks(256) {
+            let json = storage(serde_json::to_string(chunk))?;
+            let mut rows = storage(stmt.query([json]))?;
+            while let Some(row) = storage(rows.next())? {
+                let id: usize = storage(row.get(0))?;
+                if let Ok(index) = ids.binary_search(&id) {
+                    let keep: bool = storage(row.get(1))?;
+                    let opt: bool = storage(row.get(2))?;
+                    let cap: bool = storage(row.get(3))?;
+                    let flag = u8::from(keep) | (u8::from(opt) * 2) | (u8::from(cap) * 4);
+                    updates.push((index, flag));
+                }
+            }
+        }
+        drop(stmt);
+        storage(tx.commit())?;
+        Ok(Some(updates))
     }
 
     pub fn desktop_rows(

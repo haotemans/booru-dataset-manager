@@ -569,6 +569,69 @@ fn file_check_is_bounded_and_late_replies_do_not_cross_paths() {
     assert!(!f.app.agent_sync.checks.interrupted);
 }
 
+// The template is synthetic metadata pointing to ONE local fixture, not a
+// collection of decoded images. Populate only fresh temporary databases.
+fn seed_controller(f: &Fixture, db: &rusqlite::Connection, count: usize) {
+    assert!(count >= 2);
+    let template = serde_json::json!({
+        "id": 0, "path": f.media.path, "thumbnail": "fixture-thumb.png", "sha256": "0".repeat(64),
+        "collections": [], "keep": false, "post": {
+            "id": 1, "file_size": 1024, "image_width": 1024, "image_height": 1024,
+            "tag_string": "artist sky", "tag_string_artist": "artist", "tag_string_character": "",
+            "rating": "g", "is_deleted": false
+        }
+    })
+    .to_string();
+    db.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<?2)
+        INSERT INTO media(id,md5,metadata) SELECT i,printf('%032x',i),?1 FROM n",
+        rusqlite::params![template, count],
+    )
+    .unwrap();
+}
+
+// Keep the one-million delta assertions below independent of this optional
+// timing probe. Sizes run sequentially; the previous temporary DB is dropped.
+#[test]
+#[ignore = "V4 controller projection timings; requires >=2 GiB free temporary space"]
+fn controller_projection_matrix() {
+    for count in [1_000, 10_000, 50_000, 100_000, 500_000, 1_000_000] {
+        let mut f = fixture();
+        let db = f.connection();
+        seed_controller(&f, &db, count);
+        f.app.dialog = None;
+        f.app.gallery = true;
+        f.app.prefs.page_size = 50;
+        let pages = count / 50;
+        for round in 0..=20 {
+            f.app.page_number = 0;
+            let before = Instant::now();
+            f.app.reload_media().unwrap();
+            let projection_us = before.elapsed().as_micros();
+            assert_eq!(f.app.ingest.pages.as_ref().unwrap().active.len(), count);
+            assert_eq!(f.app.ingest.stored.len(), 50);
+            let rank = match round % 4 {
+                0 => pages - 1,
+                1 => pages / 2,
+                2 => pages / 4,
+                _ => 1,
+            };
+            f.app.page_number = rank;
+            let before = Instant::now();
+            let (scope, total, page, cards) = f.app.database_window(&f.ctx).unwrap().unwrap();
+            let page_us = before.elapsed().as_micros();
+            assert_eq!((scope, total, page, cards.len()), (count, count, rank, 50));
+            assert_eq!(cards[0].id, count - rank * 50);
+            assert_eq!(cards[49].id, count - rank * 50 - 49);
+            assert!(f.app.ingest.stored.len() <= crate::gallery::paged::LIMIT);
+            println!(
+                "projection rows={count} round={round} projection_us={projection_us} page={rank} page_us={page_us} cached={}",
+                f.app.ingest.stored.len()
+            );
+        }
+    }
+}
+
 // Synthetic metadata shares a single real file path; this measures controller
 // synchronization only, not decoding/rendering one million images.
 #[test]
@@ -587,21 +650,7 @@ fn million_row_desktop_delta() {
     }
     let mut f = fixture();
     let db = f.connection();
-    let template = serde_json::json!({
-        "id": 0, "path": f.media.path, "thumbnail": "fixture-thumb.png", "sha256": "0".repeat(64),
-        "collections": [], "keep": false, "post": {
-            "id": 1, "file_size": 1024, "image_width": 1024, "image_height": 1024,
-            "tag_string": "artist sky", "tag_string_artist": "artist", "tag_string_character": "",
-            "rating": "g", "is_deleted": false
-        }
-    })
-    .to_string();
-    db.execute(
-        "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<1000000)
-        INSERT INTO media(id,md5,metadata) SELECT i,printf('%032x',i),?1 FROM n",
-        [template],
-    )
-    .unwrap();
+    seed_controller(&f, &db, 1_000_000);
     db.execute(
         "INSERT INTO text_artifacts(media_id,kind,content,sha256,provenance,state)
         SELECT id,'tags','seed','hash','manual','complete' FROM media WHERE id>999000",
@@ -997,4 +1046,83 @@ fn keyboard_selection_freezes_only_visible_cards_and_preserves_prior_pages() {
     assert!(f.app.selected_media.contains(&300));
     assert!(!f.app.selected_media.contains(&251));
     assert!((2..51).contains(&f.app.selected_media.len()));
+}
+
+#[test]
+fn paged_coverage_summary_persists_json_and_tracks_deltas() {
+    let mut f = fixture();
+    f.app.dialog = None;
+    f.app.prefs.page_size = 50;
+    let path = f.app.catalog.path.clone().unwrap();
+    let stats_path = crate::gallery::paged::stats_cache_path(&path);
+    let db = f.connection();
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<300)
+         INSERT INTO media(id,md5,metadata) SELECT i,printf('%032x',i),m.metadata
+         FROM n CROSS JOIN media m WHERE m.id=1;
+         UPDATE media SET keep=1 WHERE id<=40;
+         DELETE FROM text_artifacts;
+         INSERT INTO text_artifacts(media_id,kind,content,sha256,provenance,state)
+         SELECT id,'tags','norm','h','local-normalization-v1','complete'
+         FROM media WHERE id<=100;
+         UPDATE text_artifacts SET is_current=0 WHERE media_id<=60 AND kind='tags';
+         INSERT INTO text_artifacts(media_id,kind,content,sha256,provenance,state)
+         SELECT id,'tags','opt','h','mcp-test','complete'
+         FROM media WHERE id<=60;
+         INSERT INTO text_artifacts(media_id,kind,content,sha256,provenance,state)
+         SELECT id,'caption','cap','h','mcp-test','complete'
+         FROM media WHERE id BETWEEN 41 AND 120;",
+    )
+    .unwrap();
+    f.app.reload_media().unwrap();
+    assert_eq!(f.app.ingest.stored.len(), 50);
+    let pages = f.app.ingest.pages.as_ref().unwrap();
+    assert_eq!(pages.coverage(), [300, 60, 80, 20]);
+    assert_eq!(pages.pending_count(), 260);
+
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&stats_path).unwrap()).unwrap();
+    assert_eq!(saved["total"], 300);
+    assert_eq!(saved["pending"], 260);
+    assert_eq!(saved["raw_tags"], 300);
+    assert_eq!(saved["optimized_tags"], 60);
+    assert_eq!(saved["caption"], 80);
+    assert_eq!(saved["complete_all_three"], 20);
+
+    db.execute_batch(
+        "INSERT INTO text_artifacts(media_id,kind,content,sha256,provenance,state)
+         VALUES(5,'caption','cap5','h','mcp-test','complete');
+         UPDATE text_artifacts SET is_current=0 WHERE media_id=70 AND kind='tags';
+         INSERT INTO text_artifacts(media_id,kind,content,sha256,provenance,state)
+         VALUES(70,'tags','opt70','h','mcp-test','complete');
+         UPDATE media SET keep=1 WHERE id=200;
+         DELETE FROM media WHERE id=201;",
+    )
+    .unwrap();
+    f.tick();
+    f.app.flush_paged_stats(true);
+    let pages = f.app.ingest.pages.as_ref().unwrap();
+    assert_eq!(pages.coverage(), [299, 61, 81, 22]);
+    assert_eq!(pages.pending_count(), 258);
+
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&stats_path).unwrap()).unwrap();
+    assert_eq!(saved["total"], 299);
+    assert_eq!(saved["pending"], 258);
+    assert_eq!(saved["optimized_tags"], 61);
+    assert_eq!(saved["caption"], 81);
+    assert_eq!(saved["complete_all_three"], 22);
+
+    // Offline catch-up when annotations change while the desktop is closed.
+    db.execute_batch(
+        "INSERT INTO text_artifacts(media_id,kind,content,sha256,provenance,state)
+         VALUES(10,'caption','cap10','h','mcp-test','complete');",
+    )
+    .unwrap();
+    let mut reopened = BdmApp::from_preferences(crate::model::Preferences::default(), false, None);
+    reopened.prefs.page_size = 50;
+    reopened.open_catalog(&path);
+    let pages = reopened.ingest.pages.as_ref().unwrap();
+    assert_eq!(pages.coverage(), [299, 61, 82, 23]);
+    assert_eq!(pages.pending_count(), 258);
 }

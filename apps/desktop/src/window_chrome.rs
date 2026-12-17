@@ -4,6 +4,7 @@ use eframe::egui::{self, pos2, vec2, Align2, Rect, Sense, Stroke, ViewportComman
 
 const TITLE_HEIGHT: f32 = 40.0;
 const BUTTON_WIDTH: f32 = 48.0;
+const BRAND_SIZE: f32 = 24.0;
 
 pub fn content_rect(ctx: &egui::Context) -> Rect {
     let mut rect = ctx.screen_rect();
@@ -77,16 +78,32 @@ fn show_windows(ctx: &egui::Context) {
             } else if drag.drag_started_by(egui::PointerButton::Primary) {
                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);
             }
-            let brand =
-                Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), vec2(22.0, 22.0));
-            paint_brand(ui, brand);
-            ui.painter().text(
-                pos2(rect.left() + 44.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                crate::paths::window_title(),
-                medium(13.0),
-                INK,
+            let brand = Rect::from_center_size(
+                pos2(rect.left() + 24.0, rect.center().y),
+                vec2(BRAND_SIZE, BRAND_SIZE),
             );
+            paint_brand(ui, brand);
+            let over_brand = drag
+                .hover_pos()
+                .is_some_and(|pos| brand.expand(4.0).contains(pos));
+            let reveal = ctx.animate_bool(ui.id().with("brand-reveal"), over_brand);
+            // This is painted inside the existing drag target, not a second hit target.
+            if reveal > 0.0 {
+                ui.painter().text(
+                    pos2(rect.left() + 41.0 + reveal * 3.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "BDM",
+                    medium(13.0),
+                    INK.gamma_multiply(reveal),
+                );
+            }
+            if crate::paths::viewing_received_catalog() {
+                ui.painter().circle_filled(
+                    pos2(brand.right() + 5.0, brand.center().y),
+                    2.5,
+                    ACCENT,
+                );
+            }
 
             for (index, label) in [
                 "最小化",
@@ -308,7 +325,7 @@ mod tests {
                 .find_map(|shape| match &shape.shape {
                     egui::Shape::Mesh(mesh)
                         if mesh.calc_bounds()
-                            == Rect::from_center_size(pos2(24., 20.), vec2(22., 22.)) =>
+                            == Rect::from_center_size(pos2(24., 20.), vec2(24., 24.)) =>
                     {
                         Some(mesh.texture_id)
                     }
@@ -544,5 +561,26 @@ mod tests {
         assert!(output.viewport_output[&egui::ViewportId::ROOT]
             .commands
             .contains(&ViewportCommand::StartDrag));
+    }
+}
+
+#[cfg(all(test, bdm_brand_icon))]
+#[test]
+fn titlebar_reuses_brand_texture_at_each_pixel_density() {
+    let ctx = egui::Context::default();
+    for scale in [1.0, 2.0, 1.0, 2.0] {
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(scale);
+        let _ = ctx.run(input, |_| {});
+        let first =
+            brand_texture(&ctx, BRAND_SIZE * scale).expect("packaged brand PNG must decode");
+        let second = brand_texture(&ctx, BRAND_SIZE * scale).unwrap();
+        let expected = if scale == 1.0 { 32 } else { 48 };
+        assert_eq!(first.size(), [expected, expected]);
+        assert_eq!(first.id(), second.id());
     }
 }

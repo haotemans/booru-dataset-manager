@@ -34,9 +34,15 @@ pub(crate) fn storage<T, E: std::fmt::Debug + 'static>(
 ) -> Result<T, IngestError> {
     result.map_err(|error| {
         let value = &error as &dyn std::any::Any;
-        if let Some(rusqlite::Error::SqliteFailure(code, _)) =
-            value.downcast_ref::<rusqlite::Error>()
-        {
+        // The shared volume ledger bridges errors through io::Error. Preserve
+        // the SQLite classification without exposing its message or any path.
+        let io_error = value.downcast_ref::<std::io::Error>();
+        let sqlite_error = value.downcast_ref::<rusqlite::Error>().or_else(|| {
+            io_error
+                .and_then(std::io::Error::get_ref)
+                .and_then(|source| source.downcast_ref::<rusqlite::Error>())
+        });
+        if let Some(rusqlite::Error::SqliteFailure(code, _)) = sqlite_error {
             if code.code == rusqlite::ErrorCode::DiskFull {
                 return IngestError::DiskFull;
             }
@@ -51,7 +57,7 @@ pub(crate) fn storage<T, E: std::fmt::Debug + 'static>(
                 code.code, code.extended_code
             ));
         }
-        if let Some(error) = value.downcast_ref::<std::io::Error>() {
+        if let Some(error) = io_error {
             if matches!(
                 error.kind(),
                 std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
@@ -914,6 +920,21 @@ impl SqliteCatalog {
 
 mod local_preflight;
 pub use local_preflight::{LocalDisposition, LocalImportCheck, LocalImportPreview};
+
+/// New desktop pairing requires ordinary files, including on Windows
+/// where directory reparse checks alone cannot detect hard-linked input.
+pub(crate) fn present_local_input(path: &Path) -> Result<bool, IngestError> {
+    let exists = publication::present(path, false)?;
+    #[cfg(windows)]
+    if exists {
+        let file = storage(fs::File::open(path))?;
+        let info = storage(winapi_util::file::information(&file))?;
+        if info.number_of_links() != 1 || info.file_attributes() & 0x400 != 0 {
+            return Err(IngestError::Integrity);
+        }
+    }
+    Ok(exists)
+}
 
 pub struct LocalImportSpec {
     pub path: PathBuf,

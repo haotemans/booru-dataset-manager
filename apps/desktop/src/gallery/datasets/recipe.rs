@@ -46,6 +46,27 @@ struct Progress {
     total: usize,
 }
 
+#[cfg(test)]
+struct WorkerProbe {
+    task: &'static str,
+    stage: AtomicUsize,
+}
+
+#[cfg(test)]
+impl WorkerProbe {
+    fn stage(&self) -> &'static str {
+        match self.stage.load(Ordering::Acquire) {
+            0 => "waiting_for_thread",
+            1 => "opening_catalog",
+            2 => "checking_catalog_identity",
+            3 => "executing",
+            4 => "sending_result",
+            5 => "result_sent",
+            _ => "unknown",
+        }
+    }
+}
+
 pub(super) struct Editor {
     all_kept: bool,
     batched: bool,
@@ -63,6 +84,8 @@ pub(super) struct Editor {
     related: String,
     pub(super) output: String,
     worker: Option<Receiver<Result<Reply, String>>>,
+    #[cfg(test)]
+    worker_probe: Option<Arc<WorkerProbe>>,
     pub(super) approved: Option<Box<Proposal>>,
     pub(super) notice: Option<String>,
     pub(super) error: Option<String>,
@@ -87,6 +110,8 @@ impl Default for Editor {
             related: String::new(),
             output: String::new(),
             worker: None,
+            #[cfg(test)]
+            worker_probe: None,
             approved: None,
             notice: None,
             error: None,
@@ -100,7 +125,11 @@ fn valid_selection(app: &BdmApp, all_kept: bool) -> bool {
         && if all_kept {
             app.pending_deletion.is_empty()
         } else {
-            !app.selected_media.is_empty() && app.pending_deletion.is_disjoint(&app.selected_media)
+            !app.selected_media.is_empty()
+                && !app
+                    .pending_deletion
+                    .iter()
+                    .any(|id| app.selected_media.contains(id))
         }
 }
 fn still_selected(app: &BdmApp, selection: &Selection) -> bool {
@@ -149,6 +178,12 @@ impl Editor {
     pub fn busy(&self) -> bool {
         self.worker.is_some()
     }
+    #[cfg(test)]
+    pub(super) fn worker_diagnostic(&self) -> Option<(&'static str, &'static str)> {
+        self.worker_probe
+            .as_ref()
+            .map(|probe| (probe.task, probe.stage()))
+    }
     fn poll(&mut self) {
         let Some(receiver) = &self.worker else {
             return;
@@ -161,6 +196,10 @@ impl Editor {
             Ok(result) => result,
         };
         self.worker = None;
+        #[cfg(test)]
+        {
+            self.worker_probe = None;
+        }
         self.progress = None;
         self.present(result);
     }
@@ -258,23 +297,49 @@ impl Editor {
         let expected = CatalogObserver::file_identity(&path).ok_or("无法确认图库文件身份。")?;
         let (tx, rx) = mpsc::sync_channel(1);
         let repaint = ctx.clone();
+        #[cfg(test)]
+        let probe = Arc::new(WorkerProbe {
+            task: match &task {
+                Task::Inspect { all_kept: true, .. } => "inspect_all_kept",
+                Task::Inspect { .. } => "inspect_selection",
+                Task::Bulk(..) => "export_batch",
+                Task::Export(..) => "export_selected",
+            },
+            stage: AtomicUsize::new(0),
+        });
+        #[cfg(test)]
+        let thread_probe = probe.clone();
         std::thread::Builder::new()
             .name("dataset-recipe".into())
             .spawn(move || {
                 let result = (|| {
+                    #[cfg(test)]
+                    thread_probe.stage.store(1, Ordering::Release);
                     let read_only = matches!(task, Task::Inspect { .. });
                     let mut repo = SqliteCatalog::connect_existing(&path, read_only)
                         .map_err(|_| "无法打开本地图库。")?;
+                    #[cfg(test)]
+                    thread_probe.stage.store(2, Ordering::Release);
                     if CatalogObserver::file_identity(&path) != Some(expected) {
                         return Err("图库已更换，请重新打开。".into());
                     }
+                    #[cfg(test)]
+                    thread_probe.stage.store(3, Ordering::Release);
                     Self::execute(&mut repo, task)
                 })();
+                #[cfg(test)]
+                thread_probe.stage.store(4, Ordering::Release);
                 let _ = tx.send(result);
+                #[cfg(test)]
+                thread_probe.stage.store(5, Ordering::Release);
                 repaint.request_repaint();
             })
             .map_err(|_| "无法启动配方工作线程。")?;
         self.worker = Some(rx);
+        #[cfg(test)]
+        {
+            self.worker_probe = Some(probe);
+        }
         self.error = None;
         self.notice = None;
         ctx.request_repaint();

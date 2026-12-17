@@ -60,14 +60,20 @@ fn click(f: &mut Fixture, ctx: &egui::Context, label: &str) {
         }
         frame(f, ctx, events);
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while f
-        .app
-        .dataset_panel
-        .as_ref()
-        .is_some_and(|p| p.busy.is_some() || p.recipe.busy())
-    {
-        assert!(Instant::now() < deadline, "dataset worker stalled");
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(5);
+    while f.app.dataset_panel.as_ref().is_some_and(|p| {
+        p.busy.is_some() || p.recipe.busy() || p.intake.as_ref().is_some_and(intake::Editor::busy)
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "dataset worker stalled; action={label:?} elapsed_ms={} recipe_worker={:?}",
+            started.elapsed().as_millis(),
+            f.app
+                .dataset_panel
+                .as_ref()
+                .and_then(|p| p.recipe.worker_diagnostic()),
+        );
         frame(f, ctx, vec![]);
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -293,4 +299,108 @@ fn gallery_recipe_all_kept_has_no_visible_page_dependency() {
         serde_json::from_slice(&std::fs::read(dest.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["summary"]["planned"], f.ids.len());
     assert_eq!(manifest["summary"]["all_kept"], true);
+}
+
+#[test]
+fn local_image_preview_cancel_and_confirm_bind_the_selected_dataset_and_caption() {
+    use bdm_infrastructure::datasets::TextKind;
+    let ctx = egui::Context::default();
+    crate::theme::setup(&ctx);
+    let mut f = Fixture::new().unwrap();
+    let set = f.create().unwrap();
+    f.app.prefs.minimum_short_side = 1;
+    let path = f.scope.catalog.with_file_name("输入图.png");
+    image::RgbImage::from_pixel(260, 180, image::Rgb([77, 25, 103]))
+        .save(&path)
+        .unwrap();
+    std::fs::write(path.with_extension("txt"), "本集独立文本").unwrap();
+    let original = std::fs::read(&path).unwrap();
+    for confirm in [false, true] {
+        click(&mut f, &ctx, "本地导入");
+        click(&mut f, &ctx, "粘贴图片绝对路径");
+        frame(
+            &mut f,
+            &ctx,
+            vec![egui::Event::Paste(path.to_string_lossy().into_owned())],
+        );
+        click(&mut f, &ctx, "读取同名 .txt 作为本集 Caption");
+        click(&mut f, &ctx, "预检");
+        let shown = frame(&mut f, &ctx, vec![]);
+        assert!(shown.iter().any(|(s, _)| s == "本集独立文本"), "{shown:?}");
+        assert_eq!(members(&f, set), (1, vec![]));
+        if !confirm {
+            click(&mut f, &ctx, "取消");
+            assert_eq!(members(&f, set), (1, vec![]));
+        } else {
+            click(&mut f, &ctx, "确认导入并保留源文件");
+            click(&mut f, &ctx, "返回训练集");
+        }
+    }
+    let (_, members) = members(&f, set);
+    assert_eq!(members.len(), 1);
+    let field = SqliteCatalog::connect_existing(&f.scope.catalog, true)
+        .unwrap()
+        .dataset(
+            &f.scope.library,
+            Command::MemberText {
+                dataset_id: set,
+                media_id: members[0] as i64,
+                kind: TextKind::Caption,
+            },
+        )
+        .unwrap();
+    assert_eq!(field["effective_text"], "本集独立文本");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(
+        std::fs::read_to_string(path.with_extension("txt")).unwrap(),
+        "本集独立文本"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn local_transfer_shows_separate_confirmation_and_preserves_recovery_bytes() {
+    let ctx = egui::Context::default();
+    crate::theme::setup(&ctx);
+    let mut f = Fixture::new().unwrap();
+    let set = f.create().unwrap();
+    f.app.prefs.minimum_short_side = 1;
+    let path = f.scope.catalog.with_file_name("待移交.png");
+    image::RgbImage::from_pixel(40, 38, image::Rgb([92, 11, 75]))
+        .save(&path)
+        .unwrap();
+    let original = std::fs::read(&path).unwrap();
+    click(&mut f, &ctx, "本地导入");
+    click(&mut f, &ctx, "粘贴图片绝对路径");
+    frame(
+        &mut f,
+        &ctx,
+        vec![egui::Event::Paste(path.to_string_lossy().into_owned())],
+    );
+    click(&mut f, &ctx, "入库后把所选图文移至源盘恢复目录");
+    click(&mut f, &ctx, "预检");
+    assert!(path.is_file());
+    assert_eq!(members(&f, set), (1, vec![]));
+    click(&mut f, &ctx, "确认移交到恢复目录");
+    let labels = frame(&mut f, &ctx, vec![]);
+    assert!(
+        labels
+            .iter()
+            .any(|(label, _)| label.contains("原路径已移交")),
+        "{labels:?}"
+    );
+    let hold = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|it| it.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".bdm-intake-")
+        })
+        .expect("durable source recovery directory");
+    assert!(!path.exists());
+    assert!(hold.join("intent.json").is_file());
+    assert_eq!(std::fs::read(hold.join("source-image")).unwrap(), original);
+    assert_eq!(members(&f, set).1.len(), 1);
 }

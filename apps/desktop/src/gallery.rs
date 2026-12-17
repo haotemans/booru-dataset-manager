@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 pub(crate) mod datasets;
 pub(crate) mod paged;
+pub(crate) mod selection;
 
 fn collection_search_key(value: &str) -> String {
     value
@@ -577,8 +578,7 @@ impl BdmApp {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("{total} / {scope_count}")).color(MUTED));
             if icon_button(ui, "check", "选择筛选结果", false).clicked() {
-                let ids = self.ordered_gallery_ids();
-                self.selected_media.extend(ids);
+                self.select_gallery_results();
             }
             if self.ingest.pages.is_some() {
                 if ui.button("选本页").clicked() {
@@ -599,7 +599,7 @@ impl BdmApp {
                         self.pending_deletion
                             .extend(self.selected_media.iter().copied());
                     } else {
-                        for id in self.selected_media.clone() {
+                        for id in self.selected_media.iter().copied().collect::<Vec<_>>() {
                             self.reject_media(id);
                         }
                     }

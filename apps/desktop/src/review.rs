@@ -301,7 +301,7 @@ mod tests {
     fn confirmed_scope_only_deletes_listed_items_and_prunes_stale_references() {
         let mut app = sample();
         let original = app.library.media.clone();
-        app.selected_media = BTreeSet::from([23, 22, 4]);
+        app.selected_media.extend([23, 22, 4]);
         app.action_snapshot = vec![23, 22, 4];
         app.page_number = 1;
         for id in [23, 22, 21, 20, 19] {

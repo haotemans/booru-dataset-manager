@@ -26,7 +26,7 @@ pub struct BdmApp {
     pub query: String,
     pub selected: BTreeSet<usize>,
     pub collection_delete_mode: bool,
-    pub selected_media: BTreeSet<usize>,
+    pub(crate) selected_media: crate::gallery::selection::MediaSelection,
     pub(crate) dataset_panel: Option<crate::gallery::datasets::Panel>,
     pub pending_deletion: BTreeSet<usize>,
     pub review_order: Vec<usize>,
@@ -133,7 +133,7 @@ impl BdmApp {
             query: String::new(),
             selected: BTreeSet::new(),
             collection_delete_mode: false,
-            selected_media: BTreeSet::new(),
+            selected_media: Default::default(),
             dataset_panel: None,
             pending_deletion: BTreeSet::new(),
             review_order: Vec::new(),
@@ -148,11 +148,7 @@ impl BdmApp {
             tag_tab: 0,
             tags: crate::tags::TagPageState::default(),
             log_filter: 0,
-            logs: vec![LogEntry {
-                time: "本次启动".into(),
-                level: "INFO",
-                message: "工作台已启动。".into(),
-            }],
+            logs: Vec::new(),
             dialog: None,
             input_tag: String::new(),
             form_error: String::new(),
@@ -234,7 +230,7 @@ impl BdmApp {
 
     pub fn log(&mut self, level: &'static str, text: &str) {
         self.logs.push(LogEntry {
-            time: format!("会话 #{:03}", self.logs.len() + 1),
+            time: crate::diagnostics::utc_time_label(),
             level,
             message: text.to_owned(),
         });
@@ -283,7 +279,7 @@ impl BdmApp {
                     }
                 }
             } else {
-                pages.active.clone()
+                pages.active.as_ref().clone()
             }
         } else if self.gallery {
             self.scope_media().iter().map(|m| m.id).collect()
@@ -426,19 +422,7 @@ impl BdmApp {
                                             Page::Api => "添加 API 配置",
                                             _ => "添加画师",
                                         };
-                                        if primary(
-                                            ui,
-                                            match self.prefs.page {
-                                                Page::Artist => "+ 添加画师",
-                                                Page::Character => "+ 添加角色",
-                                                Page::Downloads => "+ 添加合集",
-                                                Page::Api => "+ 添加配置",
-                                                _ => "+ 添加收藏",
-                                            },
-                                        )
-                                        .on_hover_text(label)
-                                        .clicked()
-                                        {
+                                        if tool_icon(ui, "plus", label, false).clicked() {
                                             if self.prefs.page == Page::Api {
                                                 self.begin_api_profile(None);
                                             } else {
@@ -452,12 +436,12 @@ impl BdmApp {
                                     }
                                     if self.gallery || self.prefs.page == Page::Dashboard {
                                         if !self.gallery
-                                            && tool_button(ui, "spark", "Agent 工作台", false)
+                                            && tool_icon(ui, "spark", "Agent 工作台", false)
                                                 .clicked()
                                         {
                                             self.open_board();
                                         }
-                                        let button = tool_button(ui, "check", "质量中心", false);
+                                        let button = tool_icon(ui, "quality", "质量中心", false);
                                         if button.clicked() {
                                             self.open_quality(ctx);
                                         }
@@ -808,6 +792,28 @@ impl BdmApp {
                     eprintln!("Screenshot failed: {error}");
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     return;
+                }
+                if board {
+                    let screen = ctx.screen_rect();
+                    let monitor = ctx
+                        .input(|input| input.viewport().monitor_size.map(|size| [size.x, size.y]));
+                    let name = if self.capture_step == 0 {
+                        "agent-board.png"
+                    } else {
+                        "agent-review.png"
+                    };
+                    crate::diagnostics::event(format!(
+                        "gui_capture_geometry={}",
+                        serde_json::json!({
+                            "name": name,
+                            "render_size_px": image.size,
+                            "screen_size_points": [screen.width(), screen.height()],
+                            "monitor_size_points": monitor,
+                            "native_pixels_per_point": ctx.native_pixels_per_point(),
+                            "effective_pixels_per_point": ctx.pixels_per_point(),
+                            "app_zoom_factor": ctx.zoom_factor(),
+                        })
+                    ));
                 }
                 self.capture_step += 1;
                 self.capture_frames = 0;
@@ -1312,6 +1318,7 @@ impl eframe::App for BdmApp {
     }
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         if self.capture_dir.is_none() {
+            self.flush_paged_stats(true);
             eframe::set_value(storage, eframe::APP_KEY, &self.prefs);
         }
     }
