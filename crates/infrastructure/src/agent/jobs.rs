@@ -2073,4 +2073,6 @@ fn daemon_loop(
 mod idle_poll;
 
 #[cfg(test)]
+mod claim_tests;
+#[cfg(test)]
 mod daemon_tests;
