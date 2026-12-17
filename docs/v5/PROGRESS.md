@@ -74,3 +74,9 @@
 - 第二次诊断 `55e1691`：最后记录 2661.4219 秒、266 次裁剪、66 批导出；进程已不存在，无退出码/终态验证。结果为中断，不推测中断原因，不累计时长，不标通过。
 - 已迁移至 [GitHub Actions 诊断 50128710424](https://github.com/haotemans/booru-dataset-manager/actions/runs/50128710424)，绑定 `39530e16efc07b8750d7dff1a395cd3997abeea8`，7200 秒作业运行中。它不是最终冻结候选；最终须顺序核验 Windows 三连、实际 Windows 包和独立长测证据。
 - #115/#119/#120/#121 同步集成基线后正在验证精确新提交。#124 仅隔离合成试验，禁止合入或判作训练母版正式功能。
+
+## 第二批集成核查 · 2026-12-18 03:06（UTC+8）
+
+- V5 集成推进至 `98f9c41e708993260b38b3546fed6011ec584e85`，合入 #119（配方预检可选展示桶分布）、#121（人工确认的私人视觉词及外发隔离）、#115（Windows PE 图标验收工具）、#120（独立千项并发证据）。逐个核对最新提交的五个常规作业均成功：[119](https://github.com/haotemans/booru-dataset-manager/actions/runs/50128405365)、[121](https://github.com/haotemans/booru-dataset-manager/actions/runs/50128285841)、[115](https://github.com/haotemans/booru-dataset-manager/actions/runs/50128579136)、[120](https://github.com/haotemans/booru-dataset-manager/actions/runs/50128147233)。另有长测作业例行跳过，不计验证通过。main 未动。
+- 诊断运行 [50128710424](https://github.com/haotemans/booru-dataset-manager/actions/runs/50128710424) 的 Windows 工作区、打包和托管窗口均成功；长测仍运行。这是 `39530e1`，不挪作最新集成提交或实机 Windows 证据。
+- `#124` 尚未合入。其隔离试验的 [旧树 Windows 检查](https://github.com/haotemans/booru-dataset-manager/actions/runs/50121387497/job/154544408514) 有一条并发 `work_finish` 回执返回 `recovery_required`；不可推定是缩图引起，也不能视为新集成复现。长期母版策略仍缺正式入口、格式保真和实际 Windows 文件语义验证，不标 P0 通过。
