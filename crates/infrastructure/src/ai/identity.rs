@@ -36,7 +36,8 @@ pub(super) fn generic_metadata_prior(
     raw.split_whitespace()
         .map(|tag| rules.canonical(tag))
         .filter(|tag| {
-            rules.categories.get(tag) == Some(&0)
+            !rules.private_visual.contains(tag)
+                && rules.categories.get(tag) == Some(&0)
                 && ordinary.contains(tag)
                 && !FORBIDDEN_QUALITY_TAGS.contains(&tag.as_str())
                 && seen.insert(tag.clone())
@@ -236,6 +237,9 @@ mod tests {
         }
         rules.protected.insert("protected_x".into());
         rules.private_visual.insert("private_lighting".into());
+        // A later public refresh may corroborate the category. That does not
+        // turn the locally approved word into a prompt to send to a provider.
+        rules.categories.insert("private_lighting".into(), 0);
         let raw = "artist_x character_x franchise_x 1girl blue_hair smile protected_x masterpiece private_lighting";
         let normalized = bdm_domain::tags::normalize(raw, "artist_x", "character_x", &rules);
         assert_eq!(
