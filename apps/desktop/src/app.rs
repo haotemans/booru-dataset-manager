@@ -26,7 +26,7 @@ pub struct BdmApp {
     pub query: String,
     pub selected: BTreeSet<usize>,
     pub collection_delete_mode: bool,
-    pub selected_media: BTreeSet<usize>,
+    pub(crate) selected_media: crate::gallery::selection::MediaSelection,
     pub(crate) dataset_panel: Option<crate::gallery::datasets::Panel>,
     pub pending_deletion: BTreeSet<usize>,
     pub review_order: Vec<usize>,
@@ -133,7 +133,7 @@ impl BdmApp {
             query: String::new(),
             selected: BTreeSet::new(),
             collection_delete_mode: false,
-            selected_media: BTreeSet::new(),
+            selected_media: Default::default(),
             dataset_panel: None,
             pending_deletion: BTreeSet::new(),
             review_order: Vec::new(),
@@ -283,7 +283,7 @@ impl BdmApp {
                     }
                 }
             } else {
-                pages.active.clone()
+                pages.active.as_ref().clone()
             }
         } else if self.gallery {
             self.scope_media().iter().map(|m| m.id).collect()

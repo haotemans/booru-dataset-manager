@@ -760,7 +760,7 @@ mod tests {
             |ctx| app.shell(ctx),
         );
         assert_eq!(app.workflows.candidate_page, 4);
-        app.selected_media = BTreeSet::from([0, 22]);
+        app.selected_media.extend([0, 22]);
         app.action_selected = true;
         assert_eq!(app.similarity_candidates().len(), 1);
         let _ = ctx.run(

@@ -381,12 +381,12 @@ impl Panel {
                 }
                 let selected = &app.selected_media;
                 if let Some(review) = &self.review {
-                    let source = if review.adding {
-                        selected
+                    let changed = if review.adding {
+                        selected != &review.ids
                     } else {
-                        &self.marked
+                        self.marked != review.ids
                     };
-                    if &review.ids != source {
+                    if changed {
                         self.review = None;
                         ui.colored_label(DANGER, "选择已变化，已取消确认。");
                     } else {
@@ -394,12 +394,12 @@ impl Panel {
                         let op = if adding { "加入" } else { "移出" };
                         ui.label(format!(
                             "训练集 #{id}：{op} {} 张，仅修改引用，原图不变。",
-                            source.len()
+                            review.ids.len()
                         ));
                         if !adding
                             && dataset
                                 .cover_media_id
-                                .is_some_and(|c| source.contains(&(c as usize)))
+                                .is_some_and(|c| review.ids.contains(&(c as usize)))
                         {
                             ui.colored_label(DANGER, "本次移出含封面，训练集封面会被清空。");
                         }
@@ -446,7 +446,7 @@ impl Panel {
                         {
                             self.review = Some(Review {
                                 adding: true,
-                                ids: selected.clone(),
+                                ids: selected.iter().copied().collect(),
                             });
                         }
                         if ui

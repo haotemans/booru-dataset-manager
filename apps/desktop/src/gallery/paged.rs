@@ -38,7 +38,7 @@ impl Drop for Pending {
 
 #[derive(Default)]
 pub(crate) struct Pages {
-    pub(crate) active: Vec<usize>,
+    pub(crate) active: Arc<Vec<usize>>,
     results: Option<(GalleryQuery, Vec<Rank>)>,
     pending: Option<Pending>,
     debounce: Option<Instant>,
@@ -79,7 +79,7 @@ fn patch(
 impl Pages {
     pub(crate) fn from_ids(active: Vec<usize>) -> Self {
         Self {
-            active,
+            active: Arc::new(active),
             ..Default::default()
         }
     }
@@ -108,11 +108,11 @@ impl Pages {
         for (&id, row) in rows {
             match (self.active.binary_search(&id), row.is_some()) {
                 (Ok(i), false) => {
-                    self.active.remove(i);
+                    Arc::make_mut(&mut self.active).remove(i);
                     membership_changed = true;
                 }
                 (Err(i), true) => {
-                    self.active.insert(i, id);
+                    Arc::make_mut(&mut self.active).insert(i, id);
                     membership_changed = true;
                 }
                 _ => {}
@@ -359,6 +359,32 @@ impl BdmApp {
         Some(p.window_ids(page * size, size, self.sort == 1))
     }
 
+    /// The toolbar adds the exact installed result to the current selection.
+    /// Never resolve a pending filter against the unfiltered directory.
+    pub(super) fn select_gallery_results(&mut self) {
+        let Some(pages) = &self.ingest.pages else {
+            self.selected_media.extend(self.ordered_gallery_ids());
+            return;
+        };
+        if !self.gallery || pages.pending.is_some() {
+            return;
+        }
+        let query = self.gallery_query();
+        let ids = match &pages.results {
+            None if query == GalleryQuery::default() => Arc::clone(&pages.active),
+            Some((installed, ranks)) if installed == &query => {
+                let mut ids: Vec<_> = ranks.iter().map(|&(_, id)| id).collect();
+                if query.area || query.rating {
+                    ids.sort_unstable();
+                }
+                ids.dedup();
+                Arc::new(ids)
+            }
+            _ => return,
+        };
+        self.selected_media.include_directory(ids);
+    }
+
     pub(crate) fn ordered_gallery_ids(&self) -> Vec<usize> {
         if let Some(pages) = &self.ingest.pages {
             if self.gallery {
@@ -436,5 +462,93 @@ impl BdmApp {
             .filter_map(|id| self.review_media(id).cloned())
             .collect();
         Ok(Some((scope, total, page, cards)))
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    fn projection(ids: Vec<usize>) -> BdmApp {
+        let mut app = BdmApp::from_preferences(Default::default(), false, None);
+        app.gallery = true;
+        app.ingest.pages = Some(Pages::from_ids(ids));
+        app
+    }
+
+    #[test]
+    fn full_scope_is_frozen_until_the_next_explicit_select() {
+        let mut app = projection(vec![1, 3, 5, 7]);
+        app.selected_media.insert(3);
+        app.select_gallery_results();
+        assert_eq!(app.selected_media, BTreeSet::from([1, 3, 5, 7]));
+        assert!(app.selected_media.remove(&5));
+        // Insertions must not join either the live selection or a previously
+        // inspected set. Incremental removals go through apply_rows.
+        let active = Arc::make_mut(&mut app.ingest.pages.as_mut().unwrap().active);
+        active.push(9);
+        active.remove(1);
+        app.apply_rows(BTreeMap::from([(3, None)]), BTreeMap::new());
+        assert_eq!(app.selected_media, BTreeSet::from([1, 7]));
+        assert!(!app.selected_media.contains(&9));
+        app.pending_deletion
+            .extend(app.selected_media.iter().copied());
+        app.select_gallery_results();
+        assert_eq!(app.pending_deletion, BTreeSet::from([1, 7]));
+        assert!(app.selected_media.contains(&9));
+        assert!(app.selected_media.contains(&5));
+    }
+
+    #[test]
+    fn rank_order_is_not_identity_and_pending_filters_never_select_the_entire_library() {
+        let mut app = projection(vec![1, 3, 5, 7, 9]);
+        app.selected_media.insert(1);
+        app.sort = 2;
+        app.query = "blue".into();
+        app.select_gallery_results();
+        assert_eq!(app.selected_media, BTreeSet::from([1]));
+        let query = app.gallery_query();
+        app.ingest.pages.as_mut().unwrap().results = Some((query, vec![(10, 7), (20, 5), (20, 9)]));
+        app.select_gallery_results();
+        assert_eq!(app.selected_media, BTreeSet::from([1, 5, 7, 9]));
+        app.selected_media.remove(&5);
+        app.query = "orange".into();
+        app.select_gallery_results();
+        assert_eq!(app.selected_media, BTreeSet::from([1, 7, 9]));
+        let query = app.gallery_query();
+        app.ingest.pages.as_mut().unwrap().results = Some((query, vec![(10, 3), (20, 9)]));
+        app.select_gallery_results();
+        assert_eq!(app.selected_media, BTreeSet::from([1, 3, 7, 9]));
+    }
+
+    #[test]
+    #[ignore = "explicit multi-size selection benchmark, controller only"]
+    fn million_selection_comparison() {
+        for n in [1_000, 10_000, 50_000, 100_000, 500_000, 1_000_000] {
+            let mut app = projection((1..=n).collect());
+            for round in 0..=20 {
+                app.selected_media.clear();
+                let mut previous = BTreeSet::new();
+                let start = Instant::now();
+                previous.extend(app.ordered_gallery_ids());
+                let old = start.elapsed();
+                let start = Instant::now();
+                app.select_gallery_results();
+                let new = start.elapsed();
+                // Do not include downstream export or deletion materialization
+                // in the controller latency sample; compare every ID afterwards.
+                assert_eq!(app.selected_media, previous);
+                assert!(app.ingest.stored.is_empty());
+                assert_eq!(
+                    Arc::strong_count(&app.ingest.pages.as_ref().unwrap().active),
+                    2
+                );
+                println!(
+                    "selected={n} round={round} old_ns={} new_ns={}",
+                    old.as_nanos(),
+                    new.as_nanos()
+                );
+            }
+        }
     }
 }
