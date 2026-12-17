@@ -81,8 +81,15 @@ def inspect(pr, run, jobs, artifacts, *, number, sha, run_id):
                 "不接受混用的原始数据与字段投影")
     job_list = entries(jobs, "jobs")
     by_name = {job["name"]: job for job in job_list}
+    # This named job is reserved for an explicit dispatch on a frozen SHA.
+    # Its absence on old PRs and skip on new PRs are not soak evidence.
+    def expected_pr_result(job):
+        if job["name"] == "v5-mixed-soak-7200":
+            return job["status"] == "completed" and job["conclusion"] == "skipped"
+        return passed(job)
+
     require(REQUIRED <= by_name.keys() and len(by_name) == len(job_list)
-            and all(job["run_id"] == run_id and passed(job) for job in job_list),
+            and all(job["run_id"] == run_id and expected_pr_result(job) for job in job_list),
             "CI 作业缺失、重复、跨运行或未通过")
     for name, required in [("build-windows", WINDOWS_STEPS), ("windows-gui", GUI_STEPS)]:
         job = by_name[name]

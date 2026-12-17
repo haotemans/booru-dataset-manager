@@ -20,6 +20,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(test)]
+mod assessment_contention_tests;
 mod crop_pair;
 
 pub(crate) const SCHEMA:&str="

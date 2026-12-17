@@ -224,3 +224,65 @@ jobs:
         shell: pwsh
         run: |
           "Windows GUI 截图验收未通过。请检查包校验、窗口启动、图像检查和证据上传步骤；构建成功不能替代本项。" >> $env:GITHUB_STEP_SUMMARY
+
+  v5-mixed-soak-7200:
+    # Other events (including routine Windows validation) never start a long soak.
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'haotemans/booru-dataset-manager' && startsWith(github.ref, 'refs/heads/validation/bdm-v5-soak/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Bind one candidate, harness and CI run before building
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/bdm-v5-soak"
+          mkdir "$evidence"
+          test "$GITHUB_REF" = "refs/heads/validation/bdm-v5-soak/$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          {
+            printf 'repository=%s\nref=%s\nrun_id=%s\nattempt=%s\n' "$GITHUB_REPOSITORY" "$GITHUB_REF" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            git log -1 --format='candidate_and_harness=%H tree=%T'
+            sha256sum Cargo.lock scripts/bdm_{mixed,daemon}_soak.py scripts/bdm_verify_mixed_soak.py
+            uname -a
+            lscpu || { echo "lscpu unavailable; available processors:"; nproc; }
+            free -b
+            df -T "$RUNNER_TEMP"
+            rustc -Vv
+            python3 -V
+          } > "$evidence/provenance.txt"
+          # Fail fast if a candidate lacks the V5 strict integrity gate.
+          python3 scripts/bdm_verify_mixed_soak.py --help | grep -F -- '--require-integrity'
+      - name: Build candidate CLI
+        run: cargo build --locked -p bdm-agent
+      - name: Run and verify one uninterrupted two-hour synthetic workload
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/bdm-v5-soak"
+          export TMPDIR="$RUNNER_TEMP/bdm-v5-synthetic"
+          mkdir "$TMPDIR"
+          sha256sum target/debug/bdm > "$evidence/binary.sha256"
+          python3 -u scripts/bdm_mixed_soak.py --bdm "$PWD/target/debug/bdm" \
+            --seconds 7200 --interval 10 --export-every 4 | tee "$evidence/run.jsonl"
+          sha256sum -c "$evidence/binary.sha256"
+          python3 scripts/bdm_verify_mixed_soak.py "$evidence/run.jsonl" \
+            --seconds 7200 --export-every 4 --require-integrity \
+            --binary-sha256 "$(cut -d ' ' -f 1 "$evidence/binary.sha256")" > "$evidence/verified.tmp"
+          mv "$evidence/verified.tmp" "$evidence/verified.json"
+          cat "$evidence/verified.json"
+      - name: Keep the receipt even on failure; do not upload the test gallery
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: bdm-v5-soak-7200-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/bdm-v5-soak/provenance.txt
+            ${{ runner.temp }}/bdm-v5-soak/binary.sha256
+            ${{ runner.temp }}/bdm-v5-soak/run.jsonl
+            ${{ runner.temp }}/bdm-v5-soak/verified.json
+          if-no-files-found: error
