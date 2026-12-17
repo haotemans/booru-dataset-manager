@@ -1,6 +1,7 @@
 //! Virtual training sets are references, never download collections or deletion marks.
 #[cfg(any(debug_assertions, test))]
 pub(crate) mod capture;
+mod intake;
 mod recipe;
 #[cfg(test)]
 mod tests;
@@ -139,6 +140,7 @@ struct Review {
 pub(crate) struct Panel {
     scope: Scope,
     recipe: recipe::Editor,
+    intake: Option<intake::Editor>,
     name: String,
     view: Option<View>,
     busy: Option<Receiver<Result<Loaded>>>,
@@ -154,6 +156,7 @@ impl Panel {
         Self {
             scope,
             recipe: recipe::Editor::default(),
+            intake: None,
             name: String::new(),
             view: None,
             busy: None,
@@ -213,6 +216,14 @@ impl Panel {
     }
 
     fn show(&mut self, app: &mut BdmApp, ui: &mut egui::Ui) {
+        if let Some(editor) = &mut self.intake {
+            if editor.show(app, &self.scope, ui) {
+                let id = editor.dataset_id();
+                self.intake = None;
+                self.start(ui.ctx(), detail(id, None, 0));
+            }
+            return;
+        }
         if self.recipe.open {
             self.recipe.show(app, &self.scope, ui);
             return;
@@ -317,6 +328,13 @@ impl Panel {
                         action = Some(first());
                     }
                     ui.strong(format!("#{id} · {} 张 · v{rev}", dataset.member_count));
+                    if ui
+                        .button("本地导入")
+                        .on_hover_text("预检图像，可选同名 TXT；确认后保留源文件")
+                        .clicked()
+                    {
+                        self.intake = Some(intake::Editor::new(id, rev));
+                    }
                     if ui.button("刷新成员").clicked() {
                         action = Some(detail(id, None, 0));
                     }
@@ -504,10 +522,11 @@ impl BdmApp {
         }
         ui.push_id("training-sets", |ui| {
             let exporting = self.dataset_panel.as_ref().is_some_and(|p| p.recipe.open);
-            let busy = self
-                .dataset_panel
-                .as_ref()
-                .is_some_and(|p| p.recipe.busy() || p.busy.is_some());
+            let busy = self.dataset_panel.as_ref().is_some_and(|p| {
+                p.recipe.busy()
+                    || p.busy.is_some()
+                    || p.intake.as_ref().is_some_and(intake::Editor::busy)
+            });
             ui.add_enabled_ui(!busy, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if ui

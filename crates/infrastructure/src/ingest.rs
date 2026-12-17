@@ -915,6 +915,21 @@ impl SqliteCatalog {
 mod local_preflight;
 pub use local_preflight::{LocalDisposition, LocalImportCheck, LocalImportPreview};
 
+/// New desktop pairing requires ordinary files, including on Windows
+/// where directory reparse checks alone cannot detect hard-linked input.
+pub(crate) fn present_local_input(path: &Path) -> Result<bool, IngestError> {
+    let exists = publication::present(path, false)?;
+    #[cfg(windows)]
+    if exists {
+        let file = storage(fs::File::open(path))?;
+        let info = storage(winapi_util::file::information(&file))?;
+        if info.number_of_links() != 1 || info.file_attributes() & 0x400 != 0 {
+            return Err(IngestError::Integrity);
+        }
+    }
+    Ok(exists)
+}
+
 pub struct LocalImportSpec {
     pub path: PathBuf,
     pub collection_id: i64,
