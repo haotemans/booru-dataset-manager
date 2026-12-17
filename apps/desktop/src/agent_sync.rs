@@ -271,10 +271,26 @@ impl BdmApp {
         self.apply_delta(&repo, delta)?;
         self.agent_sync.cursor.as_mut().unwrap().1 = next;
         self.agent_sync.backlog = more;
+        if !more {
+            self.flush_paged_stats(false);
+        }
         if more || cursor.event != next.event {
             ctx.request_repaint();
         }
         Ok(())
+    }
+
+    pub(crate) fn flush_paged_stats(&mut self, force: bool) {
+        if self.demo || self.is_capture() || self.agent_sync.backlog {
+            return;
+        }
+        if let (Some(path), Some((_, cursor)), Some(pages)) = (
+            self.catalog.path.as_deref(),
+            self.agent_sync.cursor.as_ref(),
+            self.ingest.pages.as_mut(),
+        ) {
+            pages.maybe_flush_stats(path, cursor.event, force);
+        }
     }
 
     pub(crate) fn refresh_single_media(&mut self, id: usize) -> Result<(), String> {
@@ -308,8 +324,8 @@ impl BdmApp {
                 > crate::gallery::paged::LIMIT
         {
             // Switch an initially tiny catalog to bounded mode while ingest is running.
-            let ids = self.library.media.iter().map(|m| m.id).collect();
-            self.ingest.pages = Some(crate::gallery::paged::Pages::from_ids(ids));
+            let pages = crate::gallery::paged::Pages::from_media(&self.library.media);
+            self.ingest.pages = Some(pages);
         }
         let covers = if let Some(pages) = &mut self.ingest.pages {
             if pages.patch_directory(repo, &delta.media)?
@@ -400,6 +416,9 @@ impl BdmApp {
             #[cfg(test)]
             {
                 self.agent_sync.patched += 1;
+            }
+            if let Some(pages) = &mut self.ingest.pages {
+                pages.sync_row(id, row.as_ref());
             }
             // Off-window changes update ranks and review state without growing the detail cache.
             if self.ingest.pages.is_some() && !self.ingest.stored.contains_key(&id) {

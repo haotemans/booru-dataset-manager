@@ -1334,6 +1334,7 @@ impl eframe::App for BdmApp {
     }
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         if self.capture_dir.is_none() {
+            self.flush_paged_stats(true);
             eframe::set_value(storage, eframe::APP_KEY, &self.prefs);
         }
     }
