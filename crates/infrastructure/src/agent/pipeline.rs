@@ -1,7 +1,7 @@
 //! Download-scoped, restartable preparation. No lease bypass and no automatic deletion.
 mod scan;
 use super::{
-    control_params::{AestheticScan, Pipeline, QualityScan},
+    control_params::{AestheticScan, Pipeline, QualityScan, ScreeningRecipe},
     downloads, jobs, tools, AgentService, ServiceReply,
 };
 use crate::{catalog::SqliteCatalog, ingest::storage};
@@ -86,8 +86,59 @@ pub(super) fn aesthetic(
     .batch(service, repo, args.media_ids)
 }
 
+impl ScreeningRecipe {
+    fn resolve(
+        recipe: Option<Self>,
+        side: Option<u32>,
+        minimum: Option<f64>,
+    ) -> Result<Self, IngestError> {
+        if recipe.is_some() && (side.is_some() || minimum.is_some()) {
+            return Err(fail("Use recipe or inline screening thresholds, not both"));
+        }
+        let recipe = recipe.unwrap_or(Self {
+            version: 1,
+            minimum_short_side: side.unwrap_or(800),
+            illustration_minimum: minimum.unwrap_or(7.0),
+        });
+        if recipe.version != 1
+            || !bdm_domain::ingest::valid_minimum_short_side(recipe.minimum_short_side)
+            || !(0.0..=10.0).contains(&recipe.illustration_minimum)
+        {
+            return Err(fail(
+                "Unsupported recipe version or invalid screening thresholds",
+            ));
+        }
+        Ok(recipe)
+    }
+
+    // Old runs predate the version field, but already froze BOTH thresholds.
+    // Never substitute today's defaults for corrupt or absent persisted values.
+    fn persisted(options: &Value) -> Result<Self, IngestError> {
+        let recipe = storage(serde_json::from_value(json!({
+            "version":options.get("recipe_version").cloned().unwrap_or(json!(1)),
+            "minimum_short_side":options["minimum_short_side"],
+            "illustration_minimum":options["illustration_minimum"],
+        })))?;
+        Self::resolve(Some(recipe), None, None)
+    }
+}
+
 fn status(repo: &SqliteCatalog, id: i64, after: Option<i64>) -> Result<Value, IngestError> {
-    let mut value=storage(repo.connection.query_row("SELECT p.stage,a.state,p.uploads,p.job_id,p.error,i.collection_id,json_extract(p.options,'$.max_uploads'),(SELECT media FROM agent_upload_intent WHERE run=p.download_id) FROM agent_pipelines p JOIN agent_downloads a ON a.id=p.download_id JOIN ingest_jobs i ON i.id=a.id WHERE p.download_id=?1",[id],|r|Ok(json!({"download_id":id,"stage":r.get::<_,String>(0)?,"download_state":r.get::<_,String>(1)?,"uploads":r.get::<_,i64>(2)?,"job_id":r.get::<_,Option<i64>>(3)?,"error":r.get::<_,Option<String>>(4)?,"collection_id":r.get::<_,i64>(5)?,"max_uploads":r.get::<_,u64>(6)?,"unconfirmed_upload":r.get::<_,Option<i64>>(7)?}))).optional())?.ok_or_else(||fail("Unknown pipeline download_id"))?;
+    let (mut value, options) = storage(repo.connection.query_row(
+        "SELECT p.stage,a.state,p.uploads,p.job_id,p.error,i.collection_id,json_extract(p.options,'$.max_uploads'),
+         (SELECT media FROM agent_upload_intent WHERE run=p.download_id),p.options
+         FROM agent_pipelines p JOIN agent_downloads a ON a.id=p.download_id
+         JOIN ingest_jobs i ON i.id=a.id WHERE p.download_id=?1",
+        [id],
+        |r| Ok((json!({
+            "download_id":id,"stage":r.get::<_,String>(0)?,"download_state":r.get::<_,String>(1)?,
+            "uploads":r.get::<_,i64>(2)?,"job_id":r.get::<_,Option<i64>>(3)?,"error":r.get::<_,Option<String>>(4)?,
+            "collection_id":r.get::<_,i64>(5)?,"max_uploads":r.get::<_,u64>(6)?,"unconfirmed_upload":r.get::<_,Option<i64>>(7)?
+        }), r.get::<_,String>(8)?)),
+    ).optional())?.ok_or_else(||fail("Unknown pipeline download_id"))?;
+    value["recipe"] = json!(ScreeningRecipe::persisted(&storage(
+        serde_json::from_str(&options)
+    )?)?);
     let (total,checked,passed):(i64,i64,i64)=storage(repo.connection.query_row("SELECT count(*),count(result),count(*) FILTER(WHERE json_extract(result,'$.pass')=1) FROM agent_pipeline_items WHERE run=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))))?;
     value["counts"] = json!({"imported":total,"checked":checked,"passed":passed,"held":checked-passed,"remaining":total-checked});
     value["uploads_remaining"] = json!(value["max_uploads"]
@@ -158,6 +209,11 @@ pub(super) fn dispatch(
     repo: &mut SqliteCatalog,
     args: Pipeline,
 ) -> Result<ServiceReply, IngestError> {
+    if let Pipeline::PreviewRecipe { recipe } = args {
+        return Ok(ServiceReply::success(json!({
+            "recipe": ScreeningRecipe::resolve(recipe, None, None)?,
+        })));
+    }
     if let Pipeline::Status {
         download_id,
         after_id,
@@ -173,24 +229,25 @@ pub(super) fn dispatch(
             request_id,
             query,
             source,
+            recipe,
             minimum_short_side,
             illustration_minimum,
             allow_google_upload,
             max_uploads,
         } => {
-            let minimum = illustration_minimum.unwrap_or(7.0);
+            let recipe =
+                ScreeningRecipe::resolve(recipe, minimum_short_side, illustration_minimum)?;
             let budget = max_uploads.unwrap_or(0);
-            if !(0.0..=10.0).contains(&minimum)
-                || allow_google_upload != (budget > 0)
-                || budget > 10000
-            {
-                return Err(fail("Score must be 0..10; Google uploads require explicit permission and max_uploads 1..10000 together"));
+            if allow_google_upload != (budget > 0) || budget > 10000 {
+                return Err(fail(
+                    "Google uploads require explicit permission and max_uploads 1..10000 together",
+                ));
             }
             let reply = downloads::dispatch(
                 service,
                 repo,
                 "pipeline_submit",
-                json!({"request_id":request_id,"query":query,"source":source,"minimum_short_side":minimum_short_side.unwrap_or(800),"illustration_minimum":minimum,"max_uploads":budget}),
+                json!({"request_id":request_id,"query":query,"source":source,"minimum_short_side":recipe.minimum_short_side,"illustration_minimum":recipe.illustration_minimum,"recipe_version":recipe.version,"max_uploads":budget}),
             )?;
             reply.metadata["download_id"]
                 .as_i64()
@@ -225,7 +282,7 @@ pub(super) fn dispatch(
             }
             download_id
         }
-        Pipeline::Status { .. } => unreachable!(),
+        Pipeline::Status { .. } | Pipeline::PreviewRecipe { .. } => unreachable!(),
     };
     Ok(ServiceReply::success(status(repo, id, None)?))
 }
@@ -329,13 +386,10 @@ fn screen(
     options: &Value,
 ) -> Result<(), IngestError> {
     let upload = options["max_uploads"].as_u64().unwrap_or_default() > 0;
+    let recipe = ScreeningRecipe::persisted(options)?;
     let mut batch = scan::Scan {
-        side: options["minimum_short_side"]
-            .as_u64()
-            .ok_or(IngestError::Storage)? as u32,
-        minimum: options["illustration_minimum"]
-            .as_f64()
-            .ok_or(IngestError::Storage)?,
+        side: recipe.minimum_short_side,
+        minimum: recipe.illustration_minimum,
         vision: upload,
         upload,
         pipeline: Some(id),
@@ -412,6 +466,23 @@ fn screen(
 mod tests {
     use super::*;
     use crate::agent::tests::{fixture, leased_input, ok, service, start_work};
+
+    #[test]
+    fn v4_thresholds_remain_exportable_but_corrupt_or_future_recipes_fail_closed() {
+        let old = json!({"minimum_short_side":513,"illustration_minimum":8.5,"max_uploads":2});
+        assert_eq!(
+            json!(ScreeningRecipe::persisted(&old).unwrap()),
+            json!({"version":1,"minimum_short_side":513,"illustration_minimum":8.5})
+        );
+        for key in ["minimum_short_side", "illustration_minimum"] {
+            let mut corrupt = old.clone();
+            corrupt.as_object_mut().unwrap().remove(key);
+            assert!(ScreeningRecipe::persisted(&corrupt).is_err());
+        }
+        let mut future = old;
+        future["recipe_version"] = json!(2);
+        assert!(ScreeningRecipe::persisted(&future).is_err());
+    }
 
     #[test]
     fn cache_only_rechecks_threshold_and_never_reuses_changed_pixels() {

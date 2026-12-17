@@ -543,15 +543,33 @@ pub struct AestheticScan {
     pub allow_google_upload: bool,
 }
 
+/// Portable local screening thresholds. No query, credentials, upload permission or cost budget.
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScreeningRecipe {
+    #[schemars(range(min = 1, max = 1))]
+    pub version: u32,
+    #[schemars(range(min = 1, max = 16384))]
+    pub minimum_short_side: u32,
+    #[schemars(range(min = 0, max = 10))]
+    pub illustration_minimum: f64,
+}
+
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 #[schemars(extend("type" = "object"))]
 pub enum Pipeline {
+    /// Validate/export screening settings. No download, job, upload or permission grant.
+    PreviewRecipe {
+        recipe: Option<ScreeningRecipe>,
+    },
     Submit {
         request_id: String,
         query: String,
         #[serde(default)]
         source: DownloadMode,
+        /// Reuse a previewed recipe instead of the two legacy threshold fields.
+        recipe: Option<ScreeningRecipe>,
         minimum_short_side: Option<u32>,
         illustration_minimum: Option<f64>,
         /// Explicit permission to send passing originals to Google. Defaults to local + Agent.
