@@ -18,6 +18,7 @@ pub(crate) mod recycle;
 pub mod service;
 pub mod source_use;
 mod state;
+pub mod storage;
 mod tools;
 mod vision;
 pub use edit_pair::isolated_edit_output;

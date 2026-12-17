@@ -1,7 +1,7 @@
 //! Bounded, display-only encoded previews. No library files are written here.
 //! The optional disk tier never persists a native crop or an inspection receipt.
 pub(super) mod composition;
-mod disk;
+pub(super) mod disk;
 use super::{
     service::{ServiceImage, ServiceReply},
     Settings,

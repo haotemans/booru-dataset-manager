@@ -1,4 +1,5 @@
 pub(crate) mod remote;
+pub(crate) mod storage;
 use crate::{
     app::{BdmApp, Dialog},
     model::*,
@@ -417,6 +418,8 @@ impl BdmApp {
             |ui| {
                 ui.set_width(max_width);
                 if !self.demo && !self.is_capture() {
+                    self.storage.card(ui, self.catalog.path.as_deref(), &self.prefs.root);
+                    ui.add_space(12.0);
                     self.remote.card(ui);
                     ui.add_space(12.0);
                 }
