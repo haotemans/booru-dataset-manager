@@ -64,7 +64,7 @@ fn during_review(interrupt: bool) {
     let ctx = egui::Context::default();
     crate::theme::setup(&ctx);
     refresh(&mut app, &ctx);
-    let mut review = open_manual(&app, &ctx, job).unwrap();
+    let mut review = open_manual(&app, &ctx, -job, job).unwrap();
     review.style = "水彩".into();
     review.verified = true;
     app.board.as_mut().unwrap().manual = Some(review);
@@ -91,12 +91,35 @@ fn during_review(interrupt: bool) {
     if interrupt {
         assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(t) if t.galley.text().contains("请归还后重新领取"))));
+        assert!(draft.invalidated);
         assert!(draft.submit().is_err());
+        // A freshly claimed work item has the same media ID and stage, but a
+        // different lease. Neither submit nor releasing our draft may affect it.
+        call("job_control", json!({"action":"resume","job_id":job}));
+        let replacement = open_manual(&app, &ctx, -job, job).unwrap();
+        refresh(&mut app, &ctx);
+        let stale = app.board.as_mut().unwrap().manual.take().unwrap();
+        assert!(stale.invalidated);
+        assert_ne!(stale.lease["generation"], replacement.lease["generation"]);
+        assert!(stale.submit().is_err());
+        drop(stale);
+        assert!(monitor::read(&db, Some(-job)).unwrap().items[0].active);
+        drop(replacement);
+        assert!(!monitor::read(&db, Some(-job)).unwrap().items[0].active);
     } else {
         draft.submit().unwrap();
         assert_eq!(
             monitor::read(&db, Some(-job)).unwrap().items[0].stage,
             "annotation"
+        );
+        app.board.as_mut().unwrap().manual = None;
+        refresh(&mut app, &ctx);
+        let board = app.board.as_ref().unwrap();
+        assert_eq!(board.pinned, None);
+        assert_ne!(board.data.selected, Some(-job));
+        assert_eq!(
+            board.data.selected,
+            monitor::read(&db, None).unwrap().selected
         );
     }
 }

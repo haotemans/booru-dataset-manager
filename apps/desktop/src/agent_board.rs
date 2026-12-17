@@ -39,7 +39,9 @@ pub(crate) struct Board {
 }
 
 struct ManualReview {
+    batch_key: i64,
     job_id: i64,
+    invalidated: bool,
     service: AgentService,
     lease: serde_json::Value,
     image: egui::TextureHandle,
@@ -64,7 +66,12 @@ fn reply_error(reply: &bdm_infrastructure::agent::ServiceReply) -> String {
         .to_owned()
 }
 
-fn open_manual(app: &BdmApp, ctx: &egui::Context, job_id: i64) -> Result<ManualReview, String> {
+fn open_manual(
+    app: &BdmApp,
+    ctx: &egui::Context,
+    batch_key: i64,
+    job_id: i64,
+) -> Result<ManualReview, String> {
     let path = app.catalog.path.as_deref().ok_or("未打开图库")?;
     let service = AgentService::open(
         path,
@@ -108,7 +115,9 @@ fn open_manual(app: &BdmApp, ctx: &egui::Context, job_id: i64) -> Result<ManualR
         }
     };
     Ok(ManualReview {
+        batch_key,
         job_id,
+        invalidated: false,
         service,
         lease,
         image,
@@ -121,7 +130,26 @@ fn open_manual(app: &BdmApp, ctx: &egui::Context, job_id: i64) -> Result<ManualR
 }
 
 impl ManualReview {
+    // A later resume or a replacement worker cannot revive this editor's lease.
+    // The service still verifies the exact generation and token on every write.
+    fn observe(&mut self, data: &Snapshot) {
+        self.invalidated |= !(data.human_turn
+            && data.selected == Some(self.batch_key)
+            && data.batches.iter().any(|b| {
+                b.key == self.batch_key && b.job == Some(self.job_id) && b.state == "running"
+            })
+            && data.items.iter().any(|i| {
+                i.active
+                    && !i.changed
+                    && self.lease["media_id"].as_u64() == Some(i.id as u64)
+                    && self.lease["stage"] == i.stage
+            }));
+    }
+
     fn submit(&self) -> Result<(), String> {
+        if self.invalidated {
+            return Err("审核已失效，请归还后重新领取。".into());
+        }
         let aesthetic = if self.minimum.is_some() {
             let value = self
                 .score
@@ -162,7 +190,13 @@ impl ManualReview {
         } else {
             "初审"
         };
-        ui.label(format!("我在{stage} · 图 #{}", self.lease["media_id"]));
+        ui.label(format!(
+            "任务 #{} · {stage} · 图 #{}",
+            self.job_id, self.lease["media_id"]
+        ));
+        if self.invalidated {
+            ui.colored_label(AMBER, "审核已失效，草稿未保存。请归还后重新领取。");
+        }
         let size = self.image.size_vec2();
         let scale = (ui.available_width() / size.x).min(420.0 / size.y).min(1.0);
         ui.image((self.image.id(), size * scale));
@@ -182,8 +216,11 @@ impl ManualReview {
         );
         ui.horizontal(|ui| {
             (
-                ui.add_enabled(self.verified, egui::Button::new("保存审核 · 转入待标注"))
-                    .clicked(),
+                ui.add_enabled(
+                    self.verified && !self.invalidated,
+                    egui::Button::new("保存审核 · 转入待标注"),
+                )
+                .clicked(),
                 ui.button("归还，不保存").clicked(),
             )
         })
@@ -273,6 +310,9 @@ impl Board {
         if let Some(receiver) = &self.pending {
             match receiver.try_recv() {
                 Ok(Ok(data)) => {
+                    if let Some(manual) = &mut self.manual {
+                        manual.observe(&data);
+                    }
                     if self.data.selected != data.selected {
                         self.page = 0;
                         self.reason = None;
@@ -295,7 +335,8 @@ impl Board {
             return;
         }
         self.last = Some(Instant::now());
-        let pinned = self.pinned;
+        // Auto-follow is suspended while typing, not permanently changed.
+        let pinned = self.manual.as_ref().map(|m| m.batch_key).or(self.pinned);
         let (tx, rx) = mpsc::channel();
         let repaint = ctx.clone();
         self.pending = Some(rx);
@@ -430,30 +471,20 @@ impl BdmApp {
             ui.colored_label(ACCENT, status);
         }
         if let Some(manual) = &mut board.manual {
-            let selected_job = board
-                .data
-                .batches
-                .iter()
-                .find(|batch| Some(batch.key) == board.data.selected)
-                .and_then(|batch| batch.job);
-            if selected_job != Some(manual.job_id) || !board.data.human_turn {
-                board.manual = None;
-            } else {
-                let (save, release) = manual.ui(ui);
-                if save {
-                    match manual.submit() {
-                        Ok(()) => {
-                            board.manual_status = Some("审核已保存 · 待标注".into());
-                            board.control_error = None;
-                            board.manual = None;
-                            refresh = true;
-                        }
-                        Err(error) => board.control_error = Some(error),
+            let (save, release) = manual.ui(ui);
+            if save {
+                match manual.submit() {
+                    Ok(()) => {
+                        board.manual_status = Some("审核已保存 · 待标注".into());
+                        board.control_error = None;
+                        board.manual = None;
+                        refresh = true;
                     }
-                } else if release {
-                    board.manual = None;
-                    refresh = true;
+                    Err(error) => board.control_error = Some(error),
                 }
+            } else if release {
+                board.manual = None;
+                refresh = true;
             }
         }
         if let Some(batch) = board
@@ -471,13 +502,15 @@ impl BdmApp {
             panel().show(ui,|ui|{
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui|{
-                    egui::ComboBox::from_id_salt("agent_runs").width(190.0)
-                        .selected_text(name(batch)).show_ui(ui,|ui|{
-                            ui.selectable_value(&mut selection,None,"自动跟随进行中的任务");
-                            for b in &board.data.batches{
-                                ui.selectable_value(&mut selection,Some(b.key),format!("{} · {}",name(b),task_label(&b.state)));
-                            }
-                        });
+                    ui.add_enabled_ui(board.manual.is_none(), |ui| {
+                        egui::ComboBox::from_id_salt("agent_runs").width(190.0)
+                            .selected_text(name(batch)).show_ui(ui,|ui|{
+                                ui.selectable_value(&mut selection,None,"自动跟随进行中的任务");
+                                for b in &board.data.batches{
+                                    ui.selectable_value(&mut selection,Some(b.key),format!("{} · {}",name(b),task_label(&b.state)));
+                                }
+                            });
+                    }).response.on_disabled_hover_text("请先完成或归还当前人工审核。");
                     task_badge(ui, &batch.state);
                     if batch.budget > 0 {
                         ui.colored_label(MUTED, format!("Google 余 {}", batch.budget.saturating_sub(batch.uploads)))
@@ -496,15 +529,15 @@ impl BdmApp {
                         if let Some(job) = curation_job(batch) {
                             if board.data.human_turn {
                                 ui.colored_label(ACCENT, "当前：我");
-                                if ui.button("交给 Agent").clicked() {
+                                if ui.add_enabled(board.manual.is_none(), egui::Button::new("交给 Agent")).on_disabled_hover_text("请先完成或归还当前人工审核。").clicked() {
                                     action = Some((Some(job), batch.key, "handoff_agent"));
                                 }
                                 if ui.add_enabled(board.manual.is_none(), egui::Button::new("领取下一张")).clicked() {
-                                    manual_open = Some(job);
+                                    manual_open = Some((batch.key, job));
                                 }
                             } else {
                                 ui.colored_label(MUTED, "当前：Agent");
-                                if ui.button("我来继续").clicked() {
+                                if ui.add_enabled(board.manual.is_none(), egui::Button::new("我来继续")).on_disabled_hover_text("请先归还当前人工审核。").clicked() {
                                     action = Some((Some(job), batch.key, "handoff_human"));
                                 }
                             }
@@ -742,9 +775,11 @@ impl BdmApp {
                 }
             });
         }
-        if let Some(job) = manual_open {
-            match open_manual(self, ui.ctx(), job) {
+        if let Some((key, job)) = manual_open {
+            match open_manual(self, ui.ctx(), key, job) {
                 Ok(manual) => {
+                    // Discard any pre-claim read: it cannot know this lease yet.
+                    refresh = true;
                     board.manual = Some(manual);
                     board.manual_status = None;
                     board.control_error = None;
@@ -771,6 +806,11 @@ impl BdmApp {
                 })?;
                 Ok::<_, &str>(())
             })();
+            if result.is_ok() && verb == "pause" {
+                if let Some(manual) = &mut board.manual {
+                    manual.invalidated = true;
+                }
+            }
             if result.is_ok() && verb.starts_with("handoff_") {
                 board.manual = None;
                 board.manual_status = None;
