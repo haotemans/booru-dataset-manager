@@ -65,6 +65,37 @@ fn eligible(
 }
 
 impl SqliteCatalog {
+    /// Pixel-changing Agent writes invalidate the whole bundle. Check once
+    /// before preparation and again under the catalog's process-wide media lock.
+    pub(crate) fn agent_pixel_fence(&self, m: &StoredMedia) -> Result<String, IngestError> {
+        let d = annotation_details(self, m.id)?;
+        if d.image_sha256.as_ref() == Some(&m.sha256) && !d.locked_instances.is_empty() {
+            return Err(guidance_error(
+                "human_review_required",
+                "This edit would invalidate a human-locked instance. Request a local review.",
+                json!({"action":"leave_for_human_review"}),
+            ));
+        }
+        Ok(format!(
+            "{}:{}",
+            m.sha256,
+            jobs::annotation_revision(self, m)?
+        ))
+    }
+
+    pub(crate) fn check_pixel_fence(
+        &self,
+        m: &StoredMedia,
+        fence: Option<&str>,
+    ) -> Result<(), IngestError> {
+        if let Some(expected) = fence {
+            if self.agent_pixel_fence(m)? != expected {
+                return Err(conflict());
+            }
+        }
+        Ok(())
+    }
+
     /// Open only the displayed bundle, capturing the complete agent revision
     /// (including sidecars and manual corrections) in one read transaction.
     pub fn region_revision(

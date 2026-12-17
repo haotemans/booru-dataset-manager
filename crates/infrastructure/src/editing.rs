@@ -2092,6 +2092,16 @@ impl SqliteCatalog {
         preview: &RepairPreview,
         cancel: &AtomicBool,
     ) -> Result<StoredMedia, IngestError> {
+        self.commit_repair_checked(id, preview, cancel, None)
+    }
+
+    pub(crate) fn commit_repair_checked(
+        &mut self,
+        id: i64,
+        preview: &RepairPreview,
+        cancel: &AtomicBool,
+        agent_fence: Option<&str>,
+    ) -> Result<StoredMedia, IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
         crate::agent::recycle::require_active(&self.connection, id)?;
@@ -2100,6 +2110,7 @@ impl SqliteCatalog {
             return Err(IngestError::StorageDetails("任务已取消。".into()));
         }
         let mut media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
+        self.check_pixel_fence(&media, agent_fence)?;
         let parent = media.clone();
         if media.sha256 != preview.parent_sha256 || hash(&media.path)? != preview.parent_sha256 {
             return Err(IngestError::Integrity);
@@ -2391,21 +2402,27 @@ impl SqliteCatalog {
     }
 
     pub fn restore_last_edit(&mut self, id: i64) -> Result<StoredMedia, IngestError> {
-        self.restore_edit(id, false)
+        self.restore_edit(id, false, None)
     }
 
     /// Two-image retention: restore the immutable download, not an accumulated
     /// history of earlier crops or inpainting results.
     pub fn restore_downloaded_original(&mut self, id: i64) -> Result<StoredMedia, IngestError> {
-        self.restore_edit(id, true)
+        self.restore_edit(id, true, None)
     }
 
-    fn restore_edit(&mut self, id: i64, original: bool) -> Result<StoredMedia, IngestError> {
+    pub(crate) fn restore_edit(
+        &mut self,
+        id: i64,
+        original: bool,
+        agent_fence: Option<&str>,
+    ) -> Result<StoredMedia, IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
         crate::agent::recycle::require_active(&self.connection, id)?;
         self.recover_overwrites_locked()?;
         let mut media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
+        self.check_pixel_fence(&media, agent_fence)?;
         let edit = media.edit.clone().ok_or(IngestError::InvalidMedia)?;
         let directory = media.path.parent().ok_or(IngestError::Storage)?.to_owned();
         let archive = edit.source_archive.as_ref().ok_or(IngestError::Integrity)?;
@@ -2757,6 +2774,25 @@ impl SqliteCatalog {
         minimum_short_side: u32,
         flatten_transparency: bool,
     ) -> Result<StoredMedia, IngestError> {
+        self.overwrite_media_from_file_checked(
+            id,
+            expected_sha256,
+            source_path,
+            minimum_short_side,
+            flatten_transparency,
+            None,
+        )
+    }
+
+    pub(crate) fn overwrite_media_from_file_checked(
+        &mut self,
+        id: i64,
+        expected_sha256: &str,
+        source_path: &Path,
+        minimum_short_side: u32,
+        flatten_transparency: bool,
+        agent_fence: Option<&str>,
+    ) -> Result<StoredMedia, IngestError> {
         let raw_bytes = crate::ingest::read_capped_bytes(source_path)?;
         let (format, decoded) =
             crate::ingest::decode_static_image(&raw_bytes, None, minimum_short_side)?;
@@ -2791,6 +2827,7 @@ impl SqliteCatalog {
         crate::agent::recycle::require_active(&self.connection, id)?;
         self.recover_overwrites_locked()?;
         let mut media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
+        self.check_pixel_fence(&media, agent_fence)?;
         let directory = media.path.parent().ok_or(IngestError::Storage)?.to_owned();
         if directory.join(".repair-journal.json").exists() {
             return Err(IngestError::StorageDetails(

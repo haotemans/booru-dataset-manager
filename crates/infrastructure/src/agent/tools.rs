@@ -515,6 +515,8 @@ pub(super) fn view(
             if details.image_sha256.as_ref() != Some(&m.sha256) {
                 // Never offer outdated subjects as evidence for the current pixels.
                 details.training = None;
+                details.locked_instances.clear();
+                details.manual_region_revision = None;
                 data["training_requires_refresh"] = json!(true);
             }
         }
@@ -603,6 +605,7 @@ pub(super) fn crop(
         }
     }
     if args.apply {
+        let fence = repo.agent_pixel_fence(&m)?;
         let preview = editing::native_crop_preview(&m, selection, &AtomicBool::new(false))?;
         let preview_sha = editing::hash(&preview.image)?;
         if receipt.as_ref().is_none_or(|(_, sha)| *sha != preview_sha)
@@ -617,7 +620,8 @@ pub(super) fn crop(
                 json!({"tool":"bdm_crop","action":"preview_exact_ratio_and_bbox"}),
             ));
         }
-        let saved = repo.commit_repair(m.id, &preview)?;
+        let saved =
+            repo.commit_repair_checked(m.id, &preview, &AtomicBool::new(false), Some(&fence))?;
         let saved = if args.overwrite_original {
             repo.commit_current_edit_overwrite(saved.id, &saved.sha256)?
         } else {
@@ -689,7 +693,8 @@ pub(super) fn restore(
             json!({"tool":"bdm_view_image","args":{"media_id":m.id,"original":true},"hint":"Restore only to expand a prior crop, then inspect current again."}),
         ));
     }
-    let saved = repo.restore_downloaded_original(m.id)?;
+    let fence = repo.agent_pixel_fence(&m)?;
+    let saved = repo.restore_edit(m.id, true, Some(&fence))?;
     repo.audit(
         "agent_restore",
         &json!({"id":m.id,"reason":args.reason,"model":args.model}).to_string(),
@@ -1491,12 +1496,14 @@ pub(super) fn overwrite_media(
             ));
         }
         let flatten = args.flatten_transparency.unwrap_or(m.flatten_transparency);
-        let saved = repo.overwrite_media_from_file(
+        let fence = repo.agent_pixel_fence(&m)?;
+        let saved = repo.overwrite_media_from_file_checked(
             m.id,
             &args.expected_sha256,
             &source_path,
             minimum_short_side,
             flatten,
+            Some(&fence),
         )?;
         (saved, "source_path")
     } else {
