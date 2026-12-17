@@ -267,3 +267,30 @@ fn gallery_recipe_checks_selection_and_freezes_real_gallery_exports() {
     assert_eq!(repo.list_workflows().unwrap()[0].state, "completed");
     assert!(f.app.pending_deletion.is_empty());
 }
+
+#[test]
+fn gallery_recipe_all_kept_has_no_visible_page_dependency() {
+    let ctx = egui::Context::default();
+    crate::theme::setup(&ctx);
+    let mut f = Fixture::new().unwrap();
+    let dest = f.scope.catalog.parent().unwrap().join("全库配方");
+    std::fs::create_dir(&dest).unwrap();
+    let mut repo = SqliteCatalog::connect_existing(&f.scope.catalog, false).unwrap();
+    for &id in &f.ids {
+        let media = repo.media_by_id(id).unwrap().unwrap();
+        repo.write_artifact(&media, "tags", "gradient, colorful", "human", "complete")
+            .unwrap();
+        repo.review_artifact(id, "tags").unwrap();
+    }
+    assert!(f.app.selected_media.is_empty());
+    click(&mut f, &ctx, "配方导出");
+    f.app.dataset_panel.as_mut().unwrap().recipe.output = dest.display().to_string();
+    click(&mut f, &ctx, "全部已保留");
+    click(&mut f, &ctx, "预检配方");
+    assert!(std::fs::read_dir(&dest).unwrap().next().is_none());
+    click(&mut f, &ctx, "确认分批导出并冻结");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dest.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["summary"]["planned"], f.ids.len());
+    assert_eq!(manifest["summary"]["all_kept"], true);
+}
