@@ -207,3 +207,67 @@ fn a17_unknown_legacy_undo_survives_commit() {
         result.is_ok()
     );
 }
+
+#[test]
+fn interrupted_normalized_redownload_recovers_both_original_and_working_image() {
+    let mut f = crate::workflow_tests::fixture();
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(800, 800, image::Rgba([12, 34, 56, 120]))
+        .write_to(&mut bytes, ImageFormat::Png)
+        .unwrap();
+    f.provider.bytes = bytes.into_inner();
+    f.post.file_size = f.provider.bytes.len() as u64;
+    f.post.md5 = format!("{:x}", md5::Md5::digest(&f.provider.bytes));
+    let cancel = AtomicBool::new(false);
+    f.repo
+        .import(
+            &f.post,
+            &f.directory.path().join("library"),
+            f.collection,
+            800,
+            &cancel,
+            &f.provider,
+        )
+        .unwrap();
+    let m = f.repo.list_media().unwrap().remove(0);
+    let expected = fs::read(&m.path).unwrap();
+    assert_ne!(expected, f.provider.bytes);
+    let edited = f.repo.commit_repair(m.id, &synthetic(&m)).unwrap();
+    let downloaded = edited.path.with_file_name("downloaded-original.png");
+    fs::remove_file(&downloaded).unwrap(); // explicit redownload repairs a missing archive
+    fs::remove_file(&edited.thumbnail).unwrap();
+    fs::create_dir(&edited.thumbnail).unwrap();
+    assert!(f
+        .repo
+        .redownload_original(m.id, &f.provider, &cancel)
+        .is_err());
+    fs::remove_dir(&edited.thumbnail).unwrap();
+    drop(f.repo);
+    let db = f.directory.path().join("catalog.sqlite3");
+    let opened = SqliteCatalog::open(&db).unwrap();
+    assert_eq!(opened.media_by_id(m.id).unwrap().unwrap(), m);
+    assert_eq!(fs::read(&downloaded).unwrap(), f.provider.bytes);
+    assert_eq!(fs::read(&m.path).unwrap(), expected);
+    assert!(m.thumbnail.is_file());
+}
+
+#[test]
+fn rejected_restore_transaction_preserves_working_bytes_and_undo() {
+    let mut f = imported();
+    let m = f.repo.list_media().unwrap().remove(0);
+    let edited = f.repo.commit_repair(m.id, &synthetic(&m)).unwrap();
+    let undo = edited.path.with_file_name(".edit-source");
+    fs::copy(archive(&edited), &undo).unwrap();
+    let before = fs::read(&undo).unwrap();
+    f.repo
+        .connection
+        .execute_batch(
+            "CREATE TEMP TRIGGER abort_restore BEFORE INSERT ON audit_log
+         WHEN NEW.action='edit_restore' BEGIN SELECT RAISE(ABORT,'stop'); END;",
+        )
+        .unwrap();
+    assert!(f.repo.restore_downloaded_original(m.id).is_err());
+    assert_eq!(f.repo.media_by_id(m.id).unwrap().unwrap(), edited);
+    assert_eq!(hash(&edited.path).unwrap(), edited.sha256);
+    assert_eq!(fs::read(undo).unwrap(), before);
+}

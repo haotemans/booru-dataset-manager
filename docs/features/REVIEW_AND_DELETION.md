@@ -100,3 +100,9 @@ requires all holds to be restored before making a staging copy.
 - 复现命令（临时合成图库）：`cargo test --offline --locked -p bdm-infrastructure --lib -- editing::tests::changed_files:: editing::overwrite:: held_deletion_safety`。
 
 文件边界：V4-06 负责编辑与删除保护；`ingest/publication.rs` 仅将既有路径检查 `present` 扩为 crate 内可见，直接复用文件类型与平台链接检查，不改变导入行为。
+
+### 还原与重新下载的文件事务
+
+还原上次编辑、还原原图和重新下载共用覆盖恢复日志。元数据、日志及待发布的工作图、缩略图和必要的透明原件先在同一个 SQLite 事务持久化，随后再替换文件。取消或事务失败不改原文件；文件发布中断则保留日志，重开时按校验结果续作。回退到不支持新日志的版本之前，须先在现版本确认所有待处理的编辑已恢复完毕。
+
+恢复和重下都不会覆盖校验失败的现有工作图；重下在联网前和拿到写锁后都复核。固化、编辑、恢复及物理删除遇到无法核验的旧撤销像素或父记录会暂停，而不是按名称清理。暂存的工作图及被白底处理的原始图可能短期同时占用 SQLite 日志及 WAL，不新增永久副本。不是跨卷断电或 Windows 实机通过的证明。
