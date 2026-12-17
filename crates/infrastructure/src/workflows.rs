@@ -188,6 +188,20 @@ pub(crate) fn matches_working_file(media: &StoredMedia) -> bool {
     std::io::copy(&mut file, &mut hash).is_ok() && format!("{:x}", hash.finalize()) == media.sha256
 }
 
+// The import keeps the primary post immutable when binding more sources.
+// Do not silently discard a manually replaced raw sidecar or source archive.
+fn verify_deletion_assets(media: &StoredMedia) -> Result<(), IngestError> {
+    crate::editing::verify_preserved_originals(media)?;
+    let raw = media.path.with_extension("raw_tags.txt");
+    if crate::ingest::publication::present(&raw, false)?
+        && (storage(fs::metadata(&raw))?.len() != media.post.tag_string.len() as u64
+            || storage(fs::read(&raw))? != media.post.tag_string.as_bytes())
+    {
+        return Err(IngestError::Integrity);
+    }
+    Ok(())
+}
+
 fn delete_targets(media: &StoredMedia) -> Result<Vec<std::path::PathBuf>, IngestError> {
     let directory = media.path.parent().ok_or(IngestError::Integrity)?;
     let originals = directory.parent().ok_or(IngestError::Integrity)?;
@@ -204,6 +218,7 @@ fn delete_targets(media: &StoredMedia) -> Result<Vec<std::path::PathBuf>, Ingest
     {
         return Err(IngestError::Integrity);
     }
+    verify_deletion_assets(media)?;
     // Never recursively erase an originals folder: it may also contain files
     // added by the user, temporary repairs or another tool's recovery data.
     let mut files = Vec::new();
@@ -1321,6 +1336,7 @@ impl SqliteCatalog {
         {
             return Err(IngestError::Integrity);
         }
+        verify_deletion_assets(&current)?;
         // A legacy deletion can move the source relation before removing files.
         // Current sidecars alone cannot prove that the original still owns it.
         let primary_owner: Option<i64> = storage(

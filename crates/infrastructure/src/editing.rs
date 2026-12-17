@@ -1,4 +1,7 @@
-use crate::{catalog::SqliteCatalog, ingest::storage};
+use crate::{
+    catalog::SqliteCatalog,
+    ingest::{publication::present, storage},
+};
 use bdm_domain::{
     editing::{CropRect, EditRecord, MaskRegion},
     ingest::StoredMedia,
@@ -82,6 +85,7 @@ mod tests {
             training: None,
         }
     }
+    mod changed_files;
     #[test]
     fn repeated_crops_keep_one_original_and_one_current_image_and_restore_full_download() {
         for (extension, format) in [("png", ImageFormat::Png), ("jpg", ImageFormat::Jpeg)] {
@@ -1924,16 +1928,16 @@ impl SqliteCatalog {
         provider: &dyn MediaProvider,
         cancel: &AtomicBool,
     ) -> Result<StoredMedia, IngestError> {
-        // Avoid even starting a transfer for held media. Keep the second
-        // check under the media lock: the hold may arrive during download.
-        crate::agent::recycle::require_active(&self.connection, id)?;
-        let media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
+        let media = {
+            let lock = self.media_lock.clone();
+            let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+            crate::agent::recycle::require_active(&self.connection, id)?;
+            self.recover_overwrites_locked()?;
+            let media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
+            verify_restore_input(&media)?;
+            media
+        };
         let directory = media.path.parent().ok_or(IngestError::Storage)?;
-        if directory.join(".repair-journal.json").exists() {
-            return Err(IngestError::StorageDetails(
-                "当前图片有未完成的保存任务，请重启程序恢复后重试。".into(),
-            ));
-        }
         let staging = storage(
             tempfile::Builder::new()
                 .prefix(".redownload-")
@@ -1974,14 +1978,18 @@ impl SqliteCatalog {
             } else {
                 (decoded, bytes)
             };
-        let staged_image = staging.path().join("replacement");
-        storage(fs::write(&staged_image, &stored_bytes))?;
-        let staged_thumbnail = staging.path().join("preview.png");
+        let mut thumb = std::io::Cursor::new(Vec::new());
         storage(
             stored_image
                 .thumbnail(384, 384)
-                .save_with_format(&staged_thumbnail, ImageFormat::Png),
+                .write_to(&mut thumb, ImageFormat::Png),
         )?;
+        let normalized = format!("{:x}", Sha256::digest(&stored_bytes)) != source_sha256;
+        let archived = if normalized {
+            Some(storage(fs::read(&downloaded))?)
+        } else {
+            None
+        };
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
         crate::agent::recycle::require_active(&self.connection, id)?;
@@ -1989,36 +1997,28 @@ impl SqliteCatalog {
         let current = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
         if current.sha256 != media.sha256
             || current.edit != media.edit
-            || directory.join(".repair-journal.json").exists()
+            || current.path != media.path
+            || current.post != media.post
+            || current.flatten_transparency != media.flatten_transparency
         {
             return Err(IngestError::StorageDetails(
                 "图片在下载期间发生变化，请重新执行下载。".into(),
             ));
         }
-        if stored_bytes != storage(fs::read(&downloaded))? {
-            staged(
-                &directory.join(format!("downloaded-original.{}", media.post.file_ext)),
-                &storage(fs::read(&downloaded))?,
-            )?;
+        verify_restore_input(&current)?;
+        let restored_path = current.path.with_extension(&current.post.file_ext);
+        let expected = format!("{:x}", Sha256::digest(&stored_bytes));
+        verify_restore_target(&current, &restored_path, &expected)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(IngestError::Cancelled);
         }
-        let replacement = storage(tempfile::NamedTempFile::new_in(directory))?;
-        storage(fs::copy(&staged_image, replacement.path()))?;
-        let restored_path = media.path.with_extension(&media.post.file_ext);
-        storage(replacement.persist(&restored_path).map_err(|e| e.error))?;
-        let replacement_thumbnail = storage(tempfile::NamedTempFile::new_in(directory))?;
-        storage(fs::copy(&staged_thumbnail, replacement_thumbnail.path()))?;
-        storage(
-            replacement_thumbnail
-                .persist(&media.thumbnail)
-                .map_err(|e| e.error),
-        )?;
 
-        // Keep review/collection changes made during the transfer, while restoring source dimensions.
-        let mut updated = current;
+        // Keep review and collection changes made during the transfer.
+        let mut updated = current.clone();
         updated.path = restored_path;
         updated.edit = None;
-        updated.sha256 = format!("{:x}", Sha256::digest(&stored_bytes));
-        updated.source_sha256 = source_sha256.clone();
+        updated.sha256 = expected;
+        updated.source_sha256 = source_sha256;
         let tx = storage(
             self.connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
@@ -2048,37 +2048,16 @@ impl SqliteCatalog {
                 updated.id
             )],
         ))?;
+        overwrite::enqueue_restore(
+            &tx,
+            &current,
+            &stored_bytes,
+            thumb.get_ref(),
+            true,
+            archived.as_deref(),
+        )?;
         storage(tx.commit())?;
-        // Redownload intentionally replaces the current edit; do not retain its
-        // earlier result as another permanent image.
-        let mut obsolete = vec![(media.path.clone(), media.sha256.clone())];
-        let original_is_working =
-            stored_bytes.as_slice() == storage(fs::read(&downloaded))?.as_slice();
-        let retained_original =
-            directory.join(format!("downloaded-original.{}", media.post.file_ext));
-        if let Some(archive) = media.edit.as_ref().and_then(|e| e.source_archive.as_ref()) {
-            if original_is_working || archive.path != retained_original {
-                obsolete.push((archive.path.clone(), archive.sha256.clone()));
-            }
-        }
-        if original_is_working {
-            obsolete.push((retained_original, source_sha256.clone()));
-        }
-        for (path, sha) in obsolete {
-            if path != updated.path
-                && path.parent() == Some(directory)
-                && path.is_file()
-                && hash(&path)? == sha
-            {
-                storage(fs::remove_file(path))?;
-            }
-        }
-        for name in [".edit-source", ".edit-parent.json", "inpainting-mask.png"] {
-            let path = directory.join(name);
-            if path.is_file() {
-                storage(fs::remove_file(path))?;
-            }
-        }
+        self.finish_committed_overwrite(id)?;
         Ok(updated)
     }
 
@@ -2126,6 +2105,7 @@ impl SqliteCatalog {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return storage(Err(err)),
         }
+        verify_preserved_originals(&media)?;
         let image = storage(image::open(&preview.image))?;
         if let Some(crop) = preview.crop {
             let expected = if let Some(plan) = &preview.training {
@@ -2397,8 +2377,16 @@ impl SqliteCatalog {
             }
             if archive.downloaded_original && hash(&archive.path)? == archive.sha256 {
                 let obsolete_undo = directory.join(".edit-source");
-                if obsolete_undo.is_file() {
-                    storage(fs::remove_file(obsolete_undo))?;
+                if present(&obsolete_undo, false)? {
+                    let digest = hash(&obsolete_undo)?;
+                    if digest == record.parent_sha256
+                        || input
+                            .edit
+                            .as_ref()
+                            .is_some_and(|edit| edit.parent_sha256 == digest)
+                    {
+                        storage(fs::remove_file(obsolete_undo))?;
+                    }
                 }
             }
         }
@@ -2427,10 +2415,12 @@ impl SqliteCatalog {
         self.recover_overwrites_locked()?;
         let mut media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
         self.check_pixel_fence(&media, agent_fence)?;
+        verify_restore_input(&media)?;
         let edit = media.edit.clone().ok_or(IngestError::InvalidMedia)?;
         let directory = media.path.parent().ok_or(IngestError::Storage)?.to_owned();
         let archive = edit.source_archive.as_ref().ok_or(IngestError::Integrity)?;
         if archive.path.parent() != Some(directory.as_path())
+            || !present(&archive.path, false)?
             || hash(&archive.path)? != archive.sha256
         {
             return Err(IngestError::Integrity);
@@ -2446,15 +2436,16 @@ impl SqliteCatalog {
         } else {
             edit.parent_sha256.clone()
         };
-        if !source.is_file() || hash(&source)? != expected_sha {
+        if !present(&source, false)? || hash(&source)? != expected_sha {
             return Err(IngestError::StorageDetails(
                 "历史编辑副本不再保留，请使用恢复完整原图。".into(),
             ));
         }
         let bytes = storage(fs::read(&source))?;
-        if original
-            && (!archive.downloaded_original
-                || format!("{:x}", md5::Md5::digest(&bytes)) != media.post.md5)
+        if format!("{:x}", Sha256::digest(&bytes)) != expected_sha
+            || (original
+                && (!archive.downloaded_original
+                    || format!("{:x}", md5::Md5::digest(&bytes)) != media.post.md5))
         {
             return Err(IngestError::Integrity);
         }
@@ -2503,40 +2494,16 @@ impl SqliteCatalog {
             }
             None
         };
-        // Restore has no durable journal referencing a fixed staging name.
-        let pending = stage_in(&directory, &bytes)?;
         let mut thumb = std::io::Cursor::new(Vec::new());
         storage(thumbnail.write_to(&mut thumb, ImageFormat::Png))?;
-        let pending_thumbnail = stage_in(&directory, thumb.get_ref())?;
         let restored_path = parent
             .as_ref()
             .map_or_else(|| media.path.clone(), |parent| parent.path.clone());
-        if restored_path.parent() != Some(directory.as_path()) {
-            return Err(IngestError::InvalidMedia);
-        }
-        if restored_path != media.path
-            && restored_path.exists()
-            && hash(&restored_path)? != edit.parent_sha256
-        {
-            return Err(IngestError::Integrity);
-        }
-        storage(pending.persist(&restored_path).map_err(|e| e.error))?;
-        storage(
-            pending_thumbnail
-                .persist(&media.thumbnail)
-                .map_err(|e| e.error),
-        )?;
-        if source == undo {
-            storage(fs::remove_file(&source))?;
-        }
+        verify_restore_target(&media, &restored_path, &expected_sha)?;
+        let previous = media.clone();
         media.sha256 = expected_sha;
-        let previous_path = media.path.clone();
-        let previous_sha = edit.output_sha256.clone();
         media.path = restored_path;
         media.edit = parent.and_then(|parent| parent.edit);
-        if parent_path.is_file() {
-            storage(fs::remove_file(parent_path))?;
-        }
         let tx = storage(
             self.connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
@@ -2559,24 +2526,9 @@ impl SqliteCatalog {
             "INSERT INTO audit_log(action,metadata) VALUES('edit_restore',?1)",
             [format!("media_id={}", media.id)],
         ))?;
+        overwrite::enqueue_restore(&tx, &previous, &bytes, thumb.get_ref(), original, None)?;
         storage(tx.commit())?;
-        if original {
-            for (path, sha) in [
-                (&previous_path, &previous_sha),
-                (&archive.path, &archive.sha256),
-            ] {
-                if path != &media.path && path.is_file() && hash(path)? == *sha {
-                    storage(fs::remove_file(path))?;
-                }
-            }
-            if undo.is_file() {
-                storage(fs::remove_file(undo))?;
-            }
-            let old_mask = directory.join("inpainting-mask.png");
-            if old_mask.is_file() {
-                storage(fs::remove_file(old_mask))?;
-            }
-        }
+        self.finish_committed_overwrite(id)?;
         Ok(media)
     }
 
@@ -2741,9 +2693,13 @@ impl SqliteCatalog {
                 "存在未完成的修复日志，请先恢复或重启后再试。".into(),
             ));
         }
-        if media.sha256 != expected_sha256 || hash(&media.path)? != expected_sha256 {
+        if media.sha256 != expected_sha256
+            || !present(&media.path, false)?
+            || hash(&media.path)? != expected_sha256
+        {
             return Err(IngestError::Integrity);
         }
+        verify_preserved_originals(&media)?;
         let downloaded = directory.join(format!("downloaded-original.{}", media.post.file_ext));
         if media.edit.is_none() && !downloaded.is_file() {
             return Err(IngestError::InvalidMedia);
@@ -2847,10 +2803,17 @@ impl SqliteCatalog {
                 "存在未完成的修复日志，请先恢复或重启后再试。".into(),
             ));
         }
-        if media.sha256 != expected_sha256 || hash(&media.path)? != expected_sha256 {
+        if media.sha256 != expected_sha256
+            || !present(&media.path, false)?
+            || hash(&media.path)? != expected_sha256
+        {
             return Err(IngestError::Integrity);
         }
+        verify_preserved_originals(&media)?;
         let target_path = directory.join(format!("original.{file_ext}"));
+        if target_path != media.path && present(&target_path, false)? {
+            return Err(IngestError::Integrity);
+        }
         let previous = media.clone();
         media.path = target_path;
         media.sha256 = new_sha256.clone();
@@ -2923,28 +2886,131 @@ fn persist_atomic(directory: &Path, target: &Path, bytes: &[u8]) -> Result<(), I
     Ok(())
 }
 
-fn remove_preserved_originals(
-    directory: &Path,
-    keep_path: &Path,
-    post_ext: &str,
-    edit: Option<&EditRecord>,
+fn verify_restore_input(media: &StoredMedia) -> Result<(), IngestError> {
+    let directory = media.path.parent().ok_or(IngestError::Integrity)?;
+    if !present(directory, true)?
+        || (present(&media.path, false)? && hash(&media.path)? != media.sha256)
+    {
+        return Err(IngestError::Integrity);
+    }
+    match fs::symlink_metadata(directory.join(".repair-journal.json")) {
+        Ok(_) => return Err(pending_edit()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return storage(Err(e)),
+    }
+    verify_preserved_originals(media)
+}
+
+fn verify_restore_target(
+    media: &StoredMedia,
+    path: &Path,
+    expected: &str,
 ) -> Result<(), IngestError> {
-    if let Some(archive) = edit.and_then(|e| e.source_archive.as_ref()) {
-        if archive.path != keep_path
-            && archive.path.parent() == Some(directory)
-            && archive.path.is_file()
+    if path.parent() != media.path.parent()
+        || (path != media.path && present(path, false)? && hash(path)? != expected)
+    {
+        return Err(IngestError::Integrity);
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_preserved_originals(media: &StoredMedia) -> Result<(), IngestError> {
+    verify_recovery_files(media, None)
+}
+
+/// Recovery files may already be absent after cleanup. If present, require a
+/// verifiable identity before touching them. A redownload may already have
+/// published the newly validated source archive before an interruption.
+fn verify_recovery_files(
+    media: &StoredMedia,
+    downloaded_after: Option<&str>,
+) -> Result<(), IngestError> {
+    let dir = media.path.parent().ok_or(IngestError::Integrity)?;
+    if !present(dir, true)? {
+        return Err(IngestError::Integrity);
+    }
+    let downloaded = dir.join(format!("downloaded-original.{}", media.post.file_ext));
+    if present(&downloaded, false)? {
+        let digest = hash(&downloaded)?;
+        if media.source_digest() != Some(digest.as_str())
+            && downloaded_after != Some(digest.as_str())
         {
-            storage(fs::remove_file(&archive.path))?;
+            return Err(IngestError::Integrity);
         }
     }
-    let downloaded = directory.join(format!("downloaded-original.{post_ext}"));
-    if downloaded != keep_path && downloaded.is_file() {
-        storage(fs::remove_file(&downloaded))?;
+    if let Some(archive) = media
+        .edit
+        .as_ref()
+        .and_then(|edit| edit.source_archive.as_ref())
+    {
+        if archive.path.parent() != Some(dir)
+            || archive.path == media.path
+            || (archive.path != downloaded
+                && present(&archive.path, false)?
+                && hash(&archive.path)? != archive.sha256)
+        {
+            return Err(IngestError::Integrity);
+        }
+    }
+    let undo = dir.join(".edit-source");
+    if present(&undo, false)?
+        && media
+            .edit
+            .as_ref()
+            .ok_or(IngestError::Integrity)?
+            .parent_sha256
+            != hash(&undo)?
+    {
+        return Err(IngestError::Integrity);
+    }
+    let parent = dir.join(".edit-parent.json");
+    if present(&parent, false)? {
+        let entry: StoredMedia =
+            storage(serde_json::from_reader(storage(fs::File::open(parent))?))?;
+        if entry.id != media.id
+            || entry.path.parent() != Some(dir)
+            || entry.post.md5 != media.post.md5
+            || entry.sha256
+                != media
+                    .edit
+                    .as_ref()
+                    .ok_or(IngestError::Integrity)?
+                    .parent_sha256
+        {
+            return Err(IngestError::Integrity);
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_after_overwrite(
+    previous: &StoredMedia,
+    keep_path: &Path,
+    keep_archives: bool,
+    downloaded_after: Option<&str>,
+) -> Result<(), IngestError> {
+    verify_recovery_files(previous, downloaded_after)?;
+    let dir = previous.path.parent().ok_or(IngestError::Integrity)?;
+    let downloaded = dir.join(format!("downloaded-original.{}", previous.post.file_ext));
+    if !keep_archives {
+        if let Some(archive) = previous
+            .edit
+            .as_ref()
+            .and_then(|e| e.source_archive.as_ref())
+        {
+            let retained_download = archive.path == downloaded && downloaded_after.is_some();
+            if !retained_download && archive.path != keep_path && present(&archive.path, false)? {
+                storage(fs::remove_file(&archive.path))?;
+            }
+        }
+        if downloaded_after.is_none() && downloaded != keep_path && present(&downloaded, false)? {
+            storage(fs::remove_file(&downloaded))?;
+        }
     }
     for name in [".edit-parent.json", ".edit-source"] {
-        let path = directory.join(name);
-        if path.is_file() {
-            storage(fs::remove_file(&path))?;
+        let path = dir.join(name);
+        if present(&path, false)? {
+            storage(fs::remove_file(path))?;
         }
     }
     Ok(())
