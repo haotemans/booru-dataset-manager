@@ -8,3 +8,5 @@
 - 本次没有引入自动翻译、词典批量导入、全局双语 Caption 或双语 BBox 导出；不会把既有 OCR 原文或角色标识转为训练词。
 
 复验：`cargo test --locked -p bdm-infrastructure private_visual`，合成图库覆盖重启、旧快照回写、撤销、身份冲突与训练侧车；不调用真实模型。
+
+**出站回归**：`cargo test --locked -p bdm-infrastructure --lib vision_tagging_uses_danbooru_prior` 只使用合成图和本地回环 HTTP 接收端，检查发送给模型的实际 JSON（不是真实模型联调）。初次复验证明，仅过滤 `paired_txt` 不够，`items[].tags` 原来还包含本地词、后来取得公共分类的私人词，以及别名指向的公共词。两处均须屏蔽并只保留公开的 `scenery`；本地原文与正常训练结果仍可读。

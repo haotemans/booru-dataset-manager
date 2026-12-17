@@ -63,6 +63,14 @@ impl TagRules {
         self.private_visual.contains(key) && self.available_for_private_visual(key)
     }
 
+    /// Filter both persisted spellings and current canonical equivalents when
+    /// building outbound metadata. Compute once per batch, not per image.
+    pub fn private_visual_keys(&self) -> BTreeSet<String> {
+        let mut keys = self.private_visual.clone();
+        keys.extend(self.private_visual.iter().map(|key| self.canonical(key)));
+        keys
+    }
+
     pub fn available_for_private_visual(&self, key: &str) -> bool {
         !self.categories.contains_key(key)
             && !self.aliases.contains_key(key)

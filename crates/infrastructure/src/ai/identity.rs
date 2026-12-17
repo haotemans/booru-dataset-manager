@@ -30,13 +30,14 @@ pub(super) fn generic_metadata_prior(
     raw: &str,
     normalized: &NormalizedTags,
     rules: &TagRules,
+    private_keys: &BTreeSet<String>,
 ) -> String {
     let ordinary = normalized.ordinary.iter().collect::<BTreeSet<_>>();
     let mut seen = BTreeSet::new();
     raw.split_whitespace()
         .map(|tag| rules.canonical(tag))
         .filter(|tag| {
-            !rules.private_visual.contains(tag)
+            !private_keys.contains(tag)
                 && rules.categories.get(tag) == Some(&0)
                 && ordinary.contains(tag)
                 && !FORBIDDEN_QUALITY_TAGS.contains(&tag.as_str())
@@ -243,7 +244,7 @@ mod tests {
         let raw = "artist_x character_x franchise_x 1girl blue_hair smile protected_x masterpiece private_lighting";
         let normalized = bdm_domain::tags::normalize(raw, "artist_x", "character_x", &rules);
         assert_eq!(
-            generic_metadata_prior(raw, &normalized, &rules),
+            generic_metadata_prior(raw, &normalized, &rules, &rules.private_visual_keys()),
             "1girl, blue hair, smile"
         );
         assert_eq!(

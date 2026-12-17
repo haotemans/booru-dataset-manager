@@ -772,6 +772,22 @@ fn explicit_api_refusal_does_not_log_remote_text() {
 #[test]
 fn vision_tagging_uses_danbooru_prior_and_auto_saves_result() {
     let mut f = crate::workflow_tests::fixture();
+    for tag in ["local_glow", "old_local_alias", "private_only"] {
+        f.repo.set_private_visual_tag(tag, true).unwrap();
+    }
+    let mut rules = f.repo.tag_rules().unwrap();
+    rules
+        .aliases
+        .insert("old_local_alias".into(), "upstream_glow".into());
+    f.repo.save_tag_rules(&rules).unwrap();
+    // Upstream now labels two confirmed private concepts as ordinary public
+    // tags; the third remains unknown to the public dictionary altogether.
+    f.post
+        .tag_string
+        .push_str(" local_glow old_local_alias private_only");
+    f.post
+        .tag_string_general
+        .push_str(" local_glow upstream_glow");
     let cancel = AtomicBool::new(false);
     f.repo
         .import(
@@ -810,7 +826,23 @@ fn vision_tagging_uses_danbooru_prior_and_auto_saves_result() {
     assert_eq!(content.len(), 3);
     let input: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(input["items"][0]["id"], media.id);
+    assert_eq!(input["items"][0]["tags"], json!(["scenery"]));
     assert_eq!(input["items"][0]["paired_txt"], "scenery");
+    for token in [
+        "local glow",
+        "local_glow",
+        "upstream glow",
+        "upstream_glow",
+        "old local alias",
+        "old_local_alias",
+        "private only",
+        "private_only",
+    ] {
+        assert!(
+            !content[0]["text"].as_str().unwrap().contains(token),
+            "{token}"
+        );
+    }
     let artifact = f
         .repo
         .list_artifacts()

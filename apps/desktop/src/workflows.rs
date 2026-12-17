@@ -2560,9 +2560,10 @@ impl BdmApp {
                         names.extend(media.post.tag_string.split_whitespace().map(str::to_owned));
                         Ok(())
                     })?;
+                    let private_keys = rules.private_visual_keys();
                     for name in names {
                         if rules.resolved_aliases.contains(&name)
-                            || rules.private_visual.contains(&name)
+                            || private_keys.contains(&rules.canonical(&name))
                         {
                             continue;
                         }
