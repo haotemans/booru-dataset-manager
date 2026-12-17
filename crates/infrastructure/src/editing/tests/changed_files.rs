@@ -145,3 +145,65 @@ fn delete_rejects_changed_download() {
 fn delete_rejects_changed_preserved_source() {
     reject_delete(|m| archive(m).to_owned(), true);
 }
+
+#[test]
+fn a17_replaced_working_png_survives_restore() {
+    let mut f = imported();
+    let m = f.repo.list_media().unwrap().remove(0);
+    let edited = f.repo.commit_repair(m.id, &synthetic(&m)).unwrap();
+    fs::write(&edited.path, OUTSIDE).unwrap();
+    let result = f.repo.restore_downloaded_original(m.id);
+    assert!(
+        fs::read(&edited.path).unwrap() == OUTSIDE && result.is_err(),
+        "BDM restore overwrote an unrecognized working file, success={}",
+        result.is_ok()
+    );
+}
+
+#[test]
+fn a17_replaced_working_png_survives_redownload() {
+    let mut f = imported();
+    let m = f.repo.list_media().unwrap().remove(0);
+    fs::write(&m.path, OUTSIDE).unwrap();
+    let result = f
+        .repo
+        .redownload_original(m.id, &f.provider, &AtomicBool::new(false));
+    assert!(
+        fs::read(&m.path).unwrap() == OUTSIDE && result.is_err(),
+        "BDM redownload overwrote an unrecognized working file, success={}",
+        result.is_ok()
+    );
+}
+
+#[test]
+fn a17_restore_thumbnail_failure_can_recover_or_retains_consistency() {
+    let mut f = imported();
+    let m = f.repo.list_media().unwrap().remove(0);
+    let edited = f.repo.commit_repair(m.id, &synthetic(&m)).unwrap();
+    fs::remove_file(&edited.thumbnail).unwrap();
+    fs::create_dir(&edited.thumbnail).unwrap();
+    assert!(f.repo.restore_downloaded_original(m.id).is_err());
+    fs::remove_dir(&edited.thumbnail).unwrap();
+    f.repo.recover_repairs().unwrap();
+    let current = f.repo.media_by_id(m.id).unwrap().unwrap();
+    assert_eq!(
+        hash(&current.path).unwrap(),
+        current.sha256,
+        "BDM restore left unrecoverable metadata/file divergence after thumbnail failure"
+    );
+}
+
+#[test]
+fn a17_unknown_legacy_undo_survives_commit() {
+    let mut f = imported();
+    let m = f.repo.list_media().unwrap().remove(0);
+    let edited = f.repo.commit_repair(m.id, &synthetic(&m)).unwrap();
+    let undo = edited.path.with_file_name(".edit-source");
+    fs::write(&undo, OUTSIDE).unwrap();
+    let result = f.repo.commit_current_edit_overwrite(m.id, &edited.sha256);
+    assert!(
+        fs::read(&undo).ok().as_deref() == Some(OUTSIDE) && result.is_err(),
+        "BDM removed an unrecognized legacy archive, success={}",
+        result.is_ok()
+    );
+}
