@@ -71,6 +71,49 @@ class Runtime(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify(broken, 1, digest, 1)
 
+    @unittest.skipUnless(sys.platform == "linux", "daemon process sampler requires /proc")
+    def test_failed_export_emits_terminal_diagnostics_before_fixture_cleanup(self):
+        # Insert a conflicting file only in the synthetic export destination
+        # after inspection. The real CLI must refuse publication.
+        wrapper = self.root / "bdm-conflicting-destination"
+        wrapper.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, pathlib, sys, subprocess\n"
+            f"binary = {str(self.bdm)!r}\n"
+            "args = sys.argv[1:]\n"
+            "if args[0] != 'gallery_recipe':\n"
+            "    os.execv(binary, [binary, *args])\n"
+            "data = sys.stdin.buffer.read()\n"
+            "request = json.loads(data)\n"
+            "if request['action'] == 'export':\n"
+            "    (pathlib.Path(request['output']) / 'conflict').touch()\n"
+            "raise SystemExit(subprocess.run([binary, *args], input=data).returncode)\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o700)
+        result = subprocess.run([sys.executable, SCRIPTS / "bdm_mixed_soak.py", "--bdm", wrapper,
+                                 "--seconds", "1", "--interval", "1", "--export-every", "1"],
+                                cwd=self.root, capture_output=True, timeout=35)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        rows = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertNotIn("summary", [row["kind"] for row in rows])
+        end = rows[-1]
+        self.assertEqual(end["kind"], "failure")
+        self.assertEqual(end["stage"], "export_publish")
+        self.assertEqual(end["operation"], "gallery_recipe")
+        self.assertEqual((end["code"], end["error_kind"]), ("tool_failed", "storage"))
+        self.assertEqual(end["cycle"], 1)
+        self.assertEqual(end["completed_exports"], 0)
+        self.assertFalse(end["export_state"]["plan"])
+        self.assertFalse(end["export_state"]["manifest"])
+        self.assertTrue(end["daemon_forced_stop"])
+        self.assertLess(end["daemon_exit"], 0)
+        self.assertIn("available_bytes", end["space_before_export"])
+        self.assertIn("available_inodes", end["space_after"])
+        self.assertNotIn(str(self.root).encode(), result.stdout)
+        with self.assertRaises(ValueError):
+            verify(result.stdout.splitlines(), 1, rows[0]["binary_sha256"], 1)
+
     def test_assessment_and_reopened_queue_score_the_same_effective_decision(self):
         images = self.root / "samples"
         library = self.root / "library"
