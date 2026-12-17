@@ -2,6 +2,7 @@
 //! The optional disk tier never persists a native crop or an inspection receipt.
 pub(super) mod composition;
 pub(super) mod disk;
+mod sheet_hint;
 use super::{
     service::{ServiceImage, ServiceReply},
     Settings,
@@ -399,7 +400,7 @@ fn prepare_sized(
             stats: cache.stats,
         });
     }
-    let (image, facts) = load()?;
+    let (image, mut facts) = load()?;
     let native = native_override.unwrap_or_else(|| image.dimensions());
     let edge = u32::from(options.max_edge);
     let display = if image.width() > edge || image.height() > edge {
@@ -408,6 +409,11 @@ fn prepare_sized(
         image
     };
     let dimensions = display.dimensions();
+    if native_override.is_some() && facts.get("source_dimensions") == Some(&json!(native)) {
+        if let Some(candidate) = sheet_hint::detect(&display) {
+            facts["grid_candidate"] = candidate;
+        }
+    }
     let mut buffer = std::io::Cursor::new(Vec::new());
     let mime_type = match options.format {
         PreviewFormat::Png => {

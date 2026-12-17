@@ -195,3 +195,11 @@ current expected SHA and annotation revision, overwrite=true, reason and
 actual model. All coordinates are relative to the full current image. It
 cannot add IDs, touch other people, replace TXT or authorize a projected
 identity change. Leased work uses its original full-bundle contract.
+
+A newly rendered full-image preview may include
+`view_transform.grid_candidate`: up to 36 proposed boxes in row-major
+order based on regularly spaced pale/transparent gutters and textured
+interiors. This is neither an expression classification nor an instruction
+to split. Check the original composition, cell boundaries, overlaps and
+each visible instance independently. Tiles, small previews and older
+cached views may omit it; absence is not a negative finding.
