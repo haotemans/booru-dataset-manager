@@ -754,7 +754,15 @@ impl BdmApp {
                                 ))
                                 .clicked()
                             {
-                                self.open_media(m.id);
+                                if ui.input(|i| i.modifiers.command || i.modifiers.ctrl) {
+                                    if self.selected_media.contains(&m.id) {
+                                        self.selected_media.remove(&m.id);
+                                    } else {
+                                        self.selected_media.insert(m.id);
+                                    }
+                                } else {
+                                    self.open_media(m.id);
+                                }
                             }
                             let mut selected = self.selected_media.contains(&m.id);
                             let mut check_ui = ui.new_child(egui::UiBuilder::new().max_rect(
@@ -822,6 +830,57 @@ impl BdmApp {
 mod tests {
     use super::*;
     use crate::app::Dialog;
+
+    #[test]
+    fn modifier_click_toggles_only_target_and_plain_click_opens_review() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
+        app.navigate(Page::Artist);
+        app.gallery = true;
+        let media = app.library.media[3].clone();
+        app.selected_media.insert(1);
+        let point = egui::pos2(70.0, 70.0);
+        let click = |app: &mut BdmApp, modifiers: egui::Modifiers| {
+            for pressed in [None, Some(true), Some(false)] {
+                let mut events = vec![egui::Event::PointerMoved(point)];
+                if let Some(pressed) = pressed {
+                    events.push(egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers,
+                    });
+                }
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(420.0, 400.0),
+                        )),
+                        events,
+                        modifiers,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            app.media_card(ui, &media, 180.0, 130.0);
+                        });
+                    },
+                );
+            }
+        };
+        click(&mut app, egui::Modifiers::CTRL);
+        assert!(app.dialog.is_none());
+        assert!(app.selected_media.contains(&media.id));
+        click(&mut app, egui::Modifiers::COMMAND);
+        assert!(app.dialog.is_none());
+        assert!(!app.selected_media.contains(&media.id));
+        assert!(app.selected_media.contains(&1));
+        click(&mut app, egui::Modifiers::NONE);
+        assert!(matches!(app.dialog, Some(Dialog::Media(id)) if id == media.id));
+        assert_eq!(app.selected_media.len(), 1);
+    }
 
     #[test]
     fn collection_search_accepts_display_names_and_raw_tags() {

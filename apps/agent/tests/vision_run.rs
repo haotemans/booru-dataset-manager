@@ -252,13 +252,20 @@ fn bounded_preparation_and_out_of_order_matching_across_real_pipes() {
     answer["output_tokens"] = json!(23);
     answer["cost_microusd"] = json!(7);
     h.send(answer);
+    // Complete A second without waiting on BDM's local commit/prefetch.
+    // Delaying A until C's image arrives tests the host's own timeout, not
+    // whether two genuinely out-of-order replies can be matched and saved.
+    h.send(Host::caption(&a));
     assert_eq!(h.get("receipt")["request_id"], b["request_id"]);
     let c = h.get("infer");
     assert_eq!(c["remaining_calls_after_dispatch"], 0);
-    for header in [a, c] {
-        h.send(Host::caption(&header));
-        assert_eq!(h.get("receipt")["stage"], "completed");
-    }
+    let receipt_a = h.get("receipt");
+    assert_eq!(receipt_a["request_id"], a["request_id"]);
+    assert_eq!(receipt_a["stage"], "completed");
+    h.send(Host::caption(&c));
+    let receipt_c = h.get("receipt");
+    assert_eq!(receipt_c["request_id"], c["request_id"]);
+    assert_eq!(receipt_c["stage"], "completed");
     let summary = h.finish(true);
     assert_eq!(summary["prefetched"], 1);
     assert_eq!(summary["peak_in_flight"], 2);

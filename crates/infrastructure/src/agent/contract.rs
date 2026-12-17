@@ -63,6 +63,7 @@ impl ErrorKind {
                 }
                 CatalogError::Timeout => Self::Timeout,
                 CatalogError::Storage => Self::Storage,
+                CatalogError::DatabaseBusy => Self::DatabaseBusy,
                 CatalogError::Schema => Self::IncompatibleSchema,
                 CatalogError::Changed => Self::Conflict,
                 _ => Self::InvalidRequest,
