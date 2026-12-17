@@ -20,6 +20,26 @@ except ModuleNotFoundError:
 
 
 class ModelScopePathTests(unittest.TestCase):
+    def test_manifest_uses_windows_rules_even_on_non_windows_hosts(self):
+        info = {'size': 0, 'sha256': 'a' * 64}
+        manifest = {'format': backup.VERSION, 'id': 'fixture', 'roots': ['root-0']}
+        for path in (
+            'library/CON', 'library/prn.TXT', 'library/Aux .jpg', 'library/NuL.tar.gz',
+            'library/CONIN$/image.png', 'library/conout$.txt', 'library/cOm1.dat',
+            'library/LPT9', 'library/COM¹', 'library/lpt².png', 'library/com³   .jpg',
+            'library/a./b', 'library/a /b', 'library/./file', 'library/../file',
+            'library//file', 'library/a/', 'library/drive:stream', r'library/a\b',
+            'library/a\x00b', 'library/a\x1fb', 'library/a?', 'library/*', 'library/a|b',
+            'library/a<b', 'library/a>b', 'library/a"b', 'library-1/file', '/library/file',
+        ):
+            manifest['files'] = {backup.DATABASE: info, path: info}
+            with self.subTest(path=path), self.assertRaises(backup.BackupError):
+                backup.validated_entries(manifest, 'fixture')
+        files = {backup.DATABASE: info, 'library/图库/AUXiliary.jpg': info,
+                 'library/COM10.raw_tags.txt': info, 'library/LPT20/.hidden': info}
+        manifest['files'] = files
+        self.assertEqual(backup.validated_entries(manifest, 'fixture'), files)
+
     def test_extended_path_preserves_drive_unc_and_already_extended_paths(self):
         for normal, extended in [
             (r'C:\BDM\file', r'\\?\C:\BDM\file'),
