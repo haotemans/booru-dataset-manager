@@ -98,6 +98,11 @@ pub struct EditRecord {
     pub dimensions: Option<[u32; 2]>,
     #[serde(default)]
     pub crop: Option<CropRect>,
+    /// Native rectangle relative to the downloaded original, after alignment
+    /// and any earlier native crops. Geometry only, not evidence of visibility.
+    /// Missing for legacy or resampled chains and unverified origins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_crop: Option<CropRect>,
     #[serde(default)]
     pub training: Option<crate::training::TrainingCrop>,
     #[serde(default)]

@@ -20,6 +20,15 @@ dimensions, trim offsets, final dimensions and native-pixel mode are
 recorded with the edit. A nominal aspect label can differ slightly from the
 final rounded bucket ratio.
 
+For newly saved native edits, `current_edit.source_crop` in the Agent media
+details is the effective rectangle in the verified original's pixel space.
+It uses top-left `x,y` and `width,height` (exclusive right and bottom). It
+includes all native offsets and alignment trims, even after another native
+crop or a same-size repair. `crop` is still relative to the immediate parent.
+Legacy, resampled and unverified chains may return null; never assume zero
+offsets. This records spatial geometry, not pixel equality or evidence of a
+visible attribute. Inspect the final image again before re-annotating it.
+
 Retention is one complete original download and one current edited PNG, plus
 one disposable preview thumbnail. Before an edit, an unchanged download needs
 only one image file. Imports keep a separate `downloaded-original.<ext>` only

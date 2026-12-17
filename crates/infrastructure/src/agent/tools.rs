@@ -275,7 +275,7 @@ fn info(repo: &SqliteCatalog, m: &StoredMedia) -> Result<Value, IngestError> {
         let content=a.content.chars().take(1200).collect::<String>();
         json!({"kind":a.kind,"state":a.state,"reviewed":a.reviewed,"content":content,"content_truncated":content.len()<a.content.len(),"generated":a.is_generated_output()})
     }).collect::<Vec<_>>();
-    let edit=m.edit.as_ref().map(|e|json!({"operation":e.operation,"crop":e.crop,"training":e.training,"dimensions":e.dimensions,"verified_original":e.source_archive.as_ref().is_some_and(|a|a.downloaded_original)}));
+    let edit=m.edit.as_ref().map(|e|json!({"operation":e.operation,"crop":e.crop,"source_crop":e.source_crop,"training":e.training,"dimensions":e.dimensions,"verified_original":e.source_archive.as_ref().is_some_and(|a|a.downloaded_original)}));
     Ok(
         json!({"id":m.id,"sha256":m.sha256,"dimensions":m.dimensions(),"original_dimensions":[m.post.image_width,m.post.image_height],"keep":m.keep,"artists":artists,"characters":m.post.tag_string_character,"character_hierarchy":character_hierarchy_json(&char_check),"general_tags":m.post.tag_string_general.chars().take(1000).collect::<String>(),"current_edit":edit,"text":artifacts,"agent_review":review_summary(repo,m)?}),
     )

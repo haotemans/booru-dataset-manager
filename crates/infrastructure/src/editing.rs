@@ -381,6 +381,70 @@ mod tests {
         assert_eq!(fs::read(&edited.thumbnail).unwrap(), thumbnail);
     }
     #[test]
+    fn nested_native_crop_offsets_include_alignment_and_skip_unknown_history() {
+        let mut f = imported();
+        let original = f.repo.list_media().unwrap().remove(0);
+        let cancel = AtomicBool::new(false);
+        let first = CropRect {
+            x: 3,
+            y: 5,
+            width: 793,
+            height: 791,
+        };
+        let p1 = native_crop_preview(&original, first, &cancel).unwrap();
+        let first_saved = f.repo.commit_repair(original.id, &p1).unwrap();
+        assert_eq!(first_saved.dimensions(), (768, 768));
+        let second = CropRect {
+            x: 5,
+            y: 11,
+            width: 733,
+            height: 710,
+        };
+        let p2 = crop_preview(&first_saved, second, &cancel).unwrap();
+        let mut legacy = serde_json::to_value(&first_saved).unwrap();
+        legacy["edit"]
+            .as_object_mut()
+            .unwrap()
+            .remove("source_crop");
+        let legacy: StoredMedia = serde_json::from_value(legacy).unwrap();
+        assert!(source_crop(&legacy, &p2).is_none());
+        let mut invalid = first_saved.clone();
+        invalid
+            .edit
+            .as_mut()
+            .unwrap()
+            .source_crop
+            .as_mut()
+            .unwrap()
+            .x = u32::MAX;
+        assert!(source_crop(&invalid, &p2).is_none());
+
+        let final_image = f.repo.commit_repair(original.id, &p2).unwrap();
+        let expected = CropRect {
+            x: 20,
+            y: 27,
+            width: 733,
+            height: 710,
+        };
+        assert_eq!(
+            final_image.edit.as_ref().unwrap().source_crop,
+            Some(expected)
+        );
+        let reloaded = f.repo.media_by_id(original.id).unwrap().unwrap();
+        assert_eq!(reloaded.edit.as_ref().unwrap().source_crop, Some(expected));
+        let original_pixels = image::load_from_memory(&f.provider.bytes).unwrap();
+        assert_eq!(
+            original_pixels
+                .crop_imm(expected.x, expected.y, expected.width, expected.height)
+                .to_rgb8(),
+            image::open(&final_image.path).unwrap().to_rgb8()
+        );
+        let restored = f.repo.restore_downloaded_original(original.id).unwrap();
+        assert!(restored.edit.is_none());
+        assert_eq!(restored.sha256, original.sha256);
+    }
+
+    #[test]
     fn crop_is_local_exact_and_repeated_edits_export_current_dimensions() {
         let mut f = imported();
         let media = f.repo.list_media().unwrap().remove(0);
@@ -431,6 +495,15 @@ mod tests {
         .unwrap();
         let cropped = f.repo.commit_repair(media.id, &preview).unwrap();
         assert_eq!(cropped.dimensions(), (300, 200));
+        assert_eq!(
+            cropped.edit.as_ref().unwrap().source_crop,
+            Some(CropRect {
+                x: 55,
+                y: 66,
+                width: 300,
+                height: 200
+            })
+        );
         assert_eq!(cropped.edit.as_ref().unwrap().source_sha256, media.sha256);
         f.repo.set_media_keep(media.id, true).unwrap();
         f.repo
@@ -1152,6 +1225,41 @@ pub struct RepairPreview {
     pub regions: Vec<MaskRegion>,
     pub crop: Option<CropRect>,
     pub training: Option<bdm_domain::training::TrainingCrop>,
+}
+
+/// Compose a new edit in *native* coordinates without inferring a transform
+/// from a thumbnail, normalized rounding, or incomplete historical metadata.
+fn source_crop(parent: &StoredMedia, preview: &RepairPreview) -> Option<CropRect> {
+    let dims = (parent.post.image_width, parent.post.image_height);
+    let frame = match &parent.edit {
+        None => crate::ingest::large_png::full(dims),
+        Some(edit) if edit.output_sha256 == parent.sha256 && parent.source_digest().is_some() => {
+            edit.source_crop?
+        }
+        Some(_) => return None,
+    };
+    if (frame.width, frame.height) != parent.dimensions() || !frame.valid(dims) {
+        return None;
+    }
+    // Inpainting preserves spatial coordinates, but never the visual claims.
+    let Some(region) = preview.crop else {
+        return Some(frame);
+    };
+    if !region.valid(parent.dimensions()) {
+        return None;
+    }
+    let mut selection = region;
+    if let Some(plan) = &preview.training {
+        if !plan.native || plan.resized != [region.width, region.height] {
+            return None;
+        }
+        selection.x = region.x.checked_add(plan.offset[0])?;
+        selection.y = region.y.checked_add(plan.offset[1])?;
+        [selection.width, selection.height] = plan.output;
+    }
+    selection.x = selection.x.checked_add(frame.x)?;
+    selection.y = selection.y.checked_add(frame.y)?;
+    selection.valid(dims).then_some(selection)
 }
 
 pub fn crop_preview(
@@ -2029,6 +2137,11 @@ impl SqliteCatalog {
                 .as_secs(),
             dimensions: Some([image.width(), image.height()]),
             crop: preview.crop,
+            source_crop: if source_archive.downloaded_original {
+                source_crop(&parent, preview)
+            } else {
+                None
+            },
             training,
             source_archive: Some(source_archive),
         });
@@ -2535,6 +2648,7 @@ impl SqliteCatalog {
         media.source_sha256 = media.sha256.clone();
         if let Some(edit) = &mut media.edit {
             edit.source_archive = None;
+            edit.source_crop = None;
         }
         let tx = storage(
             self.connection
@@ -2625,6 +2739,7 @@ impl SqliteCatalog {
                 .as_secs(),
             dimensions: Some(dimensions),
             crop: None,
+            source_crop: None,
             training: None,
             source_archive: None,
         });
