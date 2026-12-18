@@ -120,7 +120,11 @@ fn main() -> eframe::Result<()> {
         .position(|arg| arg == "--capture")
         .and_then(|i| args.get(i + 1));
     let capture = capture_path.is_some();
-    if args.iter().any(|s| s == "--capture-datasets") && (!cfg!(debug_assertions) || !capture) {
+    let import_capture = args.iter().any(|s| s == "--capture-import-preflight");
+    let dataset_capture = args.iter().any(|s| s == "--capture-datasets");
+    if (dataset_capture || import_capture)
+        && (!cfg!(debug_assertions) || !capture || dataset_capture && import_capture)
+    {
         eprintln!("Dataset screenshots require a debug build with --capture <fresh directory>.");
         std::process::exit(2);
     }
@@ -171,10 +175,8 @@ fn main() -> eframe::Result<()> {
         },
         Box::new(|cc| {
             #[cfg(debug_assertions)]
-            if let Some(dir) =
-                capture_path.filter(|_| args.iter().any(|s| s == "--capture-datasets"))
-            {
-                return gallery::datasets::capture::launch(cc, dir.into());
+            if let Some(dir) = capture_path.filter(|_| dataset_capture || import_capture) {
+                return gallery::datasets::capture::launch(cc, dir.into(), import_capture);
             }
             Ok(Box::new(app::BdmApp::new(cc)))
         }),

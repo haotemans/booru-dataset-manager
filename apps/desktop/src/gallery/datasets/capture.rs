@@ -1,5 +1,7 @@
 //! Isolated synthetic fixture. The native debug capture drives the real desktop shell,
 //! local image importer, thumbnail decoder and dataset service, never an existing gallery.
+#[cfg(debug_assertions)]
+mod import;
 use super::{first, BdmApp, Command, Metadata, Panel, Review, Scope, SqliteCatalog, View};
 use crate::model::{Page, Preferences};
 use bdm_domain::{
@@ -174,6 +176,7 @@ impl Fixture {
 pub(crate) fn launch(
     cc: &eframe::CreationContext<'_>,
     dir: PathBuf,
+    import_only: bool,
 ) -> Result<Box<dyn eframe::App>, Error> {
     use eframe::egui;
     const FILES: [&str; 9] = [
@@ -187,8 +190,15 @@ pub(crate) fn launch(
         "datasets-preflight",
         "datasets-frozen",
     ];
+    let files: &[&str] = if import_only {
+        &["import-preflight", "import-cancelled"]
+    } else {
+        &FILES
+    };
     if dir.join("capture.complete").exists()
-        || FILES
+        || dir.join("wide-exif6.png").exists()
+        || dir.join("intake.json").exists()
+        || files
             .iter()
             .any(|name| dir.join(format!("{name}.png")).exists())
     {
@@ -196,16 +206,19 @@ pub(crate) fn launch(
     }
     struct Run {
         fixture: Fixture,
+        files: &'static [&'static str],
+        import: Option<import::Probe>,
         dir: PathBuf,
         step: usize,
         frames: usize,
     }
     impl eframe::App for Run {
         fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-            if self.step == FILES.len() {
+            if self.step == self.files.len() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
             }
+            let mut cancel = false;
             if let Some(image) = ctx.input(|i| {
                 i.events.iter().find_map(|event| match event {
                     egui::Event::Screenshot { image, .. } => Some(image.clone()),
@@ -213,7 +226,7 @@ pub(crate) fn launch(
                 })
             }) {
                 image::save_buffer(
-                    self.dir.join(format!("{}.png", FILES[self.step])),
+                    self.dir.join(format!("{}.png", self.files[self.step])),
                     &image
                         .pixels
                         .iter()
@@ -226,7 +239,12 @@ pub(crate) fn launch(
                 .expect("save dataset screenshot");
                 self.step += 1;
                 self.frames = 0;
-                if self.step == FILES.len() {
+                if self.step == self.files.len() {
+                    if let Some(probe) = &self.import {
+                        probe
+                            .verify(&self.fixture, &self.dir)
+                            .expect("preflight cancel invariants");
+                    }
                     std::fs::write(
                         self.dir.join("capture.complete"),
                         "BDM native dataset capture · synthetic assets",
@@ -235,19 +253,33 @@ pub(crate) fn launch(
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     return;
                 }
-                self.fixture
-                    .advance(self.step)
-                    .expect("advance native fixture");
+                if self.import.is_some() {
+                    cancel = true;
+                } else {
+                    self.fixture
+                        .advance(self.step)
+                        .expect("advance native fixture");
+                }
             }
             ctx.input_mut(|i| {
                 i.events.clear();
                 i.pointer = Default::default();
             });
+            if cancel {
+                import::press_cancel(&self.fixture, ctx)
+                    .expect("bound cancel button must own keyboard focus");
+            }
             let app = &mut self.fixture.app;
             app.ingest.thumbnails.poll(ctx, &mut app.ingest.textures);
             crate::window_chrome::show(ctx);
             app.shell(ctx);
-            if app.dataset_panel.is_some() && app.ingest.textures.len() == 3 {
+            let ready = if let Some(probe) = &self.import {
+                probe.ready(&self.fixture, ctx, self.step)
+                    && (self.step != 0 || import::visible_geometry(&self.fixture, ctx))
+            } else {
+                app.dataset_panel.is_some() && app.ingest.textures.len() == 3
+            };
+            if ready {
                 self.frames += 1;
                 if self.frames == 4 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
@@ -257,8 +289,16 @@ pub(crate) fn launch(
         }
     }
     crate::theme::setup(&cc.egui_ctx);
+    let mut fixture = Fixture::new()?;
+    let import = if import_only {
+        Some(import::Probe::begin(&mut fixture, &cc.egui_ctx)?)
+    } else {
+        None
+    };
     Ok(Box::new(Run {
-        fixture: Fixture::new()?,
+        fixture,
+        files,
+        import,
         dir,
         step: 0,
         frames: 0,
