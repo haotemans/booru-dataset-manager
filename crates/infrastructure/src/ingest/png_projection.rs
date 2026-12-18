@@ -1,9 +1,14 @@
 //! Local, opt-in preview of a possible PNG training master. There is no
 //! ingest, filesystem-promotion, source cleanup or database path here.
+mod staging;
 use super::large_png::{LARGE_PREVIEW, MAX_EDGE};
+use crate::volume_budget::{reserve_files, VolumeLease};
 use bdm_domain::training::master_downscale_projection;
 use png::{BitDepth, ColorType};
 use sha2::{Digest, Sha256};
+pub use staging::ProjectionStaging;
+use staging::{reservation, CappedWriter};
+use std::path::Path;
 use std::{
     fs::File,
     io::{self, BufRead, BufReader, Cursor, Read, Seek, Write},
@@ -220,14 +225,27 @@ fn project<W: Write>(
     Ok(pixel_hash.finalize().into())
 }
 
-/// Reads one ordinary file from its beginning via the caller's dedicated handle. The caller
-/// chooses a local input, not an output path. The only generated file is a
-/// private OS tempfile, closed after the callback (including on error).
-/// The callback only gets verified PNG bytes, never the writable source/target.
-/// Its actions are outside this API. Original hashes identify this read snapshot,
-/// not a promise that a pathname will still refer to it later.
+/// Read the caller's dedicated source handle. Temporary output is admitted
+/// against the selected staging volume only if downscaling is needed. Verified
+/// bytes are borrowed for the callback; no writable/equivalent file handle
+/// or source cleanup authority is handed out.
 pub fn with_png_projection(
+    source: File,
+    staging: &ProjectionStaging,
+    consume: impl FnOnce(&mut dyn Read, &Candidate) -> io::Result<()>,
+) -> Result<Preview, PreviewError> {
+    with_admission(
+        source,
+        staging,
+        |dir, bytes| reserve_files(dir, dir, &[bytes]),
+        consume,
+    )
+}
+
+fn with_admission(
     mut source: File,
+    staging: &ProjectionStaging,
+    admit: impl FnOnce(&Path, u64) -> io::Result<VolumeLease>,
     consume: impl FnOnce(&mut dyn Read, &Candidate) -> io::Result<()>,
 ) -> Result<Preview, PreviewError> {
     let _permit = LARGE_PREVIEW
@@ -259,8 +277,17 @@ pub fn with_png_projection(
             candidate: None,
         });
     };
-    let mut file = tempfile::tempfile()?;
-    let expected = project(&bytes, dims, output, color, &mut file)?;
+    let (cap, peak) = reservation(output, color);
+    // Declaration order matters: unwind/early return drops the file before the lease.
+    let lease = admit(staging.path(), peak)?;
+    let mut file = staging.create(&lease)?;
+    let expected = project(
+        &bytes,
+        dims,
+        output,
+        color,
+        CappedWriter::new(&mut file, cap),
+    )?;
     drop(bytes);
     file.rewind()?;
     let mut actual = Sha256::new();
@@ -284,8 +311,11 @@ pub fn with_png_projection(
     file.rewind()?;
     // The resampler no longer owns memory/CPU resources. Release before calling
     // external code so a callback can safely start a fresh projection.
+    lease.check(staging.path())?;
     drop(_permit);
     consume(&mut file, &candidate)?;
+    drop(file);
+    drop(lease);
     Ok(Preview {
         source: original,
         candidate: Some(candidate),

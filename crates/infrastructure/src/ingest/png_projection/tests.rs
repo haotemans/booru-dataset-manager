@@ -38,26 +38,31 @@ fn full_wide_rgb_and_tall_rgba_preserve_files_and_verified_hashes() {
         let source_hash = format!("{:x}", Sha256::digest(&bytes));
         fs::write(&path, &bytes).unwrap();
         let started = std::time::Instant::now();
-        let result = with_png_projection(File::open(&path).unwrap(), |file, item| {
-            let mut raw = Vec::new();
-            file.read_to_end(&mut raw)?;
-            assert_eq!(format!("{:x}", Sha256::digest(&raw)), item.sha256);
-            assert_eq!(raw.len() as u64, item.bytes);
-            let img = image::load_from_memory_with_format(&raw, image::ImageFormat::Png).unwrap();
-            assert_eq!(img.dimensions(), (want[0], want[1]));
-            assert_eq!(
-                format!("{:x}", Sha256::digest(img.as_bytes())),
-                item.pixel_sha256
-            );
-            if color == ColorType::Rgba {
-                for pos in [0, 10, want[0] / 2, want[0] - 1] {
-                    let p = img.get_pixel(pos, want[1] / 2).0;
-                    assert_eq!(p[..3], [40, 122, 198]);
-                    assert!(p[3] > 0 && p[3] < 255);
+        let result = with_png_projection(
+            File::open(&path).unwrap(),
+            &ProjectionStaging::open(temp.path()).unwrap(),
+            |file, item| {
+                let mut raw = Vec::new();
+                file.read_to_end(&mut raw)?;
+                assert_eq!(format!("{:x}", Sha256::digest(&raw)), item.sha256);
+                assert_eq!(raw.len() as u64, item.bytes);
+                let img =
+                    image::load_from_memory_with_format(&raw, image::ImageFormat::Png).unwrap();
+                assert_eq!(img.dimensions(), (want[0], want[1]));
+                assert_eq!(
+                    format!("{:x}", Sha256::digest(img.as_bytes())),
+                    item.pixel_sha256
+                );
+                if color == ColorType::Rgba {
+                    for pos in [0, 10, want[0] / 2, want[0] - 1] {
+                        let p = img.get_pixel(pos, want[1] / 2).0;
+                        assert_eq!(p[..3], [40, 122, 198]);
+                        assert!(p[3] > 0 && p[3] < 255);
+                    }
                 }
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+        )
         .unwrap();
         assert_eq!(result.source.sha256, source_hash);
         assert_eq!(result.source.dimensions, dims);
@@ -84,10 +89,16 @@ fn fractional_noninteger_box_coverage_uses_premultiplied_samples() {
 
 #[test]
 fn small_valid_source_kept_byte_for_byte_and_does_not_call_consumer() {
+    let temp = tempfile::tempdir().unwrap();
     let source = fixture(77, 35, ColorType::Rgba, |_| [123, 45, 67, 0]);
     let mut file = tempfile::tempfile().unwrap();
     file.write_all(&source).unwrap();
-    let result = with_png_projection(file, |_, _| panic!("must not re-encode small PNG")).unwrap();
+    let result = with_png_projection(
+        file,
+        &ProjectionStaging::open(temp.path()).unwrap(),
+        |_, _| panic!("must not re-encode small PNG"),
+    )
+    .unwrap();
     assert_eq!(
         result.source.sha256,
         format!("{:x}", Sha256::digest(&source))
@@ -97,6 +108,7 @@ fn small_valid_source_kept_byte_for_byte_and_does_not_call_consumer() {
 
 #[test]
 fn exclusions_corruption_and_trailing_bytes_never_publish_a_preview() {
+    let temp = tempfile::tempdir().unwrap();
     let src = fixture(11, 4, ColorType::Rgb, |_| [1, 2, 3, 255]);
     for sample in [b"icc profile".as_slice(), b"orientation", b"animation"] {
         let kind = if sample == b"icc profile" {
@@ -116,7 +128,11 @@ fn exclusions_corruption_and_trailing_bytes_never_publish_a_preview() {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(&data).unwrap();
         assert!(matches!(
-            with_png_projection(file, |_, _| panic!()),
+            with_png_projection(
+                file,
+                &ProjectionStaging::open(temp.path()).unwrap(),
+                |_, _| panic!()
+            ),
             Err(PreviewError::Unsupported(_))
         ));
     }
@@ -131,6 +147,196 @@ fn exclusions_corruption_and_trailing_bytes_never_publish_a_preview() {
     for bytes in [&src[..src.len() - 2], &broken_crc, &junk, &too_big] {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(bytes).unwrap();
-        assert!(with_png_projection(file, |_, _| panic!()).is_err());
+        assert!(with_png_projection(
+            file,
+            &ProjectionStaging::open(temp.path()).unwrap(),
+            |_, _| panic!()
+        )
+        .is_err());
     }
+}
+
+#[test]
+fn capped_writer_does_not_write_one_byte_past_the_claim() {
+    let mut bytes = Vec::new();
+    let mut bounded = CappedWriter::new(&mut bytes, 4);
+    bounded.write_all(&[1, 2]).unwrap();
+    assert_eq!(
+        bounded.write(&[3, 4, 5]).unwrap_err().kind(),
+        io::ErrorKind::StorageFull
+    );
+    bounded.write_all(&[3, 4]).unwrap();
+    assert_eq!(
+        bounded.write(&[5]).unwrap_err().kind(),
+        io::ErrorKind::StorageFull
+    );
+    assert_eq!(bytes, [1, 2, 3, 4]);
+}
+
+#[test]
+fn overlapping_callbacks_keep_separate_volume_claims_until_close_even_on_error() {
+    use crate::volume_budget::{reserve_for_test, RECOVERY_FLOOR};
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let temp = tempfile::tempdir().unwrap();
+    let stage = temp.path().join("stage");
+    fs::create_dir(&stage).unwrap();
+    let staging = ProjectionStaging::open(&stage).unwrap();
+    let registry = temp.path().join("test-ledger");
+    let source = temp.path().join("source.png");
+    let bytes = fixture(2049, 2048, ColorType::Rgb, |_| [1, 2, 3, 255]);
+    fs::write(&source, &bytes).unwrap();
+    let catalog = temp.path().join("catalog.sqlite3");
+    drop(crate::catalog::SqliteCatalog::open(&catalog).unwrap());
+    let catalog_before = fs::read(&catalog).unwrap();
+    let target = master_downscale_projection([2049, 2048]).unwrap();
+    let (_, peak) = reservation(target, ColorType::Rgb);
+    // Real locks/claims and SQLite transactions, two independent OS threads,
+    // with a synthetic free-space observation. We never fill a physical disk.
+    let admit = |path: &Path, n: u64| {
+        assert_eq!(n, peak);
+        reserve_for_test(&registry, path, n, RECOVERY_FLOOR + 2 * peak)
+    };
+    let read = || File::open(&source).unwrap();
+    let timeout = Duration::from_secs(120);
+    thread::scope(|scope| {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release1, rx1) = mpsc::channel();
+        let (release2, rx2) = mpsc::channel();
+        let first = scope.spawn({
+            let ready_tx = ready_tx.clone();
+            let staging = &staging;
+            move || {
+                with_admission(read(), staging, admit, |r, _| {
+                    let mut signature = [0u8; 8];
+                    r.read_exact(&mut signature)?;
+                    assert_eq!(&signature, b"\x89PNG\r\n\x1a\n");
+                    ready_tx.send(1).unwrap();
+                    rx1.recv_timeout(timeout).unwrap();
+                    Err(io::ErrorKind::Interrupted.into())
+                })
+            }
+        });
+        assert_eq!(ready_rx.recv_timeout(timeout).unwrap(), 1);
+        let second = scope.spawn({
+            let staging = &staging;
+            move || {
+                with_admission(read(), staging, admit, |_, _| {
+                    ready_tx.send(2).unwrap();
+                    rx2.recv_timeout(timeout).unwrap();
+                    Ok(())
+                })
+            }
+        });
+        assert_eq!(ready_rx.recv_timeout(timeout).unwrap(), 2);
+        // This call must get the CPU permit while *both* callbacks still hold their outputs.
+        let denied = with_admission(read(), &staging, admit, |_, _| {
+            panic!("denied output exposed")
+        });
+        assert!(matches!(denied, Err(PreviewError::Io(e)) if e.kind()==io::ErrorKind::StorageFull));
+        release1.send(()).unwrap();
+        assert!(
+            matches!(first.join().unwrap(), Err(PreviewError::Io(e)) if e.kind()==io::ErrorKind::Interrupted)
+        );
+        // One slot was returned on early callback error, the second is still busy.
+        let replacement = admit(&stage, peak).unwrap();
+        assert_eq!(
+            admit(&stage, peak).unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        drop(replacement);
+        release2.send(()).unwrap();
+        assert!(second.join().unwrap().unwrap().candidate.is_some());
+    });
+    // Both claims reusable without polling or TTL after the callbacks exited.
+    let one = admit(&stage, peak).unwrap();
+    let two = admit(&stage, peak).unwrap();
+    drop((one, two));
+    assert_eq!(fs::read_dir(&stage).unwrap().count(), 0);
+    assert_eq!(fs::read(source).unwrap(), bytes);
+    assert_eq!(fs::read(catalog).unwrap(), catalog_before);
+}
+
+#[test]
+fn denied_admission_creates_no_output_or_catalog_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stage = tmp.path().join("stage");
+    fs::create_dir(&stage).unwrap();
+    let approved = ProjectionStaging::open(&stage).unwrap();
+    let source = tmp.path().join("image.png");
+    let bytes = fixture(2049, 2048, ColorType::Rgb, |_| [1, 2, 3, 255]);
+    fs::write(&source, &bytes).unwrap();
+    let catalog = tmp.path().join("catalog.sqlite3");
+    drop(crate::catalog::SqliteCatalog::open(&catalog).unwrap());
+    let before = fs::read(&catalog).unwrap();
+    let result = with_admission(
+        File::open(&source).unwrap(),
+        &approved,
+        |path, peak| {
+            crate::volume_budget::reserve_for_test(
+                &tmp.path().join("registry"),
+                path,
+                peak,
+                crate::volume_budget::RECOVERY_FLOOR + peak - 1,
+            )
+        },
+        |_, _| panic!("consumer must not run"),
+    );
+    assert!(matches!(result, Err(PreviewError::Io(e)) if e.kind()==io::ErrorKind::StorageFull));
+    assert_eq!(fs::read_dir(stage).unwrap().count(), 0);
+    assert_eq!(fs::read(source).unwrap(), bytes);
+    assert_eq!(fs::read(catalog).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn replaced_directory_and_symlink_are_refused_without_writing_the_new_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("selected");
+    fs::create_dir(&dir).unwrap();
+    let stage = ProjectionStaging::open(&dir).unwrap();
+    fs::rename(&dir, tmp.path().join("moved")).unwrap();
+    fs::create_dir(&dir).unwrap();
+    let lease = crate::volume_budget::reserve_existing(&dir, 65536).unwrap();
+    assert!(stage.create(&lease).is_err());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    let alias = tmp.path().join("alias");
+    std::os::unix::fs::symlink(&dir, &alias).unwrap();
+    assert!(ProjectionStaging::open(&alias).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires two explicitly selected writable mounts with distinct device IDs"]
+fn real_separate_linux_mounts_stage_on_selected_device_without_source_cleanup() {
+    use std::os::unix::fs::MetadataExt;
+    let src =
+        tempfile::tempdir_in(std::env::var_os("BDM_TEST_PNG_SOURCE_VOLUME").unwrap()).unwrap();
+    let dst = tempfile::tempdir_in(std::env::var_os("BDM_TEST_PNG_STAGE_VOLUME").unwrap()).unwrap();
+    let device = |p: &Path| fs::metadata(p).unwrap().dev();
+    assert_ne!(device(src.path()), device(dst.path()));
+    let stage = ProjectionStaging::open(dst.path()).unwrap();
+    let lease = crate::volume_budget::reserve_existing(dst.path(), 1 << 20).unwrap();
+    let candidate = stage.create(&lease).unwrap();
+    assert_eq!(candidate.metadata().unwrap().dev(), device(dst.path()));
+    assert_eq!(candidate.metadata().unwrap().nlink(), 0);
+    drop(candidate);
+    drop(lease);
+    let path = src.path().join("synthetic.png");
+    let bytes = fixture(2049, 2048, ColorType::Rgb, |_| [10, 20, 30, 255]);
+    fs::write(&path, &bytes).unwrap();
+    let p = with_png_projection(File::open(&path).unwrap(), &stage, |r, info| {
+        assert_eq!(io::copy(r, &mut io::sink())?, info.bytes);
+        Ok(())
+    })
+    .unwrap();
+    assert!(p.candidate.is_some());
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    assert_eq!(fs::read_dir(src.path()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(dst.path()).unwrap().count(), 0);
+    eprintln!(
+        "source_st_dev={} candidate_st_dev={}",
+        device(src.path()),
+        device(dst.path())
+    );
 }
