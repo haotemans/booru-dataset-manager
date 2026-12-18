@@ -1,6 +1,7 @@
 pub(crate) mod large_jpeg;
 pub(crate) mod large_png;
 pub(crate) mod large_webp;
+pub mod png_projection;
 pub(crate) mod publication;
 
 use crate::catalog::SqliteCatalog;
