@@ -1522,8 +1522,10 @@ fn work(
                 params![id, revision, summary.to_string()],
             ))?;
             storage(tx.execute("UPDATE agent_receipts SET state='complete',response=?3 WHERE work_id=?1 AND request_id=?2",params![id,request,reply.metadata.to_string()]))?;
+            // Publish the job summary with the successful receipt. If the
+            // summary fails, the prior intent remains for cautious recovery.
+            update_progress(&tx, job_id, None)?;
             storage(tx.commit())?;
-            finish(repo, job_id)?;
             Ok(reply)
         }
         Err(e) => {
