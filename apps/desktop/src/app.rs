@@ -328,22 +328,27 @@ impl BdmApp {
                     .inner_margin(vec2(10.0, 8.0)),
             )
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                let toggle_label = if expanded {
+                    "收起导航"
+                } else {
+                    "展开导航"
+                };
+                if nav_button(ui, "sidebar", toggle_label, false, expanded).clicked() {
+                    ctx.data_mut(|d| d.insert_persisted(preference, !expanded));
+                    ctx.request_repaint();
+                }
+                // The toggle stays reachable even when the user has scrolled
+                // down to the secondary destinations.
                 let height = ui.available_height();
                 egui::ScrollArea::vertical()
                     .id_salt("workspace_rail")
                     .auto_shrink([false, false])
+                    // Only real destinations should take keyboard focus.
+                    .drag_to_scroll(false)
+                    .animated(false)
                     .show(ui, |ui| {
                         let top = ui.cursor().top();
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        let toggle_label = if expanded {
-                            "收起导航"
-                        } else {
-                            "展开导航"
-                        };
-                        if nav_button(ui, "sidebar", toggle_label, false, expanded).clicked() {
-                            ctx.data_mut(|d| d.insert_persisted(preference, !expanded));
-                            ctx.request_repaint();
-                        }
                         let global_gallery = self.gallery
                             && self.context.is_none()
                             && self.board.is_none()
@@ -1388,89 +1393,110 @@ mod tests {
         }
         fn flush(&mut self) {}
     }
-    // Exercise the production rail and page dispatch with egui keyboard input;
-    // these component checks are not Windows screenshots or IME/DPI acceptance.
+    fn navigation_input(screen: egui::Rect, key: Option<(egui::Key, bool)>) -> egui::RawInput {
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        if let Some((key, pressed)) = key {
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        input
+    }
+
+    fn navigation_response(ctx: &egui::Context, kind: &str) -> egui::Response {
+        ctx.read_response(egui::Id::new(("bdm_navigation", kind)))
+            .unwrap()
+    }
+
+    // Exercise actual page dispatch with keyboard input; this isn't Windows
+    // screenshot, native keyboard, or DPI acceptance.
     #[test]
     fn workspace_rail_keyboard_opens_global_gallery_without_resetting_its_filters() {
         let ctx = egui::Context::default();
         crate::theme::setup(&ctx);
         let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
-        let id = |kind: &str| egui::Id::new(("bdm_navigation", kind));
-        let frame = |app: &mut BdmApp, key: Option<bool>| {
-            let mut input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    vec2(1050.0, 720.0),
-                )),
-                ..Default::default()
-            };
-            if let Some(pressed) = key {
-                input.events.push(egui::Event::Key {
-                    key: egui::Key::Enter,
-                    physical_key: None,
-                    pressed,
-                    repeat: false,
-                    modifiers: egui::Modifiers::NONE,
-                });
-            }
-            let _ = ctx.run(input, |ctx| app.shell(ctx));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1050.0, 720.0));
+        let frame = |app: &mut BdmApp, key| {
+            let mut bounds = egui::Rect::NOTHING;
+            let _ = ctx.run(navigation_input(screen, key), |ctx| {
+                app.shell(ctx);
+                // Outside the pass, read_response can still report the
+                // previous pass's geometry rather than the frame just drawn.
+                bounds = navigation_response(ctx, "image").rect;
+            });
+            bounds.width()
         };
-        frame(&mut app, None);
-        let compact = ctx.read_response(id("image")).unwrap().rect.width();
-        ctx.memory_mut(|m| m.request_focus(id("sidebar")));
-        frame(&mut app, Some(true));
-        frame(&mut app, Some(false));
-        assert!(ctx.read_response(id("image")).unwrap().rect.width() > compact + 60.0);
+        let press = |app: &mut BdmApp, key| {
+            frame(app, Some((key, true)));
+            frame(app, Some((key, false)))
+        };
 
-        ctx.memory_mut(|m| m.request_focus(id("image")));
-        frame(&mut app, Some(true));
+        let compact = frame(&mut app, None);
+        press(&mut app, egui::Key::Tab);
+        assert!(navigation_response(&ctx, "sidebar").has_focus());
+        let expanded = press(&mut app, egui::Key::Enter);
+        assert!(expanded > compact + 60.0, "{expanded} versus {compact}");
+
+        press(&mut app, egui::Key::Tab);
+        assert!(navigation_response(&ctx, "dashboard").has_focus());
+        press(&mut app, egui::Key::Tab);
+        assert!(navigation_response(&ctx, "image").has_focus());
+        press(&mut app, egui::Key::Enter);
         assert!(app.gallery && app.context.is_none());
         assert_eq!(app.prefs.page, Page::Artist);
-        frame(&mut app, Some(false));
         app.query = "preserve this search".into();
-        frame(&mut app, Some(true));
+        press(&mut app, egui::Key::Enter);
         assert_eq!(app.query, "preserve this search");
-        frame(&mut app, Some(false));
 
-        ctx.memory_mut(|m| m.request_focus(id("settings")));
-        frame(&mut app, Some(true));
+        navigation_response(&ctx, "settings").request_focus();
+        press(&mut app, egui::Key::Enter);
         assert_eq!(app.prefs.page, Page::Settings);
         assert!(!app.gallery);
-        frame(&mut app, Some(false));
-        ctx.memory_mut(|m| m.request_focus(id("sidebar")));
-        frame(&mut app, Some(true));
-        frame(&mut app, Some(false));
-        assert_eq!(
-            ctx.read_response(id("image")).unwrap().rect.width(),
-            compact
-        );
+        navigation_response(&ctx, "sidebar").request_focus();
+        assert_eq!(press(&mut app, egui::Key::Enter), compact);
     }
 
     #[test]
     fn workspace_rail_scrolls_focused_settings_into_a_short_viewport() {
         let ctx = egui::Context::default();
-        ctx.style_mut(|style| style.animation_time = 0.0);
         let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
-        let settings = egui::Id::new(("bdm_navigation", "settings"));
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(525.0, 360.0));
-        let frame = |app: &mut BdmApp, time: f64| {
-            let input = egui::RawInput {
-                time: Some(time),
-                screen_rect: Some(screen),
-                ..Default::default()
-            };
-            let _ = ctx.run(input, |ctx| app.workspace_navigation(ctx));
-            ctx.read_response(settings).unwrap().rect
+        let frame = |app: &mut BdmApp, key| {
+            let mut snapshot = (egui::Rect::NOTHING, false, egui::Rect::NOTHING);
+            let _ = ctx.run(navigation_input(screen, key), |ctx| {
+                app.workspace_navigation(ctx);
+                let settings = navigation_response(ctx, "settings");
+                snapshot = (
+                    settings.rect,
+                    settings.has_focus(),
+                    navigation_response(ctx, "sidebar").rect,
+                );
+            });
+            snapshot
         };
-        let initial = frame(&mut app, 0.0);
+
+        let (initial, _, toggle) = frame(&mut app, None);
         assert!(initial.bottom() > screen.bottom());
-        ctx.memory_mut(|m| m.request_focus(settings));
-        frame(&mut app, 0.1);
-        frame(&mut app, 0.2);
-        let scrolled = frame(&mut app, 1.0);
-        assert!(scrolled.bottom() <= screen.bottom(), "{scrolled:?}");
-        assert!(scrolled.top() >= screen.top());
-        assert!(ctx.memory(|m| m.has_focus(settings)));
+        // Traverse the controls as a keyboard user would. Pre-seeding focus
+        // between passes isn't a focus transition from egui's perspective.
+        for _ in 0..=Page::ALL.len() + 2 {
+            frame(&mut app, Some((egui::Key::Tab, true)));
+            let (rect, focused, current_toggle) = frame(&mut app, Some((egui::Key::Tab, false)));
+            if focused {
+                assert!(rect.bottom() <= screen.bottom(), "{rect:?}");
+                assert!(rect.top() >= current_toggle.bottom(), "{rect:?}");
+                assert_eq!(current_toggle, toggle);
+                return;
+            }
+        }
+        panic!("Tab did not reach system settings");
     }
 
     #[test]
