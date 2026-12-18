@@ -46,6 +46,7 @@ impl ServiceReply {
 #[derive(Clone)]
 pub struct AgentService {
     pub(super) catalog: PathBuf,
+    recipe_identity: Option<(u64, u64, std::time::SystemTime)>,
     pub(super) google_approval: Option<super::source_use::OneShot>,
     pub(super) settings: Arc<Settings>,
     resources: AgentResources,
@@ -108,12 +109,48 @@ impl AgentService {
         )
     }
 
+    /// Scoped recipe CLI startup must not replay pending writes or install
+    /// tables before the user's exact dataset and selection token are checked.
+    pub fn open_scoped_recipe_for_command_line(
+        catalog: &Path,
+        project_root: &Path,
+        library_root: &Path,
+        writes: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_operation(
+            catalog,
+            project_root,
+            library_root,
+            writes,
+            AgentResources::from_environment()?,
+            true,
+        )
+    }
+
     pub(super) fn open_with_resources(
         catalog: &Path,
         project_root: &Path,
         library_root: &Path,
         writes: bool,
         resources: AgentResources,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_operation(
+            catalog,
+            project_root,
+            library_root,
+            writes,
+            resources,
+            false,
+        )
+    }
+
+    fn open_operation(
+        catalog: &Path,
+        project_root: &Path,
+        library_root: &Path,
+        writes: bool,
+        resources: AgentResources,
+        scoped_recipe: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         if !catalog.is_absolute()
             || !project_root.is_absolute()
@@ -122,15 +159,29 @@ impl AgentService {
         {
             return Err("Existing catalog and absolute project/library paths required".into());
         }
-        let repo = SqliteCatalog::connect_existing(catalog, !writes)?;
-        if writes {
-            repo.connection.execute_batch(super::jobs::SCHEMA)?;
-            repo.connection.execute_batch(super::downloads::SCHEMA)?;
-            repo.connection.execute_batch(super::pipeline::SCHEMA)?;
-            repo.connection.execute_batch("CREATE INDEX IF NOT EXISTS collection_tag_page ON collections(tag,id); CREATE INDEX IF NOT EXISTS media_collections_page ON collection_media(media_id,collection_id);")?;
-        }
+        let (catalog_path, recipe_identity) = if scoped_recipe {
+            let canonical = catalog.canonicalize()?;
+            let expected = super::CatalogObserver::file_identity(&canonical);
+            let _repo = SqliteCatalog::connect_existing_metadata(&canonical, true)?;
+            if expected.is_none() || super::CatalogObserver::file_identity(&canonical) != expected {
+                return Err("Catalog identity changed; reopen before freezing this recipe".into());
+            }
+            (canonical, expected)
+        } else {
+            let repo = SqliteCatalog::connect_existing(catalog, !writes)?;
+            if writes {
+                repo.connection.execute_batch(super::jobs::SCHEMA)?;
+                repo.connection.execute_batch(super::downloads::SCHEMA)?;
+                repo.connection.execute_batch(super::pipeline::SCHEMA)?;
+                repo.connection.execute_batch("CREATE INDEX IF NOT EXISTS collection_tag_page ON collections(tag,id); CREATE INDEX IF NOT EXISTS media_collections_page ON collection_media(media_id,collection_id);")?;
+            }
+            let canonical = catalog.canonicalize()?;
+            let identity = super::CatalogObserver::file_identity(&canonical);
+            (canonical, identity)
+        };
         Ok(Self {
-            catalog: catalog.canonicalize()?,
+            catalog: catalog_path,
+            recipe_identity,
             google_approval: None,
             resources,
             settings: Arc::new(Settings {
@@ -156,6 +207,37 @@ impl AgentService {
             },
         )
     }
+    pub(super) fn scoped_recipe_connection(
+        &self,
+        read_only: bool,
+    ) -> Result<SqliteCatalog, IngestError> {
+        let changed = || {
+            super::contract::feedback(
+                "catalog_changed",
+                "This host's catalog was replaced. Reopen and inspect the dataset again.",
+                None,
+            )
+        };
+        if self.recipe_identity.is_none()
+            || super::CatalogObserver::file_identity(&self.catalog) != self.recipe_identity
+        {
+            return Err(changed());
+        }
+        let repo = SqliteCatalog::connect_existing_metadata(
+            &self.catalog,
+            read_only || !self.settings.writes,
+        )
+        .map_err(|error| match error {
+            CatalogError::DatabaseBusy => IngestError::DatabaseBusy,
+            CatalogError::Schema => IngestError::Catalog(CatalogError::Schema),
+            _ => IngestError::Storage,
+        })?;
+        if super::CatalogObserver::file_identity(&self.catalog) != self.recipe_identity {
+            return Err(changed());
+        }
+        Ok(repo)
+    }
+
     /// Desktop-only entry; MCP callers cannot claim the human turn.
     pub fn claim_human(&self, job_id: i64) -> ServiceReply {
         if !self.settings.writes {

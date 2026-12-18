@@ -6,6 +6,15 @@ fn frame(
     ctx: &egui::Context,
     events: Vec<egui::Event>,
 ) -> Vec<(String, egui::Pos2)> {
+    frame_with_drops(f, ctx, events, vec![])
+}
+
+fn frame_with_drops(
+    f: &mut Fixture,
+    ctx: &egui::Context,
+    events: Vec<egui::Event>,
+    dropped_files: Vec<egui::DroppedFile>,
+) -> Vec<(String, egui::Pos2)> {
     f.app
         .ingest
         .thumbnails
@@ -17,6 +26,7 @@ fn frame(
                 vec2(1050., 720.),
             )),
             events,
+            dropped_files,
             ..Default::default()
         },
         |ctx| f.app.shell(ctx),
@@ -355,6 +365,77 @@ fn local_image_preview_cancel_and_confirm_bind_the_selected_dataset_and_caption(
     assert_eq!(
         std::fs::read_to_string(path.with_extension("txt")).unwrap(),
         "本集独立文本"
+    );
+}
+
+#[test]
+fn dropped_image_and_caption_require_review_and_reuse_without_clearing_source() {
+    let ctx = egui::Context::default();
+    crate::theme::setup(&ctx);
+    let mut f = Fixture::new().unwrap();
+    let set = f.create().unwrap();
+    f.app.prefs.minimum_short_side = 1;
+    let path = f.scope.catalog.with_file_name("拖入 图像.png");
+    image::RgbImage::from_pixel(240, 180, image::Rgb([28, 61, 92]))
+        .save(&path)
+        .unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let caption = path.with_extension("txt");
+    std::fs::write(&caption, "原始文本与 Windows CRLF\r\n").unwrap();
+    let dropped = |path: std::path::PathBuf| egui::DroppedFile {
+        path: Some(path),
+        ..Default::default()
+    };
+    let sources = f.scope.library.join("originals");
+    let count = || std::fs::read_dir(&sources).unwrap().count();
+    let before = count();
+    for confirm in [false, true] {
+        click(&mut f, &ctx, "本地导入");
+        frame_with_drops(
+            &mut f,
+            &ctx,
+            vec![],
+            vec![dropped(path.clone()), dropped(caption.clone())],
+        );
+        assert!(frame(&mut f, &ctx, vec![])
+            .iter()
+            .any(|(label, _)| label.contains("一次只可拖入")));
+        frame_with_drops(&mut f, &ctx, vec![], vec![dropped(path.clone())]);
+        assert_eq!(members(&f, set), (1, vec![]));
+        assert_eq!(count(), before);
+        click(&mut f, &ctx, "读取同名 .txt 作为本集 Caption");
+        click(&mut f, &ctx, "预检");
+        assert_eq!(members(&f, set), (1, vec![]));
+        assert_eq!(count(), before);
+        if !confirm {
+            click(&mut f, &ctx, "取消");
+        } else {
+            click(&mut f, &ctx, "确认导入并保留源文件");
+            assert_intake_receipt(&mut f, &ctx);
+        }
+    }
+    let (_, ids) = members(&f, set);
+    assert_eq!(ids.len(), 1);
+    assert_eq!(count(), before + 1);
+    let mut repo = SqliteCatalog::connect_existing(&f.scope.catalog, true).unwrap();
+    let id = ids[0] as i64;
+    let managed = repo.media_by_id(id).unwrap().unwrap();
+    assert_eq!(std::fs::read(&managed.path).unwrap(), original);
+    let field = repo
+        .dataset(
+            &f.scope.library,
+            Command::MemberText {
+                dataset_id: set,
+                media_id: id,
+                kind: bdm_infrastructure::datasets::TextKind::Caption,
+            },
+        )
+        .unwrap();
+    assert_eq!(field["effective_text"], "原始文本与 Windows CRLF\r\n");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(
+        std::fs::read_to_string(&caption).unwrap(),
+        "原始文本与 Windows CRLF\r\n"
     );
 }
 
