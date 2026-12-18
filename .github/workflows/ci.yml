@@ -176,6 +176,12 @@ jobs:
           BDM_ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
           BDM_ARTIFACT_SHA256: ${{ steps.upload.outputs.artifact-digest }}
         run: python scripts/bdm_windows_package.py verify
+      - name: Verify offline gallery import and readback using the downloaded Windows CLI
+        env:
+          BDM_PACKAGE_ID: ${{ steps.upload.outputs.artifact-id }}
+          BDM_CHECKSUMS_SHA256: ${{ steps.package.outputs.checksums_sha256 }}
+          BDM_ARTIFACT_SHA256: ${{ steps.upload.outputs.artifact-digest }}
+        run: python -B scripts/bdm_windows_package.py verify-gallery-cli
   windows-gui:
     needs: build-windows
     runs-on: windows-latest
