@@ -68,6 +68,7 @@ impl BdmApp {
         });
         ui.add_space(28.0);
         let gap = 28.0;
+        let viewport_height = crate::window_chrome::content_rect(ui.ctx()).height();
         let width = ui.available_width();
         let right = (width * 0.32).clamp(342.0, 380.0);
         let left = width - gap - right;
@@ -112,9 +113,8 @@ impl BdmApp {
                     } else {
                         let columns = if left >= 560.0 { 3 } else { 2 };
                         let cell = (left - 16.0 * (columns - 1) as f32) / columns as f32;
-                        let height = (cell * 0.85).min(
-                            ((ui.ctx().screen_rect().height() - 320.0) / 2.0).clamp(120.0, 210.0),
-                        );
+                        let height = (cell * 0.85)
+                            .min(((viewport_height - 320.0) / 2.0).clamp(120.0, 210.0));
                         let ids: Vec<_> = self
                             .library
                             .media
@@ -123,10 +123,11 @@ impl BdmApp {
                             .take(columns * 2)
                             .map(|m| m.id)
                             .collect();
-                        for row in ids.chunks(columns) {
+                        let rows: Vec<_> = ids.chunks(columns).collect();
+                        for (row_index, row) in rows.iter().enumerate() {
                             ui.horizontal_top(|ui| {
                                 ui.spacing_mut().item_spacing.x = 16.0;
-                                for id in row {
+                                for id in *row {
                                     ui.allocate_ui_with_layout(
                                         vec2(cell, 0.0),
                                         egui::Layout::top_down(egui::Align::LEFT),
@@ -165,13 +166,15 @@ impl BdmApp {
                                     );
                                 }
                             });
-                            ui.add_space(12.0);
+                            if row_index + 1 < rows.len() {
+                                ui.add_space(12.0);
+                            }
                         }
                     }
                 },
             );
             ui.allocate_ui_with_layout(
-                vec2(right, (ui.ctx().screen_rect().height() - 250.0).max(320.0)),
+                vec2(right, (viewport_height - 250.0).max(320.0)),
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     ui.set_width(right);
@@ -202,9 +205,7 @@ impl BdmApp {
                             egui::ScrollArea::vertical()
                                 .id_salt("dashboard-tasks")
                                 .auto_shrink([false, true])
-                                .max_height(
-                                    (ui.ctx().screen_rect().height() - 500.0).clamp(220.0, 440.0),
-                                )
+                                .max_height((viewport_height - 500.0).clamp(220.0, 440.0))
                                 .show(ui, |ui| {
                                     self.ingestion_status(ui);
                                     self.workflow_status(ui);
@@ -864,6 +865,60 @@ mod tests {
                     },
                 );
                 assert!(!output.shapes.is_empty(), "empty page: {page:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn expanded_navigation_dashboard_geometry_stays_stable_across_frames() {
+        fn shape_bounds(shapes: &[egui::epaint::ClippedShape]) -> Vec<(i32, i32, i32, i32)> {
+            shapes
+                .iter()
+                .map(|s| {
+                    let r = s.shape.visual_bounding_rect();
+                    (
+                        (r.min.x * 10.0).round() as i32,
+                        (r.min.y * 10.0).round() as i32,
+                        (r.max.x * 10.0).round() as i32,
+                        (r.max.y * 10.0).round() as i32,
+                    )
+                })
+                .collect()
+        }
+
+        for size in [[1278.0, 752.0], [1050.0, 720.0], [1440.0, 960.0]] {
+            let ctx = egui::Context::default();
+            crate::theme::setup(&ctx);
+            ctx.data_mut(|d| {
+                d.insert_persisted(egui::Id::new("bdm_workspace_rail_expanded"), true);
+            });
+            let mut prefs = Preferences::default();
+            prefs.normalize();
+            prefs.page = Page::Dashboard;
+            let mut app = BdmApp::from_preferences(prefs, true, None);
+            let mut settled = None;
+            for frame in 0..6 {
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(size[0], size[1]),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        crate::window_chrome::show(ctx);
+                        app.shell(ctx);
+                    },
+                );
+                let bounds = shape_bounds(&output.shapes);
+                if frame >= 2 {
+                    if let Some(expected) = &settled {
+                        assert_eq!(&bounds, expected, "layout jitter at {size:?} frame {frame}");
+                    } else {
+                        settled = Some(bounds);
+                    }
+                }
             }
         }
     }
