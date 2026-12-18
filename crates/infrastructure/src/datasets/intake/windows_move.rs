@@ -89,7 +89,7 @@ fn dirs(path: &Path) -> Result<Vec<File>> {
         }
         let file = storage(
             File::options()
-                .read(true)
+                .access_mode(0x20 | 0x80) // FILE_TRAVERSE | FILE_READ_ATTRIBUTES
                 .share_mode(SHARE_READ | 2)
                 .custom_flags(BACKUP | NOFOLLOW)
                 .open(current),
@@ -164,6 +164,18 @@ pub struct MoveReceipt {
 fn ending(dirs: &[File]) -> Result<Id> {
     id(dirs.last().ok_or(IngestError::Integrity)?, true)
 }
+// Read metadata only, including when the selected file is already held with
+// DELETE access; do not follow links or request access to sibling contents.
+fn metadata_file(path: &Path) -> Result<File> {
+    storage(
+        File::options()
+            .access_mode(0x80)
+            .share_mode(1 | 2 | 4)
+            .custom_flags(NOFOLLOW | BACKUP)
+            .open(path),
+    )
+}
+
 fn checked_txt(image: &Path, caption: Option<&str>, moving: bool) -> Result<Option<(File, Stamp)>> {
     let path = image.with_extension("txt");
     if caption.is_none() {
@@ -185,6 +197,7 @@ fn checked_txt(image: &Path, caption: Option<&str>, moving: bool) -> Result<Opti
     // Check the proposed sidecar by actual file ID, including Windows
     // case-insensitive names and differently spelled aliases.
     let parent = image.parent().ok_or(IngestError::Integrity)?;
+    let image_id = id(&metadata_file(image)?, false)?;
     for (i, entry) in storage(fs::read_dir(parent))?.enumerate() {
         if i >= 2048 {
             return Err(err(
@@ -193,16 +206,7 @@ fn checked_txt(image: &Path, caption: Option<&str>, moving: bool) -> Result<Opti
             ));
         }
         let other = storage(entry)?.path();
-        if other == image
-            || !matches!(
-                other
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .map(str::to_ascii_lowercase)
-                    .as_deref(),
-                Some("png" | "jpeg" | "jpg" | "webp")
-            )
-        {
+        if other == image || other == path {
             continue;
         }
         let other_txt = other.with_extension("txt");
@@ -212,10 +216,15 @@ fn checked_txt(image: &Path, caption: Option<&str>, moving: bool) -> Result<Opti
                 storage(metadata)?;
             }
         }
-        // No extra READ accessor to a file already opened with DELETE access:
-        // std File::open grants read/write/delete sharing.
-        let probe = storage(File::open(other_txt))?;
+        let probe = metadata_file(&other_txt)?;
         if id(&probe, false)? == stamp.identity {
+            // Windows case aliases may spell the selected entry differently.
+            let other = metadata_file(&other)?;
+            if id(&other, false)
+                .is_ok_and(|other_id| other_id == image_id || other_id == stamp.identity)
+            {
+                continue;
+            }
             return Err(err(
                 "move_caption_shared",
                 "The selected TXT may be shared.",
@@ -238,6 +247,15 @@ impl SqliteCatalog {
         let source_dirs = dirs(path.parent().ok_or(IngestError::Integrity)?)?;
         let library_dirs = dirs(library)?;
         let copy = self.preview_dataset_image(library, target, path, read_txt, minimum, false)?;
+        if let Some(duplicate) = copy.duplicate {
+            let media = self.media_by_id(duplicate)?.ok_or(IngestError::Integrity)?;
+            if media.sha256 != copy.sha256 {
+                return Err(err(
+                    "move_existing_transformed",
+                    "A transformed master is not a byte-identical replacement. Use copy.",
+                ));
+            }
+        }
         let (_, image) = input(&copy.path, false)?;
         if image.sha256 != copy.sha256 || image.len != copy.bytes {
             return Err(IngestError::Integrity);
@@ -263,7 +281,13 @@ impl SqliteCatalog {
         // The regular copy reader cannot necessarily share a DELETE handle.
         // Copy first. Any later failure leaves the managed member and source
         // intact unless a journaled, recoverable handoff has already started.
+        let (checked_image, reviewed) = input(path, false)?;
+        let checked_caption = checked_txt(path, plan.copy.caption.as_deref(), false)?;
+        if reviewed != plan.image || checked_caption.as_ref().map(|p| &p.1) != plan.txt.as_ref() {
+            return Err(IngestError::Integrity);
+        }
         let media_id = self.copy_dataset_image(&plan.copy)?;
+        drop((checked_image, checked_caption));
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
         let tx = storage(
@@ -346,7 +370,27 @@ impl SqliteCatalog {
             }
             Ok(())
         });
-        let state = if moved.is_ok() {
+        let verified_slots = || -> Result<()> {
+            if ending(&dirs(&recovery_dir)?)? != holding_id
+                || id(
+                    &storage(File::open(recovery_dir.join("source-image")))?,
+                    false,
+                )? != stamp.identity
+            {
+                return Err(IngestError::Integrity);
+            }
+            if let Some((_, txt_stamp)) = &txt {
+                if id(
+                    &storage(File::open(recovery_dir.join("source-caption")))?,
+                    false,
+                )? != txt_stamp.identity
+                {
+                    return Err(IngestError::Integrity);
+                }
+            }
+            Ok(())
+        };
+        let state = if moved.is_ok() && verified_slots().is_ok() {
             MoveState::Quarantined
         } else {
             MoveState::RecoveryRequired
@@ -413,6 +457,95 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires explicit writable scratch roots on distinct local Windows volumes"]
+    fn two_windows_volumes_confirmed_pair_reopens_with_one_original_and_same_source_ids() {
+        let source_root = PathBuf::from(
+            std::env::var_os("BDM_TEST_WINDOWS_SOURCE_ROOT").expect("set an isolated scratch root"),
+        );
+        let destination_root = PathBuf::from(
+            std::env::var_os("BDM_TEST_WINDOWS_TARGET_ROOT")
+                .expect("set a second isolated scratch root"),
+        );
+        let src = tempfile::Builder::new()
+            .prefix("bdm-synthetic-input-")
+            .tempdir_in(source_root)
+            .unwrap();
+        let dst = tempfile::Builder::new()
+            .prefix("bdm-synthetic-library-")
+            .tempdir_in(destination_root)
+            .unwrap();
+        let s = ending(&dirs(src.path()).unwrap()).unwrap().0;
+        let d = ending(&dirs(dst.path()).unwrap()).unwrap().0;
+        assert_ne!(
+            s, d,
+            "different path strings are not proof of different volumes"
+        );
+        let dbpath = dst.path().join("catalog.sqlite3");
+        let root = dst.path().join("library");
+        fs::create_dir(&root).unwrap();
+        let mut repo = SqliteCatalog::open(&dbpath).unwrap();
+        let dataset = repo
+            .dataset(
+                &root,
+                Command::Create {
+                    metadata: Metadata {
+                        name: "synthetic".into(),
+                        description: String::new(),
+                        trigger_word: String::new(),
+                    },
+                },
+            )
+            .unwrap()["dataset_id"]
+            .as_i64()
+            .unwrap();
+        let picture = src.path().join("合成.png");
+        image::RgbImage::from_pixel(48, 40, image::Rgb([12, 29, 55]))
+            .save(&picture)
+            .unwrap();
+        let caption = "synthetic caption\r\n";
+        fs::write(picture.with_extension("txt"), caption).unwrap();
+        let (_, before) = input(&picture, false).unwrap();
+        let (_, before_txt) = input(&picture.with_extension("txt"), false).unwrap();
+        let plan = repo
+            .preview_dataset_move(&root, (dataset, 1), &picture, true, 1)
+            .unwrap();
+        let receipt = repo.move_dataset_image(plan).unwrap();
+        assert_eq!(receipt.state, MoveState::Quarantined);
+        assert!(!picture.exists() && !picture.with_extension("txt").exists());
+        assert!(
+            input(&receipt.recovery_dir.join("source-image"), false)
+                .unwrap()
+                .1
+                == before
+        );
+        assert!(
+            input(&receipt.recovery_dir.join("source-caption"), false)
+                .unwrap()
+                .1
+                == before_txt
+        );
+        drop(repo);
+        let mut repo = SqliteCatalog::connect_existing(&dbpath, true).unwrap();
+        assert_eq!(repo.list_media().unwrap().len(), 1);
+        let media = repo.media_by_id(receipt.media_id).unwrap().unwrap();
+        let (_, managed) = input(&media.path, false).unwrap();
+        assert_eq!(managed.identity.0, d);
+        assert_eq!(managed.sha256, before.sha256);
+        assert_eq!(
+            repo.dataset(
+                &root,
+                Command::MemberText {
+                    dataset_id: dataset,
+                    media_id: media.id,
+                    kind: TextKind::Caption
+                }
+            )
+            .unwrap()["effective_text"],
+            caption
+        );
+    }
+
+    #[test]
     fn no_clobber_native_slot_and_selected_file_identity() {
         let (_f, _root, source, _id) = sample();
         let holding = source.with_file_name("恢复");
@@ -438,6 +571,7 @@ mod tests {
         fs::copy(&saved, &source).unwrap();
         assert!(f.repo.move_dataset_image(p).is_err());
         assert!(saved.is_file() && source.is_file());
+        assert!(f.repo.list_media().unwrap().is_empty());
         assert!(!fs::read_dir(source.parent().unwrap()).unwrap().any(|e| e
             .unwrap()
             .file_name()
@@ -458,7 +592,11 @@ mod tests {
             assert!(valid_names(&source.with_file_name(leaf)).is_err());
         }
         fs::write(source.with_extension("txt"), "caption").unwrap();
-        fs::copy(&source, source.with_extension("webp")).unwrap();
+        fs::write(
+            source.with_extension("psd"),
+            b"unrelated layered source that shares this caption",
+        )
+        .unwrap();
         assert!(f
             .repo
             .preview_dataset_move(&root, (id, 1), &source, true, 1)

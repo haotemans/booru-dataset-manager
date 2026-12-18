@@ -58,7 +58,7 @@ impl Plan {
 
 enum Reply {
     Folder(FolderReceipt),
-    Preview(Plan),
+    Preview(Box<Plan>),
     Added(i64),
     #[cfg(any(target_os = "linux", windows))]
     Moved(MoveReceipt),
@@ -84,6 +84,10 @@ pub(super) struct Editor {
 
 fn message(error: IngestError) -> &'static str {
     match error {
+        IngestError::Feedback {
+            code: "move_existing_transformed",
+            ..
+        } => "仅找到压缩或处理后的图库图片，不能移交源文件。可切回复制。",
         IngestError::Feedback {
             code: "move_source_retained",
             ..
@@ -198,7 +202,7 @@ impl Editor {
                                     minimum,
                                     flatten,
                                 )
-                                .map(|p| Reply::Preview(Plan::Folder(p)))
+                                .map(|p| Reply::Preview(Box::new(Plan::Folder(p))))
                                 .map_err(message),
                             Some(Plan::Folder(p)) => Ok(Reply::Folder(db.import_dataset_folder(p))),
                             #[cfg(any(target_os = "linux", windows))]
@@ -210,7 +214,7 @@ impl Editor {
                                     with_txt,
                                     minimum,
                                 )
-                                .map(|p| Reply::Preview(Plan::Move(p)))
+                                .map(|p| Reply::Preview(Box::new(Plan::Move(p))))
                                 .map_err(message),
                             None => db
                                 .preview_dataset_image(
@@ -221,7 +225,7 @@ impl Editor {
                                     minimum,
                                     flatten,
                                 )
-                                .map(|p| Reply::Preview(Plan::Copy(p)))
+                                .map(|p| Reply::Preview(Box::new(Plan::Copy(p))))
                                 .map_err(message),
                             #[cfg(any(target_os = "linux", windows))]
                             Some(Plan::Move(plan)) => db
@@ -301,7 +305,7 @@ impl Editor {
                 }
                 Ok(Err(e)) => self.error = Some(e),
                 Ok(Ok(Reply::Folder(receipt))) => self.folder_result = Some(receipt),
-                Ok(Ok(Reply::Preview(plan))) => self.preview = Some(plan),
+                Ok(Ok(Reply::Preview(plan))) => self.preview = Some(*plan),
                 Ok(Ok(Reply::Added(id))) => self.added = Some(id),
                 #[cfg(any(target_os = "linux", windows))]
                 Ok(Ok(Reply::Moved(receipt))) => self.moved = Some(receipt),
@@ -503,6 +507,74 @@ impl Editor {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn desktop_folder_worker_previews_without_writes_then_confirms_reviewed_pair() {
+        use crate::gallery::datasets::capture::Fixture;
+        use bdm_infrastructure::datasets::{Command, TextKind};
+        let mut fixture = Fixture::new().unwrap();
+        let dataset = fixture.create().unwrap();
+        fixture.app.prefs.minimum_short_side = 1;
+        let picked = tempfile::tempdir().unwrap();
+        let picture = picked.path().join("selected.png");
+        let txt = picture.with_extension("txt");
+        image::RgbImage::from_pixel(48, 40, image::Rgb([27, 43, 61]))
+            .save(&picture)
+            .unwrap();
+        fs::write(&txt, "caption exactly\r\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(dataset, 1, &fixture.scope.catalog);
+        editor.folder = true;
+        editor.with_txt = true;
+        editor.dropped = Some(picked.path().into());
+        let recv = |editor: &mut Editor| {
+            editor
+                .worker
+                .take()
+                .expect("real worker")
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap()
+                .unwrap()
+        };
+        editor.start(&mut fixture.app, &fixture.scope, &ctx);
+        let Reply::Preview(plan) = recv(&mut editor) else {
+            panic!("folder preview expected")
+        };
+        let Plan::Folder(ref p) = *plan else {
+            panic!("wrong intake route")
+        };
+        assert_eq!(p.items().len(), 1);
+        assert_eq!(p.items()[0].caption(), Some("caption exactly\r\n"));
+        let mut repo =
+            SqliteCatalog::connect_existing_metadata(&fixture.scope.catalog, true).unwrap();
+        assert_eq!(repo.list_media().unwrap().len(), 3);
+        editor.preview = Some(*plan);
+        editor.start(&mut fixture.app, &fixture.scope, &ctx);
+        let Reply::Folder(result) = recv(&mut editor) else {
+            panic!("receipt expected")
+        };
+        assert_eq!(result.completed, 1, "{:?}", result.stopped);
+        let media = repo
+            .list_media()
+            .unwrap()
+            .into_iter()
+            .find(|m| !fixture.ids.contains(&m.id))
+            .unwrap();
+        assert_eq!(fs::read(&media.path).unwrap(), fs::read(&picture).unwrap());
+        assert_eq!(fs::read_to_string(txt).unwrap(), "caption exactly\r\n");
+        assert_eq!(
+            repo.dataset(
+                &fixture.scope.library,
+                Command::MemberText {
+                    dataset_id: dataset,
+                    media_id: media.id,
+                    kind: TextKind::Caption
+                }
+            )
+            .unwrap()["effective_text"],
+            "caption exactly\r\n"
+        );
+    }
 
     #[test]
     fn dropped_intake_never_replays_edits_after_same_path_catalog_replacement() {
