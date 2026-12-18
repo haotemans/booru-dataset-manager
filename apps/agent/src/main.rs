@@ -6,6 +6,7 @@ use bdm_infrastructure::{
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, io::Read, path::PathBuf};
 
+mod anima_metadata;
 mod dataset_recipe;
 mod dataset_split;
 mod offline_snapshot;
@@ -27,6 +28,8 @@ Offline training recipe (no database required): bdm dataset-recipe --recipe FILE
 Offline snapshot (existing disjoint absolute directories required):
   bdm snapshot-create --approved-export ABS_DIR --store ABS_DIR
   bdm snapshot-verify --store ABS_DIR --snapshot SHA256
+Convert one partition of a completed scoped recipe into sd-scripts JSON:
+  bdm anima-metadata --frozen-export ABS_DIR --manifest-sha256 SHA256 --partition train|validation --output ABS_FILE.json
 Plan or export a full-gallery training recipe: gallery_recipe (inspect then export).
 Review a related edit pair: edit_pair (discover; inspect: --output ABS_PNG; export/export_batch: --allow-writes)
 Operations: policy, describe, doctor, status, collections, dataset, list, view, bucket_plan,
@@ -65,6 +68,10 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     }
     if matches!(operation.as_str(), "remote-read" | "remote-read-serve") {
         remote::run(&operation, args)?;
+        return Ok(true);
+    }
+    if operation == "anima-metadata" {
+        anima_metadata::run(args)?;
         return Ok(true);
     }
     if operation == "dataset-recipe" {

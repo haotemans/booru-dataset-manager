@@ -19,6 +19,7 @@ fn budget<T>(result: std::io::Result<T>) -> Result<T, IngestError> {
     }
 }
 
+pub mod anima_metadata;
 mod annotations;
 pub mod gallery_recipe;
 mod guard;

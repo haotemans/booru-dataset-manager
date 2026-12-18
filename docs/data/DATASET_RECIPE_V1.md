@@ -209,3 +209,38 @@ interrupted export, retain it for inspection and use a new empty directory.
 训练器通过各分片配方回执的 `samples[].text` 获取实际冻结采样文字；现有 `images/*.txt` 仍是全局 Tag 与离线快照的来源证据，不代表数据集文字。回执提供数据集版本及每个样本的文字修订。这个选项不修改图库原件、全局 Caption/Tag 或侧车文件，不为每种文字复制图库原件，也不是自动中英文识别或双语采样。不同训练包依然是用户明确请求生成的独立输出副本。
 
 带 `dataset` 的 CLI 通过只读核验现有图库身份，不启动其他文件恢复；现有 MCP 会话也在执行这项操作时禁用隐式恢复。这个保证不改变独立启动已有写权限 MCP 宿主或不带 `dataset` 的旧命令的初始化行为。待恢复的图片操作应先在原流程显式处理。
+
+### 为 Anima 导出 sd-scripts 元数据（可选，离线）
+
+已完成的**数据集修订冻结包**可以转换成 Anima LoRA 的本地
+[sd-scripts metadata](https://github.com/kohya-ss/sd-scripts/blob/88ff6b5391e89822d0463df8769591273d0d28b1/docs/dataset_metadata.md)。
+转换不训练、不启动模型、不联网，不创建图片副本，也不改原图库或现有平铺 Tag TXT。
+
+```text
+bdm anima-metadata --frozen-export ABS_PACKAGE_DIR --manifest-sha256 VERIFIED_SHA256 --partition train --output ABS_EMPTY_OUTPUT_DIR/train.json
+```
+
+`VERIFIED_SHA256` 是从可信交付记录取得的已完成包 `manifest.json` 的 SHA-256，
+不是选区令牌、快照 SHA 或随意重算未知文件后的值。转换检查所有分片及快照，
+验证实际训练图片、侧车、索引、身份、分组和选定划分。每个媒体只输出一个
+`caption` 字符串与经文件验证的 `image_size`；不另加 `tags`，不会套写训练 TXT。
+被冻结配方排除的留空或缺失标注不会回来，也不会回落到全局 Tag。
+校验发现缺失或歧义就拒绝发布。Linux 在已核验的目录句柄下排他创建最终文件，不靠重命名或删除暂存路径。只有序列化计划的字节、实际文件身份和读回的 SHA 一致后，命令才报告成功。写入阶段中断可能留下本次新建的不完整 JSON；未收到成功回执时不要用于训练，也不会自动删除可能已被替换的路径。输出只能是已存在的独立空目录中新建的一个
+`.json` 文件；不要选择任意命名的受管图库目录（离线转换器不读取其他图库来猜测归属）。
+补做 `--partition validation` 应使用另一个独立空目录，且只在实际存在验证样本时执行；
+不要把验证元数据登记为训练子集。
+
+在 sd-scripts 的 fine-tuning subset 中，`metadata_file` 指向生成的 JSON，
+`image_dir` 必须指向成功回执的**完整冻结包根目录**（不是 JSON 所在目录，也不是某个
+`images/` 分片）。键为带扩展名的精确相对路径，按运行系统使用原生分隔符（例如 Linux 上的 `part-000000/images/media_ID.png`）。跨操作系统时重新运行转换，不直接沿用旧路径键。本版本仅开放已验证的 Linux 路径。Windows 扩展长度路径和官方 loader 的实机验收仍为 BLOCKED，Windows 及其他非 Linux 平台会明确拒绝且不写文件。
+使用 JSON 前保持冻结包不变，不移动、不替换、不追加图像；上游 loader 在文件消失时可能
+按名称回退查找，这不是 BDM 容许的输入恢复方式。只需要固定一条文字时，不启用上游
+多候选、通配或其他改写 Caption 的配置。
+
+核对路径以 [Anima 指南](https://github.com/kohya-ss/sd-scripts/blob/88ff6b5391e89822d0463df8769591273d0d28b1/docs/anima_train_network.md)、
+[pinned FineTuningDataset loader](https://github.com/kohya-ss/sd-scripts/blob/88ff6b5391e89822d0463df8769591273d0d28b1/library/finetuning_dataset.py) 为准。
+可对已生成的 JSON 离线运行
+`python3 scripts/verify_anima_loader_contract.py PINNED_FINETUNING_DATASET.py --metadata FILE --image-dir PACKAGE_DIR`。
+验证器只执行固定上游版本的 JSON、路径及 Caption 解析语句，无模型依赖；不代表完整训练、
+分桶产能、每步语言采样、Windows 实机或训练质量验收。当前转换限制为全包最多十万成员，
+单份文档和保守估算的元数据输出各为 64 MiB；大包转换会读盘复核全部既有输入，未做性能承诺。
