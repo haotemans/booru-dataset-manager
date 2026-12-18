@@ -2420,26 +2420,31 @@ mod tests {
         for _ in 0..3 {
             frame(&ctx, &mut app, size, vec![]);
         }
-        let activate = |app: &mut BdmApp, id| {
+        let activate = |app: &mut BdmApp, crop_ratio: bool| {
+            frame(&ctx, app, size, vec![]);
+            // Opening or hiding a sidebar can change auto-generated IDs.
+            let id = if crop_ratio {
+                app.image_editor.ratio_focus.unwrap()
+            } else {
+                app.image_editor.repair_focus.unwrap()
+            };
             ctx.memory_mut(|m| m.request_focus(id));
             key(&ctx, app, egui::Key::Enter);
         };
-        let ratio = app.image_editor.ratio_focus.unwrap();
-        activate(&mut app, ratio);
+        activate(&mut app, true);
         assert!(app.image_editor.cropping && app.image_editor.crop.selection.is_some());
 
         // Simulate a hand-adjusted selection, then activate the real toolbar using the keyboard.
         let crop = Rect::from_min_size(egui::pos2(32.0, 64.0), vec2(320.0, 180.0));
         app.image_editor.crop.selection = Some(crop);
-        let repair = app.image_editor.repair_focus.unwrap();
-        activate(&mut app, repair);
+        activate(&mut app, false);
         assert!(app.image_editor.cropping);
         assert_eq!(app.image_editor.crop.selection, Some(crop));
 
         // The existing explicit ratio toggle cancels the crop; switching is now allowed.
-        activate(&mut app, ratio);
+        activate(&mut app, true);
         assert!(!app.image_editor.cropping && app.image_editor.crop.selection.is_none());
-        activate(&mut app, repair);
+        activate(&mut app, false);
         assert!(app.image_editor.visible && !app.image_editor.cropping);
 
         for open_polygon in [true, false] {
@@ -2454,11 +2459,14 @@ mod tests {
                         end: [76.0, 84.0],
                     });
             }
-            activate(&mut app, ratio);
+            activate(&mut app, true);
             assert!(!app.image_editor.cropping && app.image_editor.crop.selection.is_none());
             assert_eq!(app.image_editor.draft.is_empty(), !open_polygon);
             assert_eq!(app.image_editor.regions.len(), usize::from(!open_polygon));
         }
+        app.image_editor.regions.clear();
+        activate(&mut app, true);
+        assert!(app.image_editor.cropping && app.image_editor.crop.selection.is_some());
         assert!(matches!(app.dialog, Some(Dialog::Media(3))));
     }
 
