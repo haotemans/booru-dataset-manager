@@ -107,9 +107,8 @@ impl BdmApp {
                     } else {
                         let columns = if left >= 560.0 { 3 } else { 2 };
                         let cell = (left - 16.0 * (columns - 1) as f32) / columns as f32;
-                        let height = (cell * 0.85).min(
-                            ((viewport_height - 320.0) / 2.0).clamp(120.0, 210.0),
-                        );
+                        let height = (cell * 0.85)
+                            .min(((viewport_height - 320.0) / 2.0).clamp(120.0, 210.0));
                         let ids: Vec<_> = self
                             .library
                             .media
