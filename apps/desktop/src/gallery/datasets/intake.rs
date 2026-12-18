@@ -225,14 +225,14 @@ impl Editor {
                 plan.reservation_bytes()
             ));
             let [width, height] = plan.source_dimensions();
-            ui.label(format!("源图尺寸 {width} × {height} px"));
+            ui.label(format!("源文件像素 {width} × {height} px"));
             if let Some([width, height]) =
                 bdm_domain::training::master_downscale_projection([width, height])
             {
                 ui.colored_label(
                     MUTED,
                     format!(
-                        "超出 2048² 像素预算 · 等比尺寸参考 {width} × {height} px（本次不按预算缩小原件）"
+                        "超出 2048² 像素预算 · 等比尺寸参考 {width} × {height} px（只算尺寸；本次不缩小原件）"
                     ),
                 );
             }

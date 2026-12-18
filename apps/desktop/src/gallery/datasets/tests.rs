@@ -359,17 +359,33 @@ fn local_image_preview_cancel_and_confirm_bind_the_selected_dataset_and_caption(
 }
 
 #[test]
-fn local_image_preview_projects_large_transparent_input_without_resizing_or_registering() {
+fn local_image_preview_projects_geometry_without_processing_exif_or_icc() {
+    use image::{
+        codecs::png::{PngDecoder, PngEncoder},
+        ImageDecoder, ImageEncoder,
+    };
+    use std::io::Cursor;
     let ctx = egui::Context::default();
     crate::theme::setup(&ctx);
     let mut f = Fixture::new().unwrap();
     let set = f.create().unwrap();
     f.app.prefs.minimum_short_side = 1;
     let path = f.scope.catalog.with_file_name("large transparent.png");
-    image::RgbaImage::from_pixel(4096, 1100, image::Rgba([64, 14, 233, 9]))
-        .save(&path)
+    let rgba = image::RgbaImage::from_pixel(4096, 1100, image::Rgba([64, 14, 233, 9]));
+    // Little-endian TIFF IFD0 with orientation 6 (90° clockwise).
+    // The color-profile payload is synthetic; this tests retention, not display.
+    let exif = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0".to_vec();
+    let profile = b"synthetic profile payload".to_vec();
+    let mut input = Vec::new();
+    let mut png = PngEncoder::new(&mut input);
+    png.set_exif_metadata(exif.clone()).unwrap();
+    png.set_icc_profile(profile.clone()).unwrap();
+    png.write_image(rgba.as_raw(), 4096, 1100, image::ExtendedColorType::Rgba8)
         .unwrap();
-    let input = std::fs::read(&path).unwrap();
+    let mut metadata = PngDecoder::new(Cursor::new(&input)).unwrap();
+    assert_eq!(metadata.exif_metadata().unwrap(), Some(exif));
+    assert_eq!(metadata.icc_profile().unwrap(), Some(profile));
+    std::fs::write(&path, &input).unwrap();
     let originals = f.scope.library.join("originals");
     let managed = || std::fs::read_dir(&originals).unwrap().count();
     let before = managed();
@@ -383,12 +399,12 @@ fn local_image_preview_projects_large_transparent_input_without_resizing_or_regi
     click(&mut f, &ctx, "预检");
     let labels = frame(&mut f, &ctx, vec![]);
     assert!(
-        labels.iter().any(|(s, _)| s == "源图尺寸 4096 × 1100 px"),
+        labels.iter().any(|(s, _)| s == "源文件像素 4096 × 1100 px"),
         "{labels:?}"
     );
     assert!(
         labels.iter().any(|(s, _)| {
-            s.contains("等比尺寸参考 3951 × 1061 px") && s.contains("本次不按预算缩小原件")
+            s.contains("等比尺寸参考 3951 × 1061 px") && s.contains("只算尺寸；本次不缩小原件")
         }),
         "{labels:?}"
     );
