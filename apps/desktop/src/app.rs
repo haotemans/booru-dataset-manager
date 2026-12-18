@@ -1307,7 +1307,7 @@ impl eframe::App for BdmApp {
         self.modelscope.shared.update(ctx);
         self.poll_modelscope_transfer(ctx);
         self.poll_ingest(ctx);
-        self.ingest.thumbnails.poll(ctx, &mut self.ingest.textures);
+        self.poll_gallery_thumbnails(ctx);
         self.poll_workflows(ctx);
         self.poll_similarity_review(ctx);
         self.editor_poll(ctx);
@@ -1373,11 +1373,13 @@ mod tests {
         app.prefs.similar_image_review = false;
         app.prefs.confirm_image_edits = false;
         app.prefs.auto_load_review_original = true;
+        app.prefs.compact_gallery_thumbnails = true;
         app.save(&mut storage);
         let saved: Preferences = eframe::get_value(&storage, eframe::APP_KEY).unwrap();
         let restarted = BdmApp::from_preferences(saved, false, None);
         assert!(!restarted.prefs.confirm_image_edits);
         assert!(restarted.prefs.auto_load_review_original);
+        assert!(restarted.prefs.compact_gallery_thumbnails);
         assert_eq!(restarted.prefs.review_similarity, 0.999);
         assert!(!restarted.prefs.similar_image_review);
         assert_eq!(
@@ -1397,6 +1399,7 @@ mod tests {
         assert_eq!(legacy.minimum_short_side, 800);
         assert!(legacy.confirm_image_edits);
         assert!(!legacy.auto_load_review_original);
+        assert!(!legacy.compact_gallery_thumbnails);
         assert!(legacy.similar_image_review);
         assert_eq!(legacy.review_similarity, 0.95);
         assert_eq!(

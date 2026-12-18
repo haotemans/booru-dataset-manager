@@ -111,6 +111,7 @@ pub struct Preferences {
     pub profiles: Vec<ApiProfile>,
     pub confirm_image_edits: bool,
     pub auto_load_review_original: bool,
+    pub compact_gallery_thumbnails: bool,
     pub similar_image_review: bool,
     pub review_similarity: f32,
     #[serde(default = "default_artist_tag_format")]
@@ -138,6 +139,7 @@ impl Default for Preferences {
             profiles: Vec::new(),
             confirm_image_edits: true,
             auto_load_review_original: false,
+            compact_gallery_thumbnails: false,
             similar_image_review: true,
             review_similarity: 0.95,
             artist_tag_format: default_artist_tag_format(),

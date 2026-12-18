@@ -436,6 +436,11 @@ impl BdmApp {
                     ui.set_width(ui.available_width());
                     setting_header(ui, "image", "图片查看");
                     ui.add_space(8.0);
+                    if ui.checkbox(&mut self.prefs.compact_gallery_thumbnails, "使用低分辨率图库缩略图")
+                        .on_hover_text("图库缩略图最长边从 384 降为 192 像素，减少显示缓存占用；不修改磁盘文件、审核原图或训练母版。设置自动保存。")
+                        .changed() {
+                        ui.ctx().request_repaint();
+                    }
                     ui.horizontal_wrapped(|ui| {
                         let original = ui.checkbox(
                             &mut self.prefs.auto_load_review_original,
