@@ -555,12 +555,12 @@ impl BdmApp {
                                         .size(12.0)
                                         .color(MUTED),
                                 );
-                                if ui
-                                    .add_enabled(
-                                        self.image_editor.draft.len() >= 3,
-                                        egui::Button::new("完成多边形"),
-                                    )
-                                    .clicked()
+                                if crate::review_ui::add_enabled_button(
+                                    ui,
+                                    self.image_editor.draft.len() >= 3,
+                                    egui::Button::new("完成多边形"),
+                                )
+                                .clicked()
                                 {
                                     self.image_editor.regions.push(MaskRegion::Polygon {
                                         points: std::mem::take(&mut self.image_editor.draft),
@@ -657,12 +657,12 @@ impl BdmApp {
                                 .size(12.0)
                                 .color(MUTED),
                         );
-                        if ui
-                            .add_enabled(
-                                real && editing::runtime(&root).is_file(),
-                                egui::Button::new("安装所选模型"),
-                            )
-                            .clicked()
+                        if crate::review_ui::add_enabled_button(
+                            ui,
+                            real && editing::runtime(&root).is_file(),
+                            egui::Button::new("安装所选模型"),
+                        )
+                        .clicked()
                         {
                             self.editor_start(ui.ctx(), id, true);
                         }
