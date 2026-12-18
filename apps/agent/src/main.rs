@@ -4,10 +4,15 @@ use bdm_infrastructure::{
     catalog::SqliteCatalog,
 };
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, io::Read, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    io::{Read, Write},
+    path::PathBuf,
+};
 
 mod dataset_recipe;
 mod dataset_split;
+mod handoff_output;
 mod offline_snapshot;
 mod remote;
 mod vision_run;
@@ -192,7 +197,13 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         return watch::run(&catalog, &service, input);
     }
     let edit_preview = operation == "edit_pair" && input["action"] == "inspect";
+    // The optional composite handoff always returns the default JPEG preview.
+    // Its finish and claim are durable even when local delivery later fails.
+    let handoff_output = operation == "work_finish"
+        && input["payload"]["next_owner"].is_string()
+        && flags.contains_key("--output");
     if edit_preview
+        || handoff_output
         || matches!(
             operation.as_str(),
             "view" | "work_view" | "work_preview" | "work_next" | "work_apply_view"
@@ -200,7 +211,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     {
         let output=flags.get("--output").ok_or("Image operations require --output ABS_PNG; inspect that image before submitting decisions")?;
         let p = PathBuf::from(output);
-        if !p.is_absolute() || p.exists() {
+        if !p.is_absolute() || (!handoff_output && p.exists()) {
             return Err("--output must be an absolute unused image path".into());
         }
         let preview = if operation == "view" || operation == "work_next" {
@@ -218,6 +229,8 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                 );
             }
             false
+        } else if handoff_output {
+            true
         } else if preview.is_null() {
             matches!(operation.as_str(), "work_next" | "work_apply_view")
         } else {
@@ -233,6 +246,14 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             return Err("--output extension must match the preview format (.png by default, .jpg/.jpeg for JPEG)".into());
         }
     }
+    let destination = if handoff_output {
+        Some(handoff_output::Destination::prepare(
+            &library,
+            path("--output")?,
+        )?)
+    } else {
+        None
+    };
     let mut result = service.execute(&operation, input);
     if let Some(image) = result.image {
         if let Some(output) = flags.get("--output") {
@@ -240,12 +261,24 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             if !path.is_absolute() {
                 return Err("--output must be absolute".into());
             }
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)?;
-            file.write_all(&image.bytes)?;
+            if let Some(destination) = destination {
+                let digest = result.metadata["next_item"]["display_preview"]["sha256"].as_str();
+                if let Err(err) = destination.deliver(&image.bytes, digest) {
+                    // Never hide a committed assessment or the next lease behind a CLI I/O error.
+                    result.metadata["image_output_required"] = json!(true);
+                    result.metadata["image_delivery_error"] = json!({
+                        "code":"image_output_failed","message":err.to_string()
+                    });
+                    println!("{}", result.metadata);
+                    return Ok(false);
+                }
+            } else {
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)?;
+                file.write_all(&image.bytes)?;
+            }
             result.metadata["image_file"] = json!(path);
             result.metadata["image_mime_type"] = json!(image.mime_type);
         } else {

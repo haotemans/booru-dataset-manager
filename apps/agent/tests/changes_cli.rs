@@ -22,7 +22,10 @@ fn command(root: &Path, operation: &str) -> Command {
 }
 
 fn call(root: &Path, op: &str, input: Value, writes: bool, code: i32) -> Value {
-    let mut cmd = command(root, op);
+    invoke(command(root, op), op, input, writes, code)
+}
+
+fn invoke(mut cmd: Command, op: &str, input: Value, writes: bool, code: i32) -> Value {
     if writes {
         cmd.arg("--allow-writes");
     }
@@ -304,4 +307,127 @@ fn curation_from_cli_lease_to_typed_mcp_and_read_only_cli_queue() {
         json!(["contact_sheet"])
     );
     assert!(png.exists());
+}
+
+#[test]
+fn finish_with_next_preflights_image_output_and_replays_one_handoff() {
+    let dir = fixture();
+    let root = dir.path();
+    let mut files = Vec::new();
+    for shade in [100u8, 200u8] {
+        let file = root.join(format!("source-{shade}.jpg"));
+        image::RgbImage::from_pixel(800, 800, image::Rgb([5, 20, shade]))
+            .save_with_format(&file, image::ImageFormat::Jpeg)
+            .unwrap();
+        files.push(file);
+    }
+    let imported = call(
+        root,
+        "import_local",
+        json!({"paths":files,"collection":"fixture",
+        "minimum_short_side":1,"reason":"local fixture","model":"synthetic"}),
+        true,
+        0,
+    );
+    let ids: Vec<_> = imported["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    let job = call(
+        root,
+        "job_submit",
+        json!({"mode":"curate","request_id":"fixture-job",
+        "media_ids":ids,"outputs":["caption"]}),
+        true,
+        0,
+    )["job_id"]
+        .clone();
+    for _ in 0..3 {
+        call(root, "jobs_tick", json!({}), true, 0);
+    }
+    let deliver = |op, args, out: &Path, code| {
+        let mut cmd = command(root, op);
+        cmd.arg("--output").arg(out);
+        invoke(cmd, op, args, true, code)
+    };
+    let mut finish = deliver(
+        "work_next",
+        json!({"request_id":"first", "owner":"fixture","job_id":job}),
+        &root.join("first.jpg"),
+        0,
+    )["work"]
+        .clone();
+    finish["request_id"] = json!("finish-and-continue");
+    finish["payload"] = json!({"assessment":{"decision":"keep","style":"flat illustration","retained_elements":[],
+        "reason":"synthetic current image","model":"test"},"annotation":{"caption":"A blue square with flat color.",
+        "reason":"synthetic current image","model":"test"},"next_owner":"worker-two"});
+
+    let status = || call(root, "job_status", json!({"job_id":job}), false, 0);
+    let before = status();
+    let previews = root.join("previews");
+    std::fs::create_dir(&previews).unwrap();
+    let occupied = previews.join("occupied.jpg");
+    std::fs::write(&occupied, b"keep").unwrap();
+    for bad in [
+        previews.join("incorrect.png"),
+        previews.join("NUl.jpg"),
+        previews.join("invalid?.JPEG"),
+        occupied.clone(),
+        previews.join("absent").join("next.jpg"),
+        root.join("library").join("inside.jpg"),
+        root.join("ancestor.jpg"),
+    ] {
+        let refused = deliver("work_finish", finish.clone(), &bad, 2);
+        assert_eq!(refused["error"]["code"], "cli_error", "{refused}");
+        assert_eq!(
+            status(),
+            before,
+            "invalid output changed the current write or subsequent claim"
+        );
+    }
+    assert_eq!(std::fs::read(&occupied).unwrap(), b"keep");
+    assert!(!previews.join("incorrect.png").exists());
+
+    // No output is historically permitted for this optional handoff. The
+    // receipt survives process exit; repeat EXACT input to retrieve the same
+    // leased preview, never start a new claim to recover missing pixels.
+    let saved = call(root, "work_finish", finish.clone(), true, 0);
+    assert_eq!(saved["next_item_status"], "ready", "{saved}");
+    assert_eq!(saved["image_output_required"], true);
+    let next_work = &saved["next_item"]["work"];
+    assert_ne!(next_work["work_id"], finish["work_id"]);
+    let after = status();
+    assert_eq!(after["progress"]["processed"], 1);
+    let next = previews.join("next.JPEG");
+    let replay = deliver("work_finish", finish, &next, 0);
+    assert_eq!(replay["image_mime_type"], "image/jpeg");
+    assert_eq!(&replay["next_item"]["work"], next_work);
+    let pixels = std::fs::read(&next).unwrap();
+    assert_eq!(
+        image::guess_format(&pixels).unwrap(),
+        image::ImageFormat::Jpeg
+    );
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&pixels)),
+        replay["next_item"]["display_preview"]["sha256"]
+    );
+    assert!(image::load_from_memory(&pixels).is_ok());
+    let mut after_replay = status();
+    // Reading the same preview renews its TTL. No other work field may change.
+    for (current, prior) in after_replay["items"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .zip(after["items"].as_array().unwrap())
+    {
+        if current["work_id"] == next_work["work_id"] {
+            assert!(current["expires"].as_i64().unwrap() >= prior["expires"].as_i64().unwrap());
+            current["expires"] = prior["expires"].clone();
+        }
+    }
+    assert_eq!(after_replay, after);
 }
