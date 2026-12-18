@@ -122,11 +122,21 @@ fn stage_row(db: &Connection, image: &str, line: &str, required: bool) -> Result
     Ok(())
 }
 
+struct PriorIndex {
+    sha256: String,
+    marker: Value,
+}
+
+fn read_marker(receipt: &Path) -> Result<Value, IngestError> {
+    let file = guard::open(receipt)?.ok_or(IngestError::Integrity)?;
+    storage(serde_json::from_reader(BufReader::new(file)))
+}
+
 fn stage_previous(
     db: &Connection,
     path: &Path,
     receipt: &Path,
-) -> Result<Option<String>, IngestError> {
+) -> Result<Option<PriorIndex>, IngestError> {
     let marker = guard::open(receipt)?;
     let Some(file) = guard::open(path)? else {
         return Ok(None);
@@ -170,7 +180,10 @@ fn stage_previous(
     {
         return Err(IngestError::Integrity);
     }
-    Ok(Some(actual))
+    Ok(Some(PriorIndex {
+        sha256: actual,
+        marker: previous,
+    }))
 }
 
 fn stage_history(
@@ -336,16 +349,56 @@ fn stage_current(
     Ok(())
 }
 
+// Canonical bytes for both verification and publication. Only one row is in
+// memory at a time; missing required images are errors even when reusing.
+fn stream_index(
+    db: &Connection,
+    root: &Path,
+    mut output: impl Write,
+) -> Result<String, IngestError> {
+    let mut hash = Sha256::new();
+    let mut query = storage(db.prepare("SELECT image,line,required FROM entries ORDER BY stem"))?;
+    let mut rows = storage(query.query([]))?;
+    while let Some(row) = storage(rows.next())? {
+        let image: String = storage(row.get(0))?;
+        if guard::open(&root.join(image))?.is_none() {
+            if storage(row.get::<_, bool>(2))? {
+                return Err(IngestError::Integrity);
+            }
+            continue;
+        }
+        let line: String = storage(row.get(1))?;
+        storage(output.write_all(line.as_bytes()))?;
+        storage(output.write_all(b"\n"))?;
+        hash.update(line.as_bytes());
+        hash.update(b"\n");
+    }
+    storage(output.flush())?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 fn publish(
     db: &Connection,
     root: &Path,
     path: &Path,
     receipt: &Path,
-    previous: Option<String>,
+    previous: Option<PriorIndex>,
 ) -> Result<(), IngestError> {
     let folder = receipt.parent().ok_or(IngestError::Integrity)?;
     guard::directory(folder)?;
     storage(fs::create_dir_all(folder))?;
+    // A receipt alone is not a reuse token. Verify the live catalog-derived
+    // rows (including history/BBox), existing bytes and final receipt. A pending
+    // receipt from an interrupted publish follows the normal recovery path.
+    if let Some(prior) = &previous {
+        let committed = json!({"schema":"bdm-annotation-index-receipt-v1","sha256":prior.sha256});
+        if prior.marker == committed && stream_index(db, root, std::io::sink())? == prior.sha256 {
+            if file_sha(path)? != prior.sha256 || read_marker(receipt)? != prior.marker {
+                return Err(IngestError::Integrity);
+            }
+            return Ok(());
+        }
+    }
     let bytes: u64 = storage(db.query_row(
         "SELECT coalesce(sum(length(CAST(line AS BLOB))+1),0) FROM entries",
         [],
@@ -357,41 +410,19 @@ fn publish(
         &[bytes, 512, 512],
     ))?;
     let mut temp = storage(tempfile::NamedTempFile::new_in(root))?;
-    let mut hash = Sha256::new();
-    {
-        let mut output = BufWriter::new(&mut temp);
-        let mut query =
-            storage(db.prepare("SELECT image,line,required FROM entries ORDER BY stem"))?;
-        let mut rows = storage(query.query([]))?;
-        while let Some(row) = storage(rows.next())? {
-            let image: String = storage(row.get(0))?;
-            if guard::open(&root.join(image))?.is_none() {
-                if storage(row.get::<_, bool>(2))? {
-                    return Err(IngestError::Integrity);
-                }
-                continue;
-            }
-            let line: String = storage(row.get(1))?;
-            storage(output.write_all(line.as_bytes()))?;
-            storage(output.write_all(b"\n"))?;
-            hash.update(line.as_bytes());
-            hash.update(b"\n");
-        }
-        storage(output.flush())?;
-    }
+    let digest = stream_index(db, root, BufWriter::new(&mut temp))?;
     storage(temp.as_file().sync_all())?;
-    let digest = format!("{:x}", hash.finalize());
     super::budget(lease.check(root))?;
     // Never adopt changes made while rebuilding the index. Keep a pending
     // digest until promotion completes for the existing recovery protocol.
     if let Some(expected) = &previous {
-        if file_sha(path)? != *expected {
+        if file_sha(path)? != expected.sha256 || read_marker(receipt)? != expected.marker {
             return Err(IngestError::Integrity);
         }
     } else if guard::open(path)?.is_some() {
         return Err(IngestError::Integrity);
     }
-    let pending = json!({"schema":"bdm-annotation-index-receipt-v1","sha256":previous,"pending_sha256":digest});
+    let pending = json!({"schema":"bdm-annotation-index-receipt-v1","sha256":previous.as_ref().map(|prior| &prior.sha256),"pending_sha256":digest});
     atomic_write(receipt, &storage(serde_json::to_vec(&pending))?)?;
     if previous.is_some() {
         storage(temp.persist(path))?;

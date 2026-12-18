@@ -675,6 +675,83 @@ fn a_catalog_change_after_last_pair_does_not_publish_a_mixed_index() {
 }
 
 #[test]
+fn unchanged_training_index_is_reused_but_pending_or_changed_content_is_not() {
+    let (mut f, mut job, root) = export_fixture();
+    let cancel = AtomicBool::new(false);
+    run(&mut f.repo, &mut job, &root, &cancel, |_| {}).unwrap();
+    let index = root.join("annotations.jsonl");
+    let receipt = root.join(".bdm-manifests/annotations-index.json");
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    let mark_old = |p: &Path| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        fs::metadata(p).unwrap().modified().unwrap()
+    };
+    let index_time = mark_old(&index);
+    let receipt_time = mark_old(&receipt);
+    let original = fs::read(&index).unwrap();
+    let marker: serde_json::Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+
+    // Repeat through the normal export worker, including current selection,
+    // actual files and persisted text. Neither dataset index artifact is replaced.
+    job.cursor = 0;
+    run(&mut f.repo, &mut job, &root, &cancel, |_| {}).unwrap();
+    assert_eq!(
+        fs::metadata(&index).unwrap().modified().unwrap(),
+        index_time
+    );
+    assert_eq!(
+        fs::metadata(&receipt).unwrap().modified().unwrap(),
+        receipt_time
+    );
+    assert_eq!(fs::read(&index).unwrap(), original);
+
+    // Index was promoted, but the process stopped before marking completion.
+    fs::write(
+        &receipt,
+        serde_json::to_vec(&serde_json::json!({
+            "schema": "bdm-annotation-index-receipt-v1",
+            "sha256": null, "pending_sha256": marker["sha256"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    job.cursor = 0;
+    run(&mut f.repo, &mut job, &root, &cancel, |_| {}).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&receipt).unwrap()).unwrap(),
+        marker
+    );
+
+    // A real semantic change must still be written; the existing training TXT
+    // stays user-owned even when the source catalog receives a new caption.
+    let media = f.repo.media_by_id(job.ids[0]).unwrap().unwrap();
+    f.repo
+        .write_artifact(&media, "caption", "Updated scene.", "test", "complete")
+        .unwrap();
+    job.cursor = 0;
+    run(&mut f.repo, &mut job, &root, &cancel, |_| {}).unwrap();
+    let updated = fs::read(&index).unwrap();
+    assert_ne!(updated, original);
+    assert_eq!(
+        fs::read(root.join(format!("media_{}.txt", media.id))).unwrap(),
+        b"A landscape."
+    );
+    let current: serde_json::Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    assert_eq!(current["sha256"], format!("{:x}", Sha256::digest(updated)));
+    // A manual edit is neither adopted nor overwritten as supposedly reusable.
+    let damaged = b"{\"source\":\"unreceipted user content\"}\n";
+    fs::write(&index, damaged).unwrap();
+    job.cursor = 0;
+    assert!(run(&mut f.repo, &mut job, &root, &cancel, |_| {}).is_err());
+    assert_eq!(fs::read(&index).unwrap(), damaged);
+}
+
+#[test]
 fn incremental_index_replaces_changed_extensions_and_preserves_other_layouts() {
     let (mut f, mut job, root) = export_fixture();
     let cancel = AtomicBool::new(false);
