@@ -1,3 +1,4 @@
+mod private_import;
 use crate::{app::BdmApp, model::*, theme::*, widgets::*};
 use eframe::egui::{self, vec2, RichText, Sense};
 use std::{
@@ -103,6 +104,7 @@ impl TagSummary {
 #[derive(Default)]
 pub struct TagPageState {
     private_input: String,
+    private_import: Option<private_import::Draft>,
     private_status: Option<String>,
     summary: Option<Arc<TagSummary>>,
     filtered_summary: Option<Arc<TagSummary>>,
@@ -243,6 +245,7 @@ impl BdmApp {
                             }
                         }
                     });
+                    private_import::show(self, ui, can_edit);
                     if let Some(status) = &self.tags.private_status {
                         ui.label(status);
                     }

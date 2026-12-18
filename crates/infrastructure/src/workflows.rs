@@ -6,6 +6,7 @@ use bdm_domain::{
     tags::{CharacterHierarchyCheck, NormalizedTags, TagRules},
 };
 use bdm_ports::IngestError;
+pub use private_visual::PrivateVisualBatch;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
