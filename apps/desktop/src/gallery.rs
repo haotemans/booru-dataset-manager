@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 pub(crate) mod datasets;
 pub(crate) mod paged;
 pub(crate) mod selection;
+mod thumbnail_zoom;
 
 fn collection_search_key(value: &str) -> String {
     value
@@ -461,6 +462,7 @@ impl BdmApp {
     }
 
     pub fn gallery_page(&mut self, ui: &mut egui::Ui) {
+        let mut zoom = thumbnail_zoom::ThumbnailZoom::load(ui.ctx());
         ui.horizontal_wrapped(|ui| {
             if icon_button(ui, "back", "返回列表", false).clicked() {
                 self.gallery = false;
@@ -623,6 +625,7 @@ impl BdmApp {
                 {
                     self.prefs.layout = GalleryLayout::Grid;
                 }
+                zoom.controls(ui);
                 egui::ComboBox::from_id_salt("media_sort")
                     .width(100.0)
                     .selected_text(["最新导入", "文件名", "图片尺寸", "评分"][self.sort])
@@ -644,7 +647,8 @@ impl BdmApp {
             });
             return;
         }
-        let columns = ((ui.available_width() + 14.0) / 205.0).floor().max(1.0) as usize;
+        let first_row = ui.cursor().top();
+        let columns = zoom.columns(ui.available_width());
         let width = (ui.available_width() - 14.0 * (columns - 1) as f32) / columns as f32;
         if self.prefs.layout == GalleryLayout::Grid {
             for row in visible.chunks(columns) {
@@ -686,6 +690,11 @@ impl BdmApp {
                     });
                 }
             });
+        }
+        let photos =
+            egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), first_row..=ui.cursor().top());
+        if self.dialog.is_none() && ui.rect_contains_pointer(photos) {
+            zoom.apply_viewport_gesture(ui.ctx());
         }
         ui.add_space(14.0);
         self.pagination(ui, total, "media_pagination");
