@@ -576,22 +576,85 @@ fn mutate(db: &Connection, root: &Path, cmd: Command) -> Result<Value> {
     notify(db, id, next, action, changed)
 }
 
+fn member_catalog_fence(path: &Path, identity: (u64, u64, std::time::SystemTime)) -> Result<()> {
+    if crate::agent::CatalogObserver::file_identity(path) == Some(identity) {
+        Ok(())
+    } else {
+        Err(err(
+            "catalog_identity_changed",
+            "Reopen the selected library before editing member text.",
+        ))
+    }
+}
+
 impl SqliteCatalog {
     /// The catalog is the metadata scope. Membership never reads image bytes.
     /// New references are restricted to files inside the host's library root.
     pub fn dataset(&mut self, library_root: &Path, command: Command) -> Result<Value> {
+        self.dataset_transaction(library_root, command, || Ok(()), false)
+    }
+
+    /// Local desktop editor only: use a no-replay connection and refuse a
+    /// replaced catalog both before using the pinned connection and before
+    /// committing. This is not a cross-platform lock on the OS path.
+    /// A successful write returns the member value from the same transaction.
+    pub fn dataset_member_text_action(
+        path: &Path,
+        identity: (u64, u64, std::time::SystemTime),
+        library_root: &Path,
+        command: Command,
+    ) -> Result<Value> {
+        if !matches!(
+            command,
+            Command::MemberText { .. } | Command::SetMemberText { .. }
+        ) {
+            return Err(invalid());
+        }
+        let fence = || member_catalog_fence(path, identity);
+        fence()?;
+        let mut repo = Self::connect_existing_metadata(path, command.read_only())?;
+        repo.dataset_transaction(library_root, command, fence, true)
+    }
+
+    fn dataset_transaction(
+        &mut self,
+        library_root: &Path,
+        command: Command,
+        fence: impl Fn() -> Result<()>,
+        member_readback: bool,
+    ) -> Result<Value> {
         let write = !command.read_only();
+        let readback = match &command {
+            Command::SetMemberText {
+                dataset_id,
+                media_id,
+                kind,
+                ..
+            } if member_readback => Some(Command::MemberText {
+                dataset_id: *dataset_id,
+                media_id: *media_id,
+                kind: *kind,
+            }),
+            _ => None,
+        };
         let tx = storage(self.connection.transaction_with_behavior(if write {
             TransactionBehavior::Immediate
         } else {
             TransactionBehavior::Deferred
         }))?;
+        fence()?;
         let exists = initialized(&tx, write)?;
         let response = if write {
-            mutate(&tx, library_root, command)?
+            let response = mutate(&tx, library_root, command)?;
+            if let Some(command) = readback {
+                query(&tx, library_root, command, true)?
+            } else {
+                response
+            }
         } else {
             query(&tx, library_root, command, exists)?
         };
+        fence()?;
         storage(tx.commit())?;
         Ok(response)
     }
