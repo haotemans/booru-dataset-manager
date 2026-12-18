@@ -233,12 +233,13 @@ jobs:
 
   v5-mixed-soak-7200:
     # Keep the historical name on PRs for tools auditing old and new routine CI.
-    name: ${{ startsWith(github.ref, 'refs/heads/validation/bdm-v6-soak/') && 'v6-mixed-soak-7200' || 'v5-mixed-soak-7200' }}
+    name: ${{ startsWith(github.ref, 'refs/heads/validation/bdm-v6.1-soak/') && 'v6.1-mixed-soak-7200' || startsWith(github.ref, 'refs/heads/validation/bdm-v6-soak/') && 'v6-mixed-soak-7200' || 'v5-mixed-soak-7200' }}
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.repository == 'haotemans/booru-dataset-manager' &&
       (startsWith(github.ref, 'refs/heads/validation/bdm-v5-soak/') ||
-       startsWith(github.ref, 'refs/heads/validation/bdm-v6-soak/'))
+       startsWith(github.ref, 'refs/heads/validation/bdm-v6-soak/') ||
+       startsWith(github.ref, 'refs/heads/validation/bdm-v6.1-soak/'))
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
