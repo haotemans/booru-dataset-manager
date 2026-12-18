@@ -884,3 +884,70 @@ fn late_receipt_conflict_preserves_both_source_and_existing_output() {
     assert_eq!(retry.snapshot.asset_count, 1);
     assert_eq!(fs::read(&occupant).unwrap(), b"existing user's file");
 }
+
+#[test]
+fn legacy_scoped_text_omission_keeps_v1_fingerprint_bytes() {
+    // Golden digest from the exact pre-dataset V1 Captions serialization;
+    // filesystem paths and catalog timestamps are deliberately not involved.
+    let legacy = Captions {
+        dimensions: (800, 800),
+        image: "media_1.png".into(),
+        bytes: 100,
+        annotation: None,
+        score: None,
+        score_source: None,
+        score_model: None,
+        reviewed: true,
+        media_revision: ContentHash::from([0xab; 32]),
+        review_revision: None,
+        artifact_id: 4,
+        tags: "cloud, water".into(),
+        short: Some("Rain on water.".into()),
+        long: None,
+        bbox: String::new(),
+        dataset_text: None,
+    };
+    assert_eq!(
+        digest(&legacy).unwrap().to_string(),
+        "7ac70b9932b6aeb62026c984f3901f2d19396fa67940dba0fbcfda77cfab959d"
+    );
+}
+
+#[test]
+fn scoped_export_writer_fence_rechecks_before_creating_any_output_file() {
+    let (mut f, mut selection) = gallery();
+    let id = *selection.images.first_key_value().unwrap().0;
+    f.repo.review_artifact(id, "tags").unwrap();
+    let dataset = f
+        .repo
+        .dataset(
+            &selection.library,
+            serde_json::from_value(json!({"action":"create","metadata":{"name":"fenced dataset"}}))
+                .unwrap(),
+        )
+        .unwrap();
+    let dataset_id = dataset["dataset_id"].as_i64().unwrap();
+    f.repo.dataset(&selection.library,
+        serde_json::from_value(json!({"action":"members","dataset_id":dataset_id,"expected_revision":1,"add":[id]})).unwrap()).unwrap();
+    selection.images.clear();
+    let output = selection.output.clone();
+    let scope = DatasetScope {
+        id: dataset_id,
+        expected_revision: 2,
+    };
+    let proposal = selection
+        .inspect_dataset(&f.repo, scope, 1, MissingScore::Exclude, false)
+        .unwrap();
+    // A different SQLite connection commits a changed row after writer-side
+    // inspection. The exact dataset revision is still unchanged.
+    let mut other = SqliteCatalog::connect_existing_metadata(
+        &f.directory.path().join("catalog.sqlite3"),
+        false,
+    )
+    .unwrap();
+    other.set_media_keep(id, false).unwrap();
+    assert!(proposal
+        .export(&mut f.repo, &AtomicBool::new(false), |_, _| {})
+        .is_err());
+    assert!(output.read_dir().unwrap().next().is_none());
+}

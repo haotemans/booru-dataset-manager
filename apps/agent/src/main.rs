@@ -155,36 +155,57 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         bdm_infrastructure::agent::serve_stdio(&catalog, &project, &library, writes)?;
         return Ok(true);
     }
+    let read_input = || -> Result<Value, Box<dyn std::error::Error>> {
+        let input: Value = if let Some(file) = flags.get("--input") {
+            let mut body = String::new();
+            if file == "-" {
+                std::io::stdin()
+                    .take(4 * 1024 * 1024 + 1)
+                    .read_to_string(&mut body)?;
+            } else {
+                std::fs::File::open(file)?
+                    .take(4 * 1024 * 1024 + 1)
+                    .read_to_string(&mut body)?;
+            }
+            if body.len() > 4 * 1024 * 1024 {
+                return Err("Input exceeds 4 MiB".into());
+            }
+            serde_json::from_str(&body)?
+        } else {
+            json!({})
+        };
+        if !input.is_object() {
+            return Err("Input must be a JSON object".into());
+        }
+        Ok(input)
+    };
+    // Parse this recipe input exactly once before choosing the scoped
+    // startup path. Even a malformed dataset value must not fall through
+    // to legacy writable initialization.
+    let recipe_input = if operation == "gallery_recipe" {
+        Some(read_input()?)
+    } else {
+        None
+    };
     // Read-only diagnostics never create auxiliary tables or make recovery writes, even
     // when the caller passes a shared set of write-enabled CLI flags.
     let diagnostic = matches!(operation.as_str(), "changes" | "watch" | "catalog_health");
-    let service =
-        AgentService::open_for_command_line(&catalog, &project, &library, writes && !diagnostic)?;
+    let service = if recipe_input
+        .as_ref()
+        .is_some_and(|i| i.get("dataset").is_some())
+    {
+        AgentService::open_scoped_recipe_for_command_line(&catalog, &project, &library, writes)?
+    } else {
+        AgentService::open_for_command_line(&catalog, &project, &library, writes && !diagnostic)?
+    };
     if operation == "daemon-serve" {
         jobs::serve_daemon_with_refresh_schedules(service, enable_refresh_schedules)?;
         return Ok(true);
     }
-    let input: Value = if let Some(file) = flags.get("--input") {
-        let mut body = String::new();
-        if file == "-" {
-            std::io::stdin()
-                .take(4 * 1024 * 1024 + 1)
-                .read_to_string(&mut body)?;
-        } else {
-            std::fs::File::open(file)?
-                .take(4 * 1024 * 1024 + 1)
-                .read_to_string(&mut body)?;
-        }
-        if body.len() > 4 * 1024 * 1024 {
-            return Err("Input exceeds 4 MiB".into());
-        }
-        serde_json::from_str(&body)?
-    } else {
-        json!({})
+    let input = match recipe_input {
+        Some(input) => input,
+        None => read_input()?,
     };
-    if !input.is_object() {
-        return Err("Input must be a JSON object".into());
-    }
     if operation == "vision-run" {
         return vision_run::run(&service, input);
     }

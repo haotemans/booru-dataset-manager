@@ -15,6 +15,8 @@ use bdm_domain::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::datasets::freeze::{MemberText, Scope as DatasetScope};
+
 mod batches;
 mod buckets;
 pub use batches::{BatchProposal, BatchSummary};
@@ -171,22 +173,44 @@ struct Captions {
     short: Option<String>,
     long: Option<String>,
     bbox: String,
+    /// Scope-only text is used for recipe sampling, never the flat image/TXT
+    /// provenance pair. Omitting this field preserves historical fingerprints.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dataset_text: Option<MemberText>,
 }
 
 impl Captions {
+    fn sample_tags(&self) -> &str {
+        self.dataset_text
+            .as_ref()
+            .and_then(|d| d.tags.content.as_deref())
+            .unwrap_or(&self.tags)
+    }
+    fn sample_captions(&self) -> (Option<&str>, Option<&str>) {
+        match self
+            .dataset_text
+            .as_ref()
+            .and_then(|d| d.caption.content.as_deref())
+        {
+            Some(text) => (Some(text), None),
+            None => (self.short.as_deref(), self.long.as_deref()),
+        }
+    }
     fn hashes(&self) -> CaptionHashes {
+        let (short, long) = self.sample_captions();
         CaptionHashes {
-            tags: Some(hash(&self.tags)),
-            short_caption: optional_hash(self.short.as_deref()),
-            long_caption: optional_hash(self.long.as_deref()),
+            tags: optional_hash(Some(self.sample_tags())),
+            short_caption: optional_hash(short),
+            long_caption: optional_hash(long),
             bbox: optional_hash(Some(&self.bbox)),
         }
     }
     fn sample(&self, masks: CaptionHashes) -> String {
+        let (short, long) = self.sample_captions();
         [
-            masks.tags.map(|_| self.tags.as_str()),
-            masks.short_caption.and(self.short.as_deref()),
-            masks.long_caption.and(self.long.as_deref()),
+            masks.tags.map(|_| self.sample_tags()),
+            masks.short_caption.and(short),
+            masks.long_caption.and(long),
             masks.bbox.map(|_| self.bbox.as_str()),
         ]
         .into_iter()
@@ -236,7 +260,7 @@ impl Selection {
         }
         let groups = batches::graph(repo, self, false)?;
         let selected = groups.selected;
-        let now = self.prepare_part(repo, &selected, MissingScore::Exclude)?;
+        let now = self.prepare_part(repo, &selected, MissingScore::Exclude, None)?;
         if now.plan.assignments.is_empty() {
             return Err(problem(
                 "没有符合美学门槛和文本权重的图片。请核对标注和配方。",
@@ -250,6 +274,7 @@ impl Selection {
         repo: &SqliteCatalog,
         selected: &[batches::Member],
         missing: MissingScore,
+        dataset: Option<DatasetScope>,
     ) -> Result<Prepared> {
         let library = storage(fs::canonicalize(&self.library))?;
         let rules = repo.tag_rules()?;
@@ -343,6 +368,15 @@ impl Selection {
             };
             let annotation = annotations::digest(details.as_ref())?;
             let training = details.and_then(|d| d.training);
+            if dataset.is_some() {
+                // Read-only admission sample; it is not a substitute for the
+                // edit lock. Each published part checks its copied image hash
+                // and finalization re-prepares the dataset at the writer fence.
+                repo.require_no_pending_edit(&media)?;
+            }
+            let dataset_text = dataset
+                .map(|scope| scope.member(&repo.connection, &library, id, expected))
+                .transpose()?;
             let captions = Captions {
                 dimensions: media.dimensions(),
                 image: format!("media_{id}.{}", media.current_extension()),
@@ -363,6 +397,7 @@ impl Selection {
                 bbox: training
                     .map(|t| t.inline_bbox_caption())
                     .unwrap_or_default(),
+                dataset_text,
             };
             let image_sha256: ContentHash = storage(serde_json::from_value(
                 serde_json::Value::String(expected.clone()),
@@ -493,7 +528,7 @@ impl Proposal {
             return Err(IngestError::Integrity);
         }
         self.confirm_current(repo)?;
-        let bytes = now.receipt(&self.request, &snapshot)?;
+        let bytes = now.receipt(&self.request, &snapshot, None)?;
         let digest = ContentHash::from(<[u8; 32]>::from(Sha256::digest(&bytes)));
         let path = store.join(format!("recipe-{digest}.json"));
         guard::directory(&store)?;
@@ -561,6 +596,7 @@ impl Prepared {
         &self,
         request: &Selection,
         snapshot: &offline_snapshot::SnapshotInfo,
+        dataset: Option<DatasetScope>,
     ) -> Result<Vec<u8>> {
         let samples: Vec<_> = self
             .plan
@@ -568,13 +604,22 @@ impl Prepared {
             .iter()
             .map(|a| {
                 let c = &self.sources[&a.split.asset_id];
-                serde_json::json!({"assignment":a, "image":c.image, "tags_revision":c.artifact_id,
-                "annotation_sha256":c.annotation,"aesthetic":c.score,"aesthetic_source":c.score_source,"aesthetic_model_reported":c.score_model,"aesthetic_scale":100,"review_sha256":c.review_revision,"media_revision":c.media_revision,"text":c.sample(a.caption_hashes)})
+                let mut sample = serde_json::json!({"assignment":a, "image":c.image, "tags_revision":c.artifact_id,
+                "annotation_sha256":c.annotation,"aesthetic":c.score,"aesthetic_source":c.score_source,"aesthetic_model_reported":c.score_model,"aesthetic_scale":100,"review_sha256":c.review_revision,"media_revision":c.media_revision,"text":c.sample(a.caption_hashes)});
+                if let Some(member) = &c.dataset_text {
+                    sample["member_text_revisions"] = serde_json::json!({
+                        "tags":member.tags.revision, "caption":member.caption.revision,
+                    });
+                }
+                sample
             })
             .collect();
-        let receipt = serde_json::json!({"schema":"bdm-gallery-package-v1","recipe":request.recipe,
+        let mut receipt = serde_json::json!({"schema":"bdm-gallery-package-v1","recipe":request.recipe,
             "snapshot":snapshot,"sample_algorithm":RECIPE_ALGORITHM,"split_algorithm":SPLIT_ALGORITHM,
             "selection_sha256":self.fingerprint,"excluded":self.plan.excluded,"samples":samples});
+        if let Some(scope) = dataset {
+            receipt["dataset"] = serde_json::json!(scope);
+        }
         storage(serde_json::to_vec_pretty(&receipt))
     }
 }
