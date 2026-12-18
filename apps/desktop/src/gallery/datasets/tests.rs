@@ -1,7 +1,7 @@
 use super::{capture::Fixture, *};
 use std::time::{Duration, Instant};
 
-fn frame(
+pub(super) fn frame(
     f: &mut Fixture,
     ctx: &egui::Context,
     events: Vec<egui::Event>,

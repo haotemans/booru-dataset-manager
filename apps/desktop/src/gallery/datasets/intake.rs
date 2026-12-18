@@ -49,6 +49,8 @@ pub(super) struct Editor {
     moved: Option<MoveReceipt>,
     added: Option<i64>,
     error: Option<&'static str>,
+    #[cfg(debug_assertions)]
+    capture_cancel: Option<Option<egui::Id>>,
 }
 
 fn message(error: IngestError) -> &'static str {
@@ -102,7 +104,27 @@ impl Editor {
             preview: None,
             added: None,
             error: None,
+            #[cfg(debug_assertions)]
+            capture_cancel: None,
         }
+    }
+    // The opt-in diagnostic opens a synthetic image through the same read-only worker.
+    #[cfg(debug_assertions)]
+    pub(super) fn start_capture(
+        &mut self,
+        path: &std::path::Path,
+        app: &mut BdmApp,
+        scope: &Scope,
+        ctx: &egui::Context,
+    ) {
+        assert!(self.preview.is_none() && self.worker.is_none());
+        self.path = path.display().to_string();
+        self.capture_cancel = Some(None);
+        self.start(app, scope, ctx);
+    }
+    #[cfg(debug_assertions)]
+    pub(super) fn capture_cancel_button(&self) -> Option<egui::Id> {
+        self.capture_cancel.flatten()
     }
     pub(super) fn dataset_id(&self) -> i64 {
         self.target.0
@@ -263,8 +285,14 @@ impl Editor {
                     self.start(app, scope, ui.ctx());
                 } else if ui.button("重新选择").clicked() {
                     self.preview = None;
-                } else if ui.button("取消").clicked() {
-                    close = true;
+                } else {
+                    let cancel = ui.button("取消");
+                    #[cfg(debug_assertions)]
+                    if let Some(id) = &mut self.capture_cancel {
+                        *id = Some(cancel.id);
+                        cancel.request_focus();
+                    }
+                    close = cancel.clicked();
                 }
             });
         } else {

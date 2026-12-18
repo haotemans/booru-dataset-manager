@@ -33,6 +33,21 @@ jobs:
       - run: cargo test --workspace --locked --no-fail-fast
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo build --locked -p bdm-desktop -p bdm-agent
+      - name: Verify native Windows DEBUG dataset import preflight and Cancel
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python scripts/bdm_import_capture.py target/debug/bdm-desktop.exe "$env:RUNNER_TEMP/bdm-import-preflight" $env:GITHUB_SHA
+      - name: Upload native Windows DEBUG intake evidence
+        if: runner.os == 'Windows' && success()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: bdm-windows-debug-import-preflight
+          path: |
+            ${{ runner.temp }}/bdm-import-preflight/*.png
+            ${{ runner.temp }}/bdm-import-preflight/*.json
+            ${{ runner.temp }}/bdm-import-preflight/capture.complete
+            ${{ runner.temp }}/bdm-import-preflight/logs/desktop.log
+          if-no-files-found: error
       - name: Test offline batch transfer with BDM
         if: runner.os == 'Linux'
         env:
@@ -86,6 +101,8 @@ jobs:
           test -s "$RUNNER_TEMP/backup/modelscope-connection-settings.png"
           cp "$RUNNER_TEMP/backup/"*.png "$RUNNER_TEMP/board/"
           xvfb-run -a -s "-screen 0 1600x1100x24" timeout 60s target/debug/bdm-desktop --capture "$RUNNER_TEMP/datasets" --capture-datasets
+          xvfb-run -a -s "-screen 0 1600x1100x24" python3 scripts/bdm_import_capture.py target/debug/bdm-desktop "$RUNNER_TEMP/import-preflight" "$GITHUB_SHA"
+          cp "$RUNNER_TEMP/import-preflight/"import-*.png "$RUNNER_TEMP/board/"
           test -s "$RUNNER_TEMP/datasets/capture.complete"
           test -s "$RUNNER_TEMP/datasets/datasets-review.png"
           test -s "$RUNNER_TEMP/datasets/datasets-recipe.png"
