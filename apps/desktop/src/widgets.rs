@@ -202,9 +202,26 @@ pub fn icon_button(ui: &mut Ui, kind: &str, label: &str, selected: bool) -> Resp
     response.on_hover_text(label)
 }
 
-pub fn nav_button(ui: &mut Ui, kind: &str, label: &str, selected: bool) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
+pub fn nav_button(
+    ui: &mut Ui,
+    kind: &str,
+    label: &str,
+    selected: bool,
+    expanded: bool,
+) -> Response {
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 38.0));
+    let response = ui.interact(
+        rect,
+        egui::Id::new(("bdm_navigation", kind)),
+        Sense::click(),
+    );
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
     response.widget_info(|| {
+        if kind == "sidebar" {
+            return egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label);
+        }
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
             ui.is_enabled(),
@@ -228,10 +245,28 @@ pub fn nav_button(ui: &mut Ui, kind: &str, label: &str, selected: bool) -> Respo
     } else {
         MUTED
     };
+    let anchor = if expanded {
+        let center = pos2(rect.left() + 19.0, rect.center().y);
+        ui.painter().text(
+            center + vec2(18.0, 0.0),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(13.0),
+            if selected { ACCENT } else { INK },
+        );
+        center
+    } else {
+        rect.center()
+    };
+    let glyph = match (kind, expanded) {
+        ("sidebar", true) => "back",
+        ("sidebar", false) => "forward",
+        _ => kind,
+    };
     icon(
         ui,
-        Rect::from_center_size(rect.center(), vec2(18.0, 18.0)),
-        kind,
+        Rect::from_center_size(anchor, vec2(18.0, 18.0)),
+        glyph,
         color,
     );
     response
@@ -887,7 +922,7 @@ mod navigation_tests {
         let draw = |id: &mut egui::Id, selected| {
             ctx.run(Default::default(), |ctx| {
                 egui::SidePanel::left("navigation").show(ctx, |ui| {
-                    *id = nav_button(ui, "artist", "画师", selected).id;
+                    *id = nav_button(ui, "artist", "画师", selected, false).id;
                 });
             })
             .shapes
