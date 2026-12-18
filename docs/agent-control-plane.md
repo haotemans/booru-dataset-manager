@@ -286,6 +286,8 @@ When policy advertises `finish_next`, a client continuing the same job can put `
 - `empty` means no immediately available work. Check job_status before making a fresh claim.
 - `error` preserves the earlier save. Inspect next_item for lease or view errors. The composite never persists pixels in the write receipt.
 
+CLI 连续审核：`work_finish` 携带 `payload.next_owner` 时，下一项预览是 JPEG。`--output` 可省略（回执含 `image_output_required`），也可给出现有可写目录下尚未占用的绝对 `.jpg` / `.jpeg` 文件名。无效路径在提交本图和领取下一图之前拒绝；新生成预览不会覆盖目标文件。如果预检后写盘失败，退出码为 2，JSON 仍保留本图回执和下一项身份，并含 `image_delivery_error`。用**完全相同的请求和 request_id**、新的空闲输出路径重放，仍须核验当前租约和图片；不要另领一项或重发模型调用。
+
 A screening tick handles up to 64 local decisions or cache hits, yielding after a network attempt. Pipeline status includes held and remaining counts, max_uploads, uploads_remaining and unconfirmed_upload. Before a Google call the service records an intent and reserves the attempt together. A matching cached result resolves an interruption. If the result is unknown, inspect billing before explicitly retrying the failed stage. Retry acknowledges the outstanding intent and does not replenish the budget. Standalone scans are separate from pipeline budgets.
 
 

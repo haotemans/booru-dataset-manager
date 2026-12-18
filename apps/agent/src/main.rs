@@ -4,7 +4,11 @@ use bdm_infrastructure::{
     catalog::SqliteCatalog,
 };
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, io::Read, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
 
 mod dataset_recipe;
 mod dataset_split;
@@ -192,7 +196,13 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         return watch::run(&catalog, &service, input);
     }
     let edit_preview = operation == "edit_pair" && input["action"] == "inspect";
+    // The optional composite handoff always returns the default JPEG preview.
+    // Its finish and claim are durable even when local delivery later fails.
+    let handoff_output = operation == "work_finish"
+        && input["payload"]["next_owner"].is_string()
+        && flags.contains_key("--output");
     if edit_preview
+        || handoff_output
         || matches!(
             operation.as_str(),
             "view" | "work_view" | "work_preview" | "work_next" | "work_apply_view"
@@ -218,6 +228,8 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                 );
             }
             false
+        } else if handoff_output {
+            true
         } else if preview.is_null() {
             matches!(operation.as_str(), "work_next" | "work_apply_view")
         } else {
@@ -233,6 +245,20 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             return Err("--output extension must match the preview format (.png by default, .jpg/.jpeg for JPEG)".into());
         }
     }
+    let staged = if handoff_output {
+        let output = Path::new(&flags["--output"]);
+        // exists() alone follows dangling links and suppresses lookup errors.
+        match output.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+            Ok(_) => return Err("--output must be an absolute unused image path".into()),
+        }
+        Some(tempfile::NamedTempFile::new_in(
+            output.parent().ok_or("Missing output directory")?,
+        )?)
+    } else {
+        None
+    };
     let mut result = service.execute(&operation, input);
     if let Some(image) = result.image {
         if let Some(output) = flags.get("--output") {
@@ -240,12 +266,23 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             if !path.is_absolute() {
                 return Err("--output must be absolute".into());
             }
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)?;
-            file.write_all(&image.bytes)?;
+            if let Some(staged) = staged {
+                if let Err(err) = publish_handoff(staged, &path, &image.bytes) {
+                    // Never hide a committed assessment or the next lease behind a CLI I/O error.
+                    result.metadata["image_output_required"] = json!(true);
+                    result.metadata["image_delivery_error"] = json!({
+                        "code":"image_output_failed","message":err.to_string()
+                    });
+                    println!("{}", result.metadata);
+                    return Ok(false);
+                }
+            } else {
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)?;
+                file.write_all(&image.bytes)?;
+            }
             result.metadata["image_file"] = json!(path);
             result.metadata["image_mime_type"] = json!(image.mime_type);
         } else {
@@ -255,6 +292,17 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     println!("{}", result.metadata);
     Ok(!result.is_error)
 }
+fn publish_handoff(
+    mut staged: tempfile::NamedTempFile,
+    output: &Path,
+    bytes: &[u8],
+) -> io::Result<()> {
+    staged.write_all(bytes)?;
+    staged.as_file().sync_all()?;
+    staged.persist_noclobber(output).map_err(|e| e.error)?;
+    Ok(())
+}
+
 fn main() {
     match run() {
         Ok(true) => {}
@@ -266,5 +314,26 @@ fn main() {
             );
             std::process::exit(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+
+    #[test]
+    fn late_occupant_is_not_replaced_or_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        let output = dir.path().join("next.jpg");
+        std::fs::write(&output, b"created after preflight").unwrap();
+        assert_eq!(
+            publish_handoff(staged, &output, b"new preview")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), b"created after preflight");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
     }
 }
