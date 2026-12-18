@@ -181,6 +181,9 @@ impl BdmApp {
     }
 
     pub fn navigate(&mut self, page: Page) {
+        if !self.can_leave_member_caption() {
+            return;
+        }
         self.modelscope.cancel_upload_confirmation();
         self.cancel_tag_lookup();
         self.catalog.kind = None;
@@ -347,7 +350,9 @@ impl BdmApp {
                     }
                     ui.add_space(4.0);
                 }
-                if nav_button(ui, "spark", "Agent 工作台", self.board.is_some()).clicked() {
+                if nav_button(ui, "spark", "Agent 工作台", self.board.is_some()).clicked()
+                    && self.can_leave_member_caption()
+                {
                     self.open_board();
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
@@ -442,11 +447,12 @@ impl BdmApp {
                                         if !self.gallery
                                             && tool_icon(ui, "spark", "Agent 工作台", false)
                                                 .clicked()
+                                            && self.can_leave_member_caption()
                                         {
                                             self.open_board();
                                         }
                                         let button = tool_icon(ui, "quality", "质量中心", false);
-                                        if button.clicked() {
+                                        if button.clicked() && self.can_leave_member_caption() {
                                             self.open_quality(ctx);
                                         }
                                     }

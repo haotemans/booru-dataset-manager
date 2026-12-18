@@ -164,13 +164,17 @@ enum Reply {
     Copy(String),
 }
 type ResultMessage = Result<Reply, &'static str>;
+struct Pending {
+    receiver: Receiver<ResultMessage>,
+    saving: bool,
+}
 
 pub(super) struct Editor {
     target: Target,
     name: String,
     loaded: Option<Member>,
     draft: Option<Draft>,
-    pending: Option<Receiver<ResultMessage>>,
+    pending: Option<Pending>,
     error: Option<&'static str>,
     saved: bool,
     retry_required: bool,
@@ -208,6 +212,24 @@ impl Editor {
         self.target.dataset
     }
 
+    fn dirty(&self) -> bool {
+        matches!((&self.loaded, &self.draft), (Some(view), Some(draft)) if draft.differs_from(view))
+    }
+
+    /// All outer switches must either keep this editor or pass this gate.
+    /// A queued write may already have committed; retain its receiver until
+    /// the actual model-free SQLite receipt has been displayed in this editor.
+    pub(super) fn can_leave(&mut self) -> bool {
+        if self.pending.as_ref().is_some_and(|work| work.saving) {
+            return false;
+        }
+        if self.dirty() {
+            self.confirm_discard = true;
+            return false;
+        }
+        true
+    }
+
     fn start(&mut self, ctx: &egui::Context, request: Request) {
         if self.pending.is_some() {
             return;
@@ -218,6 +240,7 @@ impl Editor {
             // stable ID rather than presenting an older display name as current.
             self.name = "已选训练集".into();
         }
+        let saving = matches!(request, Request::Save { .. });
         let target = self.target.clone();
         let repaint = ctx.clone();
         let (send, recv) = mpsc::channel();
@@ -253,15 +276,18 @@ impl Editor {
             })
             .is_ok()
         {
-            self.pending = Some(recv);
+            self.pending = Some(Pending {
+                receiver: recv,
+                saving,
+            });
         } else {
             self.error = Some("无法启动，未执行操作。");
         }
     }
 
     fn poll(&mut self, ui: &mut egui::Ui) {
-        let Some(rx) = &self.pending else { return };
-        let reply = match rx.try_recv() {
+        let Some(work) = &self.pending else { return };
+        let reply = match work.receiver.try_recv() {
             Ok(reply) => reply,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err("任务中断，结果未知。请重新读取核对。"),
@@ -298,10 +324,14 @@ impl Editor {
             "本集 Caption · {} #{} · 图片 #{}",
             self.name, self.target.dataset, self.target.media
         ));
-        ui.colored_label(MUTED, "只保存当前训练集的成员文字。全局 Caption、原图、文字原文及区域不变。当前配方导出不会读取本集文字。");
-        if self.pending.is_some() {
+        ui.colored_label(MUTED, "只保存当前训练集的成员文字。全局 Caption、原图、文字原文及区域不变。此处的桌面配方导出和平铺 TXT 不会读取本集独立文字。");
+        if let Some(work) = &self.pending {
             ui.spinner();
-            ui.label("正在读取或保存本集文字…");
+            ui.label(if work.saving {
+                "正在保存本集文字，等待保存回执后即可切换。"
+            } else {
+                "正在读取本集文字…"
+            });
             return false;
         }
         if !self.target.still_current() {
@@ -396,7 +426,7 @@ impl Editor {
                 }
             });
         }
-        let dirty = matches!((&self.loaded, &self.draft), (Some(view), Some(draft)) if draft.differs_from(view));
+        let dirty = self.dirty();
         if self.confirm_discard {
             ui.colored_label(DANGER, "本集文字还有未保存的修改。");
             ui.horizontal(|ui| {
@@ -446,6 +476,9 @@ pub(super) fn action(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Res
         }),
     )
 }
+
+#[cfg(test)]
+mod navigation_tests;
 
 #[cfg(test)]
 mod tests {

@@ -541,6 +541,15 @@ impl Panel {
 }
 
 impl BdmApp {
+    // Keep unrelated navigation unchanged. Only the present caption editor
+    // can veto an action that would dispose of or hide it.
+    pub(crate) fn can_leave_member_caption(&mut self) -> bool {
+        self.dataset_panel
+            .as_mut()
+            .and_then(|panel| panel.caption.as_mut())
+            .is_none_or(caption::Editor::can_leave)
+    }
+
     pub(super) fn training_sets(&mut self, ui: &mut egui::Ui) {
         let Some(path) = self.catalog.path.as_ref() else {
             self.dataset_panel = None;
@@ -578,6 +587,7 @@ impl BdmApp {
                         .selectable_label(self.dataset_panel.is_some() && !exporting, "虚拟训练集")
                         .on_hover_text("管理图片引用，不复制原图")
                         .clicked()
+                        && self.can_leave_member_caption()
                     {
                         if self.dataset_panel.is_some() && !exporting {
                             self.dataset_panel = None;
@@ -590,6 +600,7 @@ impl BdmApp {
                             .selectable_label(exporting, "配方导出")
                             .on_hover_text("按图库所选图片制作训练包和离线快照")
                             .clicked()
+                        && self.can_leave_member_caption()
                     {
                         if exporting {
                             self.dataset_panel = None;
