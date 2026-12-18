@@ -370,7 +370,7 @@ mod tests {
     use crate::model::Preferences;
     use std::{sync::mpsc, time::Instant};
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn redownload_preview_drops_completed_result_if_catalog_file_or_source_changed_before_delivery()
     {
@@ -384,12 +384,23 @@ mod tests {
             fn posts(&self, _: &str, _: Option<i64>) -> Result<Vec<SourcePost>, IngestError> {
                 panic!("preview must not fetch a list")
             }
+            fn open_preview_stream(
+                &self,
+                _: &SourcePost,
+                _: &AtomicBool,
+            ) -> Result<Box<dyn std::io::Read + '_>, IngestError> {
+                Ok(Box::new(self.0.as_slice()))
+            }
             fn download(
                 &self,
                 _: &SourcePost,
                 path: &Path,
                 _: &AtomicBool,
             ) -> Result<(), IngestError> {
+                assert!(
+                    cfg!(target_os = "linux"),
+                    "Windows must not stage preview files"
+                );
                 fs::write(path, &self.0).map_err(|_| IngestError::Storage)
             }
         }
