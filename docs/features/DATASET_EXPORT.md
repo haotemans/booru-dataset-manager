@@ -54,3 +54,10 @@ content references. It does not create or protect catalog-backed snapshots.
 Use the [offline snapshot](../data/OFFLINE_SNAPSHOT_V1.md) commands to
 pin a completed, approved flat export to an independent content-addressed
 store and verify it without reopening the export or library.
+
+
+## 普通训练目录的增量标注索引
+
+通过桌面训练导出再次写入同一普通训练目录时，程序会重新核对选区、当前图片、文本和区域标注。只有本轮规范化 JSONL 的 SHA-256、磁盘上的 `annotations.jsonl` 和已完成的索引回执三者一致，才原样复用索引与回执，不另写一整份临时 JSONL。仅凭文件名、时间戳或待完成回执不会跳过校验。
+
+标注或审核证据变化仍按原流程更新；程序中断留下的待完成回执仍走恢复流程，人工改写且无有效回执的索引不会被覆盖。该优化仅针对索引与回执：数据库暂存、完整性读取、导出运行报告及其他配置不等于零开销，已经冻结的配方包也不会因此变成可写目录。
