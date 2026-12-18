@@ -31,6 +31,7 @@ pub struct BdmApp {
     pub pending_deletion: BTreeSet<usize>,
     pub review_order: Vec<usize>,
     pub media_review: crate::media_review::ReviewState,
+    pub(crate) original_preview: Option<crate::redownload::OriginalPreview>,
     pub image_editor: crate::image_editor::EditorState,
     pub similarity_review: crate::similarity_review::SimilarityReview,
     pub page_number: usize,
@@ -138,6 +139,7 @@ impl BdmApp {
             pending_deletion: BTreeSet::new(),
             review_order: Vec::new(),
             media_review: crate::media_review::ReviewState::default(),
+            original_preview: None,
             image_editor: crate::image_editor::EditorState::default(),
             similarity_review: crate::similarity_review::SimilarityReview::default(),
             page_number: 0,
@@ -307,9 +309,11 @@ impl BdmApp {
 
     pub(crate) fn shell(&mut self, ctx: &egui::Context) {
         self.poll_redownload(ctx);
+        self.poll_original_preview(ctx);
         self.shell_content(ctx);
         self.show_notice(ctx);
         self.show_redownload_notice(ctx);
+        self.show_original_preview(ctx);
     }
 
     fn shell_content(&mut self, ctx: &egui::Context) {

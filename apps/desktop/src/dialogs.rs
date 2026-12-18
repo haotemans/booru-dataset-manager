@@ -173,8 +173,7 @@ impl BdmApp {
                     ui.add_space(8.0);
                 });
         }
-        if self.media_review.redownload_notice.is_none()
-            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        if !self.original_source_popup_visible() && ctx.input(|i| i.key_pressed(egui::Key::Escape))
         {
             close = true;
         }

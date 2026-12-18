@@ -975,7 +975,7 @@ impl BdmApp {
             || self
                 .image_editor
                 .media_id
-                .is_some_and(|id| self.media_review.redownload_blocks_review(id))
+                .is_some_and(|id| self.redownload_blocks_review(id))
         {
             return;
         }
@@ -1129,11 +1129,11 @@ fn preview_is_crop(editor: &EditorState) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use bdm_ports::{CollectionRepository, IngestRepository, MediaProvider};
 
-    fn imported_app() -> (tempfile::TempDir, BdmApp, bdm_domain::ingest::StoredMedia) {
+    pub(crate) fn imported_app() -> (tempfile::TempDir, BdmApp, bdm_domain::ingest::StoredMedia) {
         imported_image((800, 800), "png")
     }
     fn imported_image(
@@ -1378,6 +1378,170 @@ mod tests {
             assert_ne!(std::fs::read(&media.path).unwrap(), original);
             assert_eq!(app.prefs.confirm_image_edits, confirm);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn redownload_preview_button_reads_source_without_touching_crop_or_manual_draft() {
+        let (directory, mut app, media) = imported_app();
+        let catalog = directory.path().join("catalog.sqlite3");
+        let source = std::fs::read(&media.path).unwrap();
+        let id = media.id as usize;
+        let mut repo = bdm_infrastructure::catalog::SqliteCatalog::open(&catalog).unwrap();
+        let prepared = bdm_infrastructure::editing::native_crop_preview(
+            &media,
+            bdm_domain::editing::CropRect {
+                x: 16,
+                y: 16,
+                width: 768,
+                height: 768,
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let edited = repo.commit_repair(media.id, &prepared).unwrap();
+        assert_ne!(edited.sha256, media.sha256);
+        let before_pixels = std::fs::read(&edited.path).unwrap();
+        let before_thumb = std::fs::read(&edited.thumbnail).unwrap();
+
+        app.reload_media().unwrap();
+        app.image_editor.draft.push([32.0, 48.0]);
+        let (send, received) = mpsc::channel();
+        struct Provider {
+            source: Vec<u8>,
+            send: mpsc::Sender<std::path::PathBuf>,
+        }
+        impl MediaProvider for Provider {
+            fn posts(
+                &self,
+                _: &str,
+                _: Option<i64>,
+            ) -> Result<Vec<bdm_domain::ingest::SourcePost>, bdm_ports::IngestError> {
+                panic!("preview must not fetch a listing")
+            }
+            fn download(
+                &self,
+                _: &bdm_domain::ingest::SourcePost,
+                to: &std::path::Path,
+                _: &AtomicBool,
+            ) -> Result<(), bdm_ports::IngestError> {
+                self.send.send(to.to_path_buf()).unwrap();
+                std::fs::write(to, &self.source).map_err(|_| bdm_ports::IngestError::Storage)
+            }
+        }
+        app.media_review.original_preview_provider =
+            Some(Box::new(move || Box::new(Provider { source, send })));
+
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let render = |app: &mut BdmApp, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(1050.0, 720.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.shell(ctx),
+            )
+        };
+        let click = |app: &mut BdmApp, pos| {
+            render(app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                render(
+                    app,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    }],
+                );
+            }
+        };
+        for _ in 0..3 {
+            render(&mut app, vec![]);
+        }
+        let entry = app.image_editor.redownload_button.unwrap().center();
+        click(&mut app, entry);
+        for _ in 0..3 {
+            render(&mut app, vec![]);
+        }
+        assert!(
+            received.try_recv().is_err(),
+            "opening the chooser never downloads"
+        );
+        // The chooser authorized one working revision under the displayed
+        // source. A later cache update cannot silently start another request.
+        app.ingest.stored.get_mut(&id).unwrap().sha256 = "f".repeat(64);
+        let button = app.media_review.original_preview_button.unwrap().center();
+        click(&mut app, button);
+        assert!(received.try_recv().is_err());
+        assert!(app.media_review.original_preview_provider.is_some());
+        assert!(app.original_preview.is_some());
+        render(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(app.original_preview.is_none());
+        app.ingest.stored.get_mut(&id).unwrap().sha256 = edited.sha256.clone();
+        click(&mut app, entry);
+        for _ in 0..3 {
+            render(&mut app, vec![]);
+        }
+        let button = app.media_review.original_preview_button.unwrap().center();
+        click(&mut app, button);
+        let download_path = received
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            !download_path.starts_with(directory.path()),
+            "never stage inside catalog"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut displayed_source_texture = false;
+        while std::time::Instant::now() < deadline && !displayed_source_texture {
+            let output = render(&mut app, vec![]);
+            displayed_source_texture = output
+                .textures_delta
+                .set
+                .iter()
+                .any(|(_, delta)| delta.image.size() == [800, 800]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            displayed_source_texture,
+            "renders the verified 800×800 source, not the 768×768 crop"
+        );
+        assert!(app.media_review.redownload.is_none());
+        assert!(
+            !download_path.parent().unwrap().exists(),
+            "private staging is removed"
+        );
+        render(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(app.original_preview.is_none());
+        assert!(matches!(app.dialog, Some(crate::app::Dialog::Media(current)) if current == id));
+        assert_eq!(app.image_editor.draft, vec![[32.0, 48.0]]);
+        assert_eq!(repo.media_by_id(media.id).unwrap(), Some(edited.clone()));
+        assert_eq!(std::fs::read(&edited.path).unwrap(), before_pixels);
+        assert_eq!(std::fs::read(&edited.thumbnail).unwrap(), before_thumb);
     }
 
     #[test]

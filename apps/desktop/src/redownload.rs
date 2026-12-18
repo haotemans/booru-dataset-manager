@@ -2,15 +2,78 @@ use crate::{app::BdmApp, theme::*};
 use eframe::egui::{self, vec2, RichText};
 use std::sync::mpsc::{self, TryRecvError};
 
+use bdm_domain::sources::{DownloadSource, SourceProvider};
+use bdm_ports::{MediaProvider, SourceCredentials};
+
+mod original_preview;
+pub(crate) use original_preview::OriginalPreview;
+use original_preview::PreviewBinding;
+#[cfg(test)]
+pub(crate) use original_preview::PreviewProvider;
+
+fn source_provider(
+    source: SourceProvider,
+    mode: DownloadSource,
+    credentials: Option<SourceCredentials>,
+) -> Result<Box<dyn MediaProvider>, String> {
+    match source {
+        SourceProvider::Danbooru => {
+            bdm_infrastructure::danbooru::DanbooruProvider::for_source(credentials, mode)
+                .map(|provider| Box::new(provider) as Box<dyn MediaProvider>)
+                .map_err(|e| e.to_string())
+        }
+        SourceProvider::Gelbooru => {
+            bdm_infrastructure::gelbooru::GelbooruProvider::new(credentials)
+                .map(|provider| Box::new(provider) as Box<dyn MediaProvider>)
+                .map_err(|e| e.to_string())
+        }
+        SourceProvider::Pixiv => {
+            bdm_infrastructure::pixiv::PixivProvider::new(0, String::new(), None)
+                .map(|provider| Box::new(provider) as Box<dyn MediaProvider>)
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
 pub(crate) struct RedownloadNotice {
     pub(crate) id: usize,
     pub(crate) confirming: bool,
     expected_working_sha256: Option<String>,
+    preview_binding: Option<PreviewBinding>,
     // None during confirmation or download; retain outcomes until dismissed.
     pub(crate) result: Option<Result<(), String>>,
 }
 
 impl BdmApp {
+    pub(crate) fn original_source_popup_visible(&self) -> bool {
+        self.media_review.redownload_notice.is_some()
+            || self
+                .original_preview
+                .as_ref()
+                .is_some_and(OriginalPreview::visible)
+    }
+
+    pub(crate) fn redownload_blocks_review(&self, id: usize) -> bool {
+        self.original_source_popup_visible()
+            || self
+                .media_review
+                .redownload
+                .as_ref()
+                .is_some_and(|(active, _)| *active == id)
+    }
+
+    fn redownload_credentials(
+        &self,
+        source: SourceProvider,
+    ) -> Result<Option<SourceCredentials>, String> {
+        match source {
+            SourceProvider::Danbooru => self.saved_danbooru_credentials(),
+            SourceProvider::Gelbooru => self.saved_gelbooru_credentials(),
+            SourceProvider::Pixiv => Ok(None),
+        }
+        .map_err(|error| error.to_string())
+    }
+
     pub(crate) fn capture_redownload_notice(&mut self) {
         if !self.is_capture() {
             return;
@@ -24,6 +87,7 @@ impl BdmApp {
             confirming: std::env::args().any(|arg| arg == "--capture-redownload-confirmation"),
             id: 3,
             expected_working_sha256: None,
+            preview_binding: None,
             result: None,
         });
     }
@@ -34,6 +98,7 @@ impl BdmApp {
                 confirming: false,
                 id: *active_id,
                 expected_working_sha256: None,
+                preview_binding: None,
                 result: None,
             });
             return;
@@ -42,6 +107,7 @@ impl BdmApp {
             id,
             confirming: true,
             expected_working_sha256: self.ingest.stored.get(&id).map(|m| m.sha256.clone()),
+            preview_binding: PreviewBinding::capture(self, id),
             result: None,
         });
         crate::diagnostics::event(format!("redownload_confirmation_open media={id}"));
@@ -69,6 +135,7 @@ impl BdmApp {
         self.media_review.redownload_notice = Some(RedownloadNotice {
             confirming: false,
             expected_working_sha256: None,
+            preview_binding: None,
             id,
             result: result.err().map(Err),
         });
@@ -117,12 +184,14 @@ impl BdmApp {
                 "当前选择 Safebooru，仅支持 General 图片；重新下载这张原图请切换 Danbooru。".into(),
             );
         }
-        let credentials = match source {
-            bdm_domain::sources::SourceProvider::Danbooru => self.saved_danbooru_credentials(),
-            bdm_domain::sources::SourceProvider::Gelbooru => self.saved_gelbooru_credentials(),
-            bdm_domain::sources::SourceProvider::Pixiv => Ok(None),
+        if self
+            .original_preview
+            .as_ref()
+            .is_some_and(OriginalPreview::pending)
+        {
+            return Err("正在结束临时预览的下载，请稍后再试。".into());
         }
-        .map_err(|error| error.to_string())?;
+        let credentials = self.redownload_credentials(source)?;
         let (sender, receiver) = mpsc::channel();
         let repaint = ctx.clone();
         std::thread::Builder::new()
@@ -131,23 +200,7 @@ impl BdmApp {
                 let result = (|| {
                     let mut repo = bdm_infrastructure::catalog::SqliteCatalog::open(&path)
                         .map_err(|error| error.to_string())?;
-                    let provider: Box<dyn bdm_ports::MediaProvider> = match source {
-                        bdm_domain::sources::SourceProvider::Danbooru => Box::new(
-                            bdm_infrastructure::danbooru::DanbooruProvider::for_source(
-                                credentials,
-                                source_mode,
-                            )
-                            .map_err(|e| e.to_string())?,
-                        ),
-                        bdm_domain::sources::SourceProvider::Gelbooru => Box::new(
-                            bdm_infrastructure::gelbooru::GelbooruProvider::new(credentials)
-                                .map_err(|e| e.to_string())?,
-                        ),
-                        bdm_domain::sources::SourceProvider::Pixiv => Box::new(
-                            bdm_infrastructure::pixiv::PixivProvider::new(0, String::new(), None)
-                                .map_err(|e| e.to_string())?,
-                        ),
-                    };
+                    let provider = source_provider(source, source_mode, credentials)?;
                     repo.redownload_original_if_current(
                         id as i64,
                         &expected_sha,
@@ -198,6 +251,7 @@ impl BdmApp {
         self.media_review.redownload_notice = Some(RedownloadNotice {
             confirming: false,
             expected_working_sha256: None,
+            preview_binding: None,
             id,
             result: Some(outcome),
         });
@@ -212,7 +266,8 @@ impl BdmApp {
         let running = !confirming && notice.result.is_none();
         let mut close = false;
         let mut confirm = false;
-        egui::Window::new("重新下载原图")
+        let mut preview = false;
+        egui::Window::new("来源原图")
             .id(egui::Id::new("redownload_notice"))
             .order(egui::Order::Tooltip)
             .collapsible(false)
@@ -220,10 +275,10 @@ impl BdmApp {
             .movable(false)
             .title_bar(false)
             .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .fixed_size(vec2(420.0, 180.0))
+            .fixed_size(vec2(420.0, 245.0))
             .frame(card().inner_margin(22.0))
             .show(ctx, |ui| {
-                ui.label(RichText::new("重新下载原图").font(medium(18.0)));
+                ui.label(RichText::new("来源原图").font(medium(18.0)));
                 ui.label(
                     RichText::new(format!("图片 #{}", notice.id))
                         .size(12.0)
@@ -231,6 +286,32 @@ impl BdmApp {
                 );
                 ui.add_space(12.0);
                 if confirming {
+                    if let Some(binding) = &notice.preview_binding {
+                        ui.label(binding.label());
+                    }
+                    ui.label("临时预览仅显示校验通过的来源原图，不替换当前图片。");
+                    let unavailable = notice.preview_binding.as_ref().map_or_else(
+                        || {
+                            Some(if cfg!(target_os = "linux") {
+                                "未能确认图库和来源身份。".to_owned()
+                            } else {
+                                "来源原图临时预览目前仅支持 Linux，未开始下载。".to_owned()
+                            })
+                        },
+                        PreviewBinding::unavailable_reason,
+                    );
+                    let view =
+                        ui.add_enabled(unavailable.is_none(), egui::Button::new("下载并临时预览"));
+                    if let Some(reason) = unavailable {
+                        ui.label(RichText::new(reason).size(12.0).color(MUTED));
+                    }
+                    #[cfg(test)]
+                    {
+                        self.media_review.original_preview_button = Some(view.rect);
+                    }
+                    preview = view.clicked();
+                    ui.add_space(7.0);
+                    ui.separator();
                     ui.label(RichText::new("确认用来源原图替换当前图片？").font(medium(15.0)));
                     ui.label("来源原图将替换当前图片，撤销当前裁剪和局部修复结果。");
                     ui.label("不会为当前编辑版本保留备份；若要保留，请先另行备份。");
@@ -278,6 +359,13 @@ impl BdmApp {
                 "redownload_popup_closed media={id} confirming={confirming}"
             ));
             self.media_review.redownload_notice = None;
+        } else if confirming && preview {
+            let binding = self
+                .media_review
+                .redownload_notice
+                .take()
+                .and_then(|notice| notice.preview_binding);
+            self.request_original_preview(ctx, id, binding);
         } else if confirming && confirm {
             self.confirm_redownload(ctx, id);
         }

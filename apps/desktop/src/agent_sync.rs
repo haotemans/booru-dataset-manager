@@ -84,6 +84,7 @@ impl BdmApp {
     }
 
     pub(crate) fn reset_catalog_projection(&mut self) {
+        self.close_original_preview();
         if self.agent_sync.cursor.is_some() || !self.library.media.is_empty() {
             self.cancel_ingestion();
             self.pause_processing();

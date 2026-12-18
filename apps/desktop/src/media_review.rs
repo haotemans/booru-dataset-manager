@@ -24,6 +24,10 @@ pub struct ReviewState {
     pub(crate) redownload: Option<(usize, Receiver<Result<StoredMedia, String>>)>,
     pub(crate) redownload_notice: Option<crate::redownload::RedownloadNotice>,
     #[cfg(test)]
+    pub(crate) original_preview_provider: Option<crate::redownload::PreviewProvider>,
+    #[cfg(test)]
+    pub(crate) original_preview_button: Option<Rect>,
+    #[cfg(test)]
     window: Option<Rect>,
     #[cfg(test)]
     footer: Option<Rect>,
@@ -59,6 +63,10 @@ impl Default for ReviewState {
             redownload: None,
             redownload_notice: None,
             #[cfg(test)]
+            original_preview_provider: None,
+            #[cfg(test)]
+            original_preview_button: None,
+            #[cfg(test)]
             window: None,
             #[cfg(test)]
             footer: None,
@@ -83,14 +91,6 @@ impl Default for ReviewState {
 impl ReviewState {
     pub(crate) fn region_editor_open(&self) -> bool {
         self.region_editor.is_some()
-    }
-
-    pub(crate) fn redownload_blocks_review(&self, id: usize) -> bool {
-        self.redownload_notice.is_some()
-            || self
-                .redownload
-                .as_ref()
-                .is_some_and(|(active, _)| *active == id)
     }
 
     pub(crate) fn reset_canvas(&mut self) {
@@ -245,7 +245,7 @@ impl BdmApp {
                 self.load_review_original(ctx, id);
             }
         }
-        let redownload_blocks_review = self.media_review.redownload_blocks_review(id);
+        let redownload_blocks_review = self.redownload_blocks_review(id);
         if !redownload_blocks_review {
             if let Some(mut editor) = self.media_review.region_editor.take() {
                 if editor.show(self, ctx, &media) {
@@ -437,7 +437,7 @@ impl BdmApp {
                         });
                     },
                 );
-                let review_keys = !self.media_review.redownload_blocks_review(id)
+                let review_keys = !self.redownload_blocks_review(id)
                     && !self.image_editor.active()
                     && !self.image_editor.visible
                     && !self.image_editor.cropping
@@ -637,7 +637,7 @@ impl BdmApp {
                         .stored
                         .get(&media.id)
                         .is_some_and(|m| m.path.is_file()),
-                |ui| tool_icon(ui, "external", "打开原图", false),
+                |ui| tool_icon(ui, "external", "用系统查看器打开本地图片", false),
             )
             .inner;
         #[cfg(test)]
@@ -653,8 +653,8 @@ impl BdmApp {
                 }
             }
         }
-        let download = tool_icon(ui, "reset", "重新下载", false)
-            .on_hover_text("从来源重新下载并替换当前图片，需要二次确认；不会保留当前编辑版本。");
+        let download = tool_icon(ui, "reset", "来源原图", false)
+            .on_hover_text("从来源下载临时预览，或经确认后替换当前图片。");
         #[cfg(test)]
         {
             self.image_editor.redownload_button = Some(download.rect);
