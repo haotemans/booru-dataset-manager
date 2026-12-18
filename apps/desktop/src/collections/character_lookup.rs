@@ -254,6 +254,15 @@ mod tests {
         app.open_catalog(&db);
         app.navigate(Page::Character);
         app.query = "冬季礼服".into();
+        // The real collections page, including its variant lookup affordance,
+        // not a screenshot or standalone rendering of the new control.
+        let ctx = egui::Context::default();
+        let page = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.collections_page(ui));
+        });
+        assert!(page.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::epaint::Shape::Text(text) if text.galley.text() == "定位本体")
+        }));
         let roots = app.character_parent_destinations().unwrap();
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0].base, "base");
@@ -262,6 +271,13 @@ mod tests {
         assert!(app.gallery);
         assert!(app.query.is_empty());
         assert_eq!(app.context, Some(correct as usize));
+        assert_eq!(
+            app.filtered_media()
+                .into_iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            [image.id as usize]
+        );
         assert_eq!(
             app.scoped_gallery_ids(&BTreeSet::from([app.context.unwrap()]))
                 .unwrap(),
