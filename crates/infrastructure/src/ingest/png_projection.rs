@@ -228,7 +228,8 @@ fn project<W: Write>(
 /// Read the caller's dedicated source handle. Temporary output is admitted
 /// against the selected staging volume only if downscaling is needed. Verified
 /// bytes are borrowed for the callback; no writable/equivalent file handle
-/// or source cleanup authority is handed out.
+/// or source cleanup authority is handed out. A staging capability can only
+/// be acquired on Linux with the supported anonymous allocation path.
 pub fn with_png_projection(
     source: File,
     staging: &ProjectionStaging,
@@ -322,5 +323,5 @@ fn with_admission(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;

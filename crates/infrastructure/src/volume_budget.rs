@@ -132,6 +132,7 @@ pub struct VolumeLease {
 impl VolumeLease {
     /// Refuse an output on a different device or a lease for a directory
     /// other than the selected, already-open staging directory.
+    #[cfg(target_os = "linux")]
     pub(crate) fn check_staging(&self, approved: &File, file: &File) -> io::Result<()> {
         let expected = identity(&self.target)?;
         if identity(approved)? != expected || identity(file)?.0 != expected.0 {
@@ -340,7 +341,7 @@ fn reserve_at(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn reserve_for_test(
     root: &Path,
     target: &Path,

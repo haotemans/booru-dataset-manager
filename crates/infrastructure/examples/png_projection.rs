@@ -11,7 +11,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         args.next()
             .ok_or("choose an existing private staging directory")?,
     );
-    let staging = ProjectionStaging::open(&std::path::absolute(staging)?)?;
+    let staging = ProjectionStaging::open(&staging)?;
     if args.next().is_some() {
         return Err("no output path is accepted".into());
     }

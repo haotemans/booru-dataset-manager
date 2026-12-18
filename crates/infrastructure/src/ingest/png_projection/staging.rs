@@ -5,179 +5,102 @@ use png::ColorType;
 use std::{
     fs::File,
     io::{self, ErrorKind, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
-/// An existing private directory the caller has authorized for disposable
-/// writes. Selecting this directory does not authorize modifying any sources.
-/// Open this handle at selection/approval time, not again from an untrusted path.
+/// An existing private directory the caller has authorized for disposable writes.
+/// Create this capability at selection/approval time. On platforms without an
+/// anchored allocator it cannot be constructed; no path-based fallback.
 pub struct ProjectionStaging {
     path: PathBuf,
+    #[cfg(target_os = "linux")]
     dir: File,
-    #[cfg(windows)]
-    _parents: Vec<File>,
 }
 
 impl ProjectionStaging {
+    #[cfg(target_os = "linux")]
     pub fn open(path: &Path) -> io::Result<Self> {
-        if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        use rustix::fs::{openat, Mode, OFlags};
+        use std::path::Component;
+
+        let mut parts = path.components();
+        if parts.next() != Some(Component::RootDir) || parts.clone().next().is_none() {
             return Err(ErrorKind::InvalidInput.into());
         }
-        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        if !parts
+            .clone()
+            .all(|part| matches!(part, Component::Normal(_)))
         {
-            use rustix::fs::{openat, Mode, OFlags};
-            let mut dir = File::open("/")?;
-            for component in path.components() {
-                if let Component::Normal(name) = component {
-                    dir = openat(
-                        &dir,
-                        name,
-                        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
-                        Mode::empty(),
-                    )?
-                    .into();
-                }
-            }
-            Ok(Self {
-                path: path.to_owned(),
-                dir,
-            })
+            return Err(ErrorKind::InvalidInput.into());
         }
-        #[cfg(windows)]
-        {
-            use std::{
-                fs::OpenOptions,
-                os::windows::fs::{MetadataExt, OpenOptionsExt},
-            };
-            let (letter, components) = windows_components(path)?;
-            let mut path = local_windows_root(bdm_windows_fs::drive_type(letter)?, || {
-                bdm_windows_fs::mounted_volume_root(letter)
-            })?;
-            let open_directory = |path: &Path| -> io::Result<File> {
-                // A real read access participates in Windows' sharing checks.
-                // No FILE_SHARE_WRITE or FILE_SHARE_DELETE: refuse writable/
-                // replaceable ancestors, not just a reparse point at the leaf.
-                let file = OpenOptions::new()
-                    .read(true)
-                    .share_mode(0x1) // FILE_SHARE_READ
-                    .custom_flags(0x02000000 | 0x00200000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
-                    .open(path)?;
-                let meta = file.metadata()?;
-                if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
-                    return Err(ErrorKind::InvalidInput.into());
-                }
-                Ok(file)
-            };
-            let mut parents = vec![open_directory(&path)?];
-            for name in components {
-                path.push(name);
-                parents.push(open_directory(&path)?);
-            }
-            let dir = parents.pop().ok_or(ErrorKind::InvalidInput)?;
-            Ok(Self {
-                path,
-                dir,
-                _parents: parents,
-            })
+        let mut dir = File::open("/")?;
+        for part in parts {
+            dir = openat(
+                &dir,
+                part.as_os_str(),
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )?
+            .into();
         }
-        #[cfg(not(any(
-            windows,
-            target_os = "linux",
-            target_os = "android",
-            target_vendor = "apple"
-        )))]
-        {
-            Err(ErrorKind::Unsupported.into())
-        }
+        Ok(Self {
+            path: path.to_owned(),
+            dir,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn open(path: &Path) -> io::Result<Self> {
+        reject_unanchored(path)
     }
 
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn create(&self, lease: &VolumeLease) -> io::Result<File> {
         lease.check(self.path())?;
         lease.check_staging(&self.dir, &self.dir)?;
-        #[cfg(unix)]
-        let file = {
-            use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
-            // Anchor creation to the approved directory, even if its name is
-            // replaced between validation and creation. No path-based fallback.
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            let fd_root = "/proc/self/fd";
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            let fd_root = "/dev/fd";
-            let f =
-                tempfile::tempfile_in(Path::new(fd_root).join(self.dir.as_raw_fd().to_string()))?;
-            if f.metadata()?.nlink() != 0 {
-                return Err(io::Error::other("staging file was not unlinked"));
-            }
-            f
-        };
-        #[cfg(windows)]
-        let file = tempfile::tempfile_in(&self.path)?;
+        let file = anonymous_in(&self.dir)?;
         lease.check_staging(&self.dir, &file)?;
         lease.check(self.path())?;
         Ok(file)
     }
-}
 
-#[cfg(any(windows, test))]
-fn local_windows_root<T>(
-    kind: u32,
-    verified_guid: impl FnOnce() -> io::Result<T>,
-) -> io::Result<T> {
-    // GetDriveTypeW: DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_RAMDISK. Drive letters
-    // alone are not authoritative. Unknown, no root, remote, optical and any
-    // new/unrecognized category must fail before looking up a volume name.
-    if matches!(kind, 2 | 3 | 6) {
-        verified_guid()
-    } else {
-        Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "local writable staging volume required",
-        ))
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn create(&self, _lease: &VolumeLease) -> io::Result<File> {
+        reject_unanchored(self.path())
     }
 }
 
-#[cfg(windows)]
-fn windows_components(path: &Path) -> io::Result<(u8, Vec<&std::ffi::OsStr>)> {
-    use std::{os::windows::ffi::OsStrExt, path::Prefix};
+#[cfg(any(test, not(target_os = "linux")))]
+fn reject_unanchored<T>(_path: &Path) -> io::Result<T> {
+    Err(io::Error::new(
+        ErrorKind::Unsupported,
+        "PNG staging requires an enabled directory-handle-relative allocator (Linux O_TMPFILE)",
+    ))
+}
 
-    let mut parts = path.components();
-    let letter = match parts.next() {
-        Some(Component::Prefix(p)) => match p.kind() {
-            Prefix::Disk(n) | Prefix::VerbatimDisk(n) => n,
-            _ => return Err(ErrorKind::InvalidInput.into()),
-        },
-        _ => return Err(ErrorKind::InvalidInput.into()),
-    };
-    if parts.next() != Some(Component::RootDir) {
-        return Err(ErrorKind::InvalidInput.into());
+#[cfg(target_os = "linux")]
+fn anonymous_in(dir: &File) -> io::Result<File> {
+    use rustix::fs::{openat, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
+
+    // Open an unnamed, non-linkable file in the already-approved directory.
+    // No child name, no /proc alias, no create-by-path or unlink fallback.
+    let file: File = openat(
+        dir,
+        ".",
+        OFlags::TMPFILE | OFlags::EXCL | OFlags::RDWR | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?
+    .into();
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 0 {
+        return Err(io::Error::other("staging output is not an anonymous file"));
     }
-    let tail = parts
-        .map(|part| -> io::Result<_> {
-            let Component::Normal(name) = part else {
-                return Err(ErrorKind::InvalidInput.into());
-            };
-            // Rebinding to a verbatim GUID path must not change interpretation
-            // (trailing dot/space aliases, alternative separators, ADS, etc.).
-            let units = name.encode_wide().collect::<Vec<_>>();
-            if units.last().is_none_or(|&c| matches!(c, 0x20 | 0x2e))
-                || units
-                    .iter()
-                    .any(|&c| c <= 31 || b"\\/:*?\"<>|".iter().any(|&b| c == u16::from(b)))
-            {
-                return Err(ErrorKind::InvalidInput.into());
-            }
-            Ok(name)
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    // A volume root is not a private staging directory.
-    if tail.is_empty() {
-        return Err(ErrorKind::InvalidInput.into());
-    }
-    Ok((letter, tail))
+    Ok(file)
 }
 
 pub(super) fn reservation([w, h]: [u32; 2], color: ColorType) -> (u64, u64) {
@@ -219,61 +142,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_admission_does_not_resolve_remote_unknown_unmounted_or_optical_roots() {
-        for kind in [0, 1, 4, 5, 7, u32::MAX] {
-            let result: io::Result<()> = local_windows_root(kind, || panic!("denied root queried"));
-            assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
-        }
-        for kind in [2, 3, 6] {
-            assert_eq!(
-                local_windows_root(kind, || Ok("guid-volume")).unwrap(),
-                "guid-volume"
-            );
-            let unready: io::Result<()> =
-                local_windows_root(kind, || Err(ErrorKind::NotFound.into()));
-            assert_eq!(unready.unwrap_err().kind(), ErrorKind::NotFound);
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn only_absolute_drive_subdirectories_are_rebound_as_components() {
-        use std::ffi::OsStr;
-        for path in [r"C:\private\stage", r"\\?\D:\private\stage"] {
-            let (letter, components) = windows_components(Path::new(path)).unwrap();
-            assert!(matches!(letter, b'C' | b'D'));
-            assert_eq!(components, [OsStr::new("private"), OsStr::new("stage")]);
-        }
+    fn disabled_allocator_rejects_paths_without_touching_the_filesystem() {
+        // On non-Linux build targets this exercises the public constructor.
+        // On Linux, exercise exactly the fail-closed branch, with strings only
+        // for Windows devices/share names. No real remote path is opened.
+        let open: fn(&Path) -> io::Result<ProjectionStaging> = if cfg!(target_os = "linux") {
+            reject_unanchored
+        } else {
+            ProjectionStaging::open
+        };
+        let tmp = tempfile::tempdir().unwrap();
         for path in [
-            r"C:\",
-            r"\\?\D:\",
-            r"C:private",
-            r"C:\a\..\stage",
-            r"C:\tmp.",
-            r"C:\private:stream",
-            r"\\server\share\tmp",
-            r"\\?\UNC\server\share\tmp",
-            r"\\.\C:\tmp",
-            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\tmp",
+            tmp.path(),
+            Path::new(r"C:\private\tmp"),
+            Path::new(r"C:\private\NUL.txt"),
+            Path::new(r"C:\private\COM1"),
+            Path::new(r"C:\private\CON"),
+            Path::new(r"\\.\PRN"),
+            Path::new(r"\\example.invalid\share\stage"),
+            Path::new(r"Z:\ambiguous"),
         ] {
-            assert!(windows_components(Path::new(path)).is_err(), "{path}");
+            assert!(matches!(open(path), Err(e) if e.kind() == ErrorKind::Unsupported));
         }
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 
-    #[cfg(windows)]
+    #[cfg(target_os = "linux")]
     #[test]
-    fn windows_stages_on_resolved_volume_guid_and_closes_disposable_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let staging = ProjectionStaging::open(dir.path()).unwrap();
-        assert!(staging.path().to_str().unwrap().starts_with(r"\\?\Volume{"));
-        let lease =
-            crate::volume_budget::reserve_files(staging.path(), staging.path(), &[128 << 10])
-                .unwrap();
-        let mut file = staging.create(&lease).unwrap();
-        file.write_all(b"synthetic disposable preview evidence")
-            .unwrap();
-        drop(file);
+    fn anonymous_allocator_is_anchored_even_after_the_directory_name_disappears() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let selected = tmp.path().join("selected");
+        let moved = tmp.path().join("moved");
+        std::fs::create_dir(&selected).unwrap();
+        let stage = ProjectionStaging::open(&selected).unwrap();
+        let lease = crate::volume_budget::reserve_files(&selected, &selected, &[65536]).unwrap();
+        std::fs::rename(&selected, &moved).unwrap();
+        assert!(!selected.exists());
+        // The checked operation must refuse a stale path, but the underlying
+        // primitive could only create inside the still-open approved directory.
+        assert!(stage.create(&lease).is_err());
+        let mut anonymous = anonymous_in(&stage.dir).unwrap();
+        let meta = anonymous.metadata().unwrap();
+        assert_eq!(meta.dev(), stage.dir.metadata().unwrap().dev());
+        assert_eq!(meta.nlink(), 0);
+        anonymous.write_all(b"synthetic anchored data").unwrap();
+        assert!(!selected.exists());
+        assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 0);
+        drop(anonymous);
         drop(lease);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }
