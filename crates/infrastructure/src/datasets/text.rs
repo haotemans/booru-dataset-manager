@@ -89,6 +89,7 @@ struct Global {
 }
 
 struct View {
+    image_sha256: String,
     installed: bool,
     global: Option<Global>,
     local: Option<(String, String)>,
@@ -169,6 +170,7 @@ impl Member {
         let source_revision = digest((&media.sha256, &global))?;
         let text_revision = digest(("bdm-member-text-v1", self, &source_revision, &local))?;
         Ok(View {
+            image_sha256: media.sha256,
             installed,
             global,
             local,
@@ -199,6 +201,29 @@ impl Member {
         }))
     }
 
+    /// Freeze the overlay against its exact current source, never silently
+    /// rebase a stored value (including Blank) onto changed source evidence.
+    pub(super) fn freeze(
+        &self,
+        db: &Connection,
+        root: &Path,
+        sha: &str,
+    ) -> Result<super::freeze::Field> {
+        let view = self.view(db, root)?;
+        if view.image_sha256 != sha
+            || view
+                .local
+                .as_ref()
+                .is_some_and(|(_, base)| base != &view.source_revision)
+        {
+            return Err(err("dataset_text_conflict", "The dataset member or its source changed; review this member's text before exporting."));
+        }
+        Ok(super::freeze::Field {
+            revision: view.text_revision,
+            content: view.local.map(|(text, _)| text),
+        })
+    }
+
     pub(super) fn write(
         &self,
         db: &Connection,
@@ -223,19 +248,7 @@ impl Member {
                 "Reload this member field; its source, identity or value has changed.",
             ));
         }
-        // No standalone writes while another worker owns this image.
-        // Old catalogs may not have installed the optional Agent tables.
-        let has_work: bool = storage(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='agent_work' COLLATE NOCASE)",
-            [],
-            |row| row.get(0),
-        ))?;
-        if has_work && storage(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_work WHERE media_id=?1 AND lease IS NOT NULL AND expires>unixepoch())",
-            [self.media_id], |row|row.get::<_,bool>(0),
-        ))? {
-            return Err(err("media_leased", "Wait for active work to finish and reload this member."));
-        }
+        check_lease(db, self.media_id)?;
         let key = params![self.dataset_id, self.media_id, self.kind.key()];
         let Some(content) = content else {
             if view.local.is_none() {
@@ -264,4 +277,21 @@ impl Member {
             ],
         ))
     }
+}
+
+pub(super) fn check_lease(db: &Connection, media_id: i64) -> Result<()> {
+    // No standalone writes while another worker owns this image.
+    // Old catalogs may not have installed the optional Agent tables.
+    let has_work: bool = storage(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='agent_work' COLLATE NOCASE)",
+        [],
+        |row| row.get(0),
+    ))?;
+    if has_work && storage(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_work WHERE media_id=?1 AND lease IS NOT NULL AND expires>unixepoch())",
+            [media_id], |row|row.get::<_,bool>(0),
+        ))? {
+            return Err(err("media_leased", "Wait for active work to finish and reload this member."));
+        }
+    Ok(())
 }

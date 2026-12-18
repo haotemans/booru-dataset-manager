@@ -493,7 +493,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Inspect or export a resumable training recipe with global partitioning. Export requires the reviewed selection SHA and an isolated destination."
+        description = "Inspect or export a resumable training recipe with global partitioning. Optionally select an exact saved dataset revision with scoped text. Export requires the reviewed selection SHA and an isolated destination."
     )]
     async fn bdm_gallery_recipe(
         &self,
