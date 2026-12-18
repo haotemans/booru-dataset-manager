@@ -38,7 +38,8 @@ impl ErrorKind {
                 | "recovery_required"
                 | "invalid_transition"
                 | "idempotency_conflict"
-                | "stale_annotation_details" => Self::Conflict,
+                | "stale_annotation_details"
+                | "recipe_final_revision_changed" => Self::Conflict,
                 _ => Self::InvalidRequest,
             },
             IngestError::DiskFull => Self::DiskFull,
@@ -62,6 +63,7 @@ impl ErrorKind {
                 }
                 CatalogError::Timeout => Self::Timeout,
                 CatalogError::Storage => Self::Storage,
+                CatalogError::DatabaseBusy => Self::DatabaseBusy,
                 CatalogError::Schema => Self::IncompatibleSchema,
                 CatalogError::Changed => Self::Conflict,
                 _ => Self::InvalidRequest,

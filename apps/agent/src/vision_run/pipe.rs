@@ -7,21 +7,23 @@ use serde_json::Value;
 use std::{
     io::{self, BufRead, Read, Write},
     sync::mpsc::{sync_channel, Receiver, SyncSender},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const MAX_REPLY: u64 = 2 * 1024 * 1024;
 pub(super) type Frame = (Vec<u8>, Option<ServiceImage>);
 
 pub(super) struct Pipe {
-    incoming: Receiver<Vec<u8>>,
+    incoming: Receiver<(Instant, Vec<u8>)>,
     outgoing: SyncSender<Frame>,
     written: Receiver<()>,
 }
 
 impl Pipe {
-    pub(super) fn new() -> Self {
-        let (tx, incoming) = sync_channel(1);
+    pub(super) fn new(workers: usize) -> Self {
+        // Bounded by the validated 1..=8 worker limit. The stdin reader can
+        // observe a complete reply from every in-flight worker during a write.
+        let (tx, incoming) = sync_channel(workers);
         std::thread::spawn(move || {
             let mut stdin = io::stdin().lock();
             loop {
@@ -33,7 +35,7 @@ impl Pipe {
                     .is_err()
                     || buf.len() as u64 > MAX_REPLY
                     || !buf.ends_with(b"\n")
-                    || tx.send(buf).is_err()
+                    || tx.send((Instant::now(), buf)).is_err()
                 {
                     return;
                 }
@@ -64,11 +66,20 @@ impl Pipe {
         }
     }
 
-    pub(super) fn read<T: DeserializeOwned>(&self, timeout: Duration) -> Result<T, &'static str> {
-        let bytes = self.incoming.recv_timeout(timeout).map_err(|e| match e {
+    pub(super) fn read_until<T: DeserializeOwned>(
+        &self,
+        deadline: Instant,
+    ) -> Result<T, &'static str> {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        let (arrived, bytes) = self.incoming.recv_timeout(timeout).map_err(|e| match e {
             std::sync::mpsc::RecvTimeoutError::Timeout => "host_timeout",
             std::sync::mpsc::RecvTimeoutError::Disconnected => "host_disconnected",
         })?;
+        // recv_timeout(0) still drains a queued reply. Charge the host for
+        // complete-frame arrival, not the bridge's subsequent SQLite/CPU work.
+        if arrived > deadline {
+            return Err("host_timeout");
+        }
         serde_json::from_slice(&bytes).map_err(|_| "invalid_host_response")
     }
 
@@ -103,5 +114,31 @@ impl Pipe {
         self.written
             .recv_timeout(Duration::from_secs(30))
             .map_err(|_| "pipe_write_error")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_frame_deadline_uses_complete_input_not_consumer_scheduling() {
+        // Simulate a worker busy with a local preview or SQLite write.
+        // No sleeps, system clock changes, or test-only production switches.
+        let now = Instant::now();
+        let deadline = now - Duration::from_millis(1);
+        let (tx, incoming) = sync_channel(2);
+        let (outgoing, _) = sync_channel(1);
+        let (_, written) = sync_channel(1);
+        let pipe = Pipe {
+            incoming,
+            outgoing,
+            written,
+        };
+        tx.send((deadline, b"1".to_vec())).unwrap();
+        tx.send((now, b"2".to_vec())).unwrap();
+        assert_eq!(pipe.read_until::<u32>(deadline), Ok(1));
+        assert_eq!(pipe.read_until::<u32>(deadline), Err("host_timeout"));
+        assert_eq!(pipe.read_until::<u32>(deadline), Err("host_timeout"));
     }
 }

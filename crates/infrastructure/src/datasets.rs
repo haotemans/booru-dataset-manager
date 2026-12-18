@@ -1,5 +1,7 @@
 //! Virtual training sets reference existing media, not download collections.
 //! All updates, invalidation events and membership changes commit together.
+pub(crate) mod freeze;
+pub mod intake;
 mod text;
 pub use text::{TextKind, TextOverride};
 

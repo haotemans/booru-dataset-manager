@@ -15,8 +15,13 @@ use bdm_domain::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::datasets::freeze::{MemberText, Scope as DatasetScope};
+
 mod batches;
+mod buckets;
 pub use batches::{BatchProposal, BatchSummary};
+use buckets::Projections;
+pub use buckets::{SplitCounts, TierProjection};
 
 /// Missing aesthetic evidence never implies an invented high or low score.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -61,11 +66,26 @@ pub struct Proposal {
     export_fingerprint: String,
     planned: Plan,
     copied_bytes: u64,
+    buckets: Projections,
+}
+
+// Give the desktop and other callers a stable phase for file failures. Keep
+// typed errors (especially DiskFull and DatabaseBusy) available to callers.
+fn in_export_phase<T>(phase: &'static str, result: Result<T>) -> Result<T> {
+    result.map_err(|error| match error {
+        IngestError::StorageDetails(details) => {
+            IngestError::StorageDetails(format!("{phase}：{details}"))
+        }
+        other => other,
+    })
 }
 
 impl Proposal {
     pub fn plan(&self) -> &Plan {
         &self.planned
+    }
+    pub fn training_buckets(&self) -> &[TierProjection] {
+        &self.buckets.0
     }
     pub fn copied_bytes(&self) -> u64 {
         self.copied_bytes
@@ -135,6 +155,10 @@ fn optional_hash(s: Option<&str>) -> Option<ContentHash> {
 
 #[derive(Serialize)]
 struct Captions {
+    // Advisory only; media_revision already pins these dimensions. Do not
+    // change the v1 selection digest or invalidate previously paused exports.
+    #[serde(skip)]
+    dimensions: (u32, u32),
     image: String,
     bytes: u64,
     annotation: Option<String>,
@@ -149,22 +173,44 @@ struct Captions {
     short: Option<String>,
     long: Option<String>,
     bbox: String,
+    /// Scope-only text is used for recipe sampling, never the flat image/TXT
+    /// provenance pair. Omitting this field preserves historical fingerprints.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dataset_text: Option<MemberText>,
 }
 
 impl Captions {
+    fn sample_tags(&self) -> &str {
+        self.dataset_text
+            .as_ref()
+            .and_then(|d| d.tags.content.as_deref())
+            .unwrap_or(&self.tags)
+    }
+    fn sample_captions(&self) -> (Option<&str>, Option<&str>) {
+        match self
+            .dataset_text
+            .as_ref()
+            .and_then(|d| d.caption.content.as_deref())
+        {
+            Some(text) => (Some(text), None),
+            None => (self.short.as_deref(), self.long.as_deref()),
+        }
+    }
     fn hashes(&self) -> CaptionHashes {
+        let (short, long) = self.sample_captions();
         CaptionHashes {
-            tags: Some(hash(&self.tags)),
-            short_caption: optional_hash(self.short.as_deref()),
-            long_caption: optional_hash(self.long.as_deref()),
+            tags: optional_hash(Some(self.sample_tags())),
+            short_caption: optional_hash(short),
+            long_caption: optional_hash(long),
             bbox: optional_hash(Some(&self.bbox)),
         }
     }
     fn sample(&self, masks: CaptionHashes) -> String {
+        let (short, long) = self.sample_captions();
         [
-            masks.tags.map(|_| self.tags.as_str()),
-            masks.short_caption.and(self.short.as_deref()),
-            masks.long_caption.and(self.long.as_deref()),
+            masks.tags.map(|_| self.sample_tags()),
+            masks.short_caption.and(short),
+            masks.long_caption.and(long),
             masks.bbox.map(|_| self.bbox.as_str()),
         ]
         .into_iter()
@@ -214,7 +260,7 @@ impl Selection {
         }
         let groups = batches::graph(repo, self, false)?;
         let selected = groups.selected;
-        let now = self.prepare_part(repo, &selected, MissingScore::Exclude)?;
+        let now = self.prepare_part(repo, &selected, MissingScore::Exclude, None)?;
         if now.plan.assignments.is_empty() {
             return Err(problem(
                 "没有符合美学门槛和文本权重的图片。请核对标注和配方。",
@@ -228,6 +274,7 @@ impl Selection {
         repo: &SqliteCatalog,
         selected: &[batches::Member],
         missing: MissingScore,
+        dataset: Option<DatasetScope>,
     ) -> Result<Prepared> {
         let library = storage(fs::canonicalize(&self.library))?;
         let rules = repo.tag_rules()?;
@@ -321,7 +368,17 @@ impl Selection {
             };
             let annotation = annotations::digest(details.as_ref())?;
             let training = details.and_then(|d| d.training);
+            if dataset.is_some() {
+                // Read-only admission sample; it is not a substitute for the
+                // edit lock. Each published part checks its copied image hash
+                // and finalization re-prepares the dataset at the writer fence.
+                repo.require_no_pending_edit(&media)?;
+            }
+            let dataset_text = dataset
+                .map(|scope| scope.member(&repo.connection, &library, id, expected))
+                .transpose()?;
             let captions = Captions {
+                dimensions: media.dimensions(),
                 image: format!("media_{id}.{}", media.current_extension()),
                 bytes: storage(fs::metadata(&media.path))?.len(),
                 annotation,
@@ -340,6 +397,7 @@ impl Selection {
                 bbox: training
                     .map(|t| t.inline_bbox_caption())
                     .unwrap_or_default(),
+                dataset_text,
             };
             let image_sha256: ContentHash = storage(serde_json::from_value(
                 serde_json::Value::String(expected.clone()),
@@ -403,6 +461,8 @@ impl Selection {
         let prepared = self.prepare(repo)?;
         let preview = super::preview(repo, &prepared.job(&self.output)?)?;
         let copied_bytes = prepared.bytes();
+        let mut buckets = Projections::default();
+        buckets.add(&prepared);
         Ok(Proposal {
             catalog,
             directory,
@@ -411,6 +471,7 @@ impl Selection {
             export_fingerprint: preview.fingerprint,
             planned: prepared.plan,
             copied_bytes,
+            buckets,
         })
     }
 }
@@ -427,6 +488,14 @@ impl Proposal {
     /// Explicitly confirms only this proposal. No path reuse, no implicit
     /// processing of interrupted jobs, and no unverified success receipt.
     pub fn export(self, repo: &mut SqliteCatalog) -> Result<Delivery> {
+        self.export_inner(repo, |_| {})
+    }
+
+    fn export_inner(
+        self,
+        repo: &mut SqliteCatalog,
+        before_receipt_publication: impl FnOnce(&Path),
+    ) -> Result<Delivery> {
         if check_layout(repo, &self.request)? != (self.catalog, self.directory) {
             return Err(IngestError::Integrity);
         }
@@ -439,15 +508,18 @@ impl Proposal {
         storage(fs::create_dir(&store))?;
         job.id = repo.new_workflow("export", job.ids.clone())?.id;
         job.export_fingerprint = self.export_fingerprint.clone();
-        super::run(repo, &mut job, &images, &AtomicBool::new(false), |_| {})?;
+        in_export_phase(
+            "写入训练文件",
+            super::run(repo, &mut job, &images, &AtomicBool::new(false), |_| {}),
+        )?;
         if job.state != "completed" || job.accepted.len() != job.ids.len() {
             return Err(IngestError::Integrity);
         }
-        let snapshot = offline_snapshot::create(&images, &store)?;
+        let snapshot = in_export_phase("生成冻结快照", offline_snapshot::create(&images, &store))?;
         if snapshot.asset_count != now.plan.assignments.len() {
             return Err(IngestError::Integrity);
         }
-        now.verify(&store, &snapshot)?;
+        in_export_phase("复验冻结快照", now.verify(&store, &snapshot))?;
         if storage(offline_snapshot::directory_identity(root))? != self.directory
             || identity(Path::new(
                 repo.connection.path().ok_or(IngestError::Integrity)?,
@@ -456,20 +528,30 @@ impl Proposal {
             return Err(IngestError::Integrity);
         }
         self.confirm_current(repo)?;
-        let bytes = now.receipt(&self.request, &snapshot)?;
+        let bytes = now.receipt(&self.request, &snapshot, None)?;
         let digest = ContentHash::from(<[u8; 32]>::from(Sha256::digest(&bytes)));
         let path = store.join(format!("recipe-{digest}.json"));
         guard::directory(&store)?;
-        let lease = super::budget(volume_budget::reserve_files(
-            &store,
-            &store,
-            &[bytes.len() as u64],
-        ))?;
-        let mut tmp = super::budget(tempfile::NamedTempFile::new_in(&store))?;
-        super::budget(tmp.write_all(&bytes))?;
-        super::budget(tmp.as_file().sync_all())?;
-        super::budget(lease.check(&store))?;
-        storage(tmp.persist_noclobber(&path).map_err(|e| e.error))?;
+        let lease = in_export_phase(
+            "预留配方凭据空间",
+            super::budget(volume_budget::reserve_files(
+                &store,
+                &store,
+                &[bytes.len() as u64],
+            )),
+        )?;
+        let mut tmp = in_export_phase(
+            "暂存配方凭据",
+            super::budget(tempfile::NamedTempFile::new_in(&store)),
+        )?;
+        in_export_phase("写入配方凭据", super::budget(tmp.write_all(&bytes)))?;
+        in_export_phase("同步配方凭据", super::budget(tmp.as_file().sync_all()))?;
+        in_export_phase("复核配方凭据空间", super::budget(lease.check(&store)))?;
+        before_receipt_publication(&path);
+        in_export_phase(
+            "发布配方凭据",
+            storage(tmp.persist_noclobber(&path).map_err(|e| e.error)),
+        )?;
         Ok(Delivery {
             snapshot,
             receipt: path,
@@ -514,6 +596,7 @@ impl Prepared {
         &self,
         request: &Selection,
         snapshot: &offline_snapshot::SnapshotInfo,
+        dataset: Option<DatasetScope>,
     ) -> Result<Vec<u8>> {
         let samples: Vec<_> = self
             .plan
@@ -521,13 +604,22 @@ impl Prepared {
             .iter()
             .map(|a| {
                 let c = &self.sources[&a.split.asset_id];
-                serde_json::json!({"assignment":a, "image":c.image, "tags_revision":c.artifact_id,
-                "annotation_sha256":c.annotation,"aesthetic":c.score,"aesthetic_source":c.score_source,"aesthetic_model_reported":c.score_model,"aesthetic_scale":100,"review_sha256":c.review_revision,"media_revision":c.media_revision,"text":c.sample(a.caption_hashes)})
+                let mut sample = serde_json::json!({"assignment":a, "image":c.image, "tags_revision":c.artifact_id,
+                "annotation_sha256":c.annotation,"aesthetic":c.score,"aesthetic_source":c.score_source,"aesthetic_model_reported":c.score_model,"aesthetic_scale":100,"review_sha256":c.review_revision,"media_revision":c.media_revision,"text":c.sample(a.caption_hashes)});
+                if let Some(member) = &c.dataset_text {
+                    sample["member_text_revisions"] = serde_json::json!({
+                        "tags":member.tags.revision, "caption":member.caption.revision,
+                    });
+                }
+                sample
             })
             .collect();
-        let receipt = serde_json::json!({"schema":"bdm-gallery-package-v1","recipe":request.recipe,
+        let mut receipt = serde_json::json!({"schema":"bdm-gallery-package-v1","recipe":request.recipe,
             "snapshot":snapshot,"sample_algorithm":RECIPE_ALGORITHM,"split_algorithm":SPLIT_ALGORITHM,
             "selection_sha256":self.fingerprint,"excluded":self.plan.excluded,"samples":samples});
+        if let Some(scope) = dataset {
+            receipt["dataset"] = serde_json::json!(scope);
+        }
         storage(serde_json::to_vec_pretty(&receipt))
     }
 }

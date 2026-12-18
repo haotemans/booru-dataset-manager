@@ -10,7 +10,6 @@ use eframe::egui::{self, vec2, Color32, RichText, Sense};
 
 impl BdmApp {
     pub fn dashboard(&mut self, ui: &mut egui::Ui) {
-        let paged = self.ingest.pages.is_some();
         let count = self
             .ingest
             .pages
@@ -29,7 +28,10 @@ impl BdmApp {
                 return;
             }
         }
-        let pending = self.library.media.iter().filter(|m| !m.keep).count();
+        let pending = self.ingest.pages.as_ref().map_or_else(
+            || self.library.media.iter().filter(|m| !m.keep).count(),
+            |p| p.pending_count(),
+        );
         ui.columns(4, |cols| {
             let values = [
                 count,
@@ -41,14 +43,7 @@ impl BdmApp {
                 ("图片", "image"),
                 ("画师", "artist"),
                 ("角色", "character"),
-                (
-                    if paged {
-                        "窗口待审核"
-                    } else {
-                        "待审核"
-                    },
-                    "logs",
-                ),
+                ("待审核", "logs"),
             ]
             .iter()
             .enumerate()
@@ -88,11 +83,11 @@ impl BdmApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if !self.demo
                                 && !self.is_capture()
-                                && tool_button(ui, "trash", "回收站", false).clicked()
+                                && tool_icon(ui, "trash", "回收站", false).clicked()
                             {
                                 self.open_recycle(ui.ctx());
                             }
-                            if tool_button(ui, "forward", "全部", false).clicked() {
+                            if tool_icon(ui, "forward", "查看全部图片", false).clicked() {
                                 self.navigate(Page::Artist);
                                 self.gallery = true;
                             }
@@ -155,21 +150,17 @@ impl BdmApp {
                                                     ),
                                                 );
                                             }
-                                            if response
-                                                .on_hover_text(self.media_name(*id))
-                                                .clicked()
-                                            {
+                                            let name = self.media_name(*id);
+                                            response.widget_info(|| {
+                                                egui::WidgetInfo::labeled(
+                                                    egui::WidgetType::Button,
+                                                    ui.is_enabled(),
+                                                    &name,
+                                                )
+                                            });
+                                            if response.on_hover_text(name).clicked() {
                                                 self.open_media(*id);
                                             }
-                                            ui.add_space(4.0);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(self.media_name(*id))
-                                                        .size(12.0)
-                                                        .color(MUTED),
-                                                )
-                                                .truncate(),
-                                            );
                                         },
                                     );
                                 }
@@ -218,28 +209,19 @@ impl BdmApp {
                                     self.ingestion_status(ui);
                                     self.workflow_status(ui);
                                     if empty {
-                                        icon_label(
-                                            ui,
-                                            "check",
-                                            "暂无进行中的任务",
-                                            "下载、去重、文本优化与导出任务会显示在这里。",
-                                        );
+                                        icon_label(ui, "check", "暂无进行中的任务", "");
                                         ui.add_space(16.0);
                                     }
                                 });
                             ui.add_space(24.0);
-                            section(
-                                ui,
-                                if paged {
-                                    "标注覆盖 · 当前窗口"
-                                } else {
-                                    "标注覆盖"
-                                },
-                                "",
-                            );
+                            section(ui, "标注覆盖", "");
                             ui.add_space(16.0);
-                            let counts = self.library.coverage();
-                            let total = self.library.media.len();
+                            let counts = self
+                                .ingest
+                                .pages
+                                .as_ref()
+                                .map_or_else(|| self.library.coverage(), |p| p.coverage());
+                            let total = counts[0];
                             for i in 0..4 {
                                 let label = ["原始标签", "优化标签", "自然语言", "三份齐全"][i];
                                 let hint = [
@@ -368,7 +350,13 @@ impl BdmApp {
                 for (i, label) in ["全部", "信息", "警告", "错误"].iter().enumerate() {
                     ui.selectable_value(&mut self.log_filter, i, *label);
                 }
-                search(ui, &mut self.query, "搜索日志…", 240.0);
+                search(ui, &mut self.query, "搜索日志…", 220.0);
+                if let Some(path) = crate::diagnostics::desktop_log_path() {
+                    if tool_icon(ui, "logs", "复制本机日志路径", false).clicked() {
+                        ui.ctx().copy_text(path.to_string_lossy().into_owned());
+                    }
+                }
+                ui.small("UTC");
             });
             ui.add_space(15.0);
             ui.separator();
@@ -388,7 +376,12 @@ impl BdmApp {
                 .cloned()
                 .collect();
             if entries.is_empty() {
-                empty(ui, "没有匹配的日志", "调整筛选条件后再试。", "logs");
+                let label = if self.logs.is_empty() {
+                    "暂无运行事件"
+                } else {
+                    "没有匹配的日志"
+                };
+                empty(ui, label, "", "logs");
             }
             for e in entries {
                 ui.horizontal_top(|ui| {

@@ -1,3 +1,5 @@
+mod character_lookup;
+
 use crate::{
     app::{BdmApp, Dialog},
     model::*,
@@ -332,7 +334,7 @@ mod tests {
             .unwrap();
         assert_eq!(scope.media_ids.len(), 8);
         app.selected = BTreeSet::from([1, 4, 5]);
-        app.selected_media = BTreeSet::from([1, 2, 4]);
+        app.selected_media.extend([1, 2, 4]);
         app.reject_media(1);
         app.reject_media(2);
         app.review_order = vec![1, 2, 4, 5];

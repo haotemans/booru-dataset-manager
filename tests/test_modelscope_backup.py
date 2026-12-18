@@ -1,5 +1,6 @@
 import json
 import os
+from contextlib import closing
 from importlib.util import find_spec
 from pathlib import Path
 import sqlite3
@@ -20,6 +21,26 @@ except ModuleNotFoundError:
 
 
 class ModelScopePathTests(unittest.TestCase):
+    def test_manifest_uses_windows_rules_even_on_non_windows_hosts(self):
+        info = {'size': 0, 'sha256': 'a' * 64}
+        manifest = {'format': backup.VERSION, 'id': 'fixture', 'roots': ['root-0']}
+        for path in (
+            'library/CON', 'library/prn.TXT', 'library/Aux .jpg', 'library/NuL.tar.gz',
+            'library/CONIN$/image.png', 'library/conout$.txt', 'library/cOm1.dat',
+            'library/LPT9', 'library/COM¹', 'library/lpt².png', 'library/com³   .jpg',
+            'library/a./b', 'library/a /b', 'library/./file', 'library/../file',
+            'library//file', 'library/a/', 'library/drive:stream', r'library/a\b',
+            'library/a\x00b', 'library/a\x1fb', 'library/a?', 'library/*', 'library/a|b',
+            'library/a<b', 'library/a>b', 'library/a"b', 'library-1/file', '/library/file',
+        ):
+            manifest['files'] = {backup.DATABASE: info, path: info}
+            with self.subTest(path=path), self.assertRaises(backup.BackupError):
+                backup.validated_entries(manifest, 'fixture')
+        files = {backup.DATABASE: info, 'library/图库/AUXiliary.jpg': info,
+                 'library/COM10.raw_tags.txt': info, 'library/LPT20/.hidden': info}
+        manifest['files'] = files
+        self.assertEqual(backup.validated_entries(manifest, 'fixture'), files)
+
     def test_extended_path_preserves_drive_unc_and_already_extended_paths(self):
         for normal, extended in [
             (r'C:\BDM\file', r'\\?\C:\BDM\file'),
@@ -144,6 +165,42 @@ class ModelScopeBackupTests(unittest.TestCase):
 
     def write(self):
         return backup.write_backup(self.data, [self.default_library, self.custom_library], self.remote)
+
+    def test_pending_overwrite_blocks_backup_and_legacy_restore(self):
+        # This table is created lazily in editing/overwrite.rs; finishing a
+        # successful overwrite leaves it empty, not absent.
+        self.db.execute("""CREATE TABLE overwrite_journal(
+            media_id INTEGER PRIMARY KEY REFERENCES media(id),
+            previous TEXT NOT NULL, image BLOB, thumbnail BLOB NOT NULL)""")
+        version = self.write()
+        latest = self.remote.files[backup.LATEST]
+        self.remote.uploads.clear()
+        pending = "INSERT INTO overwrite_journal SELECT id,metadata,NULL,x'01' FROM media"
+        with self.db:
+            self.db.execute(pending)
+        with self.assertRaisesRegex(backup.BackupError, 'overwrite_journal'):
+            self.write()
+        self.assertEqual(self.remote.uploads, [])
+        self.assertEqual(self.remote.files[backup.LATEST], latest)
+        self.assertEqual(self.db.execute("SELECT thumbnail FROM overwrite_journal").fetchone(), (b'\x01',))
+
+        # A legacy backup may be internally consistent but carry a pending
+        # overwrite whose previous.path still points at another machine.
+        key = f'backups/{version}/backup.json'
+        manifest = json.loads(self.remote.files[key])
+        files = manifest['files']
+        catalog = self.root / 'legacy.sqlite3'
+        catalog.write_bytes(self.remote.files[backup.object_key(files[backup.DATABASE])])
+        with closing(sqlite3.connect(catalog)) as db, db:
+            db.execute(pending)
+        files[backup.DATABASE] = backup.file_info(catalog)
+        self.remote.files[backup.object_key(files[backup.DATABASE])] = catalog.read_bytes()
+        self.remote.files[key] = json.dumps(manifest).encode()
+        target = self.root / 'legacy-restore'
+        with self.assertRaisesRegex(backup.BackupError, 'overwrite_journal'):
+            backup.restore(target, self.remote, version)
+        self.assertFalse(target.exists())
+        self.assertFalse(list(self.root.glob('.modelscope-restore-*')))
 
     def test_restore_clears_exact_schedule_schema_and_leaves_live_catalog_intact(self):
         schema = PROJECT / 'crates/infrastructure/src/agent/downloads/schema.sql'

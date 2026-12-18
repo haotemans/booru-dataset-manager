@@ -123,6 +123,29 @@ fn stale_generation_or_replaced_directory_blocks_publication() {
 }
 
 #[test]
+fn already_admitted_lease_rechecks_ledger_format_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("registry");
+    let lease = reserve_at(&registry, dir.path(), 123, ten).unwrap();
+    let db = Connection::open(registry.join("claims.sqlite3")).unwrap();
+    lease.check(dir.path()).unwrap();
+
+    // An upgraded ledger may retain an otherwise identical claims table.
+    // Neither a retained generation nor the OS lock authorizes an old client.
+    db.pragma_update(None, "user_version", 2).unwrap();
+    assert_eq!(
+        lease.check(dir.path()).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    db.pragma_update(None, "user_version", 1).unwrap();
+    db.pragma_update(None, "application_id", 0).unwrap();
+    assert_eq!(
+        lease.check(dir.path()).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+}
+
+#[test]
 fn free_space_floor_checked_without_overflow_or_partial_admission() {
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path();
@@ -230,4 +253,108 @@ fn foreign_database_or_future_ledger_is_left_untouched() {
         assert!(reserve_at(&registry, root.path(), 1, ten).is_err());
         assert_eq!(before, fs::read(&db).unwrap());
     }
+}
+
+#[test]
+fn contended_ledger_survives_io_wrapping_as_database_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    let registry = dir.path().join("registry");
+    fs::create_dir(&target).unwrap();
+    drop(reserve_at(&registry, &target, 1, ten).unwrap());
+
+    let mut locker = Connection::open(registry.join("claims.sqlite3")).unwrap();
+    let lock = locker
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    let result = crate::ingest::storage(reserve_at(&registry, &target, 1, ten));
+    assert!(matches!(result, Err(bdm_ports::IngestError::DatabaseBusy)));
+
+    drop(lock);
+    reserve_at(&registry, &target, 1, ten)
+        .unwrap()
+        .check(&target)
+        .unwrap();
+}
+
+#[test]
+fn wrapped_sqlite_failure_keeps_codes_not_sensitive_error_messages() {
+    let unknown = rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+        Some("private diagnostic text".to_owned()),
+    );
+    let outcome = crate::ingest::storage(Err::<(), _>(io::Error::other(unknown)));
+    let Err(bdm_ports::IngestError::StorageDetails(details)) = outcome else {
+        panic!("expected redacted SQLite detail");
+    };
+    assert!(details.starts_with("SQLite "));
+    assert!(!details.contains("private diagnostic text"));
+
+    let full =
+        rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL), None);
+    assert!(matches!(
+        crate::ingest::storage(Err::<(), _>(io::Error::other(full))),
+        Err(bdm_ports::IngestError::DiskFull)
+    ));
+}
+
+#[test]
+fn legacy_catalog_upgrade_waits_for_rollback_space_then_retries_cleanly() {
+    use crate::catalog::SqliteCatalog;
+    use bdm_ports::{CatalogError, CollectionRepository};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("旧图库.sqlite3");
+    let snapshot = path.with_extension("pre-v1.sqlite3");
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch(include_str!("../migrations/001_collections.sql"))
+        .unwrap();
+    old.execute_batch(
+        "INSERT INTO schema_migrations(version,checksum) VALUES
+             (1,'7a801250331f096d9d6867ef455fb02854c99bed9787145433311f0dce5135ac');
+         INSERT INTO collections(id,provider,source_tag_id,category,tag,remote_post_count)
+             VALUES(73,'danbooru',21,1,'保留',3);",
+    )
+    .unwrap();
+    drop(old);
+    let before = fs::read(&path).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let already_current = other.path().join("current.sqlite3");
+    drop(SqliteCatalog::open(&already_current).unwrap());
+    // Synthetic credit only: no GiBs are allocated. Both independent catalogs
+    // use the normal SQLite startup/migration and per-user volume ledger.
+    let held = reserve_at(
+        &budget_root().unwrap(),
+        other.path(),
+        i64::MAX as u64,
+        || Ok(u64::MAX),
+    )
+    .unwrap();
+    drop(SqliteCatalog::open(&already_current).unwrap());
+    assert!(matches!(
+        SqliteCatalog::open(&path),
+        Err(CatalogError::Storage)
+    ));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(!snapshot.exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    drop(held);
+
+    let upgraded = SqliteCatalog::open(&path).unwrap();
+    assert_eq!(upgraded.list().unwrap()[0].name, "保留");
+    let rollback =
+        Connection::open_with_flags(&snapshot, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(
+        rollback
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        rollback
+            .query_row("SELECT tag FROM collections WHERE id=73", [], |r| r
+                .get::<_, String>(0))
+            .unwrap(),
+        "保留"
+    );
 }

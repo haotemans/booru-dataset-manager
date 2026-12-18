@@ -1,4 +1,4 @@
-"""Explicit, offline integration gate for the BDM-01/02/03/04 candidate.
+"""Offline integration gate for the BDM CLI local gallery.
 
 Run only against a trusted build. No catalog path or source directory is accepted.
 Each call launches a new CLI process against the same temporary catalog.
@@ -94,11 +94,14 @@ def check(exe, root):
     require(len(originals) == 1 and file_hash(originals[0]) == original_sha,
             "expected one byte-exact managed original")
     require(a["items"][0]["sha256"] == original_sha, "wrong media digest")
+    require(all(file_hash(path) == original_sha for path in (one, two)),
+            "copy-mode import modified or moved a synthetic source file")
     require(call("list", {"collection_id": None}, ok=False)["error_kind"] == "invalid_request",
             "explicit null silently widened scope")
 
     def scope(collection):
         selection = {"collection_id": collection["collection_id"]}
+        # Each call starts a fresh executable (not an in-process read of import state).
         result = call("list", selection)
         require([r["id"] for r in result["images"]] == [mid], "wrong members")
         return dict(selection, mode="bucket")
@@ -131,6 +134,10 @@ def check(exe, root):
         require(not catalog.execute("PRAGMA foreign_key_check").fetchall(), "foreign key error")
         require(catalog.execute("PRAGMA quick_check").fetchall() == [("ok",)], "integrity error")
     require(file_hash(originals[0]) == original_sha, "original mutated after job operations")
+    require(all(file_hash(path) == original_sha for path in (one, two)),
+            "synthetic source file changed after readback or job operations")
+    return dict(source_files=2, originals=1, collections=2, media=1, jobs=1, work=1,
+                original_sha256=original_sha)
 
 
 def main():
@@ -140,14 +147,13 @@ def main():
     digest = file_hash(exe)
     try:
         with tempfile.TemporaryDirectory(prefix="BDM-61-测试-") as tmp:
-            check(exe, Path(tmp).resolve())
+            counts = check(exe, Path(tmp).resolve())
         require(file_hash(exe) == digest, "binary changed during verification")
     except (OSError, RuntimeError, sqlite3.Error, subprocess.TimeoutExpired,
             KeyError, TypeError, IndexError, ValueError) as exc:
         print(json.dumps(dict(result="FAIL", sha256=digest, reason=str(exc))), file=sys.stderr)
         return 1
-    print(json.dumps(dict(result="PASS", sha256=digest, originals=1,
-                          collections=2, media=1, jobs=1, work=1)))
+    print(json.dumps(dict(result="PASS", sha256=digest, **counts)))
     return 0
 
 

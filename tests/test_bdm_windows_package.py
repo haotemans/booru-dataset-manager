@@ -2,7 +2,9 @@
 import json
 from pathlib import Path
 import shutil
+import stat
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -93,10 +95,93 @@ class PackageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "x64"):
                 self.verify()
 
+    def test_missing_scripts_directory(self):
+        (self.copy / "scripts").rename(self.copy.parent / "removed")
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            self.verify()
+
+    def test_unknown_empty_directory_is_not_an_allowed_payload(self):
+        (self.copy / "scripts" / "cache").mkdir()
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            self.verify()
+
+    def test_reject_hardlinked_payload_including_manifest_before_reading(self):
+        for name in ("bdm.exe", "SHA256SUMS"):
+            with self.subTest(name=name):
+                path = self.copy / name
+                alias = self.copy.parent / "alias"
+                alias.hardlink_to(path)
+                try:
+                    with patch.object(package, "sha256", wraps=package.sha256) as digest:
+                        with self.assertRaisesRegex(ValueError, "link"):
+                            self.verify()
+                        digest.assert_not_called()
+                finally:
+                    alias.unlink()
+
+    def test_reparse_points_are_rejected_before_opening_the_manifest(self):
+        # Exercise the Windows reparse flag even on CI runners without junction support.
+        original = Path.lstat
+        for path in (self.copy, self.copy / "scripts", self.copy / "SHA256SUMS"):
+            def attributes(target):
+                info = original(target)
+                if target == path:
+                    return SimpleNamespace(st_mode=info.st_mode, st_nlink=info.st_nlink,
+                                           st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+                return info
+
+            with self.subTest(path=path), patch.object(Path, "lstat", attributes):
+                with patch.object(package, "sha256", wraps=package.sha256) as digest:
+                    with self.assertRaisesRegex(ValueError, "link"):
+                        self.verify()
+                    digest.assert_not_called()
+
     def test_undeclared_extra_file(self):
         (self.copy / "private.sqlite").touch()
         with self.assertRaisesRegex(ValueError, "unexpected"):
             self.verify()
+
+    def test_gallery_receipt_binds_exact_cli_to_isolated_fixture_and_package(self):
+        scratch_paths = []
+
+        def observe(binary, scratch):
+            self.assertEqual(binary, (self.copy / "bdm.exe").resolve())
+            self.assertEqual(scratch.parent, self.copy.resolve().parent)
+            self.assertNotEqual(scratch, self.copy.resolve())
+            self.assertEqual(list(scratch.iterdir()), [])
+            scratch_paths.append(scratch)
+            (scratch / "catalog.sqlite3").touch()
+            return {"originals": 1, "source_files": 2}
+
+        with patch.object(package, "check_gallery_cli", side_effect=observe) as run:
+            receipt = package.verify_gallery_cli(self.copy, self.build, self.digest, "44", "b" * 64)
+        run.assert_called_once()
+        self.assertFalse(scratch_paths[0].exists())
+        self.assertEqual(receipt["status"], "SYNTHETIC_PASS")
+        self.assertEqual(receipt["scope"], "windows-packaged-cli-gallery")
+        self.assertEqual(receipt["build"], self.build)
+        self.assertEqual(receipt["package_id"], 44)
+        self.assertEqual(receipt["checksums_sha256"], self.digest)
+        self.assertEqual(receipt["artifact_sha256"], "b" * 64)
+        self.assertEqual(receipt["bdm_sha256"], package.sha256(self.copy / "bdm.exe"))
+        self.assertEqual(receipt["source_files"], 2)
+
+    def test_gallery_does_not_run_unverified_package_or_mint_receipt_after_mutation(self):
+        with patch.object(package, "check_gallery_cli") as run:
+            with self.assertRaisesRegex(ValueError, "artifact identity"):
+                package.verify_gallery_cli(self.copy, self.build, self.digest, "0", "b" * 64)
+            with self.assertRaisesRegex(ValueError, "pre-upload digest"):
+                package.verify_gallery_cli(self.copy, self.build, "f" * 64, "44", "b" * 64)
+        run.assert_not_called()
+
+        def mutate(binary, _scratch):
+            with binary.open("ab") as stream:
+                stream.write(b"tampered")
+            return {}
+
+        with patch.object(package, "check_gallery_cli", side_effect=mutate):
+            with self.assertRaisesRegex(ValueError, "Payload checksum"):
+                package.verify_gallery_cli(self.copy, self.build, self.digest, "44", "b" * 64)
 
 
 if __name__ == "__main__":

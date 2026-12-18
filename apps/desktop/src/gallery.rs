@@ -4,6 +4,8 @@ use std::collections::BTreeSet;
 
 pub(crate) mod datasets;
 pub(crate) mod paged;
+pub(crate) mod selection;
+mod thumbnail_zoom;
 
 fn collection_search_key(value: &str) -> String {
     value
@@ -51,6 +53,7 @@ impl BdmApp {
             if search(ui, &mut self.query, hint, 240.0).changed() {
                 self.page_number = 0;
             }
+            self.character_parent_lookup(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.action_buttons(ui);
             });
@@ -215,12 +218,7 @@ impl BdmApp {
                                         self.selected.insert(c.id);
                                     }
                                 } else {
-                                    self.gallery = true;
-                                    self.context = Some(c.id);
-                                    self.query.clear();
-                                    self.selected_media.clear();
-                                    self.review_filter = 0;
-                                    self.page_number = 0;
+                                    self.enter_collection_gallery(c.id);
                                 }
                             }
                             response.on_hover_text(&c.tag);
@@ -460,6 +458,7 @@ impl BdmApp {
     }
 
     pub fn gallery_page(&mut self, ui: &mut egui::Ui) {
+        let mut zoom = thumbnail_zoom::ThumbnailZoom::load(ui.ctx());
         ui.horizontal_wrapped(|ui| {
             if icon_button(ui, "back", "返回列表", false).clicked() {
                 self.gallery = false;
@@ -577,8 +576,7 @@ impl BdmApp {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("{total} / {scope_count}")).color(MUTED));
             if icon_button(ui, "check", "选择筛选结果", false).clicked() {
-                let ids = self.ordered_gallery_ids();
-                self.selected_media.extend(ids);
+                self.select_gallery_results();
             }
             if self.ingest.pages.is_some() {
                 if ui.button("选本页").clicked() {
@@ -599,7 +597,7 @@ impl BdmApp {
                         self.pending_deletion
                             .extend(self.selected_media.iter().copied());
                     } else {
-                        for id in self.selected_media.clone() {
+                        for id in self.selected_media.iter().copied().collect::<Vec<_>>() {
                             self.reject_media(id);
                         }
                     }
@@ -623,6 +621,7 @@ impl BdmApp {
                 {
                     self.prefs.layout = GalleryLayout::Grid;
                 }
+                zoom.controls(ui);
                 egui::ComboBox::from_id_salt("media_sort")
                     .width(100.0)
                     .selected_text(["最新导入", "文件名", "图片尺寸", "评分"][self.sort])
@@ -644,7 +643,8 @@ impl BdmApp {
             });
             return;
         }
-        let columns = ((ui.available_width() + 14.0) / 205.0).floor().max(1.0) as usize;
+        let first_row = ui.cursor().top();
+        let columns = zoom.columns(ui.available_width());
         let width = (ui.available_width() - 14.0 * (columns - 1) as f32) / columns as f32;
         if self.prefs.layout == GalleryLayout::Grid {
             for row in visible.chunks(columns) {
@@ -686,6 +686,11 @@ impl BdmApp {
                     });
                 }
             });
+        }
+        let photos =
+            egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), first_row..=ui.cursor().top());
+        if self.dialog.is_none() && ui.rect_contains_pointer(photos) {
+            zoom.apply_viewport_gesture(ui.ctx());
         }
         ui.add_space(14.0);
         self.pagination(ui, total, "media_pagination");
@@ -754,7 +759,15 @@ impl BdmApp {
                                 ))
                                 .clicked()
                             {
-                                self.open_media(m.id);
+                                if ui.input(|i| i.modifiers.command || i.modifiers.ctrl) {
+                                    if self.selected_media.contains(&m.id) {
+                                        self.selected_media.remove(&m.id);
+                                    } else {
+                                        self.selected_media.insert(m.id);
+                                    }
+                                } else {
+                                    self.open_media(m.id);
+                                }
                             }
                             let mut selected = self.selected_media.contains(&m.id);
                             let mut check_ui = ui.new_child(egui::UiBuilder::new().max_rect(
@@ -822,6 +835,57 @@ impl BdmApp {
 mod tests {
     use super::*;
     use crate::app::Dialog;
+
+    #[test]
+    fn modifier_click_toggles_only_target_and_plain_click_opens_review() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
+        app.navigate(Page::Artist);
+        app.gallery = true;
+        let media = app.library.media[3].clone();
+        app.selected_media.insert(1);
+        let point = egui::pos2(70.0, 70.0);
+        let click = |app: &mut BdmApp, modifiers: egui::Modifiers| {
+            for pressed in [None, Some(true), Some(false)] {
+                let mut events = vec![egui::Event::PointerMoved(point)];
+                if let Some(pressed) = pressed {
+                    events.push(egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers,
+                    });
+                }
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(420.0, 400.0),
+                        )),
+                        events,
+                        modifiers,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            app.media_card(ui, &media, 180.0, 130.0);
+                        });
+                    },
+                );
+            }
+        };
+        click(&mut app, egui::Modifiers::CTRL);
+        assert!(app.dialog.is_none());
+        assert!(app.selected_media.contains(&media.id));
+        click(&mut app, egui::Modifiers::COMMAND);
+        assert!(app.dialog.is_none());
+        assert!(!app.selected_media.contains(&media.id));
+        assert!(app.selected_media.contains(&1));
+        click(&mut app, egui::Modifiers::NONE);
+        assert!(matches!(app.dialog, Some(Dialog::Media(id)) if id == media.id));
+        assert_eq!(app.selected_media.len(), 1);
+    }
 
     #[test]
     fn collection_search_accepts_display_names_and_raw_tags() {

@@ -11,6 +11,7 @@ use serde_json::json;
 use std::{io::Read, sync::atomic::Ordering};
 
 pub(super) const MAX_PART: usize = 256;
+const FINAL_REVISION_CHANGED: &str = "recipe_final_revision_changed";
 
 #[derive(Debug, Serialize)]
 pub struct BatchSummary {
@@ -34,6 +35,9 @@ pub struct BatchProposal {
     directory: (u64, u64),
     resume: bool,
     available_bytes: Option<u64>,
+    buckets: Option<Projections>,
+    dataset: Option<DatasetScope>,
+    scope_revision: Option<(i64, u64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -256,9 +260,58 @@ impl Selection {
         batch_size: usize,
         missing: MissingScore,
     ) -> Result<BatchProposal> {
-        self.inspect_verified(repo, all_kept, batch_size, missing, None)
+        self.inspect_verified(repo, all_kept, batch_size, missing, None, None, None)
     }
 
+    /// Same frozen plan, with an extra read-only projection for the preview.
+    pub fn inspect_batches_with_training_buckets(
+        self,
+        repo: &SqliteCatalog,
+        all_kept: bool,
+        batch_size: usize,
+        missing: MissingScore,
+    ) -> Result<BatchProposal> {
+        self.inspect_verified(
+            repo,
+            all_kept,
+            batch_size,
+            missing,
+            None,
+            Some(Projections::default()),
+            None,
+        )
+    }
+
+    pub(crate) fn inspect_dataset(
+        mut self,
+        repo: &SqliteCatalog,
+        dataset: DatasetScope,
+        batch_size: usize,
+        missing: MissingScore,
+        include_training_buckets: bool,
+    ) -> Result<BatchProposal> {
+        if !self.images.is_empty() {
+            return Err(IngestError::Integrity);
+        }
+        let revision = catalog_revision(repo)?;
+        self.images = dataset.selection(&repo.connection)?;
+        let mut planned = self.inspect_verified(
+            repo,
+            false,
+            batch_size,
+            missing,
+            None,
+            include_training_buckets.then(Projections::default),
+            Some(dataset),
+        )?;
+        if catalog_revision(repo)? != revision {
+            return Err(conflict());
+        }
+        planned.scope_revision = Some(revision);
+        Ok(planned)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn inspect_verified(
         self,
         repo: &SqliteCatalog,
@@ -266,6 +319,8 @@ impl Selection {
         batch_size: usize,
         missing: MissingScore,
         receipts: Option<&[Part]>,
+        mut buckets: Option<Projections>,
+        dataset: Option<DatasetScope>,
     ) -> Result<BatchProposal> {
         if !(1..=MAX_PART).contains(&batch_size) {
             return Err(problem("批次大小须为 1 至 256。"));
@@ -280,6 +335,11 @@ impl Selection {
         {
             return Err(problem("请使用独立空目录或需要续传的未完成配方目录。"));
         }
+        if let Some(scope) = dataset {
+            if scope.selection(&repo.connection)? != self.images {
+                return Err(conflict());
+            }
+        }
         let Graph {
             selected,
             mut excluded,
@@ -291,17 +351,21 @@ impl Selection {
         let mut parts = 0;
         for (i, members) in selected.chunks(batch_size).enumerate() {
             let request = subset(&self, members);
-            let data = request.prepare_part(repo, members, missing)?;
+            let data = request.prepare_part(repo, members, missing, dataset)?;
             if let Some(receipts) = receipts.filter(|_| !data.plan.assignments.is_empty()) {
                 let actual = verify_part(
                     i,
                     &self.output.join(format!("part-{i:06}")),
                     &request,
                     &data,
+                    dataset,
                 )?;
                 if receipts.get(parts) != Some(&actual) {
                     return Err(conflict());
                 }
+            }
+            if let Some(buckets) = &mut buckets {
+                buckets.add(&data);
             }
             fingerprints.push(data.fingerprint);
             parts += usize::from(!data.plan.assignments.is_empty());
@@ -342,7 +406,14 @@ impl Selection {
             &fingerprints,
             &excluded,
         ))?;
+        let selection_sha256 = match dataset {
+            Some(scope) => digest(("bdm-dataset-scoped-recipe-v1", scope, selection_sha256))?,
+            None => selection_sha256,
+        };
         let plan = BatchProposal {
+            buckets,
+            dataset,
+            scope_revision: None,
             available_bytes: fs2::available_space(&self.output).ok(),
             request: self,
             catalog,
@@ -381,6 +452,10 @@ struct Part {
 }
 
 impl BatchProposal {
+    /// Advisory only, independent of the resumable v1 package header.
+    pub fn training_buckets(&self) -> Option<&[TierProjection]> {
+        self.buckets.as_ref().map(|buckets| buckets.0.as_slice())
+    }
     pub fn summary(&self) -> &BatchSummary {
         &self.summary
     }
@@ -397,13 +472,20 @@ impl BatchProposal {
         self.resume
     }
     fn header(&self) -> Result<Vec<u8>> {
-        storage(serde_json::to_vec_pretty(&json!({
+        let mut header = json!({
             "schema":"bdm-batch-plan-v1","recipe":self.request.recipe,
             "summary":self.summary,"part_fingerprints":self.fingerprints,
             "split_algorithm":SPLIT_ALGORITHM,"sample_algorithm":RECIPE_ALGORITHM
-        })))
+        });
+        if let Some(scope) = self.dataset {
+            header["dataset"] = json!(scope);
+        }
+        storage(serde_json::to_vec_pretty(&header))
     }
     fn current(&self, repo: &SqliteCatalog) -> Result<()> {
+        if let Some(scope) = self.dataset {
+            scope.check(&repo.connection)?;
+        }
         if layout(repo, &self.request, true)? != (self.catalog, self.directory) {
             return Err(conflict());
         }
@@ -417,11 +499,36 @@ impl BatchProposal {
         self,
         repo: &mut SqliteCatalog,
         pause: &AtomicBool,
+        progress: impl FnMut(usize, usize),
+    ) -> Result<PathBuf> {
+        self.export_with_final_probe(repo, pause, progress, || {})
+    }
+
+    pub(super) fn export_with_final_probe(
+        self,
+        repo: &mut SqliteCatalog,
+        pause: &AtomicBool,
         mut progress: impl FnMut(usize, usize),
+        mut before_final_publish: impl FnMut(),
     ) -> Result<PathBuf> {
         if self.summary.planned == 0 {
             return Err(problem("没有符合配方的已审核图片。"));
         }
+        // Fence the complete writer-side inspection before publishing even the
+        // first plan/lock file. Scoped plans retain a snapshot sampled on this
+        // exact connection; no long catalog lock is held during file copying.
+        let initial = if let Some(revision) = self.scope_revision {
+            let tx = storage(rusqlite::Transaction::new_unchecked(
+                &repo.connection,
+                rusqlite::TransactionBehavior::Immediate,
+            ))?;
+            if catalog_revision(repo)? != revision {
+                return Err(conflict());
+            }
+            Some(tx)
+        } else {
+            None
+        };
         self.current(repo)?;
         let root = &self.request.output;
         let plan_path = root.join("plan.json");
@@ -443,6 +550,7 @@ impl BatchProposal {
         if guard::open(&manifest)?.is_some() {
             return Err(conflict());
         }
+        drop(initial);
         let mut index = annotations::BatchIndex::new(repo, |id| {
             self.selected
                 .binary_search_by_key(&id, |m| m.split.asset_id)
@@ -459,7 +567,7 @@ impl BatchProposal {
             }
             self.current(repo)?;
             let req = subset(&self.request, members);
-            let prepared = req.prepare_part(repo, members, self.summary.missing)?;
+            let prepared = req.prepare_part(repo, members, self.summary.missing, self.dataset)?;
             if prepared.fingerprint != self.fingerprints[i] {
                 return Err(conflict());
             }
@@ -472,14 +580,22 @@ impl BatchProposal {
                 if !self.resume {
                     return Err(conflict());
                 }
-                verify_part(i, &target, &req, &prepared)?
+                verify_part(i, &target, &req, &prepared, self.dataset)?
             } else {
                 let temp = super::super::budget(
                     tempfile::Builder::new()
                         .prefix(".bdm-part-")
                         .tempdir_in(root),
                 )?;
-                let part = write_part(i, temp.path(), repo, &req, &prepared, &mut index)?;
+                let part = write_part(
+                    i,
+                    temp.path(),
+                    repo,
+                    &req,
+                    &prepared,
+                    self.dataset,
+                    &mut index,
+                )?;
                 self.current(repo)?;
                 publication::promote(temp.path(), &target)?;
                 let _ = temp.keep();
@@ -498,23 +614,45 @@ impl BatchProposal {
         drop(index);
         drop(self.selected);
         drop(self.fingerprints);
-        let revision = catalog_revision(repo)?;
-        let current = self.request.inspect_verified(
-            repo,
-            self.summary.all_kept,
-            self.summary.batch_size,
-            self.summary.missing,
-            Some(&parts),
-        )?;
-        if current.summary.selection_sha256 != self.summary.selection_sha256 {
-            return Err(conflict());
+        let mut request = self.request;
+        let mut may_reinspect = true;
+        loop {
+            let revision = catalog_revision(repo)?;
+            let current = request.inspect_verified(
+                repo,
+                self.summary.all_kept,
+                self.summary.batch_size,
+                self.summary.missing,
+                Some(&parts),
+                None,
+                self.dataset,
+            )?;
+            if current.summary.selection_sha256 != self.summary.selection_sha256 {
+                return Err(conflict());
+            }
+            let mut receipt = json!({"schema":"bdm-global-package-v1","summary":self.summary,"recipe":current.request.recipe,
+                "parts":parts,"plan_sha256":format!("{:x}",Sha256::digest(&header)),
+                "part_layout":"part-{ordinal:06}/images + snapshot/recipe-{receipt_sha256}.json"});
+            if let Some(scope) = self.dataset {
+                receipt["dataset"] = json!(scope);
+            }
+            let receipt = storage(serde_json::to_vec_pretty(&receipt))?;
+            before_final_publish();
+            match publish_verified(repo, &current, revision, &manifest, &receipt) {
+                Ok(()) => return Ok(manifest),
+                Err(IngestError::Feedback {
+                    code: FINAL_REVISION_CHANGED,
+                    ..
+                }) if may_reinspect => {
+                    // The first writer fence ended before any receipt write.
+                    // A heartbeat can advance data_version. Re-run *all* checks
+                    // once outside the writer lock; any real change still fences.
+                    may_reinspect = false;
+                    request = current.request;
+                }
+                Err(error) => return Err(error),
+            }
         }
-        let receipt = json!({"schema":"bdm-global-package-v1","summary":self.summary,"recipe":current.request.recipe,
-            "parts":parts,"plan_sha256":format!("{:x}",Sha256::digest(&header)),
-            "part_layout":"part-{ordinal:06}/images + snapshot/recipe-{receipt_sha256}.json"});
-        let receipt = storage(serde_json::to_vec_pretty(&receipt))?;
-        publish_verified(repo, &current, revision, &manifest, &receipt)?;
-        Ok(manifest)
     }
 }
 
@@ -541,9 +679,11 @@ pub(super) fn publish_verified(
         rusqlite::TransactionBehavior::Immediate,
     ))?;
     if catalog_revision(repo)? != revision {
-        return Err(problem(
-            "最终校验期间图库有新提交。已校验分片保留，请重新预检续传。",
-        ));
+        return Err(IngestError::Feedback {
+            code: FINAL_REVISION_CHANGED,
+            message: "最终校验期间图库有新提交。已校验分片保留，请重新预检后续传。",
+            next: None,
+        });
     }
     proposal.current(repo)?;
     publish(manifest, receipt)?;
@@ -557,6 +697,7 @@ fn write_part(
     repo: &SqliteCatalog,
     request: &Selection,
     prepared: &Prepared,
+    dataset: Option<DatasetScope>,
     index: &mut annotations::BatchIndex,
 ) -> Result<Part> {
     let images = dir.join("images");
@@ -589,7 +730,7 @@ fn write_part(
     index.write(repo, &job, &images)?;
     let snapshot = offline_snapshot::create(&images, &store)?;
     prepared.verify(&store, &snapshot)?;
-    let bytes = prepared.receipt(request, &snapshot)?;
+    let bytes = prepared.receipt(request, &snapshot, dataset)?;
     let receipt_sha256 = ContentHash::from(<[u8; 32]>::from(Sha256::digest(&bytes)));
     publish(&store.join(format!("recipe-{receipt_sha256}.json")), &bytes)?;
     let part = Part {
@@ -611,6 +752,7 @@ fn verify_part(
     dir: &Path,
     request: &Selection,
     prepared: &Prepared,
+    dataset: Option<DatasetScope>,
 ) -> Result<Part> {
     let mut bytes = Vec::new();
     storage(
@@ -631,7 +773,7 @@ fn verify_part(
         asset_count: part.asset_count,
     };
     prepared.verify(&store, &snapshot)?;
-    let bytes = prepared.receipt(request, &snapshot)?;
+    let bytes = prepared.receipt(request, &snapshot, dataset)?;
     if ContentHash::from(<[u8; 32]>::from(Sha256::digest(&bytes))) != part.receipt_sha256 {
         return Err(conflict());
     }

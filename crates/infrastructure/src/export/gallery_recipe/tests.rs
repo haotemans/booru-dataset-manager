@@ -609,3 +609,345 @@ fn v316_unexpected_image_in_part_blocks_completion() {
     assert!(result.is_err());
     assert!(!output.join("manifest.json").exists());
 }
+
+#[test]
+fn final_receipt_heartbeat_only_advances_the_writer_fence() {
+    let (f, s) = batch_fixture(3);
+    let proposal = s
+        .inspect_batches(&f.repo, true, 2, MissingScore::Exclude)
+        .unwrap();
+    let db = f.directory.path().join("catalog.sqlite3");
+    let writer = SqliteCatalog::connect_existing(&db, false).unwrap();
+    writer
+        .connection
+        .execute(
+            "INSERT INTO agent_daemon(id,pid,heartbeat,stop) VALUES(1,12345,1,0)",
+            [],
+        )
+        .unwrap();
+    let before = batches::catalog_revision(&f.repo).unwrap();
+    writer.connection.execute("UPDATE agent_daemon SET heartbeat=2 WHERE id=1 AND pid=12345 AND stop=0 AND heartbeat>0", []).unwrap();
+    assert_ne!(batches::catalog_revision(&f.repo).unwrap(), before);
+    let manifest = proposal.request().output.join("manifest.json");
+    let error =
+        batches::publish_verified(&f.repo, &proposal, before, &manifest, b"{}").unwrap_err();
+    assert!(
+        matches!(
+            error,
+            IngestError::Feedback {
+                code: "recipe_final_revision_changed",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(!manifest.exists());
+}
+
+fn assert_complete_shards_but_no_final_receipt(root: &Path) {
+    assert!(root.join("plan.json").is_file());
+    for dir in ["part-000000", "part-000001"] {
+        assert!(root.join(dir).join("part.json").is_file());
+    }
+    assert!(!root.join("manifest.json").exists());
+}
+
+fn isolated_heartbeat_writer(f: &Fixture) -> SqliteCatalog {
+    let writer =
+        SqliteCatalog::connect_existing(&f.directory.path().join("catalog.sqlite3"), false)
+            .unwrap();
+    writer
+        .connection
+        .execute(
+            "INSERT INTO agent_daemon(id,pid,heartbeat,stop) VALUES(1,12345,1,0)",
+            [],
+        )
+        .unwrap();
+    writer
+}
+
+fn synthetic_daemon_heartbeat(writer: &SqliteCatalog) {
+    assert_eq!(writer.connection.execute(
+        "UPDATE agent_daemon SET heartbeat=heartbeat+1 WHERE id=1 AND pid=12345 AND stop=0 AND heartbeat>0", [],
+    ).unwrap(), 1);
+}
+
+#[test]
+fn final_receipt_rechecks_verified_shards_after_one_heartbeat() {
+    let (mut f, s) = batch_fixture(4);
+    let root = s.output.clone();
+    let writer = isolated_heartbeat_writer(&f);
+    let plan = s
+        .inspect_batches(&f.repo, true, 2, MissingScore::Exclude)
+        .unwrap();
+    let mut attempts = 0;
+    let manifest = plan
+        .export_with_final_probe(
+            &mut f.repo,
+            &AtomicBool::new(false),
+            |_, _| {},
+            || {
+                assert_complete_shards_but_no_final_receipt(&root);
+                attempts += 1;
+                if attempts == 1 {
+                    synthetic_daemon_heartbeat(&writer);
+                }
+            },
+        )
+        .unwrap();
+    assert_eq!(attempts, 2);
+    assert_eq!(manifest, root.join("manifest.json"));
+    let package: Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+    assert_eq!(package["summary"]["planned"], 4);
+    assert_eq!(package["parts"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn final_receipt_does_not_publish_after_cohort_changes_during_verification() {
+    let (mut f, s) = batch_fixture(4);
+    let root = s.output.clone();
+    let writer = isolated_heartbeat_writer(&f);
+    let plan = s
+        .inspect_batches(&f.repo, true, 2, MissingScore::Exclude)
+        .unwrap();
+    let mut attempts = 0;
+    let result = plan.export_with_final_probe(
+        &mut f.repo,
+        &AtomicBool::new(false),
+        |_, _| {},
+        || {
+            assert_complete_shards_but_no_final_receipt(&root);
+            attempts += 1;
+            assert_eq!(attempts, 1);
+            writer
+                .connection
+                .execute("INSERT INTO duplicate_candidates VALUES(1,3,'{}')", [])
+                .unwrap();
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(attempts, 1, "changed graph must fail during reinspection");
+    assert_complete_shards_but_no_final_receipt(&root);
+}
+
+#[test]
+fn final_receipt_sustained_catalog_writes_leave_a_recoverable_terminal_conflict() {
+    let (mut f, s) = batch_fixture(4);
+    let root = s.output.clone();
+    let writer = isolated_heartbeat_writer(&f);
+    let plan = s
+        .inspect_batches(&f.repo, true, 2, MissingScore::Exclude)
+        .unwrap();
+    let mut attempts = 0;
+    let error = plan
+        .export_with_final_probe(
+            &mut f.repo,
+            &AtomicBool::new(false),
+            |_, _| {},
+            || {
+                assert_complete_shards_but_no_final_receipt(&root);
+                attempts += 1;
+                synthetic_daemon_heartbeat(&writer);
+            },
+        )
+        .unwrap_err();
+    assert_eq!(attempts, 2);
+    assert!(matches!(
+        error,
+        IngestError::Feedback {
+            code: "recipe_final_revision_changed",
+            ..
+        }
+    ));
+    assert_complete_shards_but_no_final_receipt(&root);
+}
+
+#[test]
+fn bucket_projection_counts_only_final_split_members_across_parts_without_rewriting_v1() {
+    let (mut f, s) = batch_fixture(3);
+    f.repo.set_media_keep(3, false).unwrap();
+    let out = s.output.clone();
+    let preflight = s
+        .inspect_batches_with_training_buckets(&f.repo, true, 1, MissingScore::Exclude)
+        .unwrap();
+    let expected_split = preflight
+        .selected
+        .iter()
+        .find(|m| m.split.asset_id == 1)
+        .unwrap()
+        .split
+        .partition;
+    assert_eq!(preflight.summary().planned, 2);
+    for t in preflight.training_buckets().unwrap() {
+        // The 16x16 source is still exported at native size, but never upscaled
+        // just to fill a training bucket. The non-kept row must not be counted.
+        assert_eq!(t.unbucketed, 1);
+        assert_eq!(t.bins.len(), 1);
+        let size = if t.resolution == 768 { 768 } else { 800 };
+        let b = &t.bins[&(size, size)];
+        assert_eq!(
+            b.train,
+            usize::from(expected_split == bdm_domain::dataset_split::Partition::Train)
+        );
+        assert_eq!(
+            b.validation,
+            usize::from(expected_split == bdm_domain::dataset_split::Partition::Validation)
+        );
+        assert_eq!(t.trainer_trimmed, 0);
+    }
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+    preflight
+        .export(&mut f.repo, &AtomicBool::new(false), |_, _| {})
+        .unwrap();
+    let header: Value = serde_json::from_slice(&fs::read(out.join("plan.json")).unwrap()).unwrap();
+    assert!(header["summary"]
+        .get("training_bucket_projection")
+        .is_none());
+    assert!(out.join("manifest.json").is_file());
+}
+
+#[test]
+fn export_phase_added_only_to_detailed_file_failures() {
+    use std::io::{Error, ErrorKind};
+    let error = super::in_export_phase(
+        "预留配方凭据空间",
+        super::storage(Err::<(), _>(Error::from(ErrorKind::WouldBlock))),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        super::IngestError::StorageDetails(details)
+            if details.starts_with("预留配方凭据空间：") && details.contains("WouldBlock")
+    ));
+    for error in [
+        super::IngestError::DatabaseBusy,
+        super::IngestError::DiskFull,
+        super::IngestError::Integrity,
+    ] {
+        let expected = std::mem::discriminant(&error);
+        let actual = super::in_export_phase("生成冻结快照", Err::<(), _>(error)).unwrap_err();
+        assert_eq!(std::mem::discriminant(&actual), expected);
+    }
+}
+
+#[test]
+fn late_receipt_conflict_preserves_both_source_and_existing_output() {
+    let (mut f, s) = gallery();
+    let id = *s.images.first_key_value().unwrap().0;
+    f.repo.review_artifact(id, "tags").unwrap();
+    let media = f.repo.media_by_id(id).unwrap().unwrap();
+    let source = fs::read(&media.path).unwrap();
+    let retry = Selection {
+        output: s.output.with_file_name("独立重试目录"),
+        images: s.images.clone(),
+        library: s.library.clone(),
+        recipe: s.recipe.clone(),
+        related: s.related.clone(),
+    };
+    let first = s.inspect(&f.repo).unwrap();
+    let mut occupant = None;
+    let error = match first.export_inner(&mut f.repo, |path| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .unwrap()
+            .write_all(b"existing user's file")
+            .unwrap();
+        occupant = Some(path.to_owned());
+    }) {
+        Ok(_) => panic!("a conflicting receipt must not be reported as delivered"),
+        Err(error) => error,
+    };
+    assert!(matches!(error,
+        IngestError::StorageDetails(details)
+        if details.starts_with("发布配方凭据：") && details.contains("AlreadyExists")
+    ));
+    let occupant = occupant.unwrap();
+    assert_eq!(fs::read(&occupant).unwrap(), b"existing user's file");
+    assert_eq!(fs::read(&media.path).unwrap(), source);
+    assert_eq!(
+        fs::read_dir(occupant.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("recipe-"))
+            .count(),
+        1,
+    );
+
+    fs::create_dir(&retry.output).unwrap();
+    let retry = retry.inspect(&f.repo).unwrap().export(&mut f.repo).unwrap();
+    let receipt = fs::read(&retry.receipt).unwrap();
+    assert!(retry
+        .receipt
+        .ends_with(format!("recipe-{:x}.json", Sha256::digest(&receipt))));
+    assert_eq!(retry.snapshot.asset_count, 1);
+    assert_eq!(fs::read(&occupant).unwrap(), b"existing user's file");
+}
+
+#[test]
+fn legacy_scoped_text_omission_keeps_v1_fingerprint_bytes() {
+    // Golden digest from the exact pre-dataset V1 Captions serialization;
+    // filesystem paths and catalog timestamps are deliberately not involved.
+    let legacy = Captions {
+        dimensions: (800, 800),
+        image: "media_1.png".into(),
+        bytes: 100,
+        annotation: None,
+        score: None,
+        score_source: None,
+        score_model: None,
+        reviewed: true,
+        media_revision: ContentHash::from([0xab; 32]),
+        review_revision: None,
+        artifact_id: 4,
+        tags: "cloud, water".into(),
+        short: Some("Rain on water.".into()),
+        long: None,
+        bbox: String::new(),
+        dataset_text: None,
+    };
+    assert_eq!(
+        digest(&legacy).unwrap().to_string(),
+        "7ac70b9932b6aeb62026c984f3901f2d19396fa67940dba0fbcfda77cfab959d"
+    );
+}
+
+#[test]
+fn scoped_export_writer_fence_rechecks_before_creating_any_output_file() {
+    let (mut f, mut selection) = gallery();
+    let id = *selection.images.first_key_value().unwrap().0;
+    f.repo.review_artifact(id, "tags").unwrap();
+    let dataset = f
+        .repo
+        .dataset(
+            &selection.library,
+            serde_json::from_value(json!({"action":"create","metadata":{"name":"fenced dataset"}}))
+                .unwrap(),
+        )
+        .unwrap();
+    let dataset_id = dataset["dataset_id"].as_i64().unwrap();
+    f.repo.dataset(&selection.library,
+        serde_json::from_value(json!({"action":"members","dataset_id":dataset_id,"expected_revision":1,"add":[id]})).unwrap()).unwrap();
+    selection.images.clear();
+    let output = selection.output.clone();
+    let scope = DatasetScope {
+        id: dataset_id,
+        expected_revision: 2,
+    };
+    let proposal = selection
+        .inspect_dataset(&f.repo, scope, 1, MissingScore::Exclude, false)
+        .unwrap();
+    // A different SQLite connection commits a changed row after writer-side
+    // inspection. The exact dataset revision is still unchanged.
+    let mut other = SqliteCatalog::connect_existing_metadata(
+        &f.directory.path().join("catalog.sqlite3"),
+        false,
+    )
+    .unwrap();
+    other.set_media_keep(id, false).unwrap();
+    assert!(proposal
+        .export(&mut f.repo, &AtomicBool::new(false), |_, _| {})
+        .is_err());
+    assert!(output.read_dir().unwrap().next().is_none());
+}

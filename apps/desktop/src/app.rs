@@ -26,11 +26,12 @@ pub struct BdmApp {
     pub query: String,
     pub selected: BTreeSet<usize>,
     pub collection_delete_mode: bool,
-    pub selected_media: BTreeSet<usize>,
+    pub(crate) selected_media: crate::gallery::selection::MediaSelection,
     pub(crate) dataset_panel: Option<crate::gallery::datasets::Panel>,
     pub pending_deletion: BTreeSet<usize>,
     pub review_order: Vec<usize>,
     pub media_review: crate::media_review::ReviewState,
+    pub(crate) original_preview: Option<crate::redownload::OriginalPreview>,
     pub image_editor: crate::image_editor::EditorState,
     pub similarity_review: crate::similarity_review::SimilarityReview,
     pub page_number: usize,
@@ -133,11 +134,12 @@ impl BdmApp {
             query: String::new(),
             selected: BTreeSet::new(),
             collection_delete_mode: false,
-            selected_media: BTreeSet::new(),
+            selected_media: Default::default(),
             dataset_panel: None,
             pending_deletion: BTreeSet::new(),
             review_order: Vec::new(),
             media_review: crate::media_review::ReviewState::default(),
+            original_preview: None,
             image_editor: crate::image_editor::EditorState::default(),
             similarity_review: crate::similarity_review::SimilarityReview::default(),
             page_number: 0,
@@ -148,11 +150,7 @@ impl BdmApp {
             tag_tab: 0,
             tags: crate::tags::TagPageState::default(),
             log_filter: 0,
-            logs: vec![LogEntry {
-                time: "本次启动".into(),
-                level: "INFO",
-                message: "工作台已启动。".into(),
-            }],
+            logs: Vec::new(),
             dialog: None,
             input_tag: String::new(),
             form_error: String::new(),
@@ -234,7 +232,7 @@ impl BdmApp {
 
     pub fn log(&mut self, level: &'static str, text: &str) {
         self.logs.push(LogEntry {
-            time: format!("会话 #{:03}", self.logs.len() + 1),
+            time: crate::diagnostics::utc_time_label(),
             level,
             message: text.to_owned(),
         });
@@ -283,7 +281,7 @@ impl BdmApp {
                     }
                 }
             } else {
-                pages.active.clone()
+                pages.active.as_ref().clone()
             }
         } else if self.gallery {
             self.scope_media().iter().map(|m| m.id).collect()
@@ -311,9 +309,103 @@ impl BdmApp {
 
     pub(crate) fn shell(&mut self, ctx: &egui::Context) {
         self.poll_redownload(ctx);
+        self.poll_original_preview(ctx);
         self.shell_content(ctx);
         self.show_notice(ctx);
         self.show_redownload_notice(ctx);
+        self.show_original_preview(ctx);
+    }
+
+    fn workspace_navigation(&mut self, ctx: &egui::Context) {
+        let preference = egui::Id::new("bdm_workspace_rail_expanded");
+        let expanded = ctx.data_mut(|d| d.get_persisted::<bool>(preference).unwrap_or(false));
+        egui::SidePanel::left("navigation")
+            .exact_width(if expanded { 148.0 } else { 60.0 })
+            .resizable(false)
+            .frame(
+                egui::Frame::none()
+                    .fill(PANEL)
+                    .inner_margin(vec2(10.0, 8.0)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                let toggle_label = if expanded {
+                    "收起导航"
+                } else {
+                    "展开导航"
+                };
+                if nav_button(ui, "sidebar", toggle_label, false, expanded).clicked() {
+                    ctx.data_mut(|d| d.insert_persisted(preference, !expanded));
+                    ctx.request_repaint();
+                }
+                // The toggle stays reachable even when the user has scrolled
+                // down to the secondary destinations.
+                let height = ui.available_height();
+                egui::ScrollArea::vertical()
+                    .id_salt("workspace_rail")
+                    .auto_shrink([false, false])
+                    // Only real destinations should take keyboard focus.
+                    .drag_to_scroll(false)
+                    .animated(false)
+                    .show(ui, |ui| {
+                        let top = ui.cursor().top();
+                        let global_gallery = self.gallery
+                            && self.context.is_none()
+                            && self.board.is_none()
+                            && self.quality.is_none();
+                        for page in Page::ALL.into_iter().take(5) {
+                            let selected = self.board.is_none()
+                                && self.quality.is_none()
+                                && self.prefs.page == page
+                                && !global_gallery;
+                            if nav_button(ui, page.icon(), page.title(), selected, expanded)
+                                .clicked()
+                            {
+                                self.navigate(page);
+                            }
+                            if page == Page::Dashboard
+                                && nav_button(ui, "image", "图库", global_gallery, expanded)
+                                    .clicked()
+                                && !global_gallery
+                            {
+                                // Use the dashboard's existing all-images route. Clicking it
+                                // again must not reset a search, selection or page in progress.
+                                self.navigate(Page::Artist);
+                                self.gallery = true;
+                            }
+                        }
+                        if nav_button(ui, "spark", "Agent 工作台", self.board.is_some(), expanded)
+                            .clicked()
+                        {
+                            self.open_board();
+                        }
+
+                        // Keep settings at the foot of a tall rail. With a short logical
+                        // viewport the whole rail scrolls instead of overlapping controls.
+                        let secondary = &Page::ALL[5..];
+                        let gap = height
+                            - (ui.cursor().top() - top)
+                            - secondary.len() as f32 * 41.0
+                            - 9.0;
+                        ui.add_space(gap.max(3.0));
+                        ui.separator();
+                        for &page in secondary {
+                            let selected = self.board.is_none()
+                                && self.quality.is_none()
+                                && self.prefs.page == page;
+                            if nav_button(ui, page.icon(), page.title(), selected, expanded)
+                                .clicked()
+                            {
+                                self.navigate(page);
+                            }
+                        }
+                    });
+                ui.painter().vline(
+                    ui.max_rect().right() + 9.0,
+                    ui.max_rect().y_range(),
+                    egui::Stroke::new(1.0_f32, LINE),
+                );
+            });
     }
 
     fn shell_content(&mut self, ctx: &egui::Context) {
@@ -324,56 +416,7 @@ impl BdmApp {
             self.show_dialog(ctx);
             return;
         }
-        egui::SidePanel::left("navigation")
-            .exact_width(60.0)
-            .resizable(false)
-            .frame(
-                egui::Frame::none()
-                    .fill(PANEL)
-                    .inner_margin(egui::vec2(10.0, 12.0)),
-            )
-            .show(ctx, |ui| {
-                ui.add_space(6.0);
-                for page in Page::ALL.into_iter().take(5) {
-                    if nav_button(
-                        ui,
-                        page.icon(),
-                        page.title(),
-                        self.board.is_none() && self.prefs.page == page,
-                    )
-                    .clicked()
-                    {
-                        self.navigate(page);
-                    }
-                    ui.add_space(4.0);
-                }
-                if nav_button(ui, "spark", "Agent 工作台", self.board.is_some()).clicked() {
-                    self.open_board();
-                }
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.add_space(6.0);
-                    for page in Page::ALL.into_iter().skip(5).rev() {
-                        if nav_button(
-                            ui,
-                            page.icon(),
-                            page.title(),
-                            self.board.is_none() && self.prefs.page == page,
-                        )
-                        .clicked()
-                        {
-                            self.navigate(page);
-                        }
-                        ui.add_space(4.0);
-                    }
-                    ui.add_space(8.0);
-                    ui.separator();
-                });
-                ui.painter().vline(
-                    ui.max_rect().right() + 9.0,
-                    ui.max_rect().y_range(),
-                    egui::Stroke::new(1.0_f32, LINE),
-                );
-            });
+        self.workspace_navigation(ctx);
         let page_margin = if ctx.screen_rect().width() < 1200.0 {
             24.0
         } else {
@@ -426,19 +469,7 @@ impl BdmApp {
                                             Page::Api => "添加 API 配置",
                                             _ => "添加画师",
                                         };
-                                        if primary(
-                                            ui,
-                                            match self.prefs.page {
-                                                Page::Artist => "+ 添加画师",
-                                                Page::Character => "+ 添加角色",
-                                                Page::Downloads => "+ 添加合集",
-                                                Page::Api => "+ 添加配置",
-                                                _ => "+ 添加收藏",
-                                            },
-                                        )
-                                        .on_hover_text(label)
-                                        .clicked()
-                                        {
+                                        if tool_icon(ui, "plus", label, false).clicked() {
                                             if self.prefs.page == Page::Api {
                                                 self.begin_api_profile(None);
                                             } else {
@@ -452,12 +483,12 @@ impl BdmApp {
                                     }
                                     if self.gallery || self.prefs.page == Page::Dashboard {
                                         if !self.gallery
-                                            && tool_button(ui, "spark", "Agent 工作台", false)
+                                            && tool_icon(ui, "spark", "Agent 工作台", false)
                                                 .clicked()
                                         {
                                             self.open_board();
                                         }
-                                        let button = tool_button(ui, "check", "质量中心", false);
+                                        let button = tool_icon(ui, "quality", "质量中心", false);
                                         if button.clicked() {
                                             self.open_quality(ctx);
                                         }
@@ -808,6 +839,28 @@ impl BdmApp {
                     eprintln!("Screenshot failed: {error}");
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     return;
+                }
+                if board {
+                    let screen = ctx.screen_rect();
+                    let monitor = ctx
+                        .input(|input| input.viewport().monitor_size.map(|size| [size.x, size.y]));
+                    let name = if self.capture_step == 0 {
+                        "agent-board.png"
+                    } else {
+                        "agent-review.png"
+                    };
+                    crate::diagnostics::event(format!(
+                        "gui_capture_geometry={}",
+                        serde_json::json!({
+                            "name": name,
+                            "render_size_px": image.size,
+                            "screen_size_points": [screen.width(), screen.height()],
+                            "monitor_size_points": monitor,
+                            "native_pixels_per_point": ctx.native_pixels_per_point(),
+                            "effective_pixels_per_point": ctx.pixels_per_point(),
+                            "app_zoom_factor": ctx.zoom_factor(),
+                        })
+                    ));
                 }
                 self.capture_step += 1;
                 self.capture_frames = 0;
@@ -1312,6 +1365,7 @@ impl eframe::App for BdmApp {
     }
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         if self.capture_dir.is_none() {
+            self.flush_paged_stats(true);
             eframe::set_value(storage, eframe::APP_KEY, &self.prefs);
         }
     }
@@ -1339,6 +1393,112 @@ mod tests {
         }
         fn flush(&mut self) {}
     }
+    fn navigation_input(screen: egui::Rect, key: Option<(egui::Key, bool)>) -> egui::RawInput {
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        if let Some((key, pressed)) = key {
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        input
+    }
+
+    fn navigation_response(ctx: &egui::Context, kind: &str) -> egui::Response {
+        ctx.read_response(egui::Id::new(("bdm_navigation", kind)))
+            .unwrap()
+    }
+
+    // Exercise actual page dispatch with keyboard input; this isn't Windows
+    // screenshot, native keyboard, or DPI acceptance.
+    #[test]
+    fn workspace_rail_keyboard_opens_global_gallery_without_resetting_its_filters() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1050.0, 720.0));
+        let frame = |app: &mut BdmApp, key| {
+            let mut bounds = egui::Rect::NOTHING;
+            let _ = ctx.run(navigation_input(screen, key), |ctx| {
+                app.shell(ctx);
+                // Outside the pass, read_response can still report the
+                // previous pass's geometry rather than the frame just drawn.
+                bounds = navigation_response(ctx, "image").rect;
+            });
+            bounds.width()
+        };
+        let press = |app: &mut BdmApp, key| {
+            frame(app, Some((key, true)));
+            frame(app, Some((key, false)))
+        };
+
+        let compact = frame(&mut app, None);
+        press(&mut app, egui::Key::Tab);
+        assert!(navigation_response(&ctx, "sidebar").has_focus());
+        let expanded = press(&mut app, egui::Key::Enter);
+        assert!(expanded > compact + 60.0, "{expanded} versus {compact}");
+
+        press(&mut app, egui::Key::Tab);
+        assert!(navigation_response(&ctx, "dashboard").has_focus());
+        press(&mut app, egui::Key::Tab);
+        assert!(navigation_response(&ctx, "image").has_focus());
+        press(&mut app, egui::Key::Enter);
+        assert!(app.gallery && app.context.is_none());
+        assert_eq!(app.prefs.page, Page::Artist);
+        app.query = "preserve this search".into();
+        press(&mut app, egui::Key::Enter);
+        assert_eq!(app.query, "preserve this search");
+
+        navigation_response(&ctx, "settings").request_focus();
+        press(&mut app, egui::Key::Enter);
+        assert_eq!(app.prefs.page, Page::Settings);
+        assert!(!app.gallery);
+        navigation_response(&ctx, "sidebar").request_focus();
+        assert_eq!(press(&mut app, egui::Key::Enter), compact);
+    }
+
+    #[test]
+    fn workspace_rail_scrolls_focused_settings_into_a_short_viewport() {
+        let ctx = egui::Context::default();
+        let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(525.0, 360.0));
+        let frame = |app: &mut BdmApp, key| {
+            let mut snapshot = (egui::Rect::NOTHING, false, egui::Rect::NOTHING);
+            let _ = ctx.run(navigation_input(screen, key), |ctx| {
+                app.workspace_navigation(ctx);
+                let settings = navigation_response(ctx, "settings");
+                snapshot = (
+                    settings.rect,
+                    settings.has_focus(),
+                    navigation_response(ctx, "sidebar").rect,
+                );
+            });
+            snapshot
+        };
+
+        let (initial, _, toggle) = frame(&mut app, None);
+        assert!(initial.bottom() > screen.bottom());
+        // Traverse the controls as a keyboard user would. Pre-seeding focus
+        // between passes isn't a focus transition from egui's perspective.
+        for _ in 0..=Page::ALL.len() + 2 {
+            frame(&mut app, Some((egui::Key::Tab, true)));
+            let (rect, focused, current_toggle) = frame(&mut app, Some((egui::Key::Tab, false)));
+            if focused {
+                assert!(rect.bottom() <= screen.bottom(), "{rect:?}");
+                assert!(rect.top() >= current_toggle.bottom(), "{rect:?}");
+                assert_eq!(current_toggle, toggle);
+                return;
+            }
+        }
+        panic!("Tab did not reach system settings");
+    }
+
     #[test]
     fn preferences_persist_without_sample_library_or_review_data() {
         let mut prefs = Preferences {

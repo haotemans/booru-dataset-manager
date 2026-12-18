@@ -39,6 +39,6 @@ docs/             架构、功能、接入、数据和开发文档
 - [Windows 调试交接](development/WINDOWS_DEBUG.md) 收录 V3 实测结果、隔离复测命令、渲染日志判读和 Python 兼容性问题。
 
 - 从 [架构](overview/ARCHITECTURE.md) 和 [模块边界](overview/MODULE_BOUNDARIES.md) 入手；规划和验证状态见 [规划目录](planning)。
-- 构建遵守 [仓库工作指引](../AGENTS.md)。[Rust CI](../.github/workflows/ci.yml) 生成 Windows 测试包；解压后从同一目录运行 `bdm-desktop.exe` 或 `bdm.exe mcp-serve`。保留随包的 `portable.flag` 与 `scripts/`；仓库里的脚本路径也被打包流程引用。
+- 先看 [分支、PR 与 Windows 构建导航](development/BRANCH_AND_BUILD_GUIDE.md)，确认要测试的开发线及产物，再按 [仓库工作指引](../AGENTS.md) 操作。独立便携包保留 `portable.flag`；仓库内 `dist/` 更新不复制此文件。
 - 查看 [测试历史](development/TESTING.md)、[发布要求](development/RELEASE.md) 和 [安全边界](security/THREAT_MODEL.md)。正式运行数据，如 `data/`、SQLite、图库、`.env` 和密钥，不进 Git，也不用于 CI 演示。
 - [PixelLoop 素材采集](PIXEL_ART_DATASET.md) 是同仓库内的独立流程；其索引不是桌面 BDM 的图库，也不是已经审核可训练的数据。

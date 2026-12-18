@@ -111,6 +111,11 @@ jobs:
       - run: python -m unittest discover -s tests -p 'test_bdm*.py' -v
   build-windows:
     runs-on: windows-latest
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_url: ${{ steps.upload.outputs.artifact-url }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+      checksums_sha256: ${{ steps.package.outputs.checksums_sha256 }}
     env:
       RUSTFLAGS: -C target-feature=+crt-static
       BDM_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -148,66 +153,148 @@ jobs:
         run: python scripts/bdm_windows_package.py verify
       - name: Verify batch transfer with the downloaded Windows package
         env:
+          PYTHONDONTWRITEBYTECODE: '1'
           BDM_TEST_BIN: ${{ runner.temp }}/bdm-windows-downloaded/bdm.exe
           BDM_TEST_SCRIPTS: ${{ runner.temp }}/bdm-windows-downloaded/scripts
-        run: python -m unittest discover -s tests -p 'test_portable_batch.py' -v
-      - name: Attempt native GUI capture from downloaded Windows EXE
+        run: |
+          python --version
+          python -m unittest discover -s tests -p 'test_portable_batch.py' -v
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.15'
+      - name: Verify batch transfer with the downloaded Windows package on Python 3.15
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+          BDM_TEST_BIN: ${{ runner.temp }}/bdm-windows-downloaded/bdm.exe
+          BDM_TEST_SCRIPTS: ${{ runner.temp }}/bdm-windows-downloaded/scripts
+        run: |
+          python --version
+          python -m unittest discover -s tests -p 'test_portable_batch.py' -v
+      - name: Reverify Windows package after both Python versions
+        env:
+          BDM_CHECKSUMS_SHA256: ${{ steps.package.outputs.checksums_sha256 }}
+          BDM_ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+          BDM_ARTIFACT_SHA256: ${{ steps.upload.outputs.artifact-digest }}
+        run: python scripts/bdm_windows_package.py verify
+      - name: Verify offline gallery import and readback using the downloaded Windows CLI
+        env:
+          BDM_PACKAGE_ID: ${{ steps.upload.outputs.artifact-id }}
+          BDM_CHECKSUMS_SHA256: ${{ steps.package.outputs.checksums_sha256 }}
+          BDM_ARTIFACT_SHA256: ${{ steps.upload.outputs.artifact-digest }}
+        run: python -B scripts/bdm_windows_package.py verify-gallery-cli
+  windows-gui:
+    needs: build-windows
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      BDM_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      BDM_PACKAGE_ID: ${{ needs.build-windows.outputs.artifact_id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Download the Windows package for GUI verification
+        uses: ./.github/actions/windows-package-download
+        with:
+          artifact-id: ${{ needs.build-windows.outputs.artifact_id }}
+      - name: Verify the Windows package before GUI launch
+        env:
+          BDM_CHECKSUMS_SHA256: ${{ needs.build-windows.outputs.checksums_sha256 }}
+          BDM_ARTIFACT_URL: ${{ needs.build-windows.outputs.artifact_url }}
+          BDM_ARTIFACT_SHA256: ${{ needs.build-windows.outputs.artifact_digest }}
+        run: python scripts/bdm_windows_package.py verify
+      - name: Check desktop log validation against offline fixtures
+        shell: pwsh
+        run: ./tests/test_windows_gui.ps1
+      - name: Verify native GUI capture from downloaded Windows EXE
         id: windows_gui
-        continue-on-error: true
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $capture = Join-Path $env:RUNNER_TEMP 'bdm-windows-gui'
-          New-Item -ItemType Directory -Path $capture | Out-Null
-          $desktop = Join-Path $env:RUNNER_TEMP 'bdm-windows-downloaded/bdm-desktop.exe'
-          $arguments = '--renderer auto --capture "{0}" --capture-agent-board' -f $capture
-          $app = Start-Process -FilePath $desktop -ArgumentList $arguments -PassThru
-          if (-not $app.WaitForExit(60000)) {
-              Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
-              throw 'Packaged desktop did not finish native capture in 60 seconds.'
-          }
-          $log = Join-Path $capture 'logs/desktop.log'
-          $renderer = Get-Content -LiteralPath $log | Where-Object { $_ -match 'renderer=|adapter=|native window failed' }
-          $renderer | Write-Output
-          if ($app.ExitCode -ne 0 -or -not (Test-Path (Join-Path $capture 'capture.complete'))) {
-              throw "Windows GUI capture failed or did not complete; exit code $($app.ExitCode)."
-          }
-          if (-not ($renderer -match 'renderer=(dx12|glow) phase=ready')) {
-              throw 'No active desktop backend was recorded.'
-          }
-          if (($renderer -match 'renderer=dx12 phase=ready') -and -not ($renderer -match 'backend=Dx12')) {
-              throw 'The active DX12 adapter was not identified.'
-          }
-          Add-Type -AssemblyName System.Drawing
-          $hashes = foreach ($name in @('agent-board.png', 'agent-review.png')) {
-              $path = Join-Path $capture $name
-              $image = [System.Drawing.Bitmap]::new($path)
-              try {
-                  $colors = [System.Collections.Generic.HashSet[int]]::new()
-                  for ($y = 0; $y -lt $image.Height; $y += 8) {
-                      for ($x = 0; $x -lt $image.Width; $x += 8) {
-                          [void]$colors.Add($image.GetPixel($x, $y).ToArgb())
-                      }
-                  }
-                  if ($colors.Count -lt 8) { throw "Blank or invalid Windows capture: $name" }
-              } finally {
-                  $image.Dispose()
-              }
-              (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
-          }
-          if ($hashes[0] -eq $hashes[1]) { throw 'Board and review captures are identical.' }
-          "Synthetic GUI capture completed using the downloaded Windows executable ($env:BDM_HEAD_SHA). This is not interactive target-hardware validation." >> $env:GITHUB_STEP_SUMMARY
-      - name: Record incomplete Windows GUI capture
-        if: steps.windows_gui.outcome == 'failure'
-        shell: pwsh
-        run: |
-          "Native Windows GUI capture did not complete; this run cannot be counted as GUI acceptance. See the GUI step and diagnostic logs." >> $env:GITHUB_STEP_SUMMARY
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        run: ./scripts/bdm_windows_gui.ps1
+      - name: Upload Windows GUI evidence
         if: always() && steps.windows_gui.outcome != 'skipped' && steps.windows_gui.outcome != 'cancelled'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: bdm-windows-gui-smoke
           path: |
             ${{ runner.temp }}/bdm-windows-gui/*.png
             ${{ runner.temp }}/bdm-windows-gui/capture.complete
             ${{ runner.temp }}/bdm-windows-gui/logs/*.log
-          if-no-files-found: ignore
+            ${{ runner.temp }}/bdm-windows-gui/gui.json
+          if-no-files-found: error
+      - name: Record unavailable Windows GUI evidence
+        if: failure()
+        shell: pwsh
+        run: |
+          "Windows GUI 截图验收未通过。请检查包校验、窗口启动、图像检查和证据上传步骤；构建成功不能替代本项。" >> $env:GITHUB_STEP_SUMMARY
+
+  v5-mixed-soak-7200:
+    # Keep the historical name on PRs for tools auditing old and new routine CI.
+    name: ${{ startsWith(github.ref, 'refs/heads/validation/bdm-v6-soak/') && 'v6-mixed-soak-7200' || 'v5-mixed-soak-7200' }}
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'haotemans/booru-dataset-manager' &&
+      (startsWith(github.ref, 'refs/heads/validation/bdm-v5-soak/') ||
+       startsWith(github.ref, 'refs/heads/validation/bdm-v6-soak/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Bind one candidate, harness and CI run before building
+        id: bind
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/bdm-mixed-soak"
+          mkdir "$evidence"
+          suite="$(bash .github/scripts/soak-suite.sh)"
+          echo "suite=$suite" >> "$GITHUB_OUTPUT"
+          {
+            printf 'repository=%s\nref=%s\nrun_id=%s\nattempt=%s\n' "$GITHUB_REPOSITORY" "$GITHUB_REF" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            git log -1 --format='candidate_and_harness=%H tree=%T'
+            sha256sum Cargo.lock scripts/bdm_{mixed,daemon}_soak.py scripts/bdm_verify_mixed_soak.py
+            uname -a
+            lscpu || { echo "lscpu unavailable; available processors:"; nproc; }
+            free -b
+            df -T "$RUNNER_TEMP"
+            rustc -Vv
+            python3 -V
+          } > "$evidence/provenance.txt"
+          # Fail fast if a candidate lacks the strict integrity gate.
+          python3 scripts/bdm_verify_mixed_soak.py --help | grep -F -- '--require-integrity'
+      - name: Build candidate CLI
+        run: cargo build --locked -p bdm-agent
+      - name: Run and verify one uninterrupted two-hour synthetic workload
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/bdm-mixed-soak"
+          export TMPDIR="$RUNNER_TEMP/bdm-mixed-synthetic"
+          mkdir "$TMPDIR"
+          sha256sum target/debug/bdm > "$evidence/binary.sha256"
+          python3 -u scripts/bdm_mixed_soak.py --bdm "$PWD/target/debug/bdm" \
+            --seconds 7200 --interval 10 --export-every 4 | tee "$evidence/run.jsonl"
+          sha256sum -c "$evidence/binary.sha256"
+          python3 scripts/bdm_verify_mixed_soak.py "$evidence/run.jsonl" \
+            --seconds 7200 --export-every 4 --require-integrity \
+            --binary-sha256 "$(cut -d ' ' -f 1 "$evidence/binary.sha256")" > "$evidence/verified.tmp"
+          mv "$evidence/verified.tmp" "$evidence/verified.json"
+          cat "$evidence/verified.json"
+      - name: Keep the receipt even on failure; do not upload the test gallery
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ${{ steps.bind.outputs.suite }}-7200-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/bdm-mixed-soak/provenance.txt
+            ${{ runner.temp }}/bdm-mixed-soak/binary.sha256
+            ${{ runner.temp }}/bdm-mixed-soak/run.jsonl
+            ${{ runner.temp }}/bdm-mixed-soak/verified.json
+          if-no-files-found: error

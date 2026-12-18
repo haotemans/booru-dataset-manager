@@ -163,6 +163,7 @@ fn begin_finish(
                 metadata,
                 image: None,
                 is_error,
+                vision_tag_vocabulary: None,
             }));
         }
         if state != "bundle" {
@@ -288,6 +289,16 @@ fn finish(
         metadata["next"] = json!({"operation":"work_next","tool":"bdm_work_next","job_id":job_id,"required":["owner","request_id"],"hint":"Use a new request_id to advance within this authorized job. If no item is available, inspect job status instead of busy-polling."});
     }
     if is_error {
+        // Expose the failing phase and its existing public classification
+        // without asking clients to log nested annotations, text or IDs.
+        metadata["failed_step"] = json!(if annotation.is_some() {
+            "annotation"
+        } else {
+            "assessment"
+        });
+        if let Some(kind) = last.metadata.get("error_kind") {
+            metadata["error_kind"] = kind.clone();
+        }
         metadata["hint"]=json!("Assessment and annotation are ordered separate writes. Keep any saved assessment/caption; follow next for the failed/missing step. Never claim both phases rolled back.");
     }
     // Only cache a completed child outcome. Busy/ambiguous/in-flight work stays
@@ -304,6 +315,7 @@ fn finish(
         metadata,
         image: None,
         is_error,
+        vision_tag_vocabulary: None,
     })
 }
 
@@ -644,6 +656,12 @@ mod tests {
         let rejected = s.execute("work_finish", input.clone());
         assert!(rejected.is_error);
         assert_eq!(rejected.metadata["assessment_saved"], true);
+        assert_eq!(
+            rejected.metadata["annotation"]["error_kind"],
+            "invalid_request"
+        );
+        assert_eq!(rejected.metadata["error_kind"], "invalid_request");
+        assert_eq!(rejected.metadata["failed_step"], "annotation");
         assert_eq!(rejected.metadata["next_stage"], "annotation");
         assert!(rejected.metadata.get("next_item").is_none());
         assert_eq!(std::fs::read(m.path.with_extension("txt")).ok(), before);

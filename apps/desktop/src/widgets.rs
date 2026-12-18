@@ -13,6 +13,16 @@ pub fn primary(ui: &mut Ui, label: &str) -> Response {
     )
 }
 
+fn enabled_click(ui: &Ui) -> Sense {
+    // In egui 0.29 a disabled custom widget with click sense can still enter
+    // Tab traversal and strand focus. Keep it hoverable for its disabled hint.
+    if ui.is_enabled() {
+        Sense::click()
+    } else {
+        Sense::hover()
+    }
+}
+
 /// A shared, compact vector control for image tools. Keep the accessible name
 /// even when the toolbar only displays an icon.
 pub fn tool_button(ui: &mut Ui, kind: &str, label: &str, selected: bool) -> Response {
@@ -33,7 +43,7 @@ fn tool_control(ui: &mut Ui, kind: &str, text: &str, name: &str, selected: bool)
     } else {
         galley.size().x + 38.0
     };
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), enabled_click(ui));
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
     let color = if ui.is_enabled() {
@@ -192,9 +202,26 @@ pub fn icon_button(ui: &mut Ui, kind: &str, label: &str, selected: bool) -> Resp
     response.on_hover_text(label)
 }
 
-pub fn nav_button(ui: &mut Ui, kind: &str, label: &str, selected: bool) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
+pub fn nav_button(
+    ui: &mut Ui,
+    kind: &str,
+    label: &str,
+    selected: bool,
+    expanded: bool,
+) -> Response {
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 38.0));
+    let response = ui.interact(
+        rect,
+        egui::Id::new(("bdm_navigation", kind)),
+        Sense::click(),
+    );
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
     response.widget_info(|| {
+        if kind == "sidebar" {
+            return egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label);
+        }
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
             ui.is_enabled(),
@@ -218,10 +245,28 @@ pub fn nav_button(ui: &mut Ui, kind: &str, label: &str, selected: bool) -> Respo
     } else {
         MUTED
     };
+    let anchor = if expanded {
+        let center = pos2(rect.left() + 19.0, rect.center().y);
+        ui.painter().text(
+            center + vec2(18.0, 0.0),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(13.0),
+            if selected { ACCENT } else { INK },
+        );
+        center
+    } else {
+        rect.center()
+    };
+    let glyph = match (kind, expanded) {
+        ("sidebar", true) => "back",
+        ("sidebar", false) => "forward",
+        _ => kind,
+    };
     icon(
         ui,
-        Rect::from_center_size(rect.center(), vec2(18.0, 18.0)),
-        kind,
+        Rect::from_center_size(anchor, vec2(18.0, 18.0)),
+        glyph,
         color,
     );
     response
@@ -230,7 +275,7 @@ pub fn nav_button(ui: &mut Ui, kind: &str, label: &str, selected: bool) -> Respo
 }
 
 pub fn segment(ui: &mut Ui, label: &str, selected: bool, width: f32) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), enabled_click(ui));
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
@@ -699,6 +744,13 @@ pub fn icon(ui: &Ui, rect: Rect, kind: &str, color: Color32) {
                 line((0.25, y), (0.75, y));
             }
         }
+        "quality" => {
+            line((0.12, 0.12), (0.12, 0.88));
+            line((0.12, 0.88), (0.88, 0.88));
+            line((0.32, 0.70), (0.32, 0.50));
+            line((0.54, 0.70), (0.54, 0.25));
+            line((0.76, 0.70), (0.76, 0.38));
+        }
         "image" => {
             p.rect_stroke(rect.shrink(1.0), 3.0, Stroke::new(1.5_f32, color));
             p.circle_filled(at(0.7, 0.3), 2.5, color);
@@ -870,7 +922,7 @@ mod navigation_tests {
         let draw = |id: &mut egui::Id, selected| {
             ctx.run(Default::default(), |ctx| {
                 egui::SidePanel::left("navigation").show(ctx, |ui| {
-                    *id = nav_button(ui, "artist", "画师", selected).id;
+                    *id = nav_button(ui, "artist", "画师", selected, false).id;
                 });
             })
             .shapes

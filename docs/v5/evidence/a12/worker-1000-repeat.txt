@@ -1,0 +1,12 @@
+{"kind": "preflight", "socket_guard": "EPERM", "cpu_count": 3, "per_process_address_bytes": 2147483648, "binary_sha256": "281a11bbadb8732b8d8b82cdc0a1b16633200925bbabd439126787dd604f390d", "test_sha256": "c7b91d5d32a3d5da959ef55ae2bca87420a0fc14024ecb1c17d75ffd97c75cbe", "size": 1000}
+test_worker_restart_and_replay (__main__.Stress.test_worker_restart_and_replay) ... imported 1000 unique images; job 2
+killed one worker after claim and stopped daemon abruptly
+worker item counts: [93, 88, 101, 104, 95, 102, 100, 106, 109, 102]
+ok
+
+----------------------------------------------------------------------
+Ran 1 test in 77.795s
+
+OK
+{"synthetic": true, "workers": 10, "completed": 1000, "expired_rejected": true, "replays": 10, "effective_writes": 1000, "handoff_cancel": true, "manual_protected": true, "elapsed_s": 77.647}
+{"kind": "runner_exit", "exit": 0, "executable_unchanged": true, "elapsed_seconds": 78.37, "largest_child_rss_kib": 40312}

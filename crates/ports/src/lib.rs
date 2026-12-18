@@ -58,6 +58,17 @@ pub trait MediaProvider {
         path: &std::path::Path,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<(), IngestError>;
+
+    /// Open a single credential-free original-media response without creating a
+    /// staging file. The consumer must bound the stream and validate body length,
+    /// digest and type. Unsupported adapters must never fall back to `download`.
+    fn open_preview_stream(
+        &self,
+        _post: &bdm_domain::ingest::SourcePost,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Box<dyn std::io::Read + '_>, IngestError> {
+        Err(IngestError::InvalidMedia)
+    }
 }
 
 pub trait IngestRepository {
@@ -172,6 +183,8 @@ pub enum CatalogError {
     Credentials,
     #[error("本地数据库操作失败，请检查存储目录权限和可用空间后重启。")]
     Storage,
+    #[error("数据库正在使用，请稍后再试。")]
+    DatabaseBusy,
     #[error("数据库版本不兼容，请使用匹配版本的程序。")]
     Schema,
     #[error("删除范围已变化，请关闭后重新确认。")]

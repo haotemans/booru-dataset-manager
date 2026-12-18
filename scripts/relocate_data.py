@@ -4,13 +4,15 @@ The original directory is preserved until the caller explicitly cleans it up.
 No credentials are read and no network requests are made.
 """
 import argparse
+from contextlib import closing
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
 
-from modelscope_backup import clear_refresh_schedules
+from modelscope_backup import clear_refresh_schedules, require_settled_journals
 
 
 def sha256(path):
@@ -19,6 +21,28 @@ def sha256(path):
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def require_relocatable(connection):
+    if connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_reviews'"
+    ).fetchone() and connection.execute(
+            "SELECT 1 FROM agent_reviews WHERE decision='recycled' LIMIT 1"
+    ).fetchone():
+        raise ValueError("restore recycled images in BDM before relocating the library")
+    require_settled_journals(connection)
+
+
+def require_no_repair_journals(root):
+    # An edit intent contains absolute paths and cannot be copied to a new
+    # root. Inspect directory entries, not exists(): a link may be dangling.
+    def fail(error):
+        raise error
+
+    for _, directories, files in os.walk(root, onerror=fail):
+        if any(name.casefold() == '.repair-journal.json'
+               for names in (directories, files) for name in names):
+            raise ValueError("resolve .repair-journal.json in BDM before relocating the library")
 
 
 def main():
@@ -34,29 +58,21 @@ def main():
     if staging.exists():
         raise ValueError("staging exists; inspect the previous migration first")
     database = source / "catalog.sqlite3"
-    connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
-    # Current holds protect media metadata against path rewrites. Stop
-    # before copying a large library into a staging tree that cannot commit.
-    if connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_reviews'"
-    ).fetchone() and connection.execute(
-            "SELECT 1 FROM agent_reviews WHERE decision='recycled' LIMIT 1"
-    ).fetchone():
-        connection.close()
-        raise ValueError("restore recycled images in BDM before relocating the library")
-    for table in ("import_journal", "deletion_journal"):
-        if connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]:
-            raise ValueError("recover outstanding file journals before migration")
-    shutil.copytree(source, staging, ignore=shutil.ignore_patterns(
-        "catalog.sqlite3", "catalog.sqlite3-wal", "catalog.sqlite3-shm"))
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+        require_relocatable(connection)
+        require_no_repair_journals(source)
+        shutil.copytree(source, staging, ignore=shutil.ignore_patterns(
+            "catalog.sqlite3", "catalog.sqlite3-wal", "catalog.sqlite3-shm"))
+        with closing(sqlite3.connect(staging / "catalog.sqlite3")) as snapshot:
+            connection.backup(snapshot)
+            # Another process may have started editing during the file copy.
+            require_relocatable(snapshot)
+        counts = {table: connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+                  for table in ("media", "media_sources", "collections", "collection_media",
+                                "ingest_jobs", "workflow_jobs", "text_artifacts")}
     copied = sqlite3.connect(staging / "catalog.sqlite3")
-    connection.backup(copied)
     with copied:
         clear_refresh_schedules(copied)
-    counts = {table: connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
-              for table in ("media", "media_sources", "collections", "collection_media",
-                            "ingest_jobs", "workflow_jobs", "text_artifacts")}
-    connection.close()
     backup_dir = staging / "backups"
     backup_dir.mkdir(exist_ok=True)
     backup = sqlite3.connect(backup_dir / "pre-relocation.sqlite3")
@@ -115,6 +131,10 @@ def main():
     if copied.execute("PRAGMA integrity_check").fetchone()[0] != "ok" or copied.execute("PRAGMA foreign_key_check").fetchall():
         raise ValueError("catalog integrity check failed")
     copied.close()
+    # A repair may start or finish during the copy. Never publish its
+    # temporary state, even when it has since disappeared from the source.
+    require_no_repair_journals(source)
+    require_no_repair_journals(staging)
     (staging / "relocation.json").write_text(json.dumps({
         "source": str(source), "destination": str(destination), "counts": counts,
         "verified_library_files": files, "state": "verified"

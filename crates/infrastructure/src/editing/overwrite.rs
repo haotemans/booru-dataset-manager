@@ -9,6 +9,22 @@ pub(super) fn enqueue(
     image: Option<&[u8]>,
     thumbnail: &[u8],
 ) -> Result<(), IngestError> {
+    enqueue_bytes(
+        tx,
+        previous.id,
+        &storage(serde_json::to_string(previous))?,
+        image,
+        thumbnail,
+    )
+}
+
+fn enqueue_bytes(
+    tx: &rusqlite::Transaction<'_>,
+    id: i64,
+    previous: &str,
+    image: Option<&[u8]>,
+    thumbnail: &[u8],
+) -> Result<(), IngestError> {
     storage(tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS overwrite_journal(
             media_id INTEGER PRIMARY KEY REFERENCES media(id),
@@ -17,32 +33,91 @@ pub(super) fn enqueue(
     ))?;
     storage(tx.execute(
         "INSERT INTO overwrite_journal(media_id,previous,image,thumbnail) VALUES(?1,?2,?3,?4)",
-        params![
-            previous.id,
-            storage(serde_json::to_string(previous))?,
-            image,
-            thumbnail
-        ],
+        params![id, previous, image, thumbnail],
     ))?;
     Ok(())
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RestoreV1 {
+    restore_previous: StoredMedia,
+    discard_archives: bool,
+    /// Bytes at the end of the existing image BLOB are the source download.
+    source_length: usize,
+}
+
+pub(super) fn enqueue_restore(
+    tx: &rusqlite::Transaction<'_>,
+    previous: &StoredMedia,
+    image: &[u8],
+    thumbnail: &[u8],
+    discard_archives: bool,
+    source: Option<&[u8]>,
+) -> Result<(), IngestError> {
+    let payload = if let Some(source) = source {
+        std::borrow::Cow::Owned([image, source].concat())
+    } else {
+        std::borrow::Cow::Borrowed(image)
+    };
+    let plan = RestoreV1 {
+        restore_previous: previous.clone(),
+        discard_archives,
+        source_length: source.map_or(0, <[u8]>::len),
+    };
+    enqueue_bytes(
+        tx,
+        previous.id,
+        &storage(serde_json::to_string(&plan))?,
+        Some(&payload),
+        thumbnail,
+    )
+}
+
+// Never replay a legacy conflicting write into a held directory. Keep both
+// intents intact for reconciliation without blocking unrelated catalog opens.
+const REPLAYABLE: &str = "SELECT o.media_id FROM overwrite_journal o
+    WHERE NOT EXISTS(SELECT 1 FROM deletion_journal d WHERE d.media_id=o.media_id)";
+
 impl SqliteCatalog {
-    fn pending_overwrites(&self) -> Result<bool, IngestError> {
-        let exists: bool = storage(self.connection.query_row(
+    fn has_overwrite_journal(&self) -> Result<bool, IngestError> {
+        storage(self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master
              WHERE type='table' AND name='overwrite_journal')",
             [],
             |row| row.get(0),
-        ))?;
-        if !exists {
+        ))
+    }
+
+    /// Caller holds the cross-process media lock. Never follow a link when
+    /// checking for recovery data; an unexpected entry is also a conflict.
+    pub(crate) fn require_no_pending_edit(&self, media: &StoredMedia) -> Result<(), IngestError> {
+        match fs::symlink_metadata(media.path.with_file_name(".repair-journal.json")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return storage(Err(e)),
+            Ok(_) => return Err(IngestError::Integrity),
+        }
+        if self.has_overwrite_journal()?
+            && storage(self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM overwrite_journal WHERE media_id=?1)",
+                [media.id],
+                |row| row.get::<_, bool>(0),
+            ))?
+        {
+            return Err(IngestError::Integrity);
+        }
+        Ok(())
+    }
+
+    fn pending_overwrites(&self) -> Result<bool, IngestError> {
+        if !self.has_overwrite_journal()? {
             return Ok(false);
         }
-        storage(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM overwrite_journal)",
-            [],
-            |row| row.get(0),
-        ))
+        storage(
+            self.connection
+                .query_row(&format!("SELECT EXISTS({REPLAYABLE})"), [], |row| {
+                    row.get(0)
+                }),
+        )
     }
 
     pub(crate) fn recover_overwrites_on_open(&self, read_only: bool) -> Result<(), CatalogError> {
@@ -65,8 +140,7 @@ impl SqliteCatalog {
             return Ok(());
         }
         let ids: Vec<i64> = {
-            let sql = "SELECT media_id FROM overwrite_journal";
-            let mut stmt = storage(self.connection.prepare(sql))?;
+            let mut stmt = storage(self.connection.prepare(REPLAYABLE))?;
             let rows = storage(stmt.query_map([], |row| row.get(0)))?;
             storage(rows.collect::<rusqlite::Result<Vec<_>>>())?
         };
@@ -91,7 +165,20 @@ impl SqliteCatalog {
                 [id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             ))?;
-        let previous: StoredMedia = storage(serde_json::from_str(&json))?;
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Intent {
+            Restore(RestoreV1),
+            Overwrite(StoredMedia),
+        }
+        let (previous, keep_archives, source_len) = match storage(serde_json::from_str(&json))? {
+            Intent::Restore(plan) => (
+                plan.restore_previous,
+                !plan.discard_archives,
+                plan.source_length,
+            ),
+            Intent::Overwrite(previous) => (previous, false, 0),
+        };
         let media = self.media_by_id(id)?.ok_or(IngestError::Integrity)?;
         let directory = media.path.parent().ok_or(IngestError::Storage)?;
         if previous.id != id
@@ -101,15 +188,60 @@ impl SqliteCatalog {
         {
             return Err(IngestError::Integrity);
         }
-        if let Some(bytes) = &image {
+        let image = image.as_deref();
+        let (image, archive) = if source_len > 0 {
+            let bytes = image.ok_or(IngestError::Integrity)?;
+            let split = bytes
+                .len()
+                .checked_sub(source_len)
+                .ok_or(IngestError::Integrity)?;
+            let (image, archive) = bytes.split_at(split);
+            if format!("{:x}", Sha256::digest(archive)) != media.source_sha256 {
+                return Err(IngestError::Integrity);
+            }
+            (Some(image), Some(archive))
+        } else {
+            (image, None)
+        };
+        let downloaded_after = archive.map(|_| media.source_sha256.as_str());
+        verify_recovery_files(&previous, downloaded_after)?;
+        let moved = previous.path != media.path;
+        if moved && present(&previous.path, false)? && hash(&previous.path)? != previous.sha256 {
+            return Err(IngestError::Integrity);
+        }
+        if let Some(bytes) = image {
             if format!("{:x}", Sha256::digest(bytes)) != media.sha256 {
                 return Err(IngestError::Integrity);
             }
-            if !media.path.is_file() || hash(&media.path)? != media.sha256 {
-                persist_atomic(directory, &media.path, bytes)?;
+            // Replay may see the old image, the already published result or
+            // a vacant target. A different file belongs to neither side.
+            let current = if present(&media.path, false)? {
+                let digest = hash(&media.path)?;
+                if digest != media.sha256 && (moved || digest != previous.sha256) {
+                    return Err(IngestError::Integrity);
+                }
+                Some(digest)
+            } else {
+                None
+            };
+            if let Some(archive) = archive {
+                let target =
+                    directory.join(format!("downloaded-original.{}", previous.post.file_ext));
+                if present(&target, false)? {
+                    if hash(&target)? != media.source_sha256 {
+                        return Err(IngestError::Integrity);
+                    }
+                } else {
+                    publish_new(&target, archive)?;
+                }
+            }
+            match current {
+                Some(digest) if digest == media.sha256 => {}
+                Some(_) => persist_atomic(directory, &media.path, bytes)?,
+                None => publish_new(&media.path, bytes)?,
             }
         }
-        if hash(&media.path)? != media.sha256 {
+        if !present(&media.path, false)? || hash(&media.path)? != media.sha256 {
             return Err(IngestError::Integrity);
         }
         persist_atomic(directory, &media.thumbnail, &thumbnail)?;
@@ -127,16 +259,14 @@ impl SqliteCatalog {
             if mask.is_file() {
                 storage(fs::remove_file(mask))?;
             }
-            if previous.path != media.path && previous.path.is_file() {
+            if moved && present(&previous.path, false)? {
+                if hash(&previous.path)? != previous.sha256 {
+                    return Err(IngestError::Integrity);
+                }
                 storage(fs::remove_file(&previous.path))?;
             }
         }
-        remove_preserved_originals(
-            directory,
-            &media.path,
-            &previous.post.file_ext,
-            previous.edit.as_ref(),
-        )?;
+        cleanup_after_overwrite(&previous, &media.path, keep_archives, downloaded_after)?;
         storage(
             self.connection
                 .execute("DELETE FROM overwrite_journal WHERE media_id=?1", [id]),

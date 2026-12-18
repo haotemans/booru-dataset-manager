@@ -20,6 +20,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(test)]
+mod assessment_contention_tests;
 mod crop_pair;
 
 pub(crate) const SCHEMA:&str="
@@ -732,12 +734,69 @@ fn retire_scope(
     work: i64,
     batch: bool,
 ) -> Result<usize, IngestError> {
+    // Keep single-item retirement a primary-key lookup, including in a sweep.
+    let scope = if batch {
+        "(id=?2 OR stage='local')"
+    } else {
+        "id=?2"
+    };
     storage(tx.execute(
-        "UPDATE agent_work SET stage='failed',last_error=?4,lease=NULL,owner=NULL,
+        &format!(
+            "UPDATE agent_work SET stage='failed',last_error=?3,lease=NULL,owner=NULL,
          expires=0,generation=generation+1,viewed=NULL,preview=NULL
-         WHERE job_id=?1 AND busy=0 AND (id=?2 OR (?3 AND stage='local'))",
-        params![job, work, batch, SCOPE_CHANGED],
+         WHERE job_id=?1 AND busy=0 AND {scope}"
+        ),
+        params![job, work, SCOPE_CHANGED],
     ))
+}
+
+// Only sweep live, idle leases. An owner can disconnect before seeing that its
+// media left the collection. Such a lease otherwise consumes a concurrency slot
+// and the unique media lock, even for another job. Never fence a busy writer
+// solely on membership change: its outcome must be reconciled first.
+fn retire_revoked_leases(tx: &rusqlite::Transaction<'_>) -> Result<BTreeSet<i64>, IngestError> {
+    let mut q = storage(tx.prepare(
+        "SELECT w.job_id,w.id FROM agent_work w INDEXED BY agent_expiry
+         JOIN agent_jobs j ON j.id=w.job_id
+         WHERE w.lease IS NOT NULL AND w.busy=0 AND j.state='running'
+           AND CASE WHEN json_valid(j.options) THEN
+             json_type(j.options,'$.collection_id')='integer'
+             AND json_extract(j.options,'$.collection_id')>0
+             AND NOT EXISTS(SELECT 1 FROM collection_media cm
+               WHERE cm.collection_id=json_extract(j.options,'$.collection_id')
+                 AND cm.media_id=w.media_id)
+           END",
+    ))?;
+    let revoked: Vec<(i64, i64)> = storage(
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .and_then(|rows| rows.collect()),
+    )?;
+    drop(q);
+    let mut retired = BTreeSet::new();
+    for (job, work) in revoked {
+        retire_scope(tx, job, work, false)?;
+        retired.insert(job);
+    }
+    Ok(retired)
+}
+
+// Publish the interruption and progress atomically, once per affected job.
+// A subsequent empty poll must not rewrite the entire recovery history.
+fn recover_expired_writes(tx: &rusqlite::Transaction<'_>, at: i64) -> Result<(), IngestError> {
+    let mut q = storage(tx.prepare(
+        "UPDATE agent_work SET stage='recovery_required',lease=NULL,owner=NULL,busy=0,
+         last_error='Ambiguous interrupted write: inspect current artifacts before retry'
+         WHERE busy=1 AND expires<=?1 RETURNING job_id",
+    ))?;
+    let jobs: BTreeSet<i64> = storage(
+        q.query_map([at], |r| r.get(0))
+            .and_then(|rows| rows.collect()),
+    )?;
+    drop(q);
+    for job in jobs {
+        update_progress(tx, job, None)?;
+    }
+    Ok(())
 }
 
 fn claim(repo: &mut SqliteCatalog, input: &Value) -> Result<ServiceReply, IngestError> {
@@ -783,7 +842,6 @@ pub(super) fn claim_for(
     };
     let limit = input["limit"].as_u64().unwrap_or(4).clamp(1, 16);
     let ttl = input["ttl_seconds"].as_i64().unwrap_or(600).clamp(30, 1800);
-    let at = now();
     let tx = storage(
         repo.connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
@@ -835,6 +893,11 @@ pub(super) fn claim_for(
                 .ok_or_else(|| error("lease_lost", "Claim receipt is no longer active"))?;
                 let options = serde_json::from_str(&raw).map_err(|_| IngestError::Storage)?;
                 if !collection_scope::still_member(&tx, &options, number(item, "media_id")?)? {
+                    let job = number(item, "job_id")?;
+                    if retire_scope(&tx, job, number(item, "work_id")?, false)? != 0 {
+                        update_progress(&tx, job, Some(SCOPE_CHANGED))?;
+                        storage(tx.commit())?;
+                    }
                     return Err(scope_changed());
                 }
             }
@@ -842,8 +905,25 @@ pub(super) fn claim_for(
             return Ok(ServiceReply::success(value));
         }
     }
-    storage(tx.execute("UPDATE agent_work SET stage='recovery_required',lease=NULL,owner=NULL,busy=0,last_error='Ambiguous interrupted write: inspect current artifacts before retry' WHERE busy=1 AND expires<?1",[at]))?;
-    storage(tx.execute("UPDATE agent_work SET lease=NULL,owner=NULL,viewed=NULL,preview=NULL WHERE lease IS NOT NULL AND busy=0 AND expires<?1",[at]))?;
+    let at = now();
+    recover_expired_writes(&tx, at)?;
+    storage(tx.execute("UPDATE agent_work SET lease=NULL,owner=NULL,viewed=NULL,preview=NULL WHERE lease IS NOT NULL AND busy=0 AND expires<=?1",[at]))?;
+    // Older releases could stop between recording recovery_required and
+    // finishing a job. Reconcile only stranded terminal jobs, never settled
+    // recovery history (or live jobs that still have more work).
+    let mut q = storage(tx.prepare(
+        "SELECT DISTINCT r.job_id FROM agent_work r INDEXED BY agent_recovery
+         JOIN agent_jobs j ON j.id=r.job_id
+         WHERE r.stage='recovery_required' AND j.state='running'
+           AND NOT EXISTS(SELECT 1 FROM agent_work w WHERE w.job_id=r.job_id
+             AND w.stage NOT IN ('completed','review','deferred','failed','recovery_required','cancelled'))",
+    ))?;
+    let stranded: Vec<i64> = storage(q.query_map([], |r| r.get(0)).and_then(|r| r.collect()))?;
+    drop(q);
+    for id in stranded {
+        update_progress(&tx, id, None)?;
+    }
+    let mut retired = retire_revoked_leases(&tx)?;
     let sql = claim_query(job);
     let mut q = storage(tx.prepare(&sql))?;
     let candidates: Vec<(i64, i64, i64, String, u64)> = storage(
@@ -854,7 +934,6 @@ pub(super) fn claim_for(
     )?;
     drop(q);
     let mut items = Vec::new();
-    let mut retired = BTreeSet::new();
     let mut assigned = std::collections::BTreeMap::new();
     for (id, job_id, media, raw, active) in candidates {
         let options: Value = serde_json::from_str(&raw).map_err(|_| IngestError::Storage)?;
@@ -889,6 +968,8 @@ pub(super) fn claim_for(
     for &job in &retired {
         update_progress(&tx, job, Some(SCOPE_CHANGED))?;
     }
+    // A targeted claim must not expose unrelated jobs recovered by the sweep.
+    retired.retain(|&id| job == 0 || id == job);
     let next = if items.is_empty() {
         if input["job_id"].as_i64().is_some() {
             "job_status"
@@ -918,15 +999,6 @@ pub(super) fn claim_for(
         ))?;
     }
     storage(tx.commit())?;
-    let mut q = storage(
-        repo.connection
-            .prepare("SELECT DISTINCT job_id FROM agent_work WHERE stage='recovery_required'"),
-    )?;
-    let expired: Vec<i64> = storage(q.query_map([], |r| r.get(0)).and_then(|r| r.collect()))?;
-    drop(q);
-    for job in expired {
-        finish(repo, job)?;
-    }
     Ok(ServiceReply::success(response))
 }
 
@@ -1015,7 +1087,7 @@ fn work(
         if let Some((fp,response,state,receipt_proof))=storage(repo.connection.query_row("SELECT fingerprint,response,state,lease_proof FROM agent_receipts WHERE work_id=?1 AND request_id=?2",params![id,request],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).optional())?{
             if proof!=receipt_proof{return Err(error("lease_lost","Receipt belongs to another lease"));}
             if fp!=fingerprint{return Err(error("idempotency_conflict","Use a new request_id for a correction"));}
-            if state=="complete"{let metadata:Value=serde_json::from_str(&response.unwrap()).map_err(|_|IngestError::Storage)?;let is_error=metadata["status"]=="error"||metadata.get("error").is_some();return Ok(ServiceReply{metadata,is_error,image:None});}
+            if state=="complete"{let metadata:Value=serde_json::from_str(&response.unwrap()).map_err(|_|IngestError::Storage)?;let is_error=metadata["status"]=="error"||metadata.get("error").is_some();return Ok(ServiceReply{metadata,is_error,image:None,vision_tag_vocabulary:None});}
             if state=="intent"{return Err(error("recovery_required","Previous write outcome is ambiguous; never blindly replay"));}
         }
     }
@@ -1538,17 +1610,10 @@ pub(super) fn tick_for(
     )?;
     // A dead local worker may have partially exported files. Preserve diagnosis
     // and require reconciliation rather than duplicating its side effects.
-    let mut q =
-        storage(tx.prepare("SELECT DISTINCT job_id FROM agent_work WHERE busy=1 AND expires<?1"))?;
-    let expired: Vec<i64> = storage(q.query_map([now()], |r| r.get(0)).and_then(|r| r.collect()))?;
-    drop(q);
-    storage(tx.execute("UPDATE agent_work SET stage='recovery_required',lease=NULL,owner=NULL,busy=0,last_error='Interrupted worker; inspect artifacts before resubmitting' WHERE busy=1 AND expires<?1",[now()]))?;
+    recover_expired_writes(&tx, now())?;
     let row:Option<(i64,i64,i64,String,String)>=storage(tx.query_row("SELECT w.id,w.job_id,w.media_id,j.options,w.sha FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id WHERE w.stage='local' AND j.state='running' AND (?1=0 OR w.job_id=?1) ORDER BY w.id LIMIT 1",[target],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional())?;
     let Some((id, job, media, raw, expected)) = row else {
         storage(tx.commit())?;
-        for job in expired {
-            finish(repo, job)?;
-        }
         if target != 0 {
             return Ok(json!({"processed":0}));
         }
@@ -1580,9 +1645,6 @@ pub(super) fn tick_for(
         let processed = retire_scope(&tx, job, id, export)?;
         update_progress(&tx, job, Some(SCOPE_CHANGED))?;
         storage(tx.commit())?;
-        for previous in expired {
-            finish(repo, previous)?;
-        }
         return Ok(
             json!({"processed":processed,"job_id":job,"media_id":media,"stage":"failed","error":SCOPE_CHANGED}),
         );
@@ -1593,9 +1655,6 @@ pub(super) fn tick_for(
         storage(tx.execute("UPDATE agent_work SET stage='local_running',busy=1,expires=?2 WHERE id=?1 AND stage='local'",params![id,now()+300]))?;
     }
     storage(tx.commit())?;
-    for previous in expired {
-        finish(repo, previous)?;
-    }
     let cancelled = AtomicBool::new(false);
     let done = AtomicBool::new(false);
     let outcome = std::thread::scope(|scope| {
@@ -2072,5 +2131,7 @@ fn daemon_loop(
 
 mod idle_poll;
 
+#[cfg(test)]
+mod claim_tests;
 #[cfg(test)]
 mod daemon_tests;

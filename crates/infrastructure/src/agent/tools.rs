@@ -156,6 +156,20 @@ fn original(m: &StoredMedia, settings: &Settings) -> Result<PathBuf, IngestError
     }
     Ok(path)
 }
+fn artifact_from_row(
+    r: &rusqlite::Row<'_>,
+    id: i64,
+) -> rusqlite::Result<crate::workflows::TextArtifact> {
+    Ok(crate::workflows::TextArtifact {
+        media_id: id,
+        kind: r.get(0)?,
+        content: r.get(1)?,
+        state: r.get(2)?,
+        reviewed: r.get(3)?,
+        provenance: r.get(4)?,
+    })
+}
+
 fn artifacts(
     repo: &SqliteCatalog,
     id: i64,
@@ -163,16 +177,7 @@ fn artifacts(
     let mut query = storage(repo.connection.prepare("SELECT kind,content,state,reviewed,provenance FROM text_artifacts WHERE media_id=?1 AND is_current=1"))?;
     storage(
         query
-            .query_map([id], |r| {
-                Ok(crate::workflows::TextArtifact {
-                    media_id: id,
-                    kind: r.get(0)?,
-                    content: r.get(1)?,
-                    state: r.get(2)?,
-                    reviewed: r.get(3)?,
-                    provenance: r.get(4)?,
-                })
-            })
+            .query_map([id], |r| artifact_from_row(r, id))
             .and_then(|rows| rows.collect()),
     )
 }
@@ -203,6 +208,8 @@ fn tag_rules(
     }
     Ok(rules)
 }
+pub(super) const TAG_VOCABULARY_RULE: &str = "Choose only visually supported terms. Other locally verified category-0 terms are accepted; unknown terms belong in caption prose, not forced into tags.";
+
 fn tag_vocabulary(m: &StoredMedia, rules: &bdm_domain::tags::TagRules) -> Value {
     let tags = ai::identity::verified_visual_tags(
         &m.post
@@ -212,8 +219,13 @@ fn tag_vocabulary(m: &StoredMedia, rules: &bdm_domain::tags::TagRules) -> Value 
             .collect::<Vec<_>>(),
         rules,
     );
-    json!({"source_general":tags,"rule":"Choose only visually supported terms. Other locally verified category-0 terms are accepted; unknown terms belong in caption prose, not forced into tags."})
+    json!({"source_general":tags,"rule":TAG_VOCABULARY_RULE})
 }
+pub(super) fn tag_coverage_guidance(vocabulary: &mut Value) {
+    vocabulary["reduction_guard"] = json!({"minimum_removed":5,"removed_percent":30,"comparison":"canonical baseline set; additions cannot offset removals","semantic_redundancy_verified":false});
+    vocabulary["retention_rule"] = json!("Remove redundant/synonymous concepts and broader concepts fully covered by retained specific tags, while preserving distinct visible detail. baseline_tags is a comparison set, NOT a mandatory keep list. Removing >=5 ordinary terms AND >=30% of that set blocks the entire save for review; reasons/overwrite cannot bypass this anomaly check. Small deletions are allowed but still require visual correctness. Never blindly copy contradicted terms. Edited images do not inherit stale source-image requirements.");
+}
+
 /// Source terms provide a comparison baseline for an unedited image;
 /// edited pixels require a tag result explicitly bound to that current image.
 /// Never auto-append terms: the client still has to inspect the pixels.
@@ -284,9 +296,14 @@ fn review_summary(repo: &SqliteCatalog, m: &StoredMedia) -> Result<Value, Ingest
     let Some(review) = repo.agent_review_value(m.id)? else {
         return Ok(Value::Null);
     };
-    let report = &review["report"];
-    let current = review["image_sha256"] == m.sha256;
-    let mut summary = json!({"decision":review["decision"],"current":current,"stage":report["stage"],
+    Ok(summarize_review(
+        review["image_sha256"] == m.sha256,
+        &review["decision"],
+        &review["report"],
+    ))
+}
+fn summarize_review(current: bool, decision: &Value, report: &Value) -> Value {
+    let mut summary = json!({"decision":decision,"current":current,"stage":report["stage"],
         "crop_candidate":report["crop_candidate"],"requires_final_assessment":report["stage"]=="preliminary",
         "aesthetic":report["aesthetic"],"training_suitability":report["training_suitability"],
         "reason":report["reason"].as_str().unwrap_or("").chars().take(160).collect::<String>()});
@@ -295,7 +312,7 @@ fn review_summary(repo: &SqliteCatalog, m: &StoredMedia) -> Result<Value, Ingest
         summary["human_override"] = report["human_override"].clone();
         summary["annotation_hold"] = json!(report["annotation_hold"].is_object());
     }
-    Ok(summary)
+    summary
 }
 fn page(mut rows: Vec<Value>, field: &str) -> ServiceReply {
     // Serialize each row once, counting the array brackets and commas.
@@ -388,6 +405,9 @@ pub(super) fn collections(
     )?;
     Ok(page(rows, "collections"))
 }
+mod list_page;
+#[cfg(test)]
+mod list_tests;
 pub(super) fn list(
     repo: &mut SqliteCatalog,
     settings: &Settings,
@@ -402,15 +422,10 @@ pub(super) fn list(
     } else {
         None
     };
-    let mut rows = Vec::new();
     if let Some(queue) = args.curation_queue {
         return curation::page(repo, queue, collection, args.after_id, limit);
     }
-    for m in repo.media_page(collection, args.after_id, limit)? {
-        let id = m.id;
-        let existing = artifacts(repo, id)?;
-        rows.push(json!({"id":m.id,"sha256":m.sha256,"dimensions":m.dimensions(),"keep":m.keep,"artist":m.post.tag_string_artist,"in_configured_library":checked_path(&m.path,settings).is_ok(),"caption_complete":existing.iter().any(|a|a.kind=="caption"&&a.state=="complete"&&!a.content.is_empty()),"tags_generated":existing.iter().any(|a|a.kind=="tags"&&a.is_generated_output()),"tags_complete":existing.iter().any(|a|a.kind=="tags"&&a.state=="complete"&&a.is_generated_output()),"agent_review":review_summary(repo,&m)?}));
-    }
+    let rows = list_page::rows(repo, settings, collection, args.after_id, limit)?;
     Ok(page(rows, "images"))
 }
 
@@ -476,6 +491,7 @@ pub(super) fn view(
         selection,
     )?;
     let mut data = info(repo, &m)?;
+    let mut vision_tag_vocabulary = None;
     data["view_transform"] = prepared.facts().clone();
     data["view"] = json!(if args.original {
         "complete_original"
@@ -499,8 +515,8 @@ pub(super) fn view(
             &artifacts(repo, m.id)?,
             &details
         ));
-        vocabulary["reduction_guard"] = json!({"minimum_removed":5,"removed_percent":30,"comparison":"canonical baseline set; additions cannot offset removals","semantic_redundancy_verified":false});
-        vocabulary["retention_rule"] = json!("Remove redundant/synonymous concepts and broader concepts fully covered by retained specific tags, while preserving distinct visible detail. baseline_tags is a comparison set, NOT a mandatory keep list. Removing >=5 ordinary terms AND >=30% of that set blocks the entire save for review; reasons/overwrite cannot bypass this anomaly check. Small deletions are allowed but still require visual correctness. Never blindly copy contradicted terms. Edited images do not inherit stale source-image requirements.");
+        tag_coverage_guidance(&mut vocabulary);
+        vision_tag_vocabulary = Some(super::vision::public_tag_vocabulary(&vocabulary, &rules));
         data["tag_vocabulary"] = vocabulary;
         if let Some(e) = m
             .edit
@@ -538,11 +554,12 @@ pub(super) fn view(
         json!({"action":"decide_requested_step","media_id":m.id,"expected_sha256":m.sha256,
             "hint":"Annotation: save caption/tags together using tag_vocabulary. Crop if requested: preview apply=false, inspect, then apply=true. Tiny text only: request a detail tile. Otherwise assess or continue; do not repeat the full view for the same hash."})
     };
-    let reply = prepared.reply(
+    let mut reply = prepared.reply(
         data,
         &args.preview,
         previously_seen && !args.original && args.bbox_1000_xyxy.is_none(),
     );
+    reply.vision_tag_vocabulary = vision_tag_vocabulary;
     if args.bbox_1000_xyxy.is_none() {
         settings
             .seen
@@ -1438,7 +1455,13 @@ pub(super) fn assess(
             |row| row.get::<_, String>(0)
         ))?);
     }
-    let transaction = storage(repo.connection.unchecked_transaction())?;
+    // Reserve before reading the review/deletion guards in this transaction.
+    // A deferred read-to-write upgrade can return BUSY immediately even with
+    // a busy timeout, when an independent worker already reserved the writer.
+    let transaction = storage(rusqlite::Transaction::new_unchecked(
+        &repo.connection,
+        rusqlite::TransactionBehavior::Immediate,
+    ))?;
     let prior = previous.as_ref().filter(|p| p["image_sha256"] == m.sha256);
     // A corrected structured verdict cannot be silently replaced via the legacy
     // endpoint. Recheck at the write boundary, not just before visual inference.

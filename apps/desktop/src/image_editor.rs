@@ -57,6 +57,9 @@ pub struct EditorState {
     pub texture: Option<egui::TextureHandle>,
     pub show_preview: bool,
     pub error: String,
+    pub(crate) pending_exit: Option<(usize, Option<crate::app::Dialog>)>,
+    #[cfg(test)]
+    pub(crate) discard_button: Option<Rect>,
     media_id: Option<usize>,
     pending: Option<Receiver<ResultEvent>>,
     cancel: Option<Arc<AtomicBool>>,
@@ -70,6 +73,10 @@ pub struct EditorState {
     pub redownload_button: Option<Rect>,
     #[cfg(test)]
     pub crop_ratio_choices: Vec<(usize, Rect)>,
+    #[cfg(test)]
+    pub(crate) ratio_focus: Option<egui::Id>,
+    #[cfg(test)]
+    pub(crate) repair_focus: Option<egui::Id>,
     #[cfg(test)]
     pub crop_save_button: Option<Rect>,
     #[cfg(test)]
@@ -90,6 +97,9 @@ impl Default for EditorState {
             texture: None,
             show_preview: true,
             error: String::new(),
+            pending_exit: None,
+            #[cfg(test)]
+            discard_button: None,
             media_id: None,
             pending: None,
             cancel: None,
@@ -103,6 +113,10 @@ impl Default for EditorState {
             redownload_button: None,
             #[cfg(test)]
             crop_ratio_choices: Vec::new(),
+            #[cfg(test)]
+            ratio_focus: None,
+            #[cfg(test)]
+            repair_focus: None,
             #[cfg(test)]
             crop_save_button: None,
             #[cfg(test)]
@@ -118,7 +132,17 @@ impl Drop for EditorState {
     }
 }
 impl EditorState {
+    pub(crate) fn has_draft(&self, id: usize) -> bool {
+        self.media_id == Some(id)
+            && (self.crop.selection.is_some()
+                || !self.draft.is_empty()
+                || !self.regions.is_empty()
+                || self.preview.is_some()
+                || self.active())
+    }
+
     pub fn discard(&mut self) {
+        self.pending_exit = None;
         if let Some(cancel) = &self.cancel {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -152,6 +176,7 @@ impl EditorState {
         self.regions.clear();
         self.draft.clear();
         self.error.clear();
+        self.pending_exit = None;
         self.media_id = Some(id);
         self.tool = Tool::Pan;
         self.crop.selection = None;
@@ -240,6 +265,10 @@ impl BdmApp {
     pub(crate) fn crop_ratio_buttons(&mut self, ui: &mut egui::Ui, id: usize) {
         let active = self.image_editor.visible && self.image_editor.cropping;
         let busy = self.image_editor.active() || self.image_editor.preview.is_some();
+        // A mask is bound to the current pixels. It cannot safely survive a crop save,
+        // even if the user temporarily hid the repair panel with the description tab.
+        let mask_pending =
+            !self.image_editor.regions.is_empty() || !self.image_editor.draft.is_empty();
         let mut chosen = None;
         #[cfg(test)]
         self.image_editor.crop_ratio_choices.clear();
@@ -253,7 +282,7 @@ impl BdmApp {
             for index in crop::ordered_ratios() {
                 let (name, _) = crop::RATIOS[index];
                 let button = ui
-                    .add_enabled_ui(!busy, |ui| {
+                    .add_enabled_ui(!busy && !mask_pending, |ui| {
                         crate::widgets::segment(
                             ui,
                             name,
@@ -262,6 +291,15 @@ impl BdmApp {
                         )
                     })
                     .inner;
+                let button = if mask_pending {
+                    button.on_disabled_hover_text("请先在“修复”中保存或清空选区，再切换裁剪。")
+                } else {
+                    button
+                };
+                #[cfg(test)]
+                if index == 6 {
+                    self.image_editor.ratio_focus = Some(button.id);
+                }
                 #[cfg(test)]
                 self.image_editor
                     .crop_ratio_choices
@@ -517,12 +555,12 @@ impl BdmApp {
                                         .size(12.0)
                                         .color(MUTED),
                                 );
-                                if ui
-                                    .add_enabled(
-                                        self.image_editor.draft.len() >= 3,
-                                        egui::Button::new("完成多边形"),
-                                    )
-                                    .clicked()
+                                if crate::review_ui::add_enabled_button(
+                                    ui,
+                                    self.image_editor.draft.len() >= 3,
+                                    egui::Button::new("完成多边形"),
+                                )
+                                .clicked()
                                 {
                                     self.image_editor.regions.push(MaskRegion::Polygon {
                                         points: std::mem::take(&mut self.image_editor.draft),
@@ -619,12 +657,12 @@ impl BdmApp {
                                 .size(12.0)
                                 .color(MUTED),
                         );
-                        if ui
-                            .add_enabled(
-                                real && editing::runtime(&root).is_file(),
-                                egui::Button::new("安装所选模型"),
-                            )
-                            .clicked()
+                        if crate::review_ui::add_enabled_button(
+                            ui,
+                            real && editing::runtime(&root).is_file(),
+                            egui::Button::new("安装所选模型"),
+                        )
+                        .clicked()
                         {
                             self.editor_start(ui.ctx(), id, true);
                         }
@@ -952,7 +990,14 @@ impl BdmApp {
         image: Rect,
         size: egui::Vec2,
     ) {
-        if !self.image_editor.visible || self.image_editor.saving {
+        if !ui.is_enabled()
+            || !self.image_editor.visible
+            || self.image_editor.saving
+            || self
+                .image_editor
+                .media_id
+                .is_some_and(|id| self.redownload_blocks_review(id))
+        {
             return;
         }
         if self.image_editor.cropping {
@@ -1105,11 +1150,11 @@ fn preview_is_crop(editor: &EditorState) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use bdm_ports::{CollectionRepository, IngestRepository, MediaProvider};
 
-    fn imported_app() -> (tempfile::TempDir, BdmApp, bdm_domain::ingest::StoredMedia) {
+    pub(crate) fn imported_app() -> (tempfile::TempDir, BdmApp, bdm_domain::ingest::StoredMedia) {
         imported_image((800, 800), "png")
     }
     fn imported_image(
@@ -1353,6 +1398,224 @@ mod tests {
             );
             assert_ne!(std::fs::read(&media.path).unwrap(), original);
             assert_eq!(app.prefs.confirm_image_edits, confirm);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn redownload_preview_button_reads_source_without_touching_crop_or_manual_draft() {
+        let (directory, mut app, media) = imported_app();
+        let catalog = directory.path().join("catalog.sqlite3");
+        let source = std::fs::read(&media.path).unwrap();
+        let id = media.id as usize;
+        let mut repo = bdm_infrastructure::catalog::SqliteCatalog::open(&catalog).unwrap();
+        let prepared = bdm_infrastructure::editing::native_crop_preview(
+            &media,
+            bdm_domain::editing::CropRect {
+                x: 16,
+                y: 16,
+                width: 768,
+                height: 768,
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let edited = repo.commit_repair(media.id, &prepared).unwrap();
+        assert_ne!(edited.sha256, media.sha256);
+        let before_pixels = std::fs::read(&edited.path).unwrap();
+        let before_thumb = std::fs::read(&edited.thumbnail).unwrap();
+
+        app.reload_media().unwrap();
+        app.image_editor.draft.push([32.0, 48.0]);
+        let (send, received) = mpsc::channel();
+        struct Provider {
+            source: Vec<u8>,
+            send: mpsc::Sender<Option<std::path::PathBuf>>,
+        }
+        impl MediaProvider for Provider {
+            fn posts(
+                &self,
+                _: &str,
+                _: Option<i64>,
+            ) -> Result<Vec<bdm_domain::ingest::SourcePost>, bdm_ports::IngestError> {
+                panic!("preview must not fetch a listing")
+            }
+            fn open_preview_stream(
+                &self,
+                _: &bdm_domain::ingest::SourcePost,
+                _: &AtomicBool,
+            ) -> Result<Box<dyn std::io::Read + '_>, bdm_ports::IngestError> {
+                self.send.send(None).unwrap();
+                Ok(Box::new(self.source.as_slice()))
+            }
+            #[cfg(windows)]
+            fn download(
+                &self,
+                _: &bdm_domain::ingest::SourcePost,
+                _: &std::path::Path,
+                _: &AtomicBool,
+            ) -> Result<(), bdm_ports::IngestError> {
+                panic!("Windows must not use disk staging");
+            }
+            #[cfg(target_os = "linux")]
+            fn download(
+                &self,
+                _: &bdm_domain::ingest::SourcePost,
+                to: &std::path::Path,
+                _: &AtomicBool,
+            ) -> Result<(), bdm_ports::IngestError> {
+                self.send.send(Some(to.to_path_buf())).unwrap();
+                std::fs::write(to, &self.source).map_err(|_| bdm_ports::IngestError::Storage)
+            }
+        }
+        app.media_review.original_preview_provider =
+            Some(Box::new(move || Box::new(Provider { source, send })));
+
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let render = |app: &mut BdmApp, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(1050.0, 720.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.shell(ctx),
+            )
+        };
+        let click = |app: &mut BdmApp, pos| {
+            render(app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                render(
+                    app,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    }],
+                );
+            }
+        };
+        for _ in 0..3 {
+            render(&mut app, vec![]);
+        }
+        let entry = app.image_editor.redownload_button.unwrap().center();
+        click(&mut app, entry);
+        for _ in 0..3 {
+            render(&mut app, vec![]);
+        }
+        assert!(
+            received.try_recv().is_err(),
+            "opening the chooser never downloads"
+        );
+        // The chooser authorized one working revision under the displayed
+        // source. A later cache update cannot silently start another request.
+        app.ingest.stored.get_mut(&id).unwrap().sha256 = "f".repeat(64);
+        let button = app.media_review.original_preview_button.unwrap().center();
+        click(&mut app, button);
+        assert!(received.try_recv().is_err());
+        assert!(app.media_review.original_preview_provider.is_some());
+        assert!(app.original_preview.is_some());
+        render(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(app.original_preview.is_none());
+        app.ingest.stored.get_mut(&id).unwrap().sha256 = edited.sha256.clone();
+        click(&mut app, entry);
+        for _ in 0..3 {
+            render(&mut app, vec![]);
+        }
+        let button = app.media_review.original_preview_button.unwrap().center();
+        click(&mut app, button);
+        let download_path = received
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(download_path.is_some(), cfg!(target_os = "linux"));
+        if let Some(ref path) = download_path {
+            assert!(
+                !path.starts_with(directory.path()),
+                "never stage inside catalog"
+            );
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut displayed_source_texture = false;
+        while std::time::Instant::now() < deadline && !displayed_source_texture {
+            let output = render(&mut app, vec![]);
+            displayed_source_texture = output
+                .textures_delta
+                .set
+                .iter()
+                .any(|(_, delta)| delta.image.size() == [800, 800]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            displayed_source_texture,
+            "renders the verified 800×800 source, not the 768×768 crop"
+        );
+        assert!(app.media_review.redownload.is_none());
+        if let Some(path) = download_path {
+            assert!(
+                !path.parent().unwrap().exists(),
+                "private staging is removed"
+            );
+        }
+        render(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(app.original_preview.is_none());
+        assert!(matches!(app.dialog, Some(crate::app::Dialog::Media(current)) if current == id));
+        assert_eq!(app.image_editor.draft, vec![[32.0, 48.0]]);
+        assert_eq!(repo.media_by_id(media.id).unwrap(), Some(edited.clone()));
+        assert_eq!(std::fs::read(&edited.path).unwrap(), before_pixels);
+        assert_eq!(std::fs::read(&edited.thumbnail).unwrap(), before_thumb);
+    }
+
+    #[test]
+    fn redownload_refuses_each_unsaved_pixel_draft_at_confirmation() {
+        for kind in ["mask", "polygon", "crop"] {
+            let (_directory, mut app, media) = imported_app();
+            let ctx = egui::Context::default();
+            let id = media.id as usize;
+            let original = std::fs::read(&media.path).unwrap();
+            app.request_redownload(&ctx, id);
+            // State at confirmation matters even if the initial request was clean.
+            match kind {
+                "mask" => app.image_editor.regions.push(MaskRegion::Rectangle {
+                    start: [5.0, 5.0],
+                    end: [50.0, 50.0],
+                }),
+                "polygon" => app.image_editor.draft.push([5.0, 5.0]),
+                "crop" => {
+                    app.image_editor.crop.selection = Some(Rect::from_min_max(
+                        egui::pos2(5.0, 5.0),
+                        egui::pos2(50.0, 50.0),
+                    ))
+                }
+                _ => unreachable!(),
+            }
+            app.confirm_redownload(&ctx, id);
+            assert!(app.media_review.redownload.is_none(), "{kind}");
+            assert!(app.image_editor.has_draft(id), "{kind}");
+            assert!(app.image_editor.error.contains("未保存"), "{kind}");
+            assert_eq!(std::fs::read(&media.path).unwrap(), original);
         }
     }
 

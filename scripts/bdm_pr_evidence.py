@@ -14,13 +14,21 @@ import sys
 REPO = "haotemans/booru-dataset-manager"
 REPO_ID = 1426399048
 WORKFLOW_ID = 390070228
-REQUIRED = {"check (ubuntu-latest)", "check (windows-latest)", "check-modelscope", "build-windows"}
+REQUIRED = {"check (ubuntu-latest)", "check (windows-latest)", "check-modelscope", "build-windows",
+            "windows-gui"}
 WINDOWS_STEPS = (
     "Run cargo build --release --locked -p bdm-desktop -p bdm-agent",
     "Stage Windows x64 package and bind checksums to tested commit",
     "Upload Windows package",
     "Download the just-uploaded package into an empty directory",
     "Verify retrieved payload and run the packaged CLI offline",
+    "Verify batch transfer with the downloaded Windows package",
+)
+GUI_STEPS = (
+    "Download the Windows package for GUI verification",
+    "Verify the Windows package before GUI launch",
+    "Verify native GUI capture from downloaded Windows EXE",
+    "Upload Windows GUI evidence",
 )
 
 
@@ -73,25 +81,41 @@ def inspect(pr, run, jobs, artifacts, *, number, sha, run_id):
                 "不接受混用的原始数据与字段投影")
     job_list = entries(jobs, "jobs")
     by_name = {job["name"]: job for job in job_list}
+    # This named job is reserved for an explicit dispatch on a frozen SHA.
+    # Its absence on old PRs and skip on new PRs are not soak evidence.
+    def expected_pr_result(job):
+        if job["name"] == "v5-mixed-soak-7200":
+            return job["status"] == "completed" and job["conclusion"] == "skipped"
+        return passed(job)
+
     require(REQUIRED <= by_name.keys() and len(by_name) == len(job_list)
-            and all(job["run_id"] == run_id and passed(job) for job in job_list),
+            and all(job["run_id"] == run_id and expected_pr_result(job) for job in job_list),
             "CI 作业缺失、重复、跨运行或未通过")
-    win = by_name["build-windows"]
-    if rest:
-        require(win["run_attempt"] == run["run_attempt"], "Windows 包并非本次尝试构建")
-    steps = [step["name"] for step in win["steps"] if passed(step) and step["name"] in WINDOWS_STEPS]
-    require(steps == list(WINDOWS_STEPS), "未核实 Windows 双程序构建、上传、回读和 CLI 验证")
-    packages = [a for a in entries(artifacts, "artifacts") if a["name"] == "bdm-desktop-windows"]
-    require(len(packages) == 1, "Windows 产物缺失或重名")
-    package = packages[0]
-    origin = package["workflow_run"]
-    require(origin["id"] == run_id and origin["repository_id"] == REPO_ID
-            and origin["head_repository_id"] == REPO_ID and origin["head_sha"] == sha
-            and origin["head_branch"] == branch, "产物不是此运行、仓库、分支和提交")
-    require(package["expired"] is False and type(package["id"]) is int and package["id"] > 0
-            and package["size_in_bytes"] > 0 and re.fullmatch("sha256:[0-9a-f]{64}", package["digest"]),
-            "产物过期、空文件或校验信息不完整")
+    for name, required in [("build-windows", WINDOWS_STEPS), ("windows-gui", GUI_STEPS)]:
+        job = by_name[name]
+        if rest:
+            require(job["run_attempt"] == run["run_attempt"], f"{name} 并非本次尝试")
+        steps = [step["name"] for step in job["steps"] if passed(step) and step["name"] in required]
+        require(steps == list(required), f"{name} 缺少成功步骤或顺序错误")
+    artifact_list = entries(artifacts, "artifacts")
+
+    def checked(name):
+        items = [a for a in artifact_list if a["name"] == name]
+        require(len(items) == 1, f"{name} 产物缺失或重名")
+        item = items[0]
+        origin = item["workflow_run"]
+        require(origin["id"] == run_id and origin["repository_id"] == REPO_ID
+                and origin["head_repository_id"] == REPO_ID and origin["head_sha"] == sha
+                and origin["head_branch"] == branch, f"{name} 产物不是此运行、仓库、分支和提交")
+        require(item["expired"] is False and type(item["id"]) is int and item["id"] > 0
+                and item["size_in_bytes"] > 0 and re.fullmatch("sha256:[0-9a-f]{64}", item["digest"]),
+                f"{name} 产物过期、空文件或校验信息不完整")
+        return item
+
+    package, gui = checked("bdm-desktop-windows"), checked("bdm-windows-gui-smoke")
+    require(package["id"] != gui["id"], "Windows 程序包和 GUI 证据包 ID 重复")
     return {"pr": number, "head": sha, "run": run_id, "artifact": package["id"],
+            "gui_artifact": gui["id"], "gui_digest": gui["digest"],
             "zip_digest": package["digest"], "scope": "ci_metadata_only", "event_and_attempt_checked": rest}
 
 

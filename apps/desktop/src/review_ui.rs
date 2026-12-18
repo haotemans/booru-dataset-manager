@@ -31,7 +31,8 @@ pub fn section() -> egui::Frame {
 }
 
 pub fn action(ui: &mut egui::Ui, label: &str, enabled: bool, primary: bool) -> egui::Response {
-    ui.add_enabled(
+    add_enabled_button(
+        ui,
         enabled,
         egui::Button::new(
             RichText::new(label)
@@ -50,6 +51,20 @@ pub fn action(ui: &mut egui::Ui, label: &str, enabled: bool, primary: bool) -> e
         ))
         .rounding(6.0),
     )
+}
+
+pub(crate) fn add_enabled_button(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    button: egui::Button<'_>,
+) -> egui::Response {
+    // Stock egui buttons also participate in Tab traversal unless a disabled
+    // button is explicitly drawn with hover-only sense.
+    if enabled && ui.is_enabled() {
+        ui.add(button)
+    } else {
+        ui.add_enabled(false, button.sense(egui::Sense::hover()))
+    }
 }
 
 pub fn decision(

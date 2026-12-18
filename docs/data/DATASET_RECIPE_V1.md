@@ -177,3 +177,35 @@ After a crash, an unpublished `.bdm-part-*`
 directory may remain. It is never included or deleted automatically. Inspect
 unexpected files rather than treating them as export data. To abandon an
 interrupted export, retain it for inspection and use a new empty directory.
+
+### 预检训练桶分布（只读）
+
+在 CLI 的 `gallery_recipe` 或 MCP 的 `bdm_gallery_recipe` 调用中使用
+`action: "inspect"`，并在请求顶层添加 `"include_training_buckets": true`。
+`bdm schema gallery_recipe` 可查看请求 Schema。该字段默认为 `false`，默认预检
+响应不变，导出会忽略该字段。可选的响应 `training_bucket_projection` 对
+768、1024、1536、2048
+四个**备选**训练分辨率分别统计。它使用通过预检的工作图在图库登记的当前尺寸
+（已编辑时取编辑尺寸），套用现有 no-upscale、32 像素对齐的训练器算法，
+不解码、裁剪、缩放、复制图片，也不重新选择构图。
+
+- `bins` 按实际计算的 `width`、`height` 排序，每桶的 `train`、`validation` 沿用全库关系图冻结的划分。
+- `unbucketed` 是该档位下因尺寸、最低短边、最低像素数或二次分桶复核等约束不能投桶的已入选图片数。它不是导出失败数，不会过滤原尺寸导出。
+- `trainer_trimmed` 是几何计算中训练器还需要裁去边缘像素的图片数；它是已入桶图片的子集，不代表允许执行裁剪。
+- 每档的桶内总数加 `unbucketed` 等于 `planned`。不要将四档相加，也不要将预测当作实际训练批次利用率或性能。结果不改变 V1 冻结摘要、分片、重启回执或文件布局。
+
+### 按已保存数据集修订冻结训练文本
+
+在 CLI `gallery_recipe` 或 MCP `bdm_gallery_recipe` 中，先读取 `dataset get` 返回的数据集 ID 和修订号，再用以下范围代替 `all_kept` 或 `media_ids`：
+
+```json
+{"dataset":{"id":12,"expected_revision":4}}
+```
+
+其余请求仍声明 `action`、独立输出目录、训练配方等；先 `inspect`，确认后才传回同一设置与 `expected_selection_sha256` 执行 `export`。范围三选一。只处理这个数据集的已保留成员；发现待处理/失效成员或活动租约时停止，不挪用其他数据集的文字。数据集或成员文字变化、与源不再一致的文字覆盖、预检后的媒体变化均须重新检查，不覆盖已经冻结的目录。先写入分片、最终 `manifest.json` 成功才算交付。
+
+`Custom` Tag 用于采样 Tag；`Custom` Caption 作为一条手工描述使用 `short_caption` 槽，不悄悄混入全局长文。`Blank` 总是显式排除该成员字段。只有 `Inherit` 才使用现有全局已验证字段。全局保留审批、Tag 证明、区域校验和分组不放宽。没有合格文本的权重模式不可参与采样。
+
+训练器通过各分片配方回执的 `samples[].text` 获取实际冻结采样文字；现有 `images/*.txt` 仍是全局 Tag 与离线快照的来源证据，不代表数据集文字。回执提供数据集版本及每个样本的文字修订。这个选项不修改图库原件、全局 Caption/Tag 或侧车文件，不为每种文字复制图库原件，也不是自动中英文识别或双语采样。不同训练包依然是用户明确请求生成的独立输出副本。
+
+带 `dataset` 的 CLI 通过只读核验现有图库身份，不启动其他文件恢复；现有 MCP 会话也在执行这项操作时禁用隐式恢复。这个保证不改变独立启动已有写权限 MCP 宿主或不带 `dataset` 的旧命令的初始化行为。待恢复的图片操作应先在原流程显式处理。

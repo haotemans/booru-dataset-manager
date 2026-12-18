@@ -237,7 +237,7 @@ fn operation_tool(operation: &str) -> &'static str {
 #[tool_router]
 impl AgentServer {
     #[tool(
-        description = "Queue a tag download once and prepare only newly imported IDs for curation. Submit with request_id and query. Daemon runs the queue; without it call advance for this download_id. Status returns job_id and counts. Default is local dedup, quality, preferences then Agent triage. Google uploads require explicit permission and max_uploads. Never deletes, crops or exports automatically."
+        description = "Queue a tag download once and prepare only newly imported IDs for curation. preview_recipe validates portable screening thresholds without starting work or granting permissions. Submit with request_id and query. Status returns the saved recipe. Daemon runs the queue; without it call advance for this download_id. Status returns job_id and counts. Default is local dedup, quality, preferences then Agent triage. Google uploads require explicit permission and max_uploads. Never deletes, crops or exports automatically."
     )]
     async fn bdm_pipeline(&self, Parameters(args): Parameters<Pipeline>) -> CallToolResult {
         self.execute_operation("pipeline".into(), json!(args)).await
@@ -493,7 +493,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Inspect or export a resumable training recipe with global partitioning. Export requires the reviewed selection SHA and an isolated destination."
+        description = "Inspect or export a resumable training recipe with global partitioning. Optionally select an exact saved dataset revision with scoped text. Export requires the reviewed selection SHA and an isolated destination."
     )]
     async fn bdm_gallery_recipe(
         &self,

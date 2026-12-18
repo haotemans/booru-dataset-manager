@@ -22,6 +22,22 @@ fn timestamp() -> u128 {
         .as_millis()
 }
 
+pub(crate) fn utc_time_label() -> String {
+    let seconds = (timestamp() / 1000) % 86_400;
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+pub(crate) fn desktop_log_path() -> Option<PathBuf> {
+    DIAGNOSTICS
+        .get()
+        .map(|state| state.directory.join("desktop.log"))
+}
+
 pub(crate) fn install(directory: &Path) -> io::Result<()> {
     fs::create_dir_all(directory)?;
     let path = directory.join("desktop.log");

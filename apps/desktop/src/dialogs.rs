@@ -7,10 +7,58 @@ use crate::{
 use eframe::egui::{self, vec2, Color32, RichText, Sense};
 
 impl BdmApp {
+    fn finish_media_exit(&mut self, id: usize) {
+        self.clear_review_original();
+        self.media_review.reset_canvas();
+        self.image_editor.discard();
+        if self.dialog.is_none() && !self.pending_deletion.is_empty() {
+            self.open_deletion_review(Some(id));
+        }
+        self.form_error.clear();
+    }
+
     pub fn show_dialog(&mut self, ctx: &egui::Context) {
         let Some(dialog) = self.dialog.take() else {
             return;
         };
+        // Keep the original image and its draft bound together while the user decides.
+        // Never feed navigation shortcuts or clicks through the confirmation to the canvas.
+        if let Some((from, next)) = self.image_editor.pending_exit.take() {
+            if matches!(dialog, Dialog::Media(id) if from == id) {
+                let mut stay =
+                    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                let mut discard = false;
+                egui::Window::new("有尚未保存的图片编辑")
+                    .id(egui::Id::new("review_discard_edits"))
+                    .order(egui::Order::Foreground)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        ui.label(self.media_name(from));
+                        ui.label("离开将丢弃未保存的裁剪、蒙版或修复预览。");
+                        ui.horizontal(|ui| {
+                            stay |= ui.button("继续编辑").clicked();
+                            let button = ui.button("放弃编辑并离开");
+                            #[cfg(test)]
+                            {
+                                self.image_editor.discard_button = Some(button.rect);
+                            }
+                            discard = button.clicked();
+                        });
+                    });
+                if discard && !stay {
+                    self.dialog = next;
+                    self.finish_media_exit(from);
+                } else {
+                    if !stay {
+                        self.image_editor.pending_exit = Some((from, next));
+                    }
+                    self.dialog = Some(dialog);
+                }
+                return;
+            }
+        }
         let title = match &dialog {
             Dialog::Add => {
                 if self.catalog.kind == Some(bdm_domain::catalog::CollectionKind::Query) {
@@ -125,8 +173,7 @@ impl BdmApp {
                     ui.add_space(8.0);
                 });
         }
-        if self.media_review.redownload_notice.is_none()
-            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        if !self.original_source_popup_visible() && ctx.input(|i| i.key_pressed(egui::Key::Escape))
         {
             close = true;
         }
@@ -155,12 +202,13 @@ impl BdmApp {
                 self.api_profiles.load_error = None;
             }
             if let Dialog::Media(id) = dialog {
-                self.clear_review_original();
-                self.media_review.reset_canvas();
-                self.image_editor.discard();
-                if self.dialog.is_none() && !self.pending_deletion.is_empty() {
-                    self.open_deletion_review(Some(id));
+                if self.image_editor.has_draft(id) {
+                    self.image_editor.pending_exit = Some((id, self.dialog.take()));
+                    self.dialog = Some(Dialog::Media(id));
+                    ctx.request_repaint();
+                    return;
                 }
+                self.finish_media_exit(id);
             }
             if let Dialog::Delete { return_media } = dialog {
                 // X and Escape have exactly the same non-destructive behavior as Cancel.
