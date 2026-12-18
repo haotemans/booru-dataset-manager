@@ -1,6 +1,6 @@
 use super::*;
 use image::GenericImageView;
-use std::fs;
+use std::{fs, path::Path};
 
 fn fixture(w: u32, h: u32, color: ColorType, mut pixel: impl FnMut(u32) -> [u8; 4]) -> Vec<u8> {
     let mut buf = Vec::new();
@@ -193,9 +193,9 @@ fn overlapping_callbacks_keep_separate_volume_claims_until_close_even_on_error()
     let (_, peak) = reservation(target, ColorType::Rgb);
     // Real locks/claims and SQLite transactions, two independent OS threads,
     // with a synthetic free-space observation. We never fill a physical disk.
-    let admit = |path: &Path, n: u64| {
+    let admit = |staging: &ProjectionStaging, n: u64| {
         assert_eq!(n, peak);
-        reserve_for_test(&registry, path, n, RECOVERY_FLOOR + 2 * peak)
+        reserve_for_test(&registry, staging.path(), n, RECOVERY_FLOOR + 2 * peak)
     };
     let read = || File::open(&source).unwrap();
     let timeout = Duration::from_secs(120);
@@ -239,9 +239,9 @@ fn overlapping_callbacks_keep_separate_volume_claims_until_close_even_on_error()
             matches!(first.join().unwrap(), Err(PreviewError::Io(e)) if e.kind()==io::ErrorKind::Interrupted)
         );
         // One slot was returned on early callback error, the second is still busy.
-        let replacement = admit(&stage, peak).unwrap();
+        let replacement = admit(&staging, peak).unwrap();
         assert_eq!(
-            admit(&stage, peak).unwrap_err().kind(),
+            admit(&staging, peak).unwrap_err().kind(),
             io::ErrorKind::StorageFull
         );
         drop(replacement);
@@ -249,8 +249,8 @@ fn overlapping_callbacks_keep_separate_volume_claims_until_close_even_on_error()
         assert!(second.join().unwrap().unwrap().candidate.is_some());
     });
     // Both claims reusable without polling or TTL after the callbacks exited.
-    let one = admit(&stage, peak).unwrap();
-    let two = admit(&stage, peak).unwrap();
+    let one = admit(&staging, peak).unwrap();
+    let two = admit(&staging, peak).unwrap();
     drop((one, two));
     assert_eq!(fs::read_dir(&stage).unwrap().count(), 0);
     assert_eq!(fs::read(source).unwrap(), bytes);
@@ -272,10 +272,10 @@ fn denied_admission_creates_no_output_or_catalog_changes() {
     let result = with_admission(
         File::open(&source).unwrap(),
         &approved,
-        |path, peak| {
+        |staging, peak| {
             crate::volume_budget::reserve_for_test(
                 &tmp.path().join("registry"),
-                path,
+                staging.path(),
                 peak,
                 crate::volume_budget::RECOVERY_FLOOR + peak - 1,
             )
@@ -316,7 +316,7 @@ fn real_separate_linux_mounts_stage_on_selected_device_without_source_cleanup() 
     let device = |p: &Path| fs::metadata(p).unwrap().dev();
     assert_ne!(device(src.path()), device(dst.path()));
     let stage = ProjectionStaging::open(dst.path()).unwrap();
-    let lease = crate::volume_budget::reserve_existing(dst.path(), 1 << 20).unwrap();
+    let lease = stage.reserve(1 << 20).unwrap();
     let candidate = stage.create(&lease).unwrap();
     assert_eq!(candidate.metadata().unwrap().dev(), device(dst.path()));
     assert_eq!(candidate.metadata().unwrap().nlink(), 0);
@@ -331,6 +331,7 @@ fn real_separate_linux_mounts_stage_on_selected_device_without_source_cleanup() 
     })
     .unwrap();
     assert!(p.candidate.is_some());
+    assert_eq!(p.source.sha256, format!("{:x}", Sha256::digest(&bytes)));
     assert_eq!(fs::read(path).unwrap(), bytes);
     assert_eq!(fs::read_dir(src.path()).unwrap().count(), 1);
     assert_eq!(fs::read_dir(dst.path()).unwrap().count(), 0);

@@ -148,6 +148,20 @@ impl VolumeLease {
     /// Use immediately before promotion. A path is not a stable identity:
     /// re-open it, compare with the pinned directory, and verify the slot generation.
     pub fn check(&self, path: &Path) -> io::Result<()> {
+        self.check_with(path, || fs2::available_space(path))
+    }
+
+    /// PNG previews must sample the same approved directory used for allocation.
+    /// The pathname check is only a stale-selection guard, never a space probe.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn check_staging_capacity(&self, path: &Path, approved: &File) -> io::Result<()> {
+        if identity(&self.target)? != identity(approved)? {
+            return Err(invalid());
+        }
+        self.check_with(path, || Ok(staging_capacity(approved)?.1))
+    }
+
+    fn check_with(&self, path: &Path, free: impl FnOnce() -> io::Result<u64>) -> io::Result<()> {
         if identity(&self.target)? != identity(&directory(path)?)?
             || identity(&self.lock)? != identity(&slot_file(&self.root, self.slot, false)?)?
         {
@@ -181,7 +195,7 @@ impl VolumeLease {
         if !current {
             return Err(invalid());
         }
-        if fs2::available_space(path)? < RECOVERY_FLOOR {
+        if free()? < RECOVERY_FLOOR {
             return Err(ErrorKind::StorageFull.into());
         }
         Ok(())
@@ -207,13 +221,46 @@ pub(crate) fn reserve_files(
         return Err(invalid());
     }
     let block = fs2::allocation_granularity(target)?.max(1);
-    let bytes = sizes
+    reserve_existing(target, rounded_sizes(sizes, block)?)
+}
+
+fn rounded_sizes(sizes: &[u64], block: u64) -> io::Result<u64> {
+    sizes
         .iter()
         .try_fold(0u64, |sum, size| {
             sum.checked_add(size.div_ceil(block).checked_mul(block)?)
         })
-        .ok_or(ErrorKind::StorageFull)?;
-    reserve_existing(target, bytes)
+        .ok_or_else(|| ErrorKind::StorageFull.into())
+}
+
+#[cfg(target_os = "linux")]
+fn staging_capacity(dir: &File) -> io::Result<(u64, u64)> {
+    let stat = rustix::fs::fstatvfs(dir)?;
+    // f_frsize is the unit of f_bavail, not f_bsize (preferred I/O size).
+    // Do not count blocks reserved for the superuser or invent a unit.
+    checked_capacity(stat.f_frsize, stat.f_bavail)
+}
+
+#[cfg(target_os = "linux")]
+fn checked_capacity(unit: u64, available_blocks: u64) -> io::Result<(u64, u64)> {
+    if unit == 0 {
+        return Err(invalid());
+    }
+    let free = unit.checked_mul(available_blocks).ok_or_else(invalid)?;
+    Ok((unit, free))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn reserve_staging_file(
+    path: &Path,
+    approved: &File,
+    bytes: u64,
+) -> io::Result<VolumeLease> {
+    reserve_measured_at(&budget_root()?, path, approved.try_clone()?, |dir| {
+        // Both values from one fstatvfs snapshot inside the shared transaction.
+        let (unit, free) = staging_capacity(dir)?;
+        Ok((rounded_sizes(&[bytes], unit)?, free))
+    })
 }
 
 fn reserve_at(
@@ -225,7 +272,17 @@ fn reserve_at(
     if bytes > i64::MAX as u64 {
         return Err(ErrorKind::StorageFull.into());
     }
-    let pinned = directory(target)?;
+    reserve_measured_at(root, target, directory(target)?, |_| {
+        Ok((bytes, observe()?))
+    })
+}
+
+fn reserve_measured_at(
+    root: &Path,
+    target: &Path,
+    pinned: File,
+    measure: impl FnOnce(&File) -> io::Result<(u64, u64)>,
+) -> io::Result<VolumeLease> {
     if !pinned.metadata()?.is_dir() {
         return Err(invalid());
     }
@@ -304,7 +361,10 @@ fn reserve_at(
     }
 
     // Observe after serializing admissions, never use pre-lock free-space samples.
-    let free = observe()?;
+    let (bytes, free) = measure(&pinned)?;
+    if bytes > i64::MAX as u64 {
+        return Err(ErrorKind::StorageFull.into());
+    }
     if identity(&pinned)? != identity(&directory(target)?)? {
         return Err(invalid());
     }

@@ -54,23 +54,43 @@ impl ProjectionStaging {
         reject_unanchored(path)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn reserve(&self, bytes: u64) -> io::Result<VolumeLease> {
+        crate::volume_budget::reserve_staging_file(&self.path, &self.dir, bytes)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn reserve(&self, _bytes: u64) -> io::Result<VolumeLease> {
+        reject_unanchored(&self.path)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn check(&self, lease: &VolumeLease) -> io::Result<()> {
+        lease.check_staging_capacity(&self.path, &self.dir)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn check(&self, _lease: &VolumeLease) -> io::Result<()> {
+        reject_unanchored(&self.path)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn create(&self, lease: &VolumeLease) -> io::Result<File> {
-        lease.check(self.path())?;
-        lease.check_staging(&self.dir, &self.dir)?;
+        self.check(lease)?;
         let file = anonymous_in(&self.dir)?;
         lease.check_staging(&self.dir, &file)?;
-        lease.check(self.path())?;
+        self.check(lease)?;
         Ok(file)
     }
 
     #[cfg(not(target_os = "linux"))]
     pub(super) fn create(&self, _lease: &VolumeLease) -> io::Result<File> {
-        reject_unanchored(self.path())
+        reject_unanchored(&self.path)
     }
 }
 
@@ -109,7 +129,7 @@ pub(super) fn reservation([w, h]: [u32; 2], color: ColorType) -> (u64, u64) {
     // This is a policy cap, not a promise about all future PNG encoders.
     let raw = (u64::from(w) * color.samples() as u64 + 1) * u64::from(h);
     let cap = raw + raw.div_ceil(8) + (64 << 10);
-    // Reserve extra filesystem/metadata headroom; reserve_files also rounds
+    // Reserve extra filesystem/metadata headroom; admission also rounds
     // this peak up to the selected volume's allocation unit.
     (cap, cap + (64 << 10))
 }

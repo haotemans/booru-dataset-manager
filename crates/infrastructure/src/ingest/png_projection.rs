@@ -2,13 +2,12 @@
 //! ingest, filesystem-promotion, source cleanup or database path here.
 mod staging;
 use super::large_png::{LARGE_PREVIEW, MAX_EDGE};
-use crate::volume_budget::{reserve_files, VolumeLease};
+use crate::volume_budget::VolumeLease;
 use bdm_domain::training::master_downscale_projection;
 use png::{BitDepth, ColorType};
 use sha2::{Digest, Sha256};
 pub use staging::ProjectionStaging;
 use staging::{reservation, CappedWriter};
-use std::path::Path;
 use std::{
     fs::File,
     io::{self, BufRead, BufReader, Cursor, Read, Seek, Write},
@@ -235,18 +234,13 @@ pub fn with_png_projection(
     staging: &ProjectionStaging,
     consume: impl FnOnce(&mut dyn Read, &Candidate) -> io::Result<()>,
 ) -> Result<Preview, PreviewError> {
-    with_admission(
-        source,
-        staging,
-        |dir, bytes| reserve_files(dir, dir, &[bytes]),
-        consume,
-    )
+    with_admission(source, staging, ProjectionStaging::reserve, consume)
 }
 
 fn with_admission(
     mut source: File,
     staging: &ProjectionStaging,
-    admit: impl FnOnce(&Path, u64) -> io::Result<VolumeLease>,
+    admit: impl FnOnce(&ProjectionStaging, u64) -> io::Result<VolumeLease>,
     consume: impl FnOnce(&mut dyn Read, &Candidate) -> io::Result<()>,
 ) -> Result<Preview, PreviewError> {
     let _permit = LARGE_PREVIEW
@@ -280,7 +274,7 @@ fn with_admission(
     };
     let (cap, peak) = reservation(output, color);
     // Declaration order matters: unwind/early return drops the file before the lease.
-    let lease = admit(staging.path(), peak)?;
+    let lease = admit(staging, peak)?;
     let mut file = staging.create(&lease)?;
     let expected = project(
         &bytes,
@@ -312,7 +306,7 @@ fn with_admission(
     file.rewind()?;
     // The resampler no longer owns memory/CPU resources. Release before calling
     // external code so a callback can safely start a fresh projection.
-    lease.check(staging.path())?;
+    staging.check(&lease)?;
     drop(_permit);
     consume(&mut file, &candidate)?;
     drop(file);
