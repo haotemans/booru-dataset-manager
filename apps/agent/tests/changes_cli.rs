@@ -367,12 +367,18 @@ fn finish_with_next_preflights_image_output_and_replays_one_handoff() {
 
     let status = || call(root, "job_status", json!({"job_id":job}), false, 0);
     let before = status();
-    let occupied = root.join("occupied.jpg");
+    let previews = root.join("previews");
+    std::fs::create_dir(&previews).unwrap();
+    let occupied = previews.join("occupied.jpg");
     std::fs::write(&occupied, b"keep").unwrap();
     for bad in [
-        root.join("incorrect.png"),
+        previews.join("incorrect.png"),
+        previews.join("NUl.jpg"),
+        previews.join("invalid?.JPEG"),
         occupied.clone(),
-        root.join("absent").join("next.jpg"),
+        previews.join("absent").join("next.jpg"),
+        root.join("library").join("inside.jpg"),
+        root.join("ancestor.jpg"),
     ] {
         let refused = deliver("work_finish", finish.clone(), &bad, 2);
         assert_eq!(refused["error"]["code"], "cli_error", "{refused}");
@@ -383,7 +389,7 @@ fn finish_with_next_preflights_image_output_and_replays_one_handoff() {
         );
     }
     assert_eq!(std::fs::read(&occupied).unwrap(), b"keep");
-    assert!(!root.join("incorrect.png").exists());
+    assert!(!previews.join("incorrect.png").exists());
 
     // No output is historically permitted for this optional handoff. The
     // receipt survives process exit; repeat EXACT input to retrieve the same
@@ -395,7 +401,7 @@ fn finish_with_next_preflights_image_output_and_replays_one_handoff() {
     assert_ne!(next_work["work_id"], finish["work_id"]);
     let after = status();
     assert_eq!(after["progress"]["processed"], 1);
-    let next = root.join("next.JPEG");
+    let next = previews.join("next.JPEG");
     let replay = deliver("work_finish", finish, &next, 0);
     assert_eq!(replay["image_mime_type"], "image/jpeg");
     assert_eq!(&replay["next_item"]["work"], next_work);
@@ -404,6 +410,24 @@ fn finish_with_next_preflights_image_output_and_replays_one_handoff() {
         image::guess_format(&pixels).unwrap(),
         image::ImageFormat::Jpeg
     );
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&pixels)),
+        replay["next_item"]["display_preview"]["sha256"]
+    );
     assert!(image::load_from_memory(&pixels).is_ok());
-    assert_eq!(status(), after);
+    let mut after_replay = status();
+    // Reading the same preview renews its TTL. No other work field may change.
+    for (current, prior) in after_replay["items"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .zip(after["items"].as_array().unwrap())
+    {
+        if current["work_id"] == next_work["work_id"] {
+            assert!(current["expires"].as_i64().unwrap() >= prior["expires"].as_i64().unwrap());
+            current["expires"] = prior["expires"].clone();
+        }
+    }
+    assert_eq!(after_replay, after);
 }
