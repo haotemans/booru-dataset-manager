@@ -339,7 +339,7 @@ impl Panel {
                         .on_hover_text("预检图像，可选同名 TXT；确认后保留源文件")
                         .clicked()
                     {
-                        self.intake = Some(intake::Editor::new(id, rev));
+                        self.intake = Some(intake::Editor::new(id, rev, &self.scope.catalog));
                     }
                     if ui.button("刷新成员").clicked() {
                         action = Some(detail(id, None, 0));
