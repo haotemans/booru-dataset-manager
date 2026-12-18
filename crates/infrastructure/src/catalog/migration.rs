@@ -139,15 +139,38 @@ fn apply_plan(tx: &Transaction<'_>, plan: &[Migration]) -> Result<(), CatalogErr
     Ok(())
 }
 
+// The main file length can omit committed WAL pages. Query SQLite while the
+// caller's BEGIN IMMEDIATE transaction pins the committed version to back up.
+fn rollback_image_bytes(source: &Connection) -> Result<u64, CatalogError> {
+    let pages: u64 = source
+        .pragma_query_value(None, "page_count", |row| row.get(0))
+        .map_err(|_| CatalogError::Storage)?;
+    let page_size: u64 = source
+        .pragma_query_value(None, "page_size", |row| row.get(0))
+        .map_err(|_| CatalogError::Storage)?;
+    pages.checked_mul(page_size).ok_or(CatalogError::Storage)
+}
+
 // BEGIN IMMEDIATE blocks other writers from advancing the source between the
 // snapshot and the migration. Backup must read from a *separate* connection:
 // sqlite3_backup_step cannot use a source holding its own write transaction.
 fn snapshot(tx: &Transaction<'_>, applied: &[Migration], label: &str) -> Result<(), CatalogError> {
     let path = Path::new(tx.path().ok_or(CatalogError::Storage)?);
     let parent = path.parent().ok_or(CatalogError::Storage)?;
-    let tmp = tempfile::NamedTempFile::new_in(parent).map_err(|_| CatalogError::Storage)?;
     let source = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|_| CatalogError::Storage)?;
+    // The new staging database is empty, so no superseded data image is
+    // needed. Add room for one maximal page and a small journal/header;
+    // the normal recovery floor still applies. This is cooperative credit,
+    // not a guarantee against unrelated writes or an actual I/O failure.
+    const STAGING_OVERHEAD: u64 = 128 * 1024;
+    let lease = crate::volume_budget::reserve_files(
+        parent,
+        parent,
+        &[rollback_image_bytes(&source)?, STAGING_OVERHEAD],
+    )
+    .map_err(|_| CatalogError::Storage)?;
+    let tmp = tempfile::NamedTempFile::new_in(parent).map_err(|_| CatalogError::Storage)?;
     source
         .backup(DatabaseName::Main, tmp.path(), None)
         .map_err(|_| CatalogError::Storage)?;
@@ -169,6 +192,7 @@ fn snapshot(tx: &Transaction<'_>, applied: &[Migration], label: &str) -> Result<
         .sync_all()
         .map_err(|_| CatalogError::Storage)?;
     let destination = path.with_extension(format!("{label}.sqlite3"));
+    lease.check(parent).map_err(|_| CatalogError::Storage)?;
     publish(tmp, &destination).map_err(|_| CatalogError::Storage)?;
     #[cfg(unix)]
     fs::File::open(parent)
