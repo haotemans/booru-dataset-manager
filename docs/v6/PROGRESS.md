@@ -1,26 +1,27 @@
 # BDM NEXT V6 · 集成与验收进度
 
-本页固定记录 V6 集成提交 `0abfe4fc0e4b592c49c859a96636f42d95a6f86b` 的阶段快照。开工时 6.3 未能启动，按授权改用 GPT-6.2 Astra（`ultra`）；14 个独立岗位均已启动，最多六路同时运行，不等于 14 项均已验收。继承与复验方法见 [HANDOFF](HANDOFF.md)。
+本页记录集成提交 `684ff99e1a63b9ae4c5f7e48b5299ec1ffdc27dc` 的阶段快照，不是发布验收。按授权回退至 GPT-6.2 Astra（`ultra`）；14 个独立岗位实际启动，最多六路同时运行。[复验方法](HANDOFF.md)
 
 ## 已集成，未合入 main
 
-- [#133](https://github.com/haotemans/booru-dataset-manager/pull/133) 固定同一候选 SHA 的按需两小时压测入口；入口已合入，不代表 V6 已跑完两小时。
-- [#136](https://github.com/haotemans/booru-dataset-manager/pull/136) 旧库迁移前按卷预留 SQLite 回滚副本空间；不代表双物理卷 Windows 移动托管已验证。
-- [集成 CI 50227228095](https://github.com/haotemans/booru-dataset-manager/actions/runs/50227228095) 的 Windows 构建与托管 GUI 冒烟已有成功记录：[正式包 17196102294](https://github.com/haotemans/booru-dataset-manager/actions/runs/50227228095/artifacts/17196102294)、[GUI 证据 17196840519](https://github.com/haotemans/booru-dataset-manager/actions/runs/50227228095/artifacts/17196840519)。不能替代同一冻结候选三次完整 CI、交互验收或真实桌面验收。
+| PR | 当前集成范围 |
+|---|---|
+| [#133](https://github.com/haotemans/booru-dataset-manager/pull/133) · `152650a` | 只对固定 SHA 启动两小时压测的入口，尚无 V6 冻结候选长测。 |
+| [#136](https://github.com/haotemans/booru-dataset-manager/pull/136) · `0abfe4f` | 旧库迁移前预留同卷 SQLite 回滚副本空间；不是跨卷移动托管。 |
+| [#132](https://github.com/haotemans/booru-dataset-manager/pull/132) · `4ddd70a` | Windows 来源原图有界内存临时预览；尚未实机验证真实来源取图→编辑器，不替换母版。 |
+| [#137](https://github.com/haotemans/booru-dataset-manager/pull/137) · `1480393` | [私人视觉词批量预检与确认导入](ANNOTATION.md)，不是完整双语词典或双语训练导出。 |
+| [#148](https://github.com/haotemans/booru-dataset-manager/pull/148) · `684ff99` | [单张图片及可选同名 UTF-8 TXT 进入现有数据集的复制预检和导入](LOCAL_COPY_DROP.md)，保留源文件；不是原图及侧车移动。 |
 
-## 草稿及证据
+**当前 Windows 体验包：** [Actions 50235526176](https://github.com/haotemans/booru-dataset-manager/actions/runs/50235526176) · [Windows x64 包 17200055497](https://github.com/haotemans/booru-dataset-manager/actions/runs/50235526176/artifacts/17200055497) · [托管 Release GUI 冒烟 17200245919](https://github.com/haotemans/booru-dataset-manager/actions/runs/50235526176/artifacts/17200245919)。已核对该包 ZIP SHA-256：`4fe7b99402a80beb13a41472e3ed04854057d6545de84bc489a2aa34295cbe06`。Windows 构建及托管 GUI 冒烟已通过；不等于冻结候选三次完整 CI 或 Windows 实机验收。
 
-功能与修复仍分开审查：[CLI 交接 #134](https://github.com/haotemans/booru-dataset-manager/pull/134)、[编辑草稿 #135](https://github.com/haotemans/booru-dataset-manager/pull/135)、[私人词典 #137](https://github.com/haotemans/booru-dataset-manager/pull/137)、[图库导航 #138](https://github.com/haotemans/booru-dataset-manager/pull/138)、[角色变体 #139](https://github.com/haotemans/booru-dataset-manager/pull/139)、[个人筛选预设 #140](https://github.com/haotemans/booru-dataset-manager/pull/140)、[增量导出索引 #141](https://github.com/haotemans/booru-dataset-manager/pull/141)、[缩略图内存 #142](https://github.com/haotemans/booru-dataset-manager/pull/142)。以各 PR 最新 CI 和复审为准，不能作为已交付功能。
+## 草稿及未完成项
 
-[Windows 来源原图临时预览 #132](https://github.com/haotemans/booru-dataset-manager/pull/132) 仍为草稿。首版 [50224084261](https://github.com/haotemans/booru-dataset-manager/actions/runs/50224084261) 的常规 CI 已通过；与当前基线组合后的 `3ea85ce` 对应 [50227286759](https://github.com/haotemans/booru-dataset-manager/actions/runs/50227286759)，完整 Windows 检查在本次核查时尚未结束。未通过人手操作验证真实来源取图及编辑器内预览，不计入正式交付。
+- 最近审查的产品草稿仍未合入：[编辑草稿、工具焦点保护 #135](https://github.com/haotemans/booru-dataset-manager/pull/135)（`c454a74`，[CI 50234694025](https://github.com/haotemans/booru-dataset-manager/actions/runs/50234694025)）；[编辑并保存数据集独立 Caption #147](https://github.com/haotemans/booru-dataset-manager/pull/147)（`eb50316`，[草稿 CI 50234682984](https://github.com/haotemans/booru-dataset-manager/actions/runs/50234682984) 已通过，仍需核对与最新集成基线的组合）；[按明确数据集范围冻结 Caption 输出 #149](https://github.com/haotemans/booru-dataset-manager/pull/149)（`7c752d8`，[CI 50235658788](https://github.com/haotemans/booru-dataset-manager/actions/runs/50235658788)）。部分步骤通过不代表已交付。
+- 其他功能增量仍在草稿：[CLI 交接 #134](https://github.com/haotemans/booru-dataset-manager/pull/134)、[图库导航 #138](https://github.com/haotemans/booru-dataset-manager/pull/138)、[角色变体 #139](https://github.com/haotemans/booru-dataset-manager/pull/139)、[筛选预设 #140](https://github.com/haotemans/booru-dataset-manager/pull/140)、[增量导出 #141](https://github.com/haotemans/booru-dataset-manager/pull/141)、[缩略图库内存 #142](https://github.com/haotemans/booru-dataset-manager/pull/142)。
+- [#146](https://github.com/haotemans/booru-dataset-manager/pull/146) 的原子任务回执仍阻塞在 [Windows 冻结导出历史测试](https://github.com/haotemans/booru-dataset-manager/actions/runs/50228946886/job/154914103520)；不能由此推断与并发领任务或标注失败同源。[逐轮事件核验 #143](https://github.com/haotemans/booru-dataset-manager/pull/143) 只是增强验收工具；[#144](https://github.com/haotemans/booru-dataset-manager/pull/144) 的 [正式包 CLI 合成导入与原件校验](https://github.com/haotemans/booru-dataset-manager/actions/runs/50226936804/job/154907589582) 通过，但并未合入、并非 Windows 移动或 GUI 证明。
+- [#150](https://github.com/haotemans/booru-dataset-manager/pull/150)（`3530bd3`）修复未知或歧义的导入日志可能在真正报错前触发其他待恢复项发布的问题。Linux 专项回归 36 项和独立关键回归通过，仍待当前 Windows CI；不更改 Schema、不启用 2048² 母版。
+- **并发验收仍 BLOCKED。** A12 的 10 个进程、1000 项独立离线任务先在 `work_claim` 收到 `tool_failed`，另一次在 `work_annotate` 收到 `database_busy`。A08 对 `1480393` 加诊断埋点的 Linux 构建完成 10×1000，1000 次有效写入、无遗留租约；只属于合成诊断，不能代替无诊断补丁的 V6 冻结候选独立复跑。
+- **2048² 正式入库、Windows 同卷／跨卷移交及真实桌面仍 BLOCKED。** 托管 Release 工作台和审核截图、Linux 窗口和合成拖放，都不证明在 Windows 资源管理器拖入、普通图库→编辑→返回、真实来源取图、DPI、微软拼音及实体 GPU 已通过。
+- **V6 连续 7200 秒未验收。** V5 Linux 合成长测：[旧候选 `39530e1`（50128710424）](https://github.com/haotemans/booru-dataset-manager/actions/runs/50128710424)，另有 [`3f9474f`（50209691360，第 1 次）](https://github.com/haotemans/booru-dataset-manager/actions/runs/50209691360) 的 [原始产物](https://github.com/haotemans/booru-dataset-manager/actions/runs/50209691360/artifacts/17195371190)，复核为 7200.00050107 秒、720 项任务及裁剪、180 次导出共 720 张，SQLite 完整性和外键通过，终态无遗留租约。二者都不替代 V6 复验。
 
-独立证据改动也未合入：[逐轮事件核验 #143](https://github.com/haotemans/booru-dataset-manager/pull/143) 加强压测证据，不是通过记录；[下载后用正式 CLI 复验 #144](https://github.com/haotemans/booru-dataset-manager/pull/144) 的 [Windows 合成图库步骤](https://github.com/haotemans/booru-dataset-manager/actions/runs/50226936804/job/154907589582) 已成功，仅验证复制式导入、跨进程回读及合成原件不变，不验证 Windows 移动、提示词或完整 GUI。
-
-## 目前阻塞
-
-- **独立并发验收 BLOCKED。** 10 个 MCP 进程、1000 项离线任务，第一次在 `work_claim` 返回 `tool_failed`；第二次诊断运行在 `work_annotate` 报 `database_busy`。两次均未完成，不认定为同一根因。修复后需在精确候选上复跑。
-- **2048² 正式入库、Windows 移动托管 BLOCKED。** 既有尺寸预检、临时缩放或复制导入都不等于正式 2048² 母版写入，也不证明同卷／跨卷移交及断电恢复已通过。
-- **Windows 实机 BLOCKED。** 托管 Release 冒烟只记录合成窗口和截图，不证明普通图库→编辑→返回、实体 GPU、DPI 切换或微软拼音可用。Debug 证据也不顶替 Release。
-- **V6 两小时验收未完成。** V5 有两次独立的 Linux 合成长测：旧候选 `39530e1` 的 [50128710424](https://github.com/haotemans/booru-dataset-manager/actions/runs/50128710424)，和 `3f9474f` 的 [50209691360](https://github.com/haotemans/booru-dataset-manager/actions/runs/50209691360) 第 1 次尝试。后者的 [原始证据 17195371190](https://github.com/haotemans/booru-dataset-manager/actions/runs/50209691360/artifacts/17195371190) 复核为连续 7200.00050107 秒、720 项任务及裁剪、180 次导出共 720 张，SQLite 完整性和外键检查通过，终态无遗留租约。两次都不是 V6 冻结候选证据。
-
-没有冻结候选或全部 P0 验收证据，暂不建议合入 main。
+P0 尚未全部通过，暂不建议合入 main。

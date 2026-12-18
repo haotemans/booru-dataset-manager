@@ -1,3 +1,4 @@
+mod private_import;
 use crate::{app::BdmApp, model::*, theme::*, widgets::*};
 use eframe::egui::{self, vec2, RichText, Sense};
 use std::{
@@ -103,6 +104,7 @@ impl TagSummary {
 #[derive(Default)]
 pub struct TagPageState {
     private_input: String,
+    private_import: Option<private_import::Draft>,
     private_status: Option<String>,
     summary: Option<Arc<TagSummary>>,
     filtered_summary: Option<Arc<TagSummary>>,
@@ -208,12 +210,12 @@ impl BdmApp {
             self.tags.rendered_rows = 0;
         }
         if !self.demo && !self.is_capture() {
-            if ui
-                .add_enabled(
-                    !self.workflow_active() && !self.ingest_active(),
-                    egui::Button::new("解析标签与 Danbooru 别名"),
-                )
-                .clicked()
+            if private_import::action(
+                ui,
+                !self.workflow_active() && !self.ingest_active(),
+                "解析标签与 Danbooru 别名",
+            )
+            .clicked()
             {
                 if let Err(e) = self.resolve_tags(ui.ctx()) {
                     self.workflows.error = Some(e);
@@ -227,8 +229,7 @@ impl BdmApp {
                         ui.add(egui::TextEdit::singleline(&mut self.tags.private_input)
                             .desired_width(180.0).hint_text("输入本地标签"));
                         for (label, approved) in [("确认添加", true), ("移除词条", false)] {
-                            if ui.add_enabled(can_edit && !self.tags.private_input.trim().is_empty(),
-                                egui::Button::new(label)).clicked() {
+                            if private_import::action(ui, can_edit && !self.tags.private_input.trim().is_empty(), label).clicked() {
                                 let result = self.workflow_repo().and_then(|mut repo|
                                     repo.set_private_visual_tag(&self.tags.private_input, approved)
                                         .map_err(|e| e.to_string()));
@@ -243,6 +244,7 @@ impl BdmApp {
                             }
                         }
                     });
+                    private_import::show(self, ui, can_edit);
                     if let Some(status) = &self.tags.private_status {
                         ui.label(status);
                     }

@@ -1380,7 +1380,7 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn redownload_preview_button_reads_source_without_touching_crop_or_manual_draft() {
         let (directory, mut app, media) = imported_app();
@@ -1409,7 +1409,7 @@ pub(crate) mod tests {
         let (send, received) = mpsc::channel();
         struct Provider {
             source: Vec<u8>,
-            send: mpsc::Sender<std::path::PathBuf>,
+            send: mpsc::Sender<Option<std::path::PathBuf>>,
         }
         impl MediaProvider for Provider {
             fn posts(
@@ -1419,13 +1419,31 @@ pub(crate) mod tests {
             ) -> Result<Vec<bdm_domain::ingest::SourcePost>, bdm_ports::IngestError> {
                 panic!("preview must not fetch a listing")
             }
+            fn open_preview_stream(
+                &self,
+                _: &bdm_domain::ingest::SourcePost,
+                _: &AtomicBool,
+            ) -> Result<Box<dyn std::io::Read + '_>, bdm_ports::IngestError> {
+                self.send.send(None).unwrap();
+                Ok(Box::new(self.source.as_slice()))
+            }
+            #[cfg(windows)]
+            fn download(
+                &self,
+                _: &bdm_domain::ingest::SourcePost,
+                _: &std::path::Path,
+                _: &AtomicBool,
+            ) -> Result<(), bdm_ports::IngestError> {
+                panic!("Windows must not use disk staging");
+            }
+            #[cfg(target_os = "linux")]
             fn download(
                 &self,
                 _: &bdm_domain::ingest::SourcePost,
                 to: &std::path::Path,
                 _: &AtomicBool,
             ) -> Result<(), bdm_ports::IngestError> {
-                self.send.send(to.to_path_buf()).unwrap();
+                self.send.send(Some(to.to_path_buf())).unwrap();
                 std::fs::write(to, &self.source).map_err(|_| bdm_ports::IngestError::Storage)
             }
         }
@@ -1502,10 +1520,13 @@ pub(crate) mod tests {
         let download_path = received
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
-        assert!(
-            !download_path.starts_with(directory.path()),
-            "never stage inside catalog"
-        );
+        assert_eq!(download_path.is_some(), cfg!(target_os = "linux"));
+        if let Some(ref path) = download_path {
+            assert!(
+                !path.starts_with(directory.path()),
+                "never stage inside catalog"
+            );
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut displayed_source_texture = false;
         while std::time::Instant::now() < deadline && !displayed_source_texture {
@@ -1522,10 +1543,12 @@ pub(crate) mod tests {
             "renders the verified 800×800 source, not the 768×768 crop"
         );
         assert!(app.media_review.redownload.is_none());
-        assert!(
-            !download_path.parent().unwrap().exists(),
-            "private staging is removed"
-        );
+        if let Some(path) = download_path {
+            assert!(
+                !path.parent().unwrap().exists(),
+                "private staging is removed"
+            );
+        }
         render(
             &mut app,
             vec![egui::Event::Key {

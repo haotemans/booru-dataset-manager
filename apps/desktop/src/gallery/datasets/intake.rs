@@ -1,16 +1,37 @@
 //! Image decoding and SQLite writes never run on the egui thread.
 use super::{friendly, BdmApp, Scope, SqliteCatalog};
 use crate::theme::{ACCENT, DANGER, MUTED};
-use bdm_infrastructure::datasets::intake::Review;
+use bdm_infrastructure::{agent::CatalogObserver, datasets::intake::Review};
 use bdm_ports::IngestError;
 use eframe::egui;
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, TryRecvError},
+    time::SystemTime,
 };
 
 #[cfg(target_os = "linux")]
 use bdm_infrastructure::datasets::intake::{MoveReceipt, MoveReview, MoveState};
+
+type CatalogIdentity = (u64, u64, SystemTime);
+const CHANGED: &str = "当前图库已更换或身份不可验证。请关闭后重新预检。";
+
+fn connect_bound(
+    path: &Path,
+    identity: CatalogIdentity,
+    read_only: bool,
+) -> Result<SqliteCatalog, &'static str> {
+    if CatalogObserver::file_identity(path) != Some(identity) {
+        return Err(CHANGED);
+    }
+    // No implicit migration, creation or image replay before confirmation.
+    let db = SqliteCatalog::connect_existing_metadata(path, read_only)
+        .map_err(|_| "图库正忙或存在待恢复操作。请重新打开图库后再预检。")?;
+    if CatalogObserver::file_identity(path) != Some(identity) {
+        return Err(CHANGED);
+    }
+    Ok(db)
+}
 
 enum Plan {
     Copy(Review),
@@ -39,7 +60,9 @@ enum Reply {
 
 pub(super) struct Editor {
     target: (i64, i64),
+    identity: Option<CatalogIdentity>,
     path: String,
+    dropped: Option<PathBuf>,
     with_txt: bool,
     #[cfg(target_os = "linux")]
     moving: bool,
@@ -89,10 +112,12 @@ fn message(error: IngestError) -> &'static str {
 }
 
 impl Editor {
-    pub(super) fn new(id: i64, revision: i64) -> Self {
+    pub(super) fn new(id: i64, revision: i64, catalog: &Path) -> Self {
         Self {
             target: (id, revision),
+            identity: CatalogObserver::file_identity(catalog),
             path: String::new(),
+            dropped: None,
             with_txt: false,
             #[cfg(target_os = "linux")]
             moving: false,
@@ -112,8 +137,15 @@ impl Editor {
     }
 
     fn start(&mut self, app: &mut BdmApp, scope: &Scope, ctx: &egui::Context) {
-        if app.check_catalog_identity().is_err() {
-            self.error = Some("图库已变更，请重新打开。");
+        let Some(identity) = self.identity else {
+            self.error = Some(CHANGED);
+            self.preview = None;
+            return;
+        };
+        if self.identity != CatalogObserver::file_identity(&scope.catalog)
+            || app.check_catalog_identity().is_err()
+        {
+            self.error = Some(CHANGED);
             self.preview = None;
             return;
         }
@@ -122,7 +154,10 @@ impl Editor {
         let with_txt = self.with_txt;
         #[cfg(target_os = "linux")]
         let moving = self.moving;
-        let path = PathBuf::from(&self.path);
+        let path = self
+            .dropped
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&self.path));
         let minimum = app.prefs.minimum_short_side;
         let flatten = app.prefs.flatten_transparency;
         let plan = self.preview.take();
@@ -132,34 +167,41 @@ impl Editor {
         if std::thread::Builder::new()
             .name("dataset-intake".into())
             .spawn(move || {
-                let result = SqliteCatalog::connect_existing(&scope.catalog, plan.is_none())
-                    .map_err(|_| "无法打开图库。")
-                    .and_then(|mut db| match plan {
-                        #[cfg(target_os = "linux")]
-                        None if moving => db
-                            .preview_dataset_move(&scope.library, target, &path, with_txt, minimum)
-                            .map(|p| Reply::Preview(Plan::Move(p)))
-                            .map_err(message),
-                        None => db
-                            .preview_dataset_image(
-                                &scope.library,
-                                target,
-                                &path,
-                                with_txt,
-                                minimum,
-                                flatten,
-                            )
-                            .map(|p| Reply::Preview(Plan::Copy(p)))
-                            .map_err(message),
-                        #[cfg(target_os = "linux")]
-                        Some(Plan::Move(plan)) => db
-                            .move_dataset_image(plan)
-                            .map(Reply::Moved)
-                            .map_err(message),
-                        Some(Plan::Copy(plan)) => db
-                            .import_dataset_image(plan)
-                            .map(Reply::Added)
-                            .map_err(message),
+                let result =
+                    connect_bound(&scope.catalog, identity, plan.is_none()).and_then(|mut db| {
+                        match plan {
+                            #[cfg(target_os = "linux")]
+                            None if moving => db
+                                .preview_dataset_move(
+                                    &scope.library,
+                                    target,
+                                    &path,
+                                    with_txt,
+                                    minimum,
+                                )
+                                .map(|p| Reply::Preview(Plan::Move(p)))
+                                .map_err(message),
+                            None => db
+                                .preview_dataset_image(
+                                    &scope.library,
+                                    target,
+                                    &path,
+                                    with_txt,
+                                    minimum,
+                                    flatten,
+                                )
+                                .map(|p| Reply::Preview(Plan::Copy(p)))
+                                .map_err(message),
+                            #[cfg(target_os = "linux")]
+                            Some(Plan::Move(plan)) => db
+                                .move_dataset_image(plan)
+                                .map(Reply::Moved)
+                                .map_err(message),
+                            Some(Plan::Copy(plan)) => db
+                                .import_dataset_image(plan)
+                                .map(Reply::Added)
+                                .map_err(message),
+                        }
                     });
                 let _ = tx.send(result);
                 repaint.request_repaint();
@@ -172,6 +214,48 @@ impl Editor {
             self.error = Some("后台任务未能启动。");
         }
     }
+    fn handle_drop(&mut self, ctx: &egui::Context) {
+        let selection = ctx.input(|input| match input.raw.dropped_files.as_slice() {
+            [] => None,
+            [file] => Some(
+                file.path
+                    .as_ref()
+                    .filter(|path| {
+                        path.is_absolute()
+                            && path
+                                .extension()
+                                .and_then(|ext| ext.to_str())
+                                .is_some_and(|ext| {
+                                    ["png", "jpg", "jpeg", "webp"]
+                                        .iter()
+                                        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+                                })
+                    })
+                    .cloned(),
+            ),
+            _ => Some(None),
+        });
+        match selection {
+            Some(Some(path)) => {
+                #[cfg(target_os = "linux")]
+                {
+                    self.moving = false;
+                }
+                // Preserve the native PathBuf even if display text is lossy.
+                self.path = path.to_string_lossy().into_owned();
+                self.dropped = Some(path);
+                self.error = None;
+            }
+            Some(None) => {
+                self.path.clear();
+                self.dropped = None;
+                self.error =
+                    Some("一次只可拖入一张本地 PNG、JPEG 或 WebP 图片。TXT 请勾选同名读取。");
+            }
+            None => {}
+        }
+    }
+
     pub(super) fn show(&mut self, app: &mut BdmApp, scope: &Scope, ui: &mut egui::Ui) -> bool {
         ui.strong(format!("本地导入 · 训练集 #{}", self.target.0));
         if let Some(rx) = &self.worker {
@@ -275,11 +359,19 @@ impl Editor {
                     app.prefs.minimum_short_side
                 ),
             );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.path)
-                    .desired_width(ui.available_width())
-                    .hint_text("粘贴图片绝对路径"),
-            );
+            self.handle_drop(ui.ctx());
+            ui.label("拖入一张本地图片，也可粘贴绝对路径。拖入不会开始导入。");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.path)
+                        .desired_width(ui.available_width())
+                        .hint_text("粘贴图片绝对路径"),
+                )
+                .changed()
+            {
+                self.dropped = None;
+                self.error = None;
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.with_txt, "读取同名 .txt 作为本集 Caption");
                 #[cfg(target_os = "linux")]
@@ -295,5 +387,56 @@ impl Editor {
             });
         }
         close
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn dropped_intake_never_replays_edits_after_same_path_catalog_replacement() {
+        use crate::gallery::datasets::capture::Fixture;
+        let f = Fixture::new().unwrap();
+        let second = Fixture::new().unwrap();
+        let catalog = f.scope.catalog.clone();
+        let incoming = second.scope.catalog.clone();
+        let id = second.ids[0];
+        drop(f.app);
+        drop(second.app);
+        let original_id = CatalogObserver::file_identity(&catalog).unwrap();
+        let mut db = SqliteCatalog::connect_existing(&incoming, false).unwrap();
+        let media = db.media_by_id(id).unwrap().unwrap();
+        let edit = incoming.with_file_name("actually edited.png");
+        image::RgbImage::from_pixel(96, 80, image::Rgb([17, 5, 25]))
+            .save(&edit)
+            .unwrap();
+        fs::remove_file(&media.thumbnail).unwrap();
+        fs::create_dir(&media.thumbnail).unwrap();
+        assert!(db
+            .overwrite_media_from_file(media.id, &media.sha256, &edit, 1, false)
+            .is_err());
+        fs::remove_dir(&media.thumbnail).unwrap();
+        drop(db);
+        // Work with detached files, not live application connections. Both
+        // fixtures continue to hold their temporary directories for the test.
+        fs::rename(&catalog, catalog.with_file_name("previous.sqlite3")).unwrap();
+        fs::rename(&incoming, &catalog).unwrap();
+        let before = fs::read(&media.path).unwrap();
+        assert!(matches!(
+            connect_bound(&catalog, original_id, false),
+            Err(CHANGED)
+        ));
+        assert_eq!(fs::read(&media.path).unwrap(), before);
+        assert!(!media.thumbnail.exists());
+        let actual = CatalogObserver::file_identity(&catalog).unwrap();
+        assert_ne!(actual, original_id);
+        assert!(connect_bound(&catalog, actual, false).is_err());
+        assert!(!media.thumbnail.exists());
+        // Assert the case really had a pending filesystem effect, rather
+        // than passing just because an invalid edit failed before journaling.
+        drop(SqliteCatalog::connect_existing(&catalog, false).unwrap());
+        assert!(media.thumbnail.is_file());
     }
 }

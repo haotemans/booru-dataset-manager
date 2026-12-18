@@ -15,10 +15,30 @@ pub struct SqliteCatalog {
     pub(crate) media_lock: std::sync::Arc<crate::coordination::MediaLock>,
 }
 
+#[derive(Clone, Copy)]
+enum OpenPurpose {
+    General,
+    MetadataOnly,
+}
+
 impl SqliteCatalog {
     /// Fast operation connection for an initialized catalog: no migration,
     /// whole-database integrity scan, implicit file creation or backup.
     pub fn connect_existing(path: &Path, read_only: bool) -> Result<Self, CatalogError> {
+        Self::connect_operation(path, read_only, OpenPurpose::General)
+    }
+
+    /// A short desktop metadata action must not replay an unrelated image edit.
+    /// Refuse pending replay, missing catalogs and incompatible schemas instead.
+    pub fn connect_existing_metadata(path: &Path, read_only: bool) -> Result<Self, CatalogError> {
+        Self::connect_operation(path, read_only, OpenPurpose::MetadataOnly)
+    }
+
+    fn connect_operation(
+        path: &Path,
+        read_only: bool,
+        purpose: OpenPurpose,
+    ) -> Result<Self, CatalogError> {
         let flags = if read_only {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
         } else {
@@ -27,7 +47,10 @@ impl SqliteCatalog {
         let connection =
             Connection::open_with_flags(path, flags).map_err(|_| CatalogError::Storage)?;
         connection
-            .busy_timeout(Duration::from_secs(3))
+            .busy_timeout(match purpose {
+                OpenPurpose::General => Duration::from_secs(3),
+                OpenPurpose::MetadataOnly => Duration::from_millis(100),
+            })
             .map_err(|_| CatalogError::Storage)?;
         migration::require_current(&connection)?;
         connection
@@ -42,7 +65,9 @@ impl SqliteCatalog {
             connection,
             media_lock: crate::coordination::media_lock(path),
         };
-        catalog.recover_overwrites_on_open(read_only)?;
+        catalog.recover_overwrites_on_open(
+            read_only || matches!(purpose, OpenPurpose::MetadataOnly),
+        )?;
         Ok(catalog)
     }
     pub fn open(path: &Path) -> Result<Self, CatalogError> {
