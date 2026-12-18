@@ -67,6 +67,17 @@ pub struct Proposal {
     buckets: Projections,
 }
 
+// Give the desktop and other callers a stable phase for file failures. Keep
+// typed errors (especially DiskFull and DatabaseBusy) available to callers.
+fn in_export_phase<T>(phase: &'static str, result: Result<T>) -> Result<T> {
+    result.map_err(|error| match error {
+        IngestError::StorageDetails(details) => {
+            IngestError::StorageDetails(format!("{phase}：{details}"))
+        }
+        other => other,
+    })
+}
+
 impl Proposal {
     pub fn plan(&self) -> &Plan {
         &self.planned
@@ -442,6 +453,14 @@ impl Proposal {
     /// Explicitly confirms only this proposal. No path reuse, no implicit
     /// processing of interrupted jobs, and no unverified success receipt.
     pub fn export(self, repo: &mut SqliteCatalog) -> Result<Delivery> {
+        self.export_inner(repo, |_| {})
+    }
+
+    fn export_inner(
+        self,
+        repo: &mut SqliteCatalog,
+        before_receipt_publication: impl FnOnce(&Path),
+    ) -> Result<Delivery> {
         if check_layout(repo, &self.request)? != (self.catalog, self.directory) {
             return Err(IngestError::Integrity);
         }
@@ -454,15 +473,18 @@ impl Proposal {
         storage(fs::create_dir(&store))?;
         job.id = repo.new_workflow("export", job.ids.clone())?.id;
         job.export_fingerprint = self.export_fingerprint.clone();
-        super::run(repo, &mut job, &images, &AtomicBool::new(false), |_| {})?;
+        in_export_phase(
+            "写入训练文件",
+            super::run(repo, &mut job, &images, &AtomicBool::new(false), |_| {}),
+        )?;
         if job.state != "completed" || job.accepted.len() != job.ids.len() {
             return Err(IngestError::Integrity);
         }
-        let snapshot = offline_snapshot::create(&images, &store)?;
+        let snapshot = in_export_phase("生成冻结快照", offline_snapshot::create(&images, &store))?;
         if snapshot.asset_count != now.plan.assignments.len() {
             return Err(IngestError::Integrity);
         }
-        now.verify(&store, &snapshot)?;
+        in_export_phase("复验冻结快照", now.verify(&store, &snapshot))?;
         if storage(offline_snapshot::directory_identity(root))? != self.directory
             || identity(Path::new(
                 repo.connection.path().ok_or(IngestError::Integrity)?,
@@ -475,16 +497,26 @@ impl Proposal {
         let digest = ContentHash::from(<[u8; 32]>::from(Sha256::digest(&bytes)));
         let path = store.join(format!("recipe-{digest}.json"));
         guard::directory(&store)?;
-        let lease = super::budget(volume_budget::reserve_files(
-            &store,
-            &store,
-            &[bytes.len() as u64],
-        ))?;
-        let mut tmp = super::budget(tempfile::NamedTempFile::new_in(&store))?;
-        super::budget(tmp.write_all(&bytes))?;
-        super::budget(tmp.as_file().sync_all())?;
-        super::budget(lease.check(&store))?;
-        storage(tmp.persist_noclobber(&path).map_err(|e| e.error))?;
+        let lease = in_export_phase(
+            "预留配方凭据空间",
+            super::budget(volume_budget::reserve_files(
+                &store,
+                &store,
+                &[bytes.len() as u64],
+            )),
+        )?;
+        let mut tmp = in_export_phase(
+            "暂存配方凭据",
+            super::budget(tempfile::NamedTempFile::new_in(&store)),
+        )?;
+        in_export_phase("写入配方凭据", super::budget(tmp.write_all(&bytes)))?;
+        in_export_phase("同步配方凭据", super::budget(tmp.as_file().sync_all()))?;
+        in_export_phase("复核配方凭据空间", super::budget(lease.check(&store)))?;
+        before_receipt_publication(&path);
+        in_export_phase(
+            "发布配方凭据",
+            storage(tmp.persist_noclobber(&path).map_err(|e| e.error)),
+        )?;
         Ok(Delivery {
             snapshot,
             receipt: path,
