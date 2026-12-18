@@ -17,3 +17,9 @@ V6 从 `integration/bdm-v5` 的 `1351bb444fd7956572ecacfc25f95f046b4102a7` 开�
 V6 证据包为 `bdm-v6-soak-7200-<sha>-<run_id>-<attempt>`。下载核对 Artifact ID、ZIP 摘要、`provenance.txt`、二进制与脚本摘要；用该提交的 `scripts/bdm_verify_mixed_soak.py` 按 [现有步骤](../v5/CI_ACCEPTANCE.md) 复验单次 7200 秒、有效导出、数据库及终态。守护进程不中断的 Linux 合成负载与另测的中断接力须分开记。
 
 Windows 沿用同一工作流打包、回读和实际 Release EXE 冒烟；三次完整运行必须逐次完成，逐次核对精确 SHA、run、attempt、包和日志。普通托管窗口截图不证明完整鼠键操作、真实桌面 DPI、中文输入法或 Windows 跨卷移动。V4/V5 历史压测和旧包均不计 V6 最终验收。
+
+## Windows 正式包：分开记录 CLI 与桌面证据
+
+`build-windows` 的合成图库检查在下载并校验同一正式包后运行 `python -B scripts/bdm_windows_package.py verify-gallery-cli`。它从空临时目录生成两张字节相同的图片，用随包 `bdm.exe` 做复制式导入，再从新进程回读两个收藏、同一个数据库媒体 ID 和一份受管原件。检查完成时两份合成源文件和受管原件的摘要不变；校验数据库完整性、外键及试验包本身。通过收据在该次运行的摘要内，含 SHA、run、attempt、Artifact ID、ZIP 摘要和 CLI 摘要；只有实际跑过才算 `SYNTHETIC_PASS`。不上传临时图库。该检查不是 Windows 移动托管、提示词导入或 GUI 路径测试。
+
+**普通图库 → 打开已知图片 → 编辑 → 返回：目前在托管 Windows 自动验收中仍为 BLOCKED。** 现用的 `windows-gui` 启动正式包截图入口，仅证明工作台和审核采样窗口正常输出；#130 另从 Debug 诊断设置焦点并执行预检取消，不是正式包普通入口。当前 eframe 未启用 Windows 无障碍桥，图库图片没有可核验的无障碍名称；不能用盲发 Tab、预置应用状态或截图存在替代路径验证。待独立 Windows 会话按普通用户入口跑完并记录精确包和交互结果，或启用经审查的无障碍名称与激活模式后，再改此结论。
