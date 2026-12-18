@@ -93,3 +93,74 @@ pub fn show_desktop_error(message: &str) {
         )
     };
 }
+
+/// Only local fixed drives are supported for reversible file handoff. Never
+/// treat a mapped drive-letter path as an ordinary local disk.
+#[allow(unsafe_code)]
+pub fn local_fixed_drive(path: &Path) -> io::Result<()> {
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    let drive = match path.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) if d.is_ascii_alphabetic() => d,
+            _ => return Err(ErrorKind::Unsupported.into()),
+        },
+        _ => return Err(ErrorKind::InvalidInput.into()),
+    };
+    rooted_input(path)?;
+    let name = [u16::from(drive), 58, 92, 0];
+    // SAFETY: NUL-terminated drive root is live for this synchronous query.
+    if unsafe { GetDriveTypeW(name.as_ptr()) } == 3 {
+        Ok(())
+    } else {
+        Err(ErrorKind::Unsupported.into())
+    }
+}
+
+/// Move one already-open file into one already-open recovery directory. No
+/// replace, no pathname-based fallback, no delete, no cross-volume copy.
+/// Only fixed internal slot names; callers cannot supply a path or DOS device.
+#[allow(unsafe_code)]
+pub fn handoff_to_slot(file: &fs::File, directory: &fs::File, caption: bool) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FileRenameInfo, SetFileInformationByHandle};
+    // FILE_RENAME_INFO with an inline WCHAR buffer. The union starts with
+    // zero flags (ReplaceIfExists == FALSE); RootDirectory binds the lookup.
+    #[repr(C)]
+    struct Rename {
+        flags: u32,
+        root: *mut std::ffi::c_void,
+        bytes: u32,
+        name: [u16; 16],
+    }
+    let slot = if caption {
+        "source-caption"
+    } else {
+        "source-image"
+    };
+    let mut info = Rename {
+        flags: 0,
+        root: directory.as_raw_handle(),
+        bytes: (slot.len() * 2) as u32,
+        name: [0; 16],
+    };
+    for (out, unit) in info.name.iter_mut().zip(slot.encode_utf16()) {
+        *out = unit;
+    }
+    // SAFETY: the repr(C) prefix matches FILE_RENAME_INFO on 32/64-bit
+    // Windows. The synchronous call borrows both handles and the initialized,
+    // aligned name buffer for the lifetime of this call only.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfo,
+            std::ptr::from_ref(&info).cast(),
+            std::mem::size_of::<Rename>() as u32,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}

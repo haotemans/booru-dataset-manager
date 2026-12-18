@@ -1,7 +1,10 @@
 //! Image decoding and SQLite writes never run on the egui thread.
 use super::{friendly, BdmApp, Scope, SqliteCatalog};
 use crate::theme::{ACCENT, DANGER, MUTED};
-use bdm_infrastructure::{agent::CatalogObserver, datasets::intake::Review};
+use bdm_infrastructure::{
+    agent::CatalogObserver,
+    datasets::intake::{FolderReceipt, FolderReview, Review},
+};
 use bdm_ports::IngestError;
 use eframe::egui;
 use std::{
@@ -10,7 +13,7 @@ use std::{
     time::SystemTime,
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use bdm_infrastructure::datasets::intake::{MoveReceipt, MoveReview, MoveState};
 
 type CatalogIdentity = (u64, u64, SystemTime);
@@ -34,16 +37,18 @@ fn connect_bound(
 }
 
 enum Plan {
+    Folder(FolderReview),
     Copy(Review),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     Move(MoveReview),
 }
 impl Plan {
-    fn review(&self) -> &Review {
+    fn review(&self) -> Option<&Review> {
         match self {
-            Self::Copy(p) => p,
-            #[cfg(target_os = "linux")]
-            Self::Move(p) => p.copy(),
+            Self::Folder(_) => None,
+            Self::Copy(p) => Some(p),
+            #[cfg(any(target_os = "linux", windows))]
+            Self::Move(p) => Some(p.copy()),
         }
     }
     fn moving(&self) -> bool {
@@ -52,9 +57,10 @@ impl Plan {
 }
 
 enum Reply {
+    Folder(FolderReceipt),
     Preview(Plan),
     Added(i64),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     Moved(MoveReceipt),
 }
 
@@ -64,11 +70,13 @@ pub(super) struct Editor {
     path: String,
     dropped: Option<PathBuf>,
     with_txt: bool,
-    #[cfg(target_os = "linux")]
+    folder: bool,
+    folder_result: Option<FolderReceipt>,
+    #[cfg(any(target_os = "linux", windows))]
     moving: bool,
     worker: Option<Receiver<Result<Reply, &'static str>>>,
     preview: Option<Plan>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     moved: Option<MoveReceipt>,
     added: Option<i64>,
     error: Option<&'static str>,
@@ -76,6 +84,14 @@ pub(super) struct Editor {
 
 fn message(error: IngestError) -> &'static str {
     match error {
+        IngestError::Feedback {
+            code: "move_source_retained",
+            ..
+        } => "已入集，但图库文件与源图并非字节相同：不移交源文件。",
+        IngestError::Feedback {
+            code: "local_folder_limit",
+            ..
+        } => "每批最多 32 张图、源图共 512 MiB、目录最多 2048 项。请缩小范围。",
         IngestError::Feedback {
             code: "missing_local_caption",
             ..
@@ -119,9 +135,11 @@ impl Editor {
             path: String::new(),
             dropped: None,
             with_txt: false,
-            #[cfg(target_os = "linux")]
+            folder: false,
+            folder_result: None,
+            #[cfg(any(target_os = "linux", windows))]
             moving: false,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             moved: None,
             worker: None,
             preview: None,
@@ -152,7 +170,8 @@ impl Editor {
         let scope = scope.clone();
         let target = self.target;
         let with_txt = self.with_txt;
-        #[cfg(target_os = "linux")]
+        let folder = self.folder;
+        #[cfg(any(target_os = "linux", windows))]
         let moving = self.moving;
         let path = self
             .dropped
@@ -170,7 +189,19 @@ impl Editor {
                 let result =
                     connect_bound(&scope.catalog, identity, plan.is_none()).and_then(|mut db| {
                         match plan {
-                            #[cfg(target_os = "linux")]
+                            None if folder => db
+                                .preview_dataset_folder(
+                                    &scope.library,
+                                    target,
+                                    &path,
+                                    with_txt,
+                                    minimum,
+                                    flatten,
+                                )
+                                .map(|p| Reply::Preview(Plan::Folder(p)))
+                                .map_err(message),
+                            Some(Plan::Folder(p)) => Ok(Reply::Folder(db.import_dataset_folder(p))),
+                            #[cfg(any(target_os = "linux", windows))]
                             None if moving => db
                                 .preview_dataset_move(
                                     &scope.library,
@@ -192,7 +223,7 @@ impl Editor {
                                 )
                                 .map(|p| Reply::Preview(Plan::Copy(p)))
                                 .map_err(message),
-                            #[cfg(target_os = "linux")]
+                            #[cfg(any(target_os = "linux", windows))]
                             Some(Plan::Move(plan)) => db
                                 .move_dataset_image(plan)
                                 .map(Reply::Moved)
@@ -222,14 +253,14 @@ impl Editor {
                     .as_ref()
                     .filter(|path| {
                         path.is_absolute()
-                            && path
-                                .extension()
-                                .and_then(|ext| ext.to_str())
-                                .is_some_and(|ext| {
-                                    ["png", "jpg", "jpeg", "webp"]
-                                        .iter()
-                                        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
-                                })
+                            && (self.folder
+                                || path.extension().and_then(|ext| ext.to_str()).is_some_and(
+                                    |ext| {
+                                        ["png", "jpg", "jpeg", "webp"]
+                                            .iter()
+                                            .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+                                    },
+                                ))
                     })
                     .cloned(),
             ),
@@ -237,7 +268,7 @@ impl Editor {
         });
         match selection {
             Some(Some(path)) => {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 {
                     self.moving = false;
                 }
@@ -269,14 +300,15 @@ impl Editor {
                         Some("任务中断，请核对训练集、原路径和 .bdm-intake-* 恢复目录后再试。")
                 }
                 Ok(Err(e)) => self.error = Some(e),
+                Ok(Ok(Reply::Folder(receipt))) => self.folder_result = Some(receipt),
                 Ok(Ok(Reply::Preview(plan))) => self.preview = Some(plan),
                 Ok(Ok(Reply::Added(id))) => self.added = Some(id),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 Ok(Ok(Reply::Moved(receipt))) => self.moved = Some(receipt),
             }
             self.worker = None;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(receipt) = &self.moved {
             let (color, label) = match receipt.state {
                 MoveState::Quarantined => (ACCENT, "原路径已移交；备份仍在源盘，未释放空间。"),
@@ -284,6 +316,20 @@ impl Editor {
             };
             ui.colored_label(color, format!("图片 #{} 已入集。{label}", receipt.media_id));
             ui.label(format!("恢复目录：{}", receipt.recovery_dir.display()));
+            return ui.button("返回训练集").clicked();
+        }
+        if let Some(receipt) = &mut self.folder_result {
+            ui.label(format!(
+                "已处理 {}/{} 项；全部源图和 TXT 保留。",
+                receipt.completed, receipt.total
+            ));
+            if let Some((path, reason)) = receipt.stopped.take() {
+                self.error = Some(message(reason));
+                self.path = path.display().to_string();
+            }
+            if let Some(error) = self.error {
+                ui.colored_label(DANGER, format!("已停止：{} · {error}", self.path));
+            }
             return ui.button("返回训练集").clicked();
         }
         if let Some(id) = self.added {
@@ -295,8 +341,49 @@ impl Editor {
             ui.label("若图片已入库而加入训练集失败，重新预检可复用原件。");
         }
         let mut close = false;
-        if let Some(prepared) = &self.preview {
-            let plan = prepared.review();
+        if let Some(Plan::Folder(plan)) = &self.preview {
+            ui.label(format!(
+                "本层 {} 张图片；另有 {} 个非候选项（含 TXT），不递归。",
+                plan.items().len(),
+                plan.skipped()
+            ));
+            ui.label("逐项复制或复用，保留源文件；遇错即停，已入集项保留。");
+            egui::ScrollArea::vertical()
+                .max_height(180.)
+                .show(ui, |ui| {
+                    for item in plan.items() {
+                        let action = if item.duplicate().is_some() {
+                            "复用"
+                        } else {
+                            "导入或同批复用"
+                        };
+                        ui.label(format!(
+                            "{} · {} 字节 · {action}",
+                            item.path()
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy(),
+                            item.source_bytes()
+                        ));
+                        if let Some(caption) = item.caption() {
+                            ui.label(format!("本集 Caption：{caption}"));
+                        }
+                    }
+                });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("确认导入本批并保留源文件").clicked() {
+                    self.start(app, scope, ui.ctx());
+                } else if ui.button("重新选择").clicked() {
+                    self.preview = None;
+                } else if ui.button("取消").clicked() {
+                    close = true;
+                }
+            });
+        } else if let Some((prepared, plan)) = self
+            .preview
+            .as_ref()
+            .and_then(|p| p.review().map(|r| (p, r)))
+        {
             let moving = prepared.moving();
             ui.add(egui::Label::new(plan.path().display().to_string()).truncate())
                 .on_hover_text(plan.path().display().to_string());
@@ -359,13 +446,33 @@ impl Editor {
                     app.prefs.minimum_short_side
                 ),
             );
+            if ui
+                .checkbox(&mut self.folder, "导入文件夹（仅本层，保留源文件）")
+                .changed()
+            {
+                self.dropped = None;
+                self.path.clear();
+                self.error = None;
+                #[cfg(any(target_os = "linux", windows))]
+                {
+                    self.moving = false;
+                }
+            }
             self.handle_drop(ui.ctx());
-            ui.label("拖入一张本地图片，也可粘贴绝对路径。拖入不会开始导入。");
+            ui.label(if self.folder {
+                "拖入一个文件夹或粘贴其绝对路径；不会自动开始导入。"
+            } else {
+                "拖入一张本地图片，也可粘贴绝对路径。拖入不会开始导入。"
+            });
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut self.path)
                         .desired_width(ui.available_width())
-                        .hint_text("粘贴图片绝对路径"),
+                        .hint_text(if self.folder {
+                            "粘贴文件夹绝对路径"
+                        } else {
+                            "粘贴图片绝对路径"
+                        }),
                 )
                 .changed()
             {
@@ -374,8 +481,10 @@ impl Editor {
             }
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.with_txt, "读取同名 .txt 作为本集 Caption");
-                #[cfg(target_os = "linux")]
-                ui.checkbox(&mut self.moving, "入库后把所选图文移至源盘恢复目录");
+                #[cfg(any(target_os = "linux", windows))]
+                if !self.folder {
+                    ui.checkbox(&mut self.moving, "入库后把所选图文移至源盘恢复目录");
+                }
                 if ui
                     .add_enabled(!self.path.is_empty(), egui::Button::new("预检"))
                     .clicked()
