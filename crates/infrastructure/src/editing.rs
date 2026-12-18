@@ -26,6 +26,8 @@ const WORKER: &str = include_str!("../../../scripts/inpainting_worker.py");
 mod blend;
 mod mask;
 mod overwrite;
+#[cfg(any(windows, all(test, target_os = "linux")))]
+mod preview_stream;
 mod worker;
 
 pub fn model_directory(root: &Path) -> PathBuf {
@@ -1933,17 +1935,16 @@ impl SqliteCatalog {
     ) -> Result<image::RgbaImage, IngestError> {
         check_source_original_preview(shown)?;
         let expected = original_download_digest(shown)?;
-        let current_source = |verify_working: bool| -> Result<StoredMedia, IngestError> {
+        let current_source = || -> Result<StoredMedia, IngestError> {
             crate::agent::recycle::require_active(&self.connection, shown.id)?;
             let media = self
                 .media_by_id(shown.id)?
                 .ok_or(IngestError::InvalidMedia)?;
             if media.post != shown.post
                 || original_download_digest(&media).ok() != Some(expected)
-                || (verify_working
-                    && (media.sha256 != shown.sha256
-                        || media.path != shown.path
-                        || media.edit != shown.edit))
+                || media.sha256 != shown.sha256
+                || media.path != shown.path
+                || media.edit != shown.edit
             {
                 return Err(IngestError::StorageDetails(
                     "来源原图身份已变化，请重新打开图片后再尝试。".into(),
@@ -1951,7 +1952,7 @@ impl SqliteCatalog {
             }
             Ok(media)
         };
-        let current = current_source(true)?;
+        let current = current_source()?;
         let (_, _, decoded) = fetch_verified_original(&current, provider, cancel, None)?;
         let preview = if decoded.width().max(decoded.height()) > 1280 {
             decoded.thumbnail(1280, 1280)
@@ -1961,7 +1962,9 @@ impl SqliteCatalog {
         if cancel.load(Ordering::Relaxed) {
             return Err(IngestError::Cancelled);
         }
-        current_source(false)?;
+        // A different process may have saved a new working version while
+        // the provider was streaming, before the desktop observer refreshed.
+        current_source()?;
         Ok(preview.into_rgba8())
     }
 
@@ -2964,7 +2967,7 @@ fn original_download_digest(media: &StoredMedia) -> Result<&str, IngestError> {
 /// Check whether this recorded source can be previewed without credentials or
 /// follow-up provider requests. The original restore path is independent.
 pub fn check_source_original_preview(media: &StoredMedia) -> Result<(), IngestError> {
-    if !cfg!(target_os = "linux") {
+    if !cfg!(any(target_os = "linux", windows)) {
         return Err(preview_platform_unsupported());
     }
     if !matches!(
@@ -3004,7 +3007,7 @@ fn preview_platform_unsupported() -> IngestError {
         if cfg!(target_os = "linux") {
             "未能确认私有暂存权限，未开始下载。"
         } else {
-            "来源原图临时预览目前仅支持 Linux，未开始下载。"
+            "当前平台不支持安全的来源原图临时预览，未开始下载。"
         }
         .into(),
     )
@@ -3063,6 +3066,30 @@ fn fetch_verified_original(
     if cancel.load(Ordering::Relaxed) {
         return Err(IngestError::Cancelled);
     }
+    let bytes = match staging_parent {
+        #[cfg(windows)]
+        None => preview_stream::read(media, provider, cancel)?,
+        directory => read_original_through_file(media, provider, cancel, directory)?,
+    };
+    if media.post.file_size != 0 && bytes.len() as u64 != media.post.file_size {
+        return Err(IngestError::InvalidMedia);
+    }
+    let source_sha256 = format!("{:x}", Sha256::digest(&bytes));
+    if source_sha256 != expected_source
+        || format!("{:x}", md5::Md5::digest(&bytes)) != media.post.md5
+    {
+        return Err(IngestError::Integrity);
+    }
+    let decoded = crate::ingest::validate(&bytes, &media.post, media.minimum_short_side)?;
+    Ok((bytes, source_sha256, decoded))
+}
+
+fn read_original_through_file(
+    media: &StoredMedia,
+    provider: &dyn MediaProvider,
+    cancel: &AtomicBool,
+    staging_parent: Option<&Path>,
+) -> Result<Vec<u8>, IngestError> {
     let (_directory, downloaded, preview_file) = match staging_parent {
         Some(path) => {
             let dir = storage(
@@ -3079,21 +3106,10 @@ fn fetch_verified_original(
     if cancel.load(Ordering::Relaxed) {
         return Err(IngestError::Cancelled);
     }
-    let bytes = match preview_file {
-        Some(file) => crate::ingest::read_capped_image_stream(file)?,
-        None => crate::ingest::read_capped_bytes(&downloaded)?,
-    };
-    if media.post.file_size != 0 && bytes.len() as u64 != media.post.file_size {
-        return Err(IngestError::InvalidMedia);
+    match preview_file {
+        Some(file) => crate::ingest::read_capped_image_stream(file),
+        None => crate::ingest::read_capped_bytes(&downloaded),
     }
-    let source_sha256 = format!("{:x}", Sha256::digest(&bytes));
-    if source_sha256 != expected_source
-        || format!("{:x}", md5::Md5::digest(&bytes)) != media.post.md5
-    {
-        return Err(IngestError::Integrity);
-    }
-    let decoded = crate::ingest::validate(&bytes, &media.post, media.minimum_short_side)?;
-    Ok((bytes, source_sha256, decoded))
 }
 
 fn verify_restore_input(media: &StoredMedia) -> Result<(), IngestError> {

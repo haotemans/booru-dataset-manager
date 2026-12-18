@@ -257,6 +257,7 @@ mod tests {
         // The real collections page, including its variant lookup affordance,
         // not a screenshot or standalone rendering of the new control.
         let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
         let page = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| app.collections_page(ui));
         });

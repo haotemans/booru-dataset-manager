@@ -330,4 +330,28 @@ fn unavailable_feed_backup_slot_aborts_before_installation() {
     assert!(!super::super::changes::installed(&Connection::open(&path).unwrap()).unwrap());
 }
 
+#[test]
+fn rollback_space_includes_pages_committed_only_to_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.sqlite3");
+    let writer = fixture(&path, 6);
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE local_notes(id INTEGER PRIMARY KEY, body BLOB);
+             INSERT INTO local_notes VALUES(1, zeroblob(1048576));",
+        )
+        .unwrap();
+    let planned = rollback_image_bytes(&writer).unwrap();
+    assert!(planned > fs::metadata(&path).unwrap().len());
+    let catalog = SqliteCatalog::open(&path).unwrap();
+    assert_eq!(catalog.list().unwrap()[0].name, "测试");
+    assert_eq!(
+        fs::metadata(path.with_extension("pre-v6.sqlite3"))
+            .unwrap()
+            .len(),
+        planned
+    );
+}
+
 mod scale;

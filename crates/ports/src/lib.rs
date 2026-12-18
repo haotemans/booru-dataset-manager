@@ -58,6 +58,17 @@ pub trait MediaProvider {
         path: &std::path::Path,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<(), IngestError>;
+
+    /// Open a single credential-free original-media response without creating a
+    /// staging file. The consumer must bound the stream and validate body length,
+    /// digest and type. Unsupported adapters must never fall back to `download`.
+    fn open_preview_stream(
+        &self,
+        _post: &bdm_domain::ingest::SourcePost,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Box<dyn std::io::Read + '_>, IngestError> {
+        Err(IngestError::InvalidMedia)
+    }
 }
 
 pub trait IngestRepository {
