@@ -2,6 +2,22 @@
 use serde::{Deserialize, Serialize};
 
 pub const RESOLUTIONS: [u32; 4] = [768, 1024, 1536, 2048];
+/// Storage target, independent of the trainer's bucket alignment or crop rules.
+pub const MASTER_PIXEL_BUDGET: u64 = 2048 * 2048;
+
+/// Read-only, aspect-preserving projection; it says nothing about codec or
+/// metadata eligibility. No upscaling, cropping, 32px alignment or byte estimate.
+pub fn master_downscale_projection([width, height]: [u32; 2]) -> Option<[u32; 2]> {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels <= MASTER_PIXEL_BUDGET {
+        return None;
+    }
+    let ratio = (MASTER_PIXEL_BUDGET as f64 / pixels as f64).sqrt();
+    let scale = |dimension| (f64::from(dimension) * ratio).floor().max(1.0) as u32;
+    let [w, h] = [scale(width), scale(height)];
+    (u64::from(w) * u64::from(h) <= MASTER_PIXEL_BUDGET).then_some([w, h])
+}
+
 pub const STEP: u32 = 32;
 pub const RATIOS: [(&str, u32, u32); 17] = [
     ("21:9", 21, 9),
@@ -235,6 +251,22 @@ pub fn plan(width: u32, height: u32, resolution: u32) -> Result<TrainingCrop, &'
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn master_projection_uses_area_without_reusing_bucket_crops() {
+        for ([w, h], [a, b]) in [
+            ([10_000, 3_000], [3739, 1121]),
+            ([3_000, 10_000], [1121, 3739]),
+            ([6_000, 4_000], [2508, 1672]),
+            ([4_000, 4_000], [2048, 2048]),
+        ] {
+            assert_eq!(master_downscale_projection([w, h]), Some([a, b]));
+            assert!(u64::from(a) * u64::from(b) <= MASTER_PIXEL_BUDGET);
+        }
+        for dims in [[2048, 2048], [800, 600], [4096, 1024], [0, 9999]] {
+            assert_eq!(master_downscale_projection(dims), None);
+        }
+    }
+
     #[test]
     fn geometry_matches_outputs_from_local_sd_scripts() {
         for line in include_str!("../tests/fixtures/kohya-no-upscale32.csv")

@@ -38,6 +38,9 @@ impl Review {
     pub fn source_bytes(&self) -> u64 {
         self.bytes
     }
+    pub fn source_dimensions(&self) -> [u32; 2] {
+        self.dimensions
+    }
     /// Source + optional normalized working copy + preview/sidecars.
     /// An admission estimate, not allocated bytes or a quota on other writers.
     pub fn reservation_bytes(&self) -> u64 {
@@ -450,6 +453,37 @@ mod tests {
             .is_err());
         assert!(f.repo.list_media().unwrap().is_empty());
     }
+    #[test]
+    fn preview_rejects_real_apng_without_touching_animation_caption_or_catalog() {
+        let (f, root, path, id) = sample();
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 2, 2);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_animated(2, 0).unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[11; 16]).unwrap();
+        writer.write_image_data(&[223; 16]).unwrap();
+        writer.finish().unwrap();
+        let decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(&bytes)).unwrap();
+        assert!(decoder.is_apng().unwrap());
+        fs::write(&path, &bytes).unwrap();
+        let txt = path.with_extension("txt");
+        fs::write(&txt, "保留动画原件").unwrap();
+
+        let changes = f.repo.connection.total_changes();
+        let entries = fs::read_dir(&root).unwrap().count();
+        assert!(matches!(
+            f.repo
+                .preview_dataset_image(&root, (id, 1), &path, true, 1, false),
+            Err(IngestError::InvalidMedia)
+        ));
+        assert_eq!(f.repo.connection.total_changes(), changes);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), entries);
+        assert!(f.repo.list_media().unwrap().is_empty());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_to_string(txt).unwrap(), "保留动画原件");
+    }
+
     #[test]
     fn caption_open_checks_the_same_handle_and_leaves_linked_input_untouched() {
         let (f, root, path, id) = sample();
