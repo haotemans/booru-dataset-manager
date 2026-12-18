@@ -120,7 +120,80 @@ fn redownload_stale_confirmation_does_not_contact_provider_or_undo_later_edit() 
     assert_eq!(restores(&f.repo), 0);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
+struct PreviewSource<'a>(&'a crate::workflow_tests::Provider, Option<&'a dyn Fn()>);
+
+#[cfg(any(target_os = "linux", windows))]
+impl MediaProvider for PreviewSource<'_> {
+    fn posts(
+        &self,
+        _: &str,
+        _: Option<i64>,
+    ) -> Result<Vec<bdm_domain::ingest::SourcePost>, IngestError> {
+        panic!("preview must not list posts")
+    }
+
+    #[cfg(windows)]
+    fn download(
+        &self,
+        _: &bdm_domain::ingest::SourcePost,
+        _: &Path,
+        _: &AtomicBool,
+    ) -> Result<(), IngestError> {
+        panic!("Windows must never offer a download pathname");
+    }
+    #[cfg(target_os = "linux")]
+    fn download(
+        &self,
+        post: &bdm_domain::ingest::SourcePost,
+        path: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<(), IngestError> {
+        self.0.download(post, path, cancel)?;
+        if let Some(after_open) = self.1 {
+            after_open();
+        }
+        Ok(())
+    }
+
+    fn open_preview_stream(
+        &self,
+        _: &bdm_domain::ingest::SourcePost,
+        _: &AtomicBool,
+    ) -> Result<Box<dyn std::io::Read + '_>, IngestError> {
+        self.0.calls.set(self.0.calls.get() + 1);
+        if let Some(after_open) = self.1 {
+            after_open();
+        }
+        Ok(Box::new(self.0.bytes.as_slice()))
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn pathless_preview_rejects_unavailable_adapter_and_oversize_before_transfer() {
+    let f = imported();
+    let mut m = f.repo.list_media().unwrap().remove(0);
+    let calls = f.provider.calls.get();
+    // Path-only adapter must not be retried through a temporary file.
+    let cancel = AtomicBool::new(false);
+    assert!(preview_stream::read(&m, &f.provider, &cancel).is_err());
+    let source = PreviewSource(&f.provider, None);
+    m.post.file_size = (64 << 20) + 1;
+    assert!(matches!(
+        preview_stream::read(&m, &source, &cancel),
+        Err(IngestError::InvalidMedia)
+    ));
+    assert_eq!(f.provider.calls.get(), calls);
+    m.post.file_size = f.provider.bytes.len() as u64;
+    assert_eq!(
+        preview_stream::read(&m, &source, &cancel).unwrap(),
+        f.provider.bytes
+    );
+    assert_eq!(f.provider.calls.get(), calls + 1);
+}
+
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn source_preview_rejects_changed_identity_before_transfer_and_changed_bytes_after() {
     let mut f = imported();
@@ -133,19 +206,19 @@ fn source_preview_rejects_changed_identity_before_transfer_and_changed_bytes_aft
     let cancel = AtomicBool::new(false);
     let calls = f.provider.calls.get();
     assert!(ro
-        .preview_source_original(&stale, &f.provider, &cancel)
+        .preview_source_original(&stale, &PreviewSource(&f.provider, None), &cancel)
         .is_err());
     stale = edited.clone();
     stale.source_sha256.clear();
     stale.edit.as_mut().unwrap().source_archive = None;
     assert!(ro
-        .preview_source_original(&stale, &f.provider, &cancel)
+        .preview_source_original(&stale, &PreviewSource(&f.provider, None), &cancel)
         .is_err());
     assert_eq!(f.provider.calls.get(), calls);
     // Same length and provider metadata; altered bytes must never be displayed.
     f.provider.bytes[32] ^= 1;
     assert!(matches!(
-        ro.preview_source_original(&edited, &f.provider, &cancel),
+        ro.preview_source_original(&edited, &PreviewSource(&f.provider, None), &cancel),
         Err(IngestError::Integrity)
     ));
     assert_eq!(f.provider.calls.get(), calls + 1);
@@ -154,7 +227,45 @@ fn source_preview_rejects_changed_identity_before_transfer_and_changed_bytes_aft
     assert_eq!(restores(&f.repo), 0);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn source_preview_refuses_late_delivery_after_another_editor_saves() {
+    let f = imported();
+    let shown = f.repo.list_media().unwrap().remove(0);
+    let ro =
+        SqliteCatalog::connect_existing(&f.directory.path().join("catalog.sqlite3"), true).unwrap();
+    let edit = synthetic(&shown);
+    let writer = std::cell::RefCell::new(f.repo);
+    let after_open = || {
+        writer.borrow_mut().commit_repair(shown.id, &edit).unwrap();
+    };
+    let result = ro.preview_source_original(
+        &shown,
+        &PreviewSource(&f.provider, Some(&after_open)),
+        &AtomicBool::new(false),
+    );
+    assert!(matches!(result, Err(IngestError::StorageDetails(_))));
+    let latest = ro.media_by_id(shown.id).unwrap().unwrap();
+    assert_ne!(latest.sha256, shown.sha256);
+    assert_eq!(hash(&latest.path).unwrap(), latest.sha256);
+    assert_eq!(restores(&ro), 0);
+}
+
+#[test]
+fn danbooru_pathless_preview_refuses_zero_source_size_before_request() {
+    let f = crate::workflow_tests::fixture();
+    let mut missing_size = f.post;
+    missing_size.file_size = 0;
+    // Invalid URL should never even be parsed for this malformed record.
+    missing_size.file_url = None;
+    let provider = crate::danbooru::DanbooruProvider::new(None).unwrap();
+    assert!(matches!(
+        provider.open_preview_stream(&missing_size, &AtomicBool::new(false)),
+        Err(IngestError::InvalidMedia)
+    ));
+}
+
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn source_preview_bounds_display_pixels_without_publishing_or_replacing() {
     let mut f = crate::workflow_tests::fixture();
@@ -186,7 +297,7 @@ fn source_preview_bounds_display_pixels_without_publishing_or_replacing() {
     let ro =
         SqliteCatalog::connect_existing(&f.directory.path().join("catalog.sqlite3"), true).unwrap();
     let preview = ro
-        .preview_source_original(&shown, &f.provider, &cancel)
+        .preview_source_original(&shown, &PreviewSource(&f.provider, None), &cancel)
         .unwrap();
     assert_eq!(preview.dimensions(), (1280, 640));
     assert_eq!(
@@ -211,14 +322,14 @@ fn redownload_preview_rejects_unsupported_source_or_missing_md5_without_transfer
             .unwrap_err()
             .to_string()
     };
-    if cfg!(target_os = "linux") {
+    if cfg!(any(target_os = "linux", windows)) {
         shown.post.md5.clear();
         assert!(error(&shown).contains("MD5"));
         shown.post.md5 = f.post.md5.clone();
         shown.post.provider = bdm_domain::sources::SourceProvider::Pixiv;
         assert!(error(&shown).contains("该来源"));
     } else {
-        assert!(error(&shown).contains("仅支持 Linux"));
+        assert!(error(&shown).contains("不支持安全"));
     }
     assert_eq!(f.provider.calls.get(), calls);
     assert_eq!(restores(&f.repo), 0);

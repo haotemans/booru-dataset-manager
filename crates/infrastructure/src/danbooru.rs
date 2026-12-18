@@ -177,6 +177,55 @@ fn media_url(value: &str) -> Result<reqwest::Url, IngestError> {
     Ok(url)
 }
 
+impl DanbooruProvider {
+    fn original_response(
+        &self,
+        post: &bdm_domain::ingest::SourcePost,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<reqwest::blocking::Response, IngestError> {
+        use std::sync::atomic::Ordering;
+        if self.safe_only
+            && (post.provider != bdm_domain::sources::SourceProvider::Danbooru
+                || post.rating != "g")
+        {
+            return Err(IngestError::InvalidMedia);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(IngestError::Cancelled);
+        }
+        let url = media_url(post.file_url.as_deref().ok_or(IngestError::InvalidUrl)?)?;
+        // This client has no authentication and follows no redirects.
+        let response = self.media_client.get(url).send().map_err(|error| {
+            if error.is_timeout() {
+                CatalogError::Timeout
+            } else {
+                CatalogError::Network
+            }
+        })?;
+        if response
+            .headers()
+            .get("cf-mitigated")
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"challenge"))
+        {
+            return Err(CatalogError::WebsiteVerification.into());
+        }
+        match response.status().as_u16() {
+            200 => {}
+            401 => return Err(CatalogError::Authentication.into()),
+            403 => return Err(CatalogError::AccessDenied.into()),
+            429 => return Err(IngestError::RateLimited(retry_after(response.headers()))),
+            _ => return Err(CatalogError::Service.into()),
+        }
+        if response
+            .content_length()
+            .is_some_and(|n| n > 64 * 1024 * 1024 || n != post.file_size)
+        {
+            return Err(IngestError::InvalidMedia);
+        }
+        Ok(response)
+    }
+}
+
 impl MediaProvider for DanbooruProvider {
     fn posts(
         &self,
@@ -211,6 +260,22 @@ impl MediaProvider for DanbooruProvider {
         Ok(posts)
     }
 
+    fn open_preview_stream(
+        &self,
+        post: &bdm_domain::ingest::SourcePost,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Box<dyn std::io::Read + '_>, IngestError> {
+        if post.provider != bdm_domain::sources::SourceProvider::Danbooru {
+            return Err(IngestError::InvalidUrl);
+        }
+        // Unlike Gelbooru, the original Danbooru transport requires an exact
+        // source size. Do not treat a malformed zero-size record as unbounded.
+        if post.file_size == 0 {
+            return Err(IngestError::InvalidMedia);
+        }
+        Ok(Box::new(self.original_response(post, cancel)?))
+    }
+
     fn download(
         &self,
         post: &bdm_domain::ingest::SourcePost,
@@ -218,44 +283,7 @@ impl MediaProvider for DanbooruProvider {
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<(), IngestError> {
         use std::{io::Write, sync::atomic::Ordering};
-        if self.safe_only
-            && (post.provider != bdm_domain::sources::SourceProvider::Danbooru
-                || post.rating != "g")
-        {
-            return Err(IngestError::InvalidMedia);
-        }
-        if cancel.load(Ordering::Relaxed) {
-            return Err(IngestError::Cancelled);
-        }
-        let url = media_url(post.file_url.as_deref().ok_or(IngestError::InvalidUrl)?)?;
-        // This client has no authentication and follows no redirects.
-        let mut response = self.media_client.get(url).send().map_err(|error| {
-            if error.is_timeout() {
-                CatalogError::Timeout
-            } else {
-                CatalogError::Network
-            }
-        })?;
-        if response
-            .headers()
-            .get("cf-mitigated")
-            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"challenge"))
-        {
-            return Err(CatalogError::WebsiteVerification.into());
-        }
-        match response.status().as_u16() {
-            200 => {}
-            401 => return Err(CatalogError::Authentication.into()),
-            403 => return Err(CatalogError::AccessDenied.into()),
-            429 => return Err(IngestError::RateLimited(retry_after(response.headers()))),
-            _ => return Err(CatalogError::Service.into()),
-        }
-        if response
-            .content_length()
-            .is_some_and(|n| n > 64 * 1024 * 1024 || n != post.file_size)
-        {
-            return Err(IngestError::InvalidMedia);
-        }
+        let mut response = self.original_response(post, cancel)?;
         let mut file = std::fs::File::create(path).map_err(|_| IngestError::Storage)?;
         let mut count = 0u64;
         let mut buffer = [0u8; 64 * 1024];
