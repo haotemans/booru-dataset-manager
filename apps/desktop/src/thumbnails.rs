@@ -10,6 +10,7 @@ use std::{
 
 const CACHE_LIMIT: usize = 128;
 const THUMBNAIL_EDGE: u32 = 384;
+const COMPACT_EDGE: u32 = 192;
 const FAILURE_CACHE_LIMIT: usize = 2_048;
 // Conservatively keep the existing LRU size: 128 × 384² RGBA pixels = 72 MiB.
 // This is the payload per cache, not driver, staging or decoder memory.
@@ -25,6 +26,7 @@ struct Request {
     ticket: Weak<u64>,
     path: PathBuf,
     original: bool,
+    edge: u32,
 }
 struct Reply {
     id: usize,
@@ -41,7 +43,7 @@ impl Worker {
         requests: impl IntoIterator<Item = Request>,
         results: SyncSender<Reply>,
         repaint: &egui::Context,
-        mut decode: impl FnMut(&std::path::Path, bool) -> Option<egui::ColorImage>,
+        mut decode: impl FnMut(&std::path::Path, bool, u32) -> Option<egui::ColorImage>,
     ) {
         for request in requests {
             // The UI is the sole owner of the ticket. Invalidate, selection
@@ -49,7 +51,7 @@ impl Worker {
             let Some(ticket) = request.ticket.upgrade().map(|ticket| *ticket) else {
                 continue;
             };
-            let image = decode(&request.path, request.original);
+            let image = decode(&request.path, request.original, request.edge);
             // A decode already in progress can finish, but its stale pixels
             // need not consume the bounded upload queue or trigger a redraw.
             if request.ticket.strong_count() == 0 {
@@ -72,12 +74,29 @@ impl Worker {
 
 #[derive(Default)]
 pub struct Thumbnails {
+    compact: bool,
     worker: Option<Worker>,
     pending: BTreeMap<usize, Arc<u64>>,
     failed: BTreeSet<usize>,
     failed_order: VecDeque<usize>,
     used: BTreeMap<usize, u64>,
     clock: u64,
+}
+
+impl crate::app::BdmApp {
+    pub(crate) fn poll_gallery_thumbnails(&mut self, ctx: &egui::Context) {
+        let thumbnails = &mut self.ingest.thumbnails;
+        let textures = &mut self.ingest.textures;
+        if thumbnails.compact != self.prefs.compact_gallery_thumbnails {
+            thumbnails.compact = self.prefs.compact_gallery_thumbnails;
+            // The decoder can finish a previous-size request after this frame.
+            // Dropping tickets retires queued, in-flight and ready-to-upload replies.
+            thumbnails.pending.clear();
+            textures.clear();
+            thumbnails.used.clear();
+        }
+        thumbnails.poll(ctx, textures);
+    }
 }
 
 impl Thumbnails {
@@ -141,6 +160,11 @@ impl Thumbnails {
             ticket: Arc::downgrade(&ticket),
             path,
             original,
+            edge: if self.compact {
+                COMPACT_EDGE
+            } else {
+                THUMBNAIL_EDGE
+            },
         }) {
             Ok(()) => {
                 self.pending.insert(id, ticket);
@@ -208,7 +232,7 @@ impl Thumbnails {
     }
 }
 
-fn decode(path: &std::path::Path, original: bool) -> Option<egui::ColorImage> {
+fn decode(path: &std::path::Path, original: bool, edge: u32) -> Option<egui::ColorImage> {
     let mut reader = image::ImageReader::open(path).ok()?;
     let mut limits = image::Limits::default();
     let side = if original { 16_384 } else { 4096 };
@@ -217,8 +241,8 @@ fn decode(path: &std::path::Path, original: bool) -> Option<egui::ColorImage> {
     limits.max_alloc = Some(if original { 128 } else { 16 } * 1024 * 1024);
     reader.limits(limits);
     let decoded = reader.decode().ok()?;
-    let decoded = if decoded.width() > THUMBNAIL_EDGE || decoded.height() > THUMBNAIL_EDGE {
-        decoded.thumbnail(THUMBNAIL_EDGE, THUMBNAIL_EDGE)
+    let decoded = if decoded.width() > edge || decoded.height() > edge {
+        decoded.thumbnail(edge, edge)
     } else {
         decoded
     }
@@ -311,11 +335,16 @@ mod tests {
         }
         let mut decoded = Vec::new();
         let start = std::time::Instant::now();
-        Worker::run(requests.try_iter(), results, &ctx, |path, original| {
-            assert!(original);
-            decoded.push(path.to_owned());
-            decode(path, original)
-        });
+        Worker::run(
+            requests.try_iter(),
+            results,
+            &ctx,
+            |path, original, edge| {
+                assert!(original);
+                decoded.push(path.to_owned());
+                decode(path, original, edge)
+            },
+        );
         eprintln!(
             "preview queue: files={} decoded={} worker_us={}",
             paths.len(),
@@ -342,7 +371,7 @@ mod tests {
         };
         thumbs.request(&ctx, 1, "superseded".into());
         thumbs.request(&ctx, 2, "other".into());
-        Worker::run(requests.try_iter(), results, &ctx, |path, _| {
+        Worker::run(requests.try_iter(), results, &ctx, |path, _, _| {
             if path == std::path::Path::new("superseded") {
                 thumbs.invalidate(1);
                 thumbs.request(&ctx, 1, "replacement".into());
@@ -399,11 +428,70 @@ mod tests {
     }
 
     #[test]
+    fn switching_gallery_detail_drops_old_ready_and_queued_pixels_but_not_the_original() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("one.png");
+        image::RgbaImage::new(512, 512).save(&path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let mut app = crate::app::BdmApp::from_preferences(Default::default(), false, None);
+        let (send_requests, requests) = mpsc::sync_channel(QUEUE_LIMIT);
+        let (results, receive_results) = mpsc::sync_channel(QUEUE_LIMIT);
+        app.ingest.thumbnails.worker = Some(Worker {
+            sender: send_requests,
+            receiver: receive_results,
+        });
+        app.ingest.thumbnails.request(&ctx, 1, path.clone());
+        Worker::run(requests.try_iter(), results.clone(), &ctx, decode);
+        app.poll_gallery_thumbnails(&ctx);
+        let regular = app.ingest.textures[&1].byte_size();
+        assert_eq!(app.ingest.textures[&1].size(), [384, 384]);
+
+        // ID 2 is already decoded and waiting for upload, and ID 3 is still queued.
+        app.ingest.thumbnails.request(&ctx, 2, path.clone());
+        Worker::run(requests.try_iter(), results.clone(), &ctx, decode);
+        app.ingest.thumbnails.request(&ctx, 3, path.clone());
+        app.prefs.compact_gallery_thumbnails = true;
+        app.poll_gallery_thumbnails(&ctx);
+        assert!(app.ingest.textures.is_empty() && app.ingest.thumbnails.pending.is_empty());
+        app.ingest.thumbnails.request(&ctx, 1, path.clone());
+        let mut decoded_edges = Vec::new();
+        Worker::run(
+            requests.try_iter(),
+            results.clone(),
+            &ctx,
+            |path, original, edge| {
+                decoded_edges.push(edge);
+                decode(path, original, edge)
+            },
+        );
+        app.poll_gallery_thumbnails(&ctx);
+        assert_eq!(decoded_edges, [192]);
+        assert_eq!(app.ingest.textures[&1].size(), [192, 192]);
+        let compact = app.ingest.textures[&1].byte_size();
+        assert_eq!((regular, compact), (589824, 147456));
+        eprintln!("synthetic_gallery_rgba bytes: normal={regular} compact={compact}");
+
+        // Idle polling preserves cached handles; switching back reuses the file untouched.
+        let id = app.ingest.textures[&1].id();
+        app.poll_gallery_thumbnails(&ctx);
+        assert_eq!(app.ingest.textures[&1].id(), id);
+        app.prefs.compact_gallery_thumbnails = false;
+        app.poll_gallery_thumbnails(&ctx);
+        assert!(app.ingest.textures.is_empty());
+        app.ingest.thumbnails.request(&ctx, 1, path.clone());
+        Worker::run(requests.try_iter(), results, &ctx, decode);
+        app.poll_gallery_thumbnails(&ctx);
+        assert_eq!(app.ingest.textures[&1].byte_size(), regular);
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[test]
     fn scaled_texture_payload_obeys_edge_cap_and_preserves_aspect() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("wide.png");
         image::RgbaImage::new(1536, 384).save(&path).unwrap();
-        let preview = decode(&path, false).unwrap();
+        let preview = decode(&path, false, THUMBNAIL_EDGE).unwrap();
         assert_eq!(preview.size, [384, 96]);
     }
 
