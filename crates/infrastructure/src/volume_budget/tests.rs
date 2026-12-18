@@ -297,3 +297,61 @@ fn wrapped_sqlite_failure_keeps_codes_not_sensitive_error_messages() {
         Err(bdm_ports::IngestError::DiskFull)
     ));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn staging_capacity_units_overflow_and_recovery_floor() {
+    assert!(checked_capacity(0, 42).is_err());
+    assert!(checked_capacity(4096, u64::MAX).is_err());
+    assert_eq!(checked_capacity(4096, 0).unwrap(), (4096, 0));
+    assert_eq!(checked_capacity(4096, 4).unwrap(), (4096, 16384));
+    assert_eq!(rounded_sizes(&[0, 1, 4096, 4097], 4096).unwrap(), 16384);
+    assert!(rounded_sizes(&[u64::MAX], 4096).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn handle_charge_uses_existing_slots_and_refuses_a_changed_selection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = budget_root().unwrap();
+    let path = tmp.path().join("approved");
+    fs::create_dir(&path).unwrap();
+    let approved = directory(&path).unwrap();
+    let (unit, _) = staging_capacity(&approved).unwrap();
+    let peak = unit + 1;
+
+    // Legacy and handle-based callers share one ledger, not two claims.
+    let lease = reserve_staging_file(&path, &approved, peak).unwrap();
+    assert_eq!(lease.admitted_bytes(), unit * 2);
+    lease.check_staging_capacity(&path, &approved).unwrap();
+    let budget = RECOVERY_FLOOR + unit * 3;
+    let extra = reserve_at(&root, &path, unit, || Ok(budget)).unwrap();
+    assert_eq!(
+        reserve_at(&root, &path, 1, || Ok(budget))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::StorageFull
+    );
+    drop((extra, lease));
+    let held = reserve_at(&root, &path, i64::MAX as u64, || Ok(u64::MAX)).unwrap();
+    assert_eq!(
+        reserve_staging_file(&path, &approved, peak)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::StorageFull
+    );
+    drop(held);
+
+    let lease = reserve_staging_file(&path, &approved, peak).unwrap();
+    let moved = tmp.path().join("moved");
+    fs::rename(&path, &moved).unwrap();
+    // Sampling needs no pathname, yet stale selections may not acquire or use a lease.
+    assert_eq!(staging_capacity(&approved).unwrap().0, unit);
+    fs::create_dir(&path).unwrap();
+    assert!(reserve_staging_file(&path, &approved, peak).is_err());
+    assert!(lease.check_staging_capacity(&path, &approved).is_err());
+    assert!(lease
+        .check_staging_capacity(&moved, &directory(&path).unwrap())
+        .is_err());
+    lease.check_staging_capacity(&moved, &approved).unwrap();
+}
