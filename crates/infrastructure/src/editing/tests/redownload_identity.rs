@@ -119,3 +119,170 @@ fn redownload_stale_confirmation_does_not_contact_provider_or_undo_later_edit() 
     assert_eq!(f.repo.media_by_id(shown.id).unwrap(), Some(edited));
     assert_eq!(restores(&f.repo), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn source_preview_rejects_changed_identity_before_transfer_and_changed_bytes_after() {
+    let mut f = imported();
+    let shown = f.repo.list_media().unwrap().remove(0);
+    let edited = f.repo.commit_repair(shown.id, &synthetic(&shown)).unwrap();
+    let mut stale = edited.clone();
+    stale.post.id += 1;
+    let ro =
+        SqliteCatalog::connect_existing(&f.directory.path().join("catalog.sqlite3"), true).unwrap();
+    let cancel = AtomicBool::new(false);
+    let calls = f.provider.calls.get();
+    assert!(ro
+        .preview_source_original(&stale, &f.provider, &cancel)
+        .is_err());
+    stale = edited.clone();
+    stale.source_sha256.clear();
+    stale.edit.as_mut().unwrap().source_archive = None;
+    assert!(ro
+        .preview_source_original(&stale, &f.provider, &cancel)
+        .is_err());
+    assert_eq!(f.provider.calls.get(), calls);
+    // Same length and provider metadata; altered bytes must never be displayed.
+    f.provider.bytes[32] ^= 1;
+    assert!(matches!(
+        ro.preview_source_original(&edited, &f.provider, &cancel),
+        Err(IngestError::Integrity)
+    ));
+    assert_eq!(f.provider.calls.get(), calls + 1);
+    assert_eq!(hash(&edited.path).unwrap(), edited.sha256);
+    assert_eq!(f.repo.media_by_id(edited.id).unwrap(), Some(edited));
+    assert_eq!(restores(&f.repo), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn source_preview_bounds_display_pixels_without_publishing_or_replacing() {
+    let mut f = crate::workflow_tests::fixture();
+    let mut source = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        1600,
+        800,
+        image::Rgba([1, 2, 3, 71]),
+    ))
+    .write_to(&mut source, ImageFormat::Png)
+    .unwrap();
+    f.provider.bytes = source.into_inner();
+    f.post.file_size = f.provider.bytes.len() as u64;
+    f.post.md5 = format!("{:x}", md5::Md5::digest(&f.provider.bytes));
+    f.post.image_width = 1600;
+    let cancel = AtomicBool::new(false);
+    f.repo
+        .import(
+            &f.post,
+            &f.directory.path().join("library"),
+            f.collection,
+            800,
+            &cancel,
+            &f.provider,
+        )
+        .unwrap();
+    let shown = f.repo.list_media().unwrap().remove(0);
+    let original = hash(&shown.path).unwrap();
+    let ro =
+        SqliteCatalog::connect_existing(&f.directory.path().join("catalog.sqlite3"), true).unwrap();
+    let preview = ro
+        .preview_source_original(&shown, &f.provider, &cancel)
+        .unwrap();
+    assert_eq!(preview.dimensions(), (1280, 640));
+    assert_eq!(
+        preview.get_pixel(640, 300)[3],
+        71,
+        "preview is the unflattened source"
+    );
+    assert_eq!(hash(&shown.path).unwrap(), original);
+    assert_eq!(f.repo.media_by_id(shown.id).unwrap(), Some(shown));
+    assert_eq!(restores(&f.repo), 0);
+}
+
+#[test]
+fn redownload_preview_rejects_unsupported_source_or_missing_md5_without_transferring() {
+    let f = imported();
+    let mut shown = f.repo.list_media().unwrap().remove(0);
+    let cancel = AtomicBool::new(false);
+    let calls = f.provider.calls.get();
+    let error = |m: &StoredMedia| {
+        f.repo
+            .preview_source_original(m, &f.provider, &cancel)
+            .unwrap_err()
+            .to_string()
+    };
+    if cfg!(unix) {
+        shown.post.md5.clear();
+        assert!(error(&shown).contains("MD5"));
+        shown.post.md5 = f.post.md5.clone();
+        shown.post.provider = bdm_domain::sources::SourceProvider::Pixiv;
+        assert!(error(&shown).contains("该来源"));
+    } else {
+        assert!(error(&shown).contains("私有暂存权限尚未验证"));
+    }
+    assert_eq!(f.provider.calls.get(), calls);
+    assert_eq!(restores(&f.repo), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn source_preview_cancellation_after_transfer_removes_staging_without_showing_pixels() {
+    use std::cell::RefCell;
+    struct StopAfterWrite<'a> {
+        bytes: &'a [u8],
+        staged: RefCell<Option<PathBuf>>,
+    }
+    impl MediaProvider for StopAfterWrite<'_> {
+        fn posts(
+            &self,
+            _: &str,
+            _: Option<i64>,
+        ) -> Result<Vec<bdm_domain::ingest::SourcePost>, IngestError> {
+            panic!("a preview downloads only the selected source")
+        }
+        fn download(
+            &self,
+            _: &bdm_domain::ingest::SourcePost,
+            path: &Path,
+            cancel: &AtomicBool,
+        ) -> Result<(), IngestError> {
+            use std::os::unix::fs::PermissionsExt;
+            *self.staged.borrow_mut() = Some(path.to_owned());
+            assert_eq!(
+                fs::metadata(path.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            fs::write(path, self.bytes).unwrap();
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            cancel.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+    let f = imported();
+    let shown = f.repo.list_media().unwrap().remove(0);
+    let stop = StopAfterWrite {
+        bytes: &f.provider.bytes,
+        staged: RefCell::new(None),
+    };
+    assert!(matches!(
+        f.repo
+            .preview_source_original(&shown, &stop, &AtomicBool::new(false)),
+        Err(IngestError::Cancelled)
+    ));
+    let staged = stop.staged.into_inner().unwrap();
+    assert!(!staged.parent().unwrap().exists());
+    assert_eq!(hash(&shown.path).unwrap(), shown.sha256);
+    assert_eq!(f.repo.media_by_id(shown.id).unwrap(), Some(shown));
+    assert_eq!(restores(&f.repo), 0);
+}

@@ -954,9 +954,13 @@ pub struct LocalImportOutcome {
 }
 
 pub(crate) fn read_capped_bytes(path: &Path) -> Result<Vec<u8>, IngestError> {
+    read_capped_image_stream(storage(fs::File::open(path))?)
+}
+
+pub(crate) fn read_capped_image_stream(reader: impl Read) -> Result<Vec<u8>, IngestError> {
     let mut bytes = Vec::new();
     storage(
-        BufReader::new(storage(fs::File::open(path))?)
+        BufReader::new(reader)
             .take(64 * 1024 * 1024 + 1)
             .read_to_end(&mut bytes),
     )?;

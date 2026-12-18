@@ -1923,6 +1923,48 @@ impl SqliteCatalog {
         Ok(report)
     }
 
+    /// Read-only source preview. Bind to the record shown by the caller,
+    /// not merely an ID that may have been reused in a different catalog.
+    pub fn preview_source_original(
+        &self,
+        shown: &StoredMedia,
+        provider: &dyn MediaProvider,
+        cancel: &AtomicBool,
+    ) -> Result<image::RgbaImage, IngestError> {
+        check_source_original_preview(shown)?;
+        let expected = original_download_digest(shown)?;
+        let current_source = |verify_working: bool| -> Result<StoredMedia, IngestError> {
+            crate::agent::recycle::require_active(&self.connection, shown.id)?;
+            let media = self
+                .media_by_id(shown.id)?
+                .ok_or(IngestError::InvalidMedia)?;
+            if media.post != shown.post
+                || original_download_digest(&media).ok() != Some(expected)
+                || (verify_working
+                    && (media.sha256 != shown.sha256
+                        || media.path != shown.path
+                        || media.edit != shown.edit))
+            {
+                return Err(IngestError::StorageDetails(
+                    "来源原图身份已变化，请重新打开图片后再尝试。".into(),
+                ));
+            }
+            Ok(media)
+        };
+        let current = current_source(true)?;
+        let (_, _, decoded) = fetch_verified_original(&current, provider, cancel, None)?;
+        let preview = if decoded.width().max(decoded.height()) > 1280 {
+            decoded.thumbnail(1280, 1280)
+        } else {
+            decoded
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Err(IngestError::Cancelled);
+        }
+        current_source(false)?;
+        Ok(preview.into_rgba8())
+    }
+
     pub fn redownload_original(
         &mut self,
         id: i64,
@@ -1964,37 +2006,9 @@ impl SqliteCatalog {
             verify_restore_input(&media)?;
             media
         };
-        let expected_source = original_download_digest(&media)?;
-        if media.post.file_size > 64 << 20 {
-            return Err(IngestError::InvalidMedia);
-        }
-        if cancel.load(Ordering::Relaxed) {
-            return Err(IngestError::Cancelled);
-        }
         let directory = media.path.parent().ok_or(IngestError::Storage)?;
-        let staging = storage(
-            tempfile::Builder::new()
-                .prefix(".redownload-")
-                .tempdir_in(directory),
-        )?;
-        let downloaded = staging
-            .path()
-            .join(format!("original.{}", media.post.file_ext));
-        provider.download(&media.post, &downloaded, cancel)?;
-        if cancel.load(Ordering::Relaxed) {
-            return Err(IngestError::Cancelled);
-        }
-        let bytes = crate::ingest::read_capped_bytes(&downloaded)?;
-        if media.post.file_size != 0 && bytes.len() as u64 != media.post.file_size {
-            return Err(IngestError::InvalidMedia);
-        }
-        let source_sha256 = format!("{:x}", Sha256::digest(&bytes));
-        if source_sha256 != expected_source
-            || format!("{:x}", md5::Md5::digest(&bytes)) != media.post.md5
-        {
-            return Err(IngestError::Integrity);
-        }
-        let decoded = crate::ingest::validate(&bytes, &media.post, media.minimum_short_side)?;
+        let (bytes, source_sha256, decoded) =
+            fetch_verified_original(&media, provider, cancel, Some(directory))?;
         let (stored_image, stored_bytes) =
             if media.flatten_transparency && crate::ingest::has_transparency(&decoded) {
                 let flattened = crate::ingest::flatten_on_white(&decoded);
@@ -2945,6 +2959,134 @@ fn original_download_digest(media: &StoredMedia) -> Result<&str, IngestError> {
         return Err(IngestError::Integrity);
     }
     Ok(digest)
+}
+
+/// Check whether this recorded source can be previewed without credentials or
+/// follow-up provider requests. The original restore path is independent.
+pub fn check_source_original_preview(media: &StoredMedia) -> Result<(), IngestError> {
+    if !cfg!(unix) {
+        return Err(preview_platform_unsupported());
+    }
+    if !matches!(
+        media.post.provider,
+        bdm_domain::sources::SourceProvider::Danbooru
+            | bdm_domain::sources::SourceProvider::Gelbooru
+    ) {
+        return Err(IngestError::StorageDetails(
+            "该来源暂不支持单次、可取消的原图预览。".into(),
+        ));
+    }
+    if media.post.is_deleted
+        || media.post.source_key().is_none()
+        || media
+            .post
+            .file_url
+            .as_ref()
+            .is_none_or(|url| url.trim().is_empty())
+    {
+        return Err(IngestError::StorageDetails(
+            "记录没有可用的来源原图地址。".into(),
+        ));
+    }
+    if media.post.md5.len() != 32 || !media.post.md5.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(IngestError::StorageDetails(
+            "缺少有效的来源 MD5，未尝试下载。".into(),
+        ));
+    }
+    original_download_digest(media).map_err(|_| {
+        IngestError::StorageDetails("缺少可信的来源原图 SHA-256，未尝试下载。".into())
+    })?;
+    Ok(())
+}
+
+fn preview_platform_unsupported() -> IngestError {
+    IngestError::StorageDetails("此平台的私有暂存权限尚未验证，已禁用来源原图临时预览。".into())
+}
+
+type OriginalStaging = (tempfile::TempDir, PathBuf, Option<fs::File>);
+
+#[cfg(unix)]
+fn private_preview_staging() -> Result<OriginalStaging, IngestError> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let dir = storage(
+        tempfile::Builder::new()
+            .prefix("bdm-source-preview-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir(),
+    )?;
+    let output = dir.path().join("original");
+    let file = storage(
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&output),
+    )?;
+    if storage(dir.path().metadata())?.permissions().mode() & 0o777 != 0o700
+        || storage(file.metadata())?.permissions().mode() & 0o777 != 0o600
+    {
+        return Err(preview_platform_unsupported());
+    }
+    // The direct Booru adapters open with truncate and preserve this inode and
+    // mode. Read the already-owned file descriptor after the transfer.
+    Ok((dir, output, Some(file)))
+}
+
+#[cfg(not(unix))]
+fn private_preview_staging() -> Result<OriginalStaging, IngestError> {
+    Err(preview_platform_unsupported())
+}
+
+fn fetch_verified_original(
+    media: &StoredMedia,
+    provider: &dyn MediaProvider,
+    cancel: &AtomicBool,
+    staging_parent: Option<&Path>,
+) -> Result<(Vec<u8>, String, image::DynamicImage), IngestError> {
+    let expected_source = original_download_digest(media)?;
+    if media.post.file_size > 64 << 20
+        || !matches!(
+            media.post.file_ext.as_str(),
+            "png" | "jpg" | "jpeg" | "webp"
+        )
+    {
+        return Err(IngestError::InvalidMedia);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(IngestError::Cancelled);
+    }
+    let (_directory, downloaded, preview_file) = match staging_parent {
+        Some(path) => {
+            let dir = storage(
+                tempfile::Builder::new()
+                    .prefix(".redownload-")
+                    .tempdir_in(path),
+            )?;
+            let output = dir.path().join("original");
+            (dir, output, None)
+        }
+        None => private_preview_staging()?,
+    };
+    provider.download(&media.post, &downloaded, cancel)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(IngestError::Cancelled);
+    }
+    let bytes = match preview_file {
+        Some(file) => crate::ingest::read_capped_image_stream(file)?,
+        None => crate::ingest::read_capped_bytes(&downloaded)?,
+    };
+    if media.post.file_size != 0 && bytes.len() as u64 != media.post.file_size {
+        return Err(IngestError::InvalidMedia);
+    }
+    let source_sha256 = format!("{:x}", Sha256::digest(&bytes));
+    if source_sha256 != expected_source
+        || format!("{:x}", md5::Md5::digest(&bytes)) != media.post.md5
+    {
+        return Err(IngestError::Integrity);
+    }
+    let decoded = crate::ingest::validate(&bytes, &media.post, media.minimum_short_side)?;
+    Ok((bytes, source_sha256, decoded))
 }
 
 fn verify_restore_input(media: &StoredMedia) -> Result<(), IngestError> {
