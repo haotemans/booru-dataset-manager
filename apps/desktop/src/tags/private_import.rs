@@ -68,12 +68,20 @@ impl Draft {
     }
 }
 
+/// In egui 0.29 a disabled Button with click sense can still claim the
+/// pending Tab focus before it is surrendered, trapping focus at the editor
+/// above it. Keep the disabled appearance without registering a focus target.
+pub(super) fn action(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
+    let mut widget = egui::Button::new(label);
+    if !enabled {
+        widget = widget.sense(egui::Sense::hover());
+    }
+    ui.add_enabled(enabled, widget)
+}
+
 pub(super) fn show(app: &mut BdmApp, ui: &mut egui::Ui, can_edit: bool) {
     let Some(mut draft) = app.tags.private_import.take() else {
-        if ui
-            .add_enabled(can_edit, egui::Button::new("批量导入词条"))
-            .clicked()
-        {
+        if action(ui, can_edit, "批量导入词条").clicked() {
             match Draft::start(app) {
                 Ok(draft) => {
                     app.tags.private_status = None;
@@ -106,13 +114,7 @@ pub(super) fn show(app: &mut BdmApp, ui: &mut egui::Ui, can_edit: bool) {
     }
     let mut keep_open = true;
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .add_enabled(
-                can_edit && !draft.text.trim().is_empty(),
-                egui::Button::new("预检本批"),
-            )
-            .clicked()
-        {
+        if action(ui, can_edit && !draft.text.trim().is_empty(), "预检本批").clicked() {
             app.tags.private_status = draft.check(app).err();
         }
         if ui.button("取消批量导入").clicked() {
@@ -135,10 +137,7 @@ pub(super) fn show(app: &mut BdmApp, ui: &mut egui::Ui, can_edit: bool) {
                     .show(ui, |ui| {
                         ui.label(format!("将新增：{}", plan.added().join("、")));
                     });
-                if ui
-                    .add_enabled(can_edit, egui::Button::new("确认导入上述词条"))
-                    .clicked()
-                {
+                if action(ui, can_edit, "确认导入上述词条").clicked() {
                     match draft.confirm(app) {
                         Ok(n) => {
                             keep_open = false;
@@ -294,6 +293,13 @@ mod tests {
             frame(app, key(egui::Key::Enter));
         };
         activate(&mut app, "私人视觉词");
+        activate(&mut app, "批量导入词条");
+        // The empty editor's disabled preflight must not eat Tab before cancel.
+        focus(&mut app, "粘贴普通视觉词，每行一个");
+        activate(&mut app, "取消批量导入");
+        assert!(app.tags.private_import.is_none());
+        assert!(observer.tag_rules().unwrap().private_visual.is_empty());
+
         activate(&mut app, "批量导入词条");
         focus(&mut app, "粘贴普通视觉词，每行一个");
         frame(
