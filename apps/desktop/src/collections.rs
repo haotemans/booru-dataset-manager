@@ -1,3 +1,5 @@
+mod character_lookup;
+
 use crate::{
     app::{BdmApp, Dialog},
     model::*,

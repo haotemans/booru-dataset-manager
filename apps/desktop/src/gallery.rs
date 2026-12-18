@@ -53,6 +53,7 @@ impl BdmApp {
             if search(ui, &mut self.query, hint, 240.0).changed() {
                 self.page_number = 0;
             }
+            self.character_parent_lookup(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.action_buttons(ui);
             });
@@ -217,12 +218,7 @@ impl BdmApp {
                                         self.selected.insert(c.id);
                                     }
                                 } else {
-                                    self.gallery = true;
-                                    self.context = Some(c.id);
-                                    self.query.clear();
-                                    self.selected_media.clear();
-                                    self.review_filter = 0;
-                                    self.page_number = 0;
+                                    self.enter_collection_gallery(c.id);
                                 }
                             }
                             response.on_hover_text(&c.tag);
