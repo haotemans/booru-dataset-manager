@@ -1393,6 +1393,7 @@ mod tests {
     #[test]
     fn workspace_rail_keyboard_opens_global_gallery_without_resetting_its_filters() {
         let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
         let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
         let id = |kind: &str| egui::Id::new(("bdm_navigation", kind));
         let frame = |app: &mut BdmApp, key: Option<bool>| {
