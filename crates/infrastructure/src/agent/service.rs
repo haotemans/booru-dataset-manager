@@ -2,7 +2,6 @@
 pub use super::control_params::ScreeningRecipe;
 use super::{control_params::EmptyArgs, params::*, tools, Settings, POLICY};
 use crate::catalog::SqliteCatalog;
-type CatalogIdentity = (u64, u64, std::time::SystemTime);
 use bdm_config::AgentResources;
 use bdm_ports::{CatalogError, IngestError};
 use serde_json::{json, Value};
@@ -117,25 +116,6 @@ impl AgentService {
         writes: bool,
         resources: AgentResources,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::open_bound(catalog, project_root, library_root, writes, resources, None)
-            .map(|(service, _)| service)
-    }
-
-    fn open_bound(
-        catalog: &Path,
-        project_root: &Path,
-        library_root: &Path,
-        writes: bool,
-        resources: AgentResources,
-        binding: Option<CatalogIdentity>,
-    ) -> Result<(Self, SqliteCatalog), Box<dyn std::error::Error>> {
-        let verify = || {
-            if binding.is_some() && super::CatalogObserver::file_identity(catalog) != binding {
-                return Err("Catalog changed since preflight");
-            }
-            Ok(())
-        };
-        verify()?;
         if !catalog.is_absolute()
             || !project_root.is_absolute()
             || !library_root.is_absolute()
@@ -144,14 +124,13 @@ impl AgentService {
             return Err("Existing catalog and absolute project/library paths required".into());
         }
         let repo = SqliteCatalog::connect_existing(catalog, !writes)?;
-        verify()?;
         if writes {
             repo.connection.execute_batch(super::jobs::SCHEMA)?;
             repo.connection.execute_batch(super::downloads::SCHEMA)?;
             repo.connection.execute_batch(super::pipeline::SCHEMA)?;
             repo.connection.execute_batch("CREATE INDEX IF NOT EXISTS collection_tag_page ON collections(tag,id); CREATE INDEX IF NOT EXISTS media_collections_page ON collection_media(media_id,collection_id);")?;
         }
-        let service = Self {
+        Ok(Self {
             catalog: catalog.canonicalize()?,
             google_approval: None,
             resources,
@@ -167,46 +146,7 @@ impl AgentService {
                     resources.preview_disk_max_bytes(writes),
                 ))),
             }),
-        };
-        verify()?;
-        Ok((service, repo))
-    }
-
-    /// Trusted desktop action. The query, rather than a saved preset, grants
-    /// the scope. Use the same opened DB for the complete submit; never reopen
-    /// a path between checking the catalog binding and recording the job.
-    pub fn queue_screening_from_desktop(
-        paths: (&Path, &Path, &Path),
-        binding: CatalogIdentity,
-        request_id: String,
-        query: String,
-        recipe: ScreeningRecipe,
-    ) -> Result<i64, Box<dyn std::error::Error>> {
-        let (service, mut repo) = Self::open_bound(
-            paths.0,
-            paths.1,
-            paths.2,
-            true,
-            AgentResources::default(),
-            Some(binding),
-        )?;
-        let reply = super::pipeline::dispatch(
-            &service,
-            &mut repo,
-            super::control_params::Pipeline::Submit {
-                request_id,
-                query,
-                source: super::control_params::DownloadMode::Safebooru,
-                recipe: Some(recipe),
-                minimum_short_side: None,
-                illustration_minimum: None,
-                allow_google_upload: false,
-                max_uploads: Some(0),
-            },
-        )?;
-        reply.metadata["download_id"]
-            .as_i64()
-            .ok_or("Cannot confirm download ID".into())
+        })
     }
     pub(super) fn connection(&self, read_only: bool) -> Result<SqliteCatalog, IngestError> {
         SqliteCatalog::connect_existing(&self.catalog, read_only || !self.settings.writes).map_err(

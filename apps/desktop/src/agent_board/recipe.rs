@@ -1,4 +1,4 @@
-//! Recipe validation is read-only. Only a separately confirmed scoped action queues a pipeline.
+//! Validation and frozen batch reads never mutate the catalog. Names and thresholds live in local preferences.
 mod personal;
 use super::{icon_button, panel, BdmApp, DANGER, MUTED};
 use bdm_infrastructure::agent::{AgentService, CatalogObserver};
@@ -203,7 +203,7 @@ impl Panel {
             ui.set_width(ui.available_width());
             ui.colored_label(
                 MUTED,
-                "筛选配方只包含最低短边与美学线。预检、保存和复制均不会创建任务。",
+                "个人配方保存在本机。本页不创建任务、不联网、不写入图库。",
             );
             let ready = self.pending.is_none();
             let mut request = None;

@@ -274,7 +274,7 @@ Use these typed MCP tools with direct arguments. The service operations are `pip
 
 正式运行时另行明确范围，例如 `{"action":"submit","query":"blue_archive","request_id":"batch-002","recipe":{"version":1,"minimum_short_side":1024,"illustration_minimum":8.5}}`。CLI 提交需要 `--allow-writes`。短边取 1–16384，美学阈值 0–10。状态查询返回提交时冻结的 `recipe`，重启后用原 `download_id` 继续。旧版顶层阈值和既有任务仍可用；不能同时给出两套阈值。配方不携带查询范围、上传权限、预算或覆盖已有标注的授权，导出也不会复制这些字段。此接口不是通用工作流编辑器，不修改内置八项排除规则。
 
-桌面入口：**Agent 工作台 → 筛选配方**。读入默认、历史批次或粘贴 JSON 并预检；输入名称即可另存个人配方，最多 32 项，保存在桌面偏好中。读入后可修改阈值、更新同名配方、换名另存或确认移除，均不会改变已提交批次。要建立新任务，输入精确标签组合，预览后按「确认加入下载与筛选队列」。此桌面入口固定使用 Safebooru，不设匹配张数上限；后台服务可能立即开始联网下载。本操作不启动守护进程，模型上传预算固定为零，不调用付费模型。接收图库不可创建此任务。回执不明时不要另建批次：在同一确认页重试会使用原请求编号；重新打开程序后先查看工作台，按原下载编号继续。CLI/MCP 可复用复制出的 JSON，不能直接按桌面偏好中的名称执行。
+桌面入口：**Agent 工作台 → 筛选配方**。读入默认阈值、查看历史批次冻结值，或粘贴 JSON 并预检。预检通过后可将阈值命名保存到本机偏好，最多 32 项；也可更新同名配方、换名另存或确认移除。改动不写图库，不影响现有批次，不入队、不联网、不启动守护进程或模型。复制出的 JSON 可交给 CLI/MCP 已有入口；执行仍需另外明确标签范围和授权，CLI/MCP 不读取桌面偏好的名称。桌面尚不支持用配方发起下载。
 
 Pipeline preparation selects new imported records bound to the download, provider, post and collection, up to 10000. It excludes earlier collection members and linked duplicates. For multiple imports it runs non-deleting agent-dedup over the new batch. Missing model or incomplete scans block preparation. Only passing IDs enter a protected curate job. The default score threshold is 7, default short side 800. No automatic crop, annotation overwrite, deletion or export. Job completion can include deferred results.
 

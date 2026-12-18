@@ -213,6 +213,8 @@ fn same_path_and_reused_batch_id_cannot_load_or_copy_a_stale_recipe() {
     };
     let id = enqueue(&active, "catalog_a", 768);
     assert_eq!(enqueue(&replacement, "catalog_b", 1234), id);
+    let first_bytes = std::fs::read(&active).unwrap();
+    let replacement_bytes = std::fs::read(&replacement).unwrap();
 
     let mut app = BdmApp::from_preferences(
         crate::model::Preferences {
@@ -259,17 +261,24 @@ fn same_path_and_reused_batch_id_cannot_load_or_copy_a_stale_recipe() {
     std::fs::rename(&active, &replacement).unwrap();
     std::fs::rename(&held, &active).unwrap();
 
-    // Even an already-validated payload cannot be copied after a catalog swap.
+    // Even an already-validated payload cannot be saved or copied after a swap.
+    let name = position_of(&mut app, &ctx, |text| text == "个人配方名称");
+    click(&mut app, &ctx, name);
+    render(&mut app, &ctx, vec![egui::Event::Text("错误图库".into())]);
+    button(&mut app, &ctx, "另存个人配方");
+    assert!(app.prefs.screening_presets.is_empty());
     let output = button(&mut app, &ctx, "复制配方");
     assert!(output.platform_output.copied_text.is_empty());
     assert!(!panel(&app).validated);
     assert!(panel(&app).text.is_empty());
     assert_eq!(panel(&app).error.as_deref(), Some(REFRESH_CATALOG));
     assert_eq!(std::fs::read_dir(library).unwrap().count(), 0);
+    assert_eq!(std::fs::read(active).unwrap(), first_bytes);
+    assert_eq!(std::fs::read(replacement).unwrap(), replacement_bytes);
 }
 
 #[test]
-fn desktop_named_preset_survives_restart_and_explicitly_queues_a_frozen_zero_upload_pipeline() {
+fn desktop_named_presets_create_update_copy_delete_and_reopen_without_touching_catalog_or_media() {
     use eframe::App;
     // Use real eframe serialization on disk, without a native desktop or external service.
     struct Store(PathBuf);
@@ -289,10 +298,24 @@ fn desktop_named_preset_survives_restart_and_explicitly_queues_a_frozen_zero_upl
     let lib = dir.path().join("library");
     std::fs::create_dir(&lib).unwrap();
     let repo = SqliteCatalog::open(&db).unwrap();
+    let batch_recipe = json!({"version":1,"minimum_short_side":960,"illustration_minimum":8.0});
+    let batch = AgentService::open(&db, dir.path(), &lib, true).unwrap().execute("pipeline",
+        json!({"action":"submit","query":"fixture_only","request_id":"preset-existing-job","recipe":batch_recipe}));
+    assert!(!batch.is_error, "{}", batch.metadata);
+    let batch_id = batch.metadata["download_id"].as_i64().unwrap();
+    let image = lib.join("sample.png");
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([103, 205, 12, 255]))
+        .save(&image)
+        .unwrap();
+    let caption = lib.join("sample.txt");
+    std::fs::write(&caption, b"manual caption").unwrap();
+    let original = [&db, &image, &caption].map(|p| std::fs::read(p).unwrap());
     let mut store = Store(dir.path().join("settings.ron"));
+    std::fs::write(&store.0, "(page_size:20)").unwrap();
     let open = |store: &Store| {
         let mut prefs: crate::model::Preferences =
             eframe::get_value(store, eframe::APP_KEY).unwrap_or_default();
+        assert_eq!(prefs.page_size, 20, "older settings must deserialize");
         prefs.root = lib.display().to_string();
         let mut app = BdmApp::from_preferences(prefs, false, None);
         app.catalog.path = Some(db.clone());
@@ -300,6 +323,8 @@ fn desktop_named_preset_survives_restart_and_explicitly_queues_a_frozen_zero_upl
         let ctx = egui::Context::default();
         crate::theme::setup(&ctx);
         button(&mut app, &ctx, "筛选配方");
+        wait(&mut app, &ctx, |app| panel(app).pending.is_none());
+        button(&mut app, &ctx, "读入默认");
         wait(&mut app, &ctx, |app| panel(app).pending.is_none());
         (app, ctx)
     };
@@ -318,7 +343,7 @@ fn desktop_named_preset_survives_restart_and_explicitly_queues_a_frozen_zero_upl
     assert_eq!(app.prefs.screening_presets.len(), 1);
     app.save(&mut store);
     drop(app);
-    assert!(repo.list_jobs().unwrap().is_empty());
+    assert_eq!(repo.list_jobs().unwrap().len(), 1);
 
     let (mut app, ctx) = open(&store);
     assert_eq!(
@@ -332,27 +357,48 @@ fn desktop_named_preset_survives_restart_and_explicitly_queues_a_frozen_zero_upl
         serde_json::from_str::<Value>(&panel(&app).text).unwrap(),
         custom
     );
-    paste_field(&mut app, &ctx, "Safebooru 标签组合", "stone");
-    button(&mut app, &ctx, "预览新任务");
-    button(&mut app, &ctx, "取消预览");
-    assert!(repo.list_jobs().unwrap().is_empty());
-    button(&mut app, &ctx, "预览新任务");
-    button(&mut app, &ctx, "确认加入下载与筛选队列");
-    wait(&mut app, &ctx, |_| !repo.list_jobs().unwrap().is_empty());
-    let jobs = repo.list_jobs().unwrap();
-    assert_eq!(jobs.len(), 1);
-    let job = &jobs[0];
+    let updated = json!({"version":1, "minimum_short_side":1200, "illustration_minimum":7.5});
+    edit(&mut app, &ctx, &updated.to_string());
+    // Editing invalidates validation. A disabled update cannot overwrite the saved record.
+    button(&mut app, &ctx, "更新同名配方");
+    assert_eq!(
+        serde_json::to_value(&app.prefs.screening_presets["低带宽"]).unwrap(),
+        custom
+    );
+    button(&mut app, &ctx, "预检配方");
+    wait(&mut app, &ctx, |app| panel(app).pending.is_none());
+    button(&mut app, &ctx, "更新同名配方");
+    assert_eq!(
+        serde_json::to_value(&app.prefs.screening_presets["低带宽"]).unwrap(),
+        updated
+    );
+    let copied = button(&mut app, &ctx, "复制配方")
+        .platform_output
+        .copied_text;
+    assert_eq!(serde_json::from_str::<Value>(&copied).unwrap(), updated);
+    button(&mut app, &ctx, "移除配方…");
+    button(&mut app, &ctx, "保留配方");
+    assert_eq!(app.prefs.screening_presets.len(), 1);
+    button(&mut app, &ctx, "移除配方…");
+    button(&mut app, &ctx, "确认移除「低带宽」");
+    assert!(app.prefs.screening_presets.is_empty());
+    app.save(&mut store);
+    drop(app);
+    let (app, _) = open(&store);
+    assert!(app.prefs.screening_presets.is_empty());
+    assert_eq!(repo.list_jobs().unwrap().len(), 1);
     let reader = AgentService::open(&db, dir.path(), &lib, false).unwrap();
-    let receipt = reader.execute("pipeline", json!({"action":"status", "download_id":job.id}));
+    let receipt = reader.execute(
+        "pipeline",
+        json!({"action":"status", "download_id":batch_id}),
+    );
     assert!(!receipt.is_error, "{}", receipt.metadata);
-    assert_eq!(receipt.metadata["recipe"], custom);
-    assert_eq!(receipt.metadata["max_uploads"], 0);
+    assert_eq!(receipt.metadata["recipe"], batch_recipe);
     assert_eq!(receipt.metadata["uploads"], 0);
     assert_eq!(receipt.metadata["download_state"], "queued");
-    assert_eq!(job.tag, "stone");
     assert_eq!(
-        job.source_mode,
-        bdm_domain::sources::DownloadSource::Safebooru
+        [&db, &image, &caption].map(|p| std::fs::read(p).unwrap()),
+        original
     );
-    assert_eq!(std::fs::read_dir(lib).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(lib).unwrap().count(), 2);
 }
