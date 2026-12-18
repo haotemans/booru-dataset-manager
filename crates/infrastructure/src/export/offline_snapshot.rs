@@ -300,7 +300,13 @@ fn staging_directory(path: &Path) -> Result<(), IngestError> {
 }
 
 fn publish(temp: NamedTempFile, target: &Path, digest: ContentHash) -> Result<(), IngestError> {
+    #[cfg(feature = "freeze-diagnostics")]
+    let sync = crate::freeze_diagnostics::phase("snapshot_file_sync");
     budget(temp.as_file().sync_all())?;
+    #[cfg(feature = "freeze-diagnostics")]
+    drop(sync);
+    #[cfg(feature = "freeze-diagnostics")]
+    let _publish = crate::freeze_diagnostics::phase("snapshot_publish_and_verify");
     match temp.persist_noclobber(target) {
         Ok(_) => {
             #[cfg(unix)]
@@ -332,9 +338,13 @@ fn pin(store: &Path, input: impl Read, size: u64, digest: ContentHash) -> Result
     staging_directory(parent)?;
     let lease = budget(volume_budget::reserve_files(parent, parent, &[size]))?;
     let mut temp = budget(NamedTempFile::new_in(parent))?;
+    #[cfg(feature = "freeze-diagnostics")]
+    let copy = crate::freeze_diagnostics::phase("snapshot_copy_and_hash");
     if copy_digest(input, &mut temp, size)? != digest {
         return Err(problem("input bytes do not match the approved digest"));
     }
+    #[cfg(feature = "freeze-diagnostics")]
+    drop(copy);
     budget(lease.check(parent))?;
     publish(temp, &path, digest)
 }

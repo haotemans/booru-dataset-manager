@@ -11,6 +11,9 @@ pub mod danbooru;
 pub mod datasets;
 pub mod editing;
 pub mod export;
+#[cfg(feature = "freeze-diagnostics")]
+#[doc(hidden)]
+pub mod freeze_diagnostics;
 pub mod gelbooru;
 pub mod ingest;
 pub mod modelscope;

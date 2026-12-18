@@ -496,18 +496,32 @@ impl Proposal {
         repo: &mut SqliteCatalog,
         before_receipt_publication: impl FnOnce(&Path),
     ) -> Result<Delivery> {
+        #[cfg(feature = "freeze-diagnostics")]
+        let precheck = crate::freeze_diagnostics::phase("recipe_revalidate_selection");
         if check_layout(repo, &self.request)? != (self.catalog, self.directory) {
             return Err(IngestError::Integrity);
         }
         let now = self.confirm_current(repo)?;
+        #[cfg(feature = "freeze-diagnostics")]
+        drop(precheck);
+        #[cfg(feature = "freeze-diagnostics")]
+        let prepare_paths = crate::freeze_diagnostics::phase("recipe_prepare_output_dirs");
         let root = &self.request.output;
         let mut job = now.job(root)?;
         let images = root.join("images");
         let store = root.join("snapshot");
         storage(fs::create_dir(&images))?;
         storage(fs::create_dir(&store))?;
+        #[cfg(feature = "freeze-diagnostics")]
+        drop(prepare_paths);
+        #[cfg(feature = "freeze-diagnostics")]
+        let register = crate::freeze_diagnostics::phase("recipe_catalog_register");
         job.id = repo.new_workflow("export", job.ids.clone())?.id;
         job.export_fingerprint = self.export_fingerprint.clone();
+        #[cfg(feature = "freeze-diagnostics")]
+        drop(register);
+        #[cfg(feature = "freeze-diagnostics")]
+        let export = crate::freeze_diagnostics::phase("recipe_export_files");
         in_export_phase(
             "写入训练文件",
             super::run(repo, &mut job, &images, &AtomicBool::new(false), |_| {}),
@@ -515,7 +529,15 @@ impl Proposal {
         if job.state != "completed" || job.accepted.len() != job.ids.len() {
             return Err(IngestError::Integrity);
         }
+        #[cfg(feature = "freeze-diagnostics")]
+        drop(export);
+        #[cfg(feature = "freeze-diagnostics")]
+        let snapshot_phase = crate::freeze_diagnostics::phase("recipe_freeze_snapshot");
         let snapshot = in_export_phase("生成冻结快照", offline_snapshot::create(&images, &store))?;
+        #[cfg(feature = "freeze-diagnostics")]
+        drop(snapshot_phase);
+        #[cfg(feature = "freeze-diagnostics")]
+        let verify = crate::freeze_diagnostics::phase("recipe_verify_snapshot");
         if snapshot.asset_count != now.plan.assignments.len() {
             return Err(IngestError::Integrity);
         }
@@ -529,6 +551,10 @@ impl Proposal {
         }
         self.confirm_current(repo)?;
         let bytes = now.receipt(&self.request, &snapshot, None)?;
+        #[cfg(feature = "freeze-diagnostics")]
+        drop(verify);
+        #[cfg(feature = "freeze-diagnostics")]
+        let _receipt = crate::freeze_diagnostics::phase("recipe_publish_receipt");
         let digest = ContentHash::from(<[u8; 32]>::from(Sha256::digest(&bytes)));
         let path = store.join(format!("recipe-{digest}.json"));
         guard::directory(&store)?;
@@ -545,7 +571,11 @@ impl Proposal {
             super::budget(tempfile::NamedTempFile::new_in(&store)),
         )?;
         in_export_phase("写入配方凭据", super::budget(tmp.write_all(&bytes)))?;
+        #[cfg(feature = "freeze-diagnostics")]
+        let sync = crate::freeze_diagnostics::phase("recipe_receipt_sync");
         in_export_phase("同步配方凭据", super::budget(tmp.as_file().sync_all()))?;
+        #[cfg(feature = "freeze-diagnostics")]
+        drop(sync);
         in_export_phase("复核配方凭据空间", super::budget(lease.check(&store)))?;
         before_receipt_publication(&path);
         in_export_phase(

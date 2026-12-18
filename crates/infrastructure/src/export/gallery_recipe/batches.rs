@@ -234,7 +234,11 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     ))?;
     let mut file = super::super::budget(tempfile::NamedTempFile::new_in(dir))?;
     super::super::budget(file.write_all(bytes))?;
+    #[cfg(feature = "freeze-diagnostics")]
+    let sync = crate::freeze_diagnostics::phase("batch_publish_sync");
     super::super::budget(file.as_file().sync_all())?;
+    #[cfg(feature = "freeze-diagnostics")]
+    drop(sync);
     super::super::budget(lease.check(dir))?;
     storage(file.persist_noclobber(path).map_err(|e| e.error))?;
     Ok(())
@@ -511,6 +515,8 @@ impl BatchProposal {
         mut progress: impl FnMut(usize, usize),
         mut before_final_publish: impl FnMut(),
     ) -> Result<PathBuf> {
+        #[cfg(feature = "freeze-diagnostics")]
+        let setup = crate::freeze_diagnostics::phase("batch_preflight_and_plan_start");
         if self.summary.planned == 0 {
             return Err(problem("没有符合配方的已审核图片。"));
         }
@@ -518,10 +524,14 @@ impl BatchProposal {
         // first plan/lock file. Scoped plans retain a snapshot sampled on this
         // exact connection; no long catalog lock is held during file copying.
         let initial = if let Some(revision) = self.scope_revision {
+            #[cfg(feature = "freeze-diagnostics")]
+            let begin = crate::freeze_diagnostics::phase("batch_catalog_begin");
             let tx = storage(rusqlite::Transaction::new_unchecked(
                 &repo.connection,
                 rusqlite::TransactionBehavior::Immediate,
             ))?;
+            #[cfg(feature = "freeze-diagnostics")]
+            drop(begin);
             if catalog_revision(repo)? != revision {
                 return Err(conflict());
             }
@@ -551,6 +561,10 @@ impl BatchProposal {
             return Err(conflict());
         }
         drop(initial);
+        #[cfg(feature = "freeze-diagnostics")]
+        drop(setup);
+        #[cfg(feature = "freeze-diagnostics")]
+        let _tail = crate::freeze_diagnostics::phase("batch_export_and_freeze");
         let mut index = annotations::BatchIndex::new(repo, |id| {
             self.selected
                 .binary_search_by_key(&id, |m| m.split.asset_id)
@@ -559,6 +573,8 @@ impl BatchProposal {
         let mut parts = Vec::new();
         let mut done = 0;
         for (i, members) in self.selected.chunks(self.summary.batch_size).enumerate() {
+            #[cfg(feature = "freeze-diagnostics")]
+            let _part = crate::freeze_diagnostics::phase("batch_one_part");
             if pause.load(Ordering::Relaxed) {
                 return Err(problem(format!(
                     "已暂停：{done} / {}。相同配方与目录可重新预检并续传。",

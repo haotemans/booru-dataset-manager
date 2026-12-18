@@ -75,7 +75,11 @@ pub fn run(
     if job.cursor == 0 {
         job.accepted.clear();
     }
+    #[cfg(feature = "freeze-diagnostics")]
+    let register = crate::freeze_diagnostics::phase("export_catalog_register");
     repo.save_workflow(job)?;
+    #[cfg(feature = "freeze-diagnostics")]
+    drop(register);
     let result: Result<(), IngestError> = (|| {
         guard::directory(destination)?;
         let mut plan = report::Plan::build(job, destination, repo)?;
@@ -648,8 +652,18 @@ fn write_managed_pair(
     if write_image {
         storage(image_reader.rewind())?;
         let mut temp = storage(tempfile::NamedTempFile::new_in(root))?;
+        #[cfg(feature = "freeze-diagnostics")]
+        let copy = crate::freeze_diagnostics::phase("export_image_copy");
         let copied = storage(std::io::copy(&mut image_reader.take(image_len), &mut temp))?;
+        #[cfg(feature = "freeze-diagnostics")]
+        drop(copy);
+        #[cfg(feature = "freeze-diagnostics")]
+        let sync = crate::freeze_diagnostics::phase("export_image_sync");
         storage(temp.as_file().sync_all())?;
+        #[cfg(feature = "freeze-diagnostics")]
+        drop(sync);
+        #[cfg(feature = "freeze-diagnostics")]
+        let _hash = crate::freeze_diagnostics::phase("export_image_sha");
         if copied != image_len || file_sha(temp.path())? != expected_image_sha {
             return Err(IngestError::Integrity);
         }
@@ -658,7 +672,11 @@ fn write_managed_pair(
     if write_text {
         let mut temp = storage(tempfile::NamedTempFile::new_in(root))?;
         storage(temp.write_all(content.as_bytes()))?;
+        #[cfg(feature = "freeze-diagnostics")]
+        let sync = crate::freeze_diagnostics::phase("export_txt_sync");
         storage(temp.as_file().sync_all())?;
+        #[cfg(feature = "freeze-diagnostics")]
+        drop(sync);
         budget(lease.check(root))?;
         storage(temp.persist_noclobber(&text_path).map_err(|e| e.error))?;
     }

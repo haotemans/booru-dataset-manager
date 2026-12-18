@@ -75,6 +75,16 @@ fn click(f: &mut Fixture, ctx: &egui::Context, label: &str) {
     while f.app.dataset_panel.as_ref().is_some_and(|p| {
         p.busy.is_some() || p.recipe.busy() || p.intake.as_ref().is_some_and(intake::Editor::busy)
     }) {
+        #[cfg(feature = "freeze-diagnostics")]
+        if Instant::now() >= deadline {
+            eprintln!(
+                "BDM_FREEZE_TRACE timeout action={label:?} {:?}",
+                f.app
+                    .dataset_panel
+                    .as_ref()
+                    .and_then(|p| p.recipe.freeze_phase_diagnostic())
+            );
+        }
         assert!(
             Instant::now() < deadline,
             "dataset worker stalled; action={label:?} elapsed_ms={} recipe_worker={:?}",

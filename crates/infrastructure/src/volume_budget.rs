@@ -137,6 +137,8 @@ impl VolumeLease {
     /// Use immediately before promotion. A path is not a stable identity:
     /// re-open it, compare with the pinned directory, and verify the slot generation.
     pub fn check(&self, path: &Path) -> io::Result<()> {
+        #[cfg(feature = "freeze-diagnostics")]
+        let _phase = crate::freeze_diagnostics::phase("ledger_check_live_lease");
         if identity(&self.target)? != identity(&directory(path)?)?
             || identity(&self.lock)? != identity(&slot_file(&self.root, self.slot, false)?)?
         {
@@ -211,15 +213,23 @@ fn reserve_at(
     bytes: u64,
     observe: impl FnOnce() -> io::Result<u64>,
 ) -> io::Result<VolumeLease> {
+    #[cfg(feature = "freeze-diagnostics")]
+    let _reserve = crate::freeze_diagnostics::phase("ledger_reserve_total");
     if bytes > i64::MAX as u64 {
         return Err(ErrorKind::StorageFull.into());
     }
+    #[cfg(feature = "freeze-diagnostics")]
+    let setup = crate::freeze_diagnostics::phase("ledger_setup_directory");
     let pinned = directory(target)?;
     if !pinned.metadata()?.is_dir() {
         return Err(invalid());
     }
     let volume = identity(&pinned)?.0.to_string();
     prepare(root)?;
+    #[cfg(feature = "freeze-diagnostics")]
+    drop(setup);
+    #[cfg(feature = "freeze-diagnostics")]
+    let open = crate::freeze_diagnostics::phase("ledger_open");
     let mut db = Connection::open_with_flags(
         root.join("claims.sqlite3"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -229,9 +239,17 @@ fn reserve_at(
     .map_err(Error::other)?;
     db.busy_timeout(Duration::from_secs(2))
         .map_err(Error::other)?;
+    #[cfg(feature = "freeze-diagnostics")]
+    drop(open);
+    #[cfg(feature = "freeze-diagnostics")]
+    let begin = crate::freeze_diagnostics::phase("ledger_begin_immediate");
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(Error::other)?;
+    #[cfg(feature = "freeze-diagnostics")]
+    drop(begin);
+    #[cfg(feature = "freeze-diagnostics")]
+    let _held = crate::freeze_diagnostics::phase("ledger_writer_held");
     // Reject an unknown ledger rather than adopting an unrelated SQLite file.
     let version: i64 = tx
         .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -264,6 +282,8 @@ fn reserve_at(
         _ => return Err(invalid()),
     }
 
+    #[cfg(feature = "freeze-diagnostics")]
+    let scan = crate::freeze_diagnostics::phase("ledger_scan_slots");
     let mut outstanding = 0u64;
     let mut busy = [false; MAX_SLOTS as usize];
     {
@@ -292,8 +312,14 @@ fn reserve_at(
         }
     }
 
+    #[cfg(feature = "freeze-diagnostics")]
+    drop(scan);
+    #[cfg(feature = "freeze-diagnostics")]
+    let space = crate::freeze_diagnostics::phase("ledger_observe_space");
     // Observe after serializing admissions, never use pre-lock free-space samples.
     let free = observe()?;
+    #[cfg(feature = "freeze-diagnostics")]
+    drop(space);
     if identity(&pinned)? != identity(&directory(target)?)? {
         return Err(invalid());
     }
@@ -304,6 +330,8 @@ fn reserve_at(
     {
         return Err(ErrorKind::StorageFull.into());
     }
+    #[cfg(feature = "freeze-diagnostics")]
+    let slot_phase = crate::freeze_diagnostics::phase("ledger_slot_lock_and_write");
     let slot = busy
         .iter()
         .position(|used| !used)
@@ -319,7 +347,13 @@ fn reserve_at(
             |row| row.get(0),
         )
         .map_err(Error::other)?;
+    #[cfg(feature = "freeze-diagnostics")]
+    drop(slot_phase);
+    #[cfg(feature = "freeze-diagnostics")]
+    let commit = crate::freeze_diagnostics::phase("ledger_commit");
     tx.commit().map_err(Error::other)?;
+    #[cfg(feature = "freeze-diagnostics")]
+    drop(commit);
     Ok(VolumeLease {
         target: pinned,
         lock: file,

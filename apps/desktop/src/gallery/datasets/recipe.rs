@@ -6,6 +6,8 @@ use bdm_domain::{
     dataset_recipe::{CaptionWeights, Recipe, RecipeSchema},
     dataset_split::Partition,
 };
+#[cfg(all(test, feature = "freeze-diagnostics"))]
+use bdm_infrastructure::freeze_diagnostics::phase as freeze_phase;
 use bdm_infrastructure::{
     agent::CatalogObserver,
     export::gallery_recipe::{BatchProposal, Delivery, MissingScore, Proposal, Selection},
@@ -50,6 +52,8 @@ struct Progress {
 struct WorkerProbe {
     task: &'static str,
     stage: AtomicUsize,
+    #[cfg(feature = "freeze-diagnostics")]
+    trace: bdm_infrastructure::freeze_diagnostics::Probe,
 }
 
 #[cfg(test)]
@@ -185,6 +189,10 @@ impl Editor {
             .as_ref()
             .map(|probe| (probe.task, probe.stage()))
     }
+    #[cfg(all(test, feature = "freeze-diagnostics"))]
+    pub(super) fn freeze_phase_diagnostic(&self) -> Option<String> {
+        self.worker_probe.as_ref().map(|p| p.trace.snapshot())
+    }
     fn poll(&mut self) {
         let Some(receiver) = &self.worker else {
             return;
@@ -197,6 +205,19 @@ impl Editor {
             Ok(result) => result,
         };
         self.worker = None;
+        #[cfg(all(test, feature = "freeze-diagnostics"))]
+        if let Some(probe) = self
+            .worker_probe
+            .as_ref()
+            .filter(|p| p.task.starts_with("export_"))
+        {
+            eprintln!(
+                "BDM_FREEZE_TRACE task={} worker_stage={} result_received {}",
+                probe.task,
+                probe.stage(),
+                probe.trace.snapshot()
+            );
+        }
         #[cfg(test)]
         {
             self.worker_probe = None;
@@ -307,30 +328,50 @@ impl Editor {
                 Task::Export(..) => "export_selected",
             },
             stage: AtomicUsize::new(0),
+            #[cfg(feature = "freeze-diagnostics")]
+            trace: Default::default(),
         });
         #[cfg(test)]
         let thread_probe = probe.clone();
         std::thread::Builder::new()
             .name("dataset-recipe".into())
             .spawn(move || {
+                #[cfg(all(test, feature = "freeze-diagnostics"))]
+                thread_probe.trace.worker_started();
+                #[cfg(all(test, feature = "freeze-diagnostics"))]
+                let _trace = thread_probe.trace.attach();
                 let result = (|| {
                     #[cfg(test)]
                     thread_probe.stage.store(1, Ordering::Release);
                     let read_only = matches!(task, Task::Inspect { .. });
+                    #[cfg(all(test, feature = "freeze-diagnostics"))]
+                    let open = freeze_phase("worker_catalog_open");
                     let mut repo = SqliteCatalog::connect_existing(&path, read_only)
                         .map_err(|_| "无法打开本地图库。")?;
+                    #[cfg(all(test, feature = "freeze-diagnostics"))]
+                    drop(open);
+                    #[cfg(all(test, feature = "freeze-diagnostics"))]
+                    let identity = freeze_phase("worker_catalog_identity");
                     #[cfg(test)]
                     thread_probe.stage.store(2, Ordering::Release);
                     if CatalogObserver::file_identity(&path) != Some(expected) {
                         return Err("图库已更换，请重新打开。".into());
                     }
+                    #[cfg(all(test, feature = "freeze-diagnostics"))]
+                    drop(identity);
+                    #[cfg(all(test, feature = "freeze-diagnostics"))]
+                    let _execute = freeze_phase("worker_execute");
                     #[cfg(test)]
                     thread_probe.stage.store(3, Ordering::Release);
                     Self::execute(&mut repo, task)
                 })();
                 #[cfg(test)]
                 thread_probe.stage.store(4, Ordering::Release);
+                #[cfg(all(test, feature = "freeze-diagnostics"))]
+                let send = freeze_phase("worker_result_send");
                 let _ = tx.send(result);
+                #[cfg(all(test, feature = "freeze-diagnostics"))]
+                drop(send);
                 #[cfg(test)]
                 thread_probe.stage.store(5, Ordering::Release);
                 repaint.request_repaint();
