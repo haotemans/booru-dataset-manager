@@ -1,4 +1,5 @@
 //! Transport-independent operations used by the headless CLI and MCP adapter.
+pub use super::control_params::ScreeningRecipe;
 use super::{control_params::EmptyArgs, params::*, tools, Settings, POLICY};
 use crate::catalog::SqliteCatalog;
 use bdm_config::AgentResources;

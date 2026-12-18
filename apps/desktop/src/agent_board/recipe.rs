@@ -1,4 +1,5 @@
-//! Screen the recipe itself, never queue or advance a download.
+//! Validation and frozen batch reads never mutate the catalog. Names and thresholds live in local preferences.
+mod personal;
 use super::{icon_button, panel, BdmApp, DANGER, MUTED};
 use bdm_infrastructure::agent::{AgentService, CatalogObserver};
 use eframe::egui;
@@ -100,6 +101,7 @@ enum Request {
 pub(super) struct Panel {
     scope: Scope,
     download: Option<i64>,
+    personal: personal::Presets,
     text: String,
     validated: bool,
     error: Option<String>,
@@ -133,6 +135,7 @@ impl Panel {
         let mut panel = Self {
             scope,
             download,
+            personal: Default::default(),
             text: String::new(),
             validated: false,
             error: None,
@@ -180,7 +183,7 @@ impl Panel {
         self.error = Some(message.into());
     }
 
-    pub(super) fn show(&mut self, app: &BdmApp, ui: &mut egui::Ui) -> bool {
+    pub(super) fn show(&mut self, app: &mut BdmApp, ui: &mut egui::Ui) -> bool {
         if !self.scope.matches(app) {
             return true;
         }
@@ -200,7 +203,7 @@ impl Panel {
             ui.set_width(ui.available_width());
             ui.colored_label(
                 MUTED,
-                "可粘贴、预检或复制 JSON。不改动现有任务，不下载或上传。",
+                "个人配方保存在本机。本页不创建任务、不联网、不写入图库。",
             );
             let ready = self.pending.is_none();
             let mut request = None;
@@ -261,6 +264,16 @@ impl Panel {
                 } else if self.validated {
                     ui.colored_label(MUTED, "已验证");
                 }
+            });
+            ui.add_enabled_ui(ready, |ui| {
+                self.personal.controls(
+                    app,
+                    ui,
+                    &self.scope,
+                    self.validated,
+                    &self.text,
+                    &mut request,
+                );
             });
             if let Some(error) = &self.error {
                 ui.colored_label(DANGER, error);

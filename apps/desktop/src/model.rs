@@ -109,6 +109,9 @@ pub struct Preferences {
     #[serde(default = "bdm_domain::ingest::default_minimum_short_side")]
     pub minimum_short_side: u32,
     pub profiles: Vec<ApiProfile>,
+    /// Local, scope-free presets. Only the pipeline's typed thresholds are saved.
+    pub screening_presets:
+        std::collections::BTreeMap<String, bdm_infrastructure::agent::service::ScreeningRecipe>,
     pub confirm_image_edits: bool,
     pub auto_load_review_original: bool,
     pub similar_image_review: bool,
@@ -136,6 +139,7 @@ impl Default for Preferences {
             flatten_transparency: bdm_domain::ingest::default_flatten_transparency(),
             minimum_short_side: bdm_domain::ingest::default_minimum_short_side(),
             profiles: Vec::new(),
+            screening_presets: Default::default(),
             confirm_image_edits: true,
             auto_load_review_original: false,
             similar_image_review: true,
