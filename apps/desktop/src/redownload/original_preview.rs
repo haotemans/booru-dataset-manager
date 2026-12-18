@@ -391,16 +391,22 @@ mod tests {
             ) -> Result<Box<dyn std::io::Read + '_>, IngestError> {
                 Ok(Box::new(self.0.as_slice()))
             }
+            #[cfg(windows)]
+            fn download(
+                &self,
+                _: &SourcePost,
+                _: &Path,
+                _: &AtomicBool,
+            ) -> Result<(), IngestError> {
+                panic!("Windows must not stage preview files");
+            }
+            #[cfg(target_os = "linux")]
             fn download(
                 &self,
                 _: &SourcePost,
                 path: &Path,
                 _: &AtomicBool,
             ) -> Result<(), IngestError> {
-                assert!(
-                    cfg!(target_os = "linux"),
-                    "Windows must not stage preview files"
-                );
                 fs::write(path, &self.0).map_err(|_| IngestError::Storage)
             }
         }

@@ -1427,16 +1427,22 @@ pub(crate) mod tests {
                 self.send.send(None).unwrap();
                 Ok(Box::new(self.source.as_slice()))
             }
+            #[cfg(windows)]
+            fn download(
+                &self,
+                _: &bdm_domain::ingest::SourcePost,
+                _: &std::path::Path,
+                _: &AtomicBool,
+            ) -> Result<(), bdm_ports::IngestError> {
+                panic!("Windows must not use disk staging");
+            }
+            #[cfg(target_os = "linux")]
             fn download(
                 &self,
                 _: &bdm_domain::ingest::SourcePost,
                 to: &std::path::Path,
                 _: &AtomicBool,
             ) -> Result<(), bdm_ports::IngestError> {
-                assert!(
-                    cfg!(target_os = "linux"),
-                    "Windows must not use disk staging"
-                );
                 self.send.send(Some(to.to_path_buf())).unwrap();
                 std::fs::write(to, &self.source).map_err(|_| bdm_ports::IngestError::Storage)
             }

@@ -133,16 +133,22 @@ impl MediaProvider for PreviewSource<'_> {
         panic!("preview must not list posts")
     }
 
+    #[cfg(windows)]
+    fn download(
+        &self,
+        _: &bdm_domain::ingest::SourcePost,
+        _: &Path,
+        _: &AtomicBool,
+    ) -> Result<(), IngestError> {
+        panic!("Windows must never offer a download pathname");
+    }
+    #[cfg(target_os = "linux")]
     fn download(
         &self,
         post: &bdm_domain::ingest::SourcePost,
         path: &Path,
         cancel: &AtomicBool,
     ) -> Result<(), IngestError> {
-        assert!(
-            cfg!(target_os = "linux"),
-            "Windows must never offer a download pathname"
-        );
         self.0.download(post, path, cancel)?;
         if let Some(after_open) = self.1 {
             after_open();
