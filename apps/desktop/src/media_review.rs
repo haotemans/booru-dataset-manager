@@ -526,18 +526,24 @@ impl BdmApp {
             ui.spacing_mut().interact_size.y = 28.0;
             ui.spacing_mut().button_padding = vec2(8.0, 4.0);
             self.crop_confirm_button(ui, id);
+            let crop_pending = self.image_editor.crop.selection.is_some();
             let edit = ui
-                .add_enabled_ui(!busy, |ui| tool_button(ui, "brush", "修复", inpainting))
+                .add_enabled_ui(!busy && !crop_pending, |ui| tool_button(ui, "brush", "修复", inpainting))
                 .inner
                 .on_hover_text("局部修复");
+            let edit = if crop_pending {
+                edit.on_disabled_hover_text("请先保存裁剪，或在“更多”中退出裁剪，再使用修复。")
+            } else {
+                edit
+            };
             #[cfg(test)]
             {
                 self.image_editor.editor_button = Some(edit.rect);
+                self.image_editor.repair_focus = Some(edit.id);
             }
             if edit.clicked() {
                 self.image_editor.visible = !inpainting;
                 self.image_editor.cropping = false;
-                self.image_editor.crop.selection = None;
                 self.media_review.sidebar = !inpainting;
             }
             if ui
@@ -2403,6 +2409,57 @@ mod tests {
                 assert!(matches!(app.dialog, Some(Dialog::Media(3))));
             }
         }
+    }
+
+    #[test]
+    fn tool_switch_cannot_drop_crop_or_carry_a_mask_into_a_crop() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let mut app = sample();
+        let size = vec2(1050.0, 720.0);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, size, vec![]);
+        }
+        let activate = |app: &mut BdmApp, id| {
+            ctx.memory_mut(|m| m.request_focus(id));
+            key(&ctx, app, egui::Key::Enter);
+        };
+        let ratio = app.image_editor.ratio_focus.unwrap();
+        activate(&mut app, ratio);
+        assert!(app.image_editor.cropping && app.image_editor.crop.selection.is_some());
+
+        // Simulate a hand-adjusted selection, then activate the real toolbar using the keyboard.
+        let crop = Rect::from_min_size(egui::pos2(32.0, 64.0), vec2(320.0, 180.0));
+        app.image_editor.crop.selection = Some(crop);
+        let repair = app.image_editor.repair_focus.unwrap();
+        activate(&mut app, repair);
+        assert!(app.image_editor.cropping);
+        assert_eq!(app.image_editor.crop.selection, Some(crop));
+
+        // The existing explicit ratio toggle cancels the crop; switching is now allowed.
+        activate(&mut app, ratio);
+        assert!(!app.image_editor.cropping && app.image_editor.crop.selection.is_none());
+        activate(&mut app, repair);
+        assert!(app.image_editor.visible && !app.image_editor.cropping);
+
+        for open_polygon in [true, false] {
+            if open_polygon {
+                app.image_editor.draft = vec![[15.0, 20.0], [20.0, 40.0]];
+            } else {
+                app.image_editor.draft.clear();
+                app.image_editor
+                    .regions
+                    .push(bdm_domain::editing::MaskRegion::Rectangle {
+                        start: [12.0, 10.0],
+                        end: [76.0, 84.0],
+                    });
+            }
+            activate(&mut app, ratio);
+            assert!(!app.image_editor.cropping && app.image_editor.crop.selection.is_none());
+            assert_eq!(app.image_editor.draft.is_empty(), !open_polygon);
+            assert_eq!(app.image_editor.regions.len(), usize::from(!open_polygon));
+        }
+        assert!(matches!(app.dialog, Some(Dialog::Media(3))));
     }
 
     #[test]
