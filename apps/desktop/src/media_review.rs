@@ -38,6 +38,12 @@ pub struct ReviewState {
     #[cfg(test)]
     next_button: Option<Rect>,
     #[cfg(test)]
+    description_focus: Option<egui::Id>,
+    #[cfg(test)]
+    more_focus: Option<egui::Id>,
+    #[cfg(test)]
+    exit_crop_focus: Option<egui::Id>,
+    #[cfg(test)]
     pub(crate) canvas: Option<Rect>,
     #[cfg(test)]
     pub(crate) load_original_button: Option<Rect>,
@@ -76,6 +82,12 @@ impl Default for ReviewState {
             reject_button: None,
             #[cfg(test)]
             next_button: None,
+            #[cfg(test)]
+            description_focus: None,
+            #[cfg(test)]
+            more_focus: None,
+            #[cfg(test)]
+            exit_crop_focus: None,
             #[cfg(test)]
             canvas: None,
             #[cfg(test)]
@@ -526,27 +538,36 @@ impl BdmApp {
             ui.spacing_mut().interact_size.y = 28.0;
             ui.spacing_mut().button_padding = vec2(8.0, 4.0);
             self.crop_confirm_button(ui, id);
+            let crop_pending = self.image_editor.crop.selection.is_some();
             let edit = ui
-                .add_enabled_ui(!busy, |ui| tool_button(ui, "brush", "修复", inpainting))
+                .add_enabled_ui(!busy && !crop_pending, |ui| tool_button(ui, "brush", "修复", inpainting))
                 .inner
                 .on_hover_text("局部修复");
+            let edit = if crop_pending {
+                edit.on_disabled_hover_text("请先保存裁剪，或在“更多”中退出裁剪，再使用修复。")
+            } else {
+                edit
+            };
             #[cfg(test)]
             {
                 self.image_editor.editor_button = Some(edit.rect);
+                self.image_editor.repair_focus = Some(edit.id);
             }
             if edit.clicked() {
                 self.image_editor.visible = !inpainting;
                 self.image_editor.cropping = false;
-                self.image_editor.crop.selection = None;
                 self.media_review.sidebar = !inpainting;
             }
-            if ui
+            let description = ui
                 .add_enabled_ui(!busy || !inpainting, |ui| {
                     tool_button(ui, "text", "描述", self.media_review.sidebar && !inpainting)
                 })
-                .inner
-                .clicked()
+                .inner;
+            #[cfg(test)]
             {
+                self.media_review.description_focus = Some(description.id);
+            }
+            if description.clicked() {
                 self.media_review.sidebar = !(self.media_review.sidebar && !inpainting);
                 if inpainting {
                     self.image_editor.visible = false;
@@ -560,7 +581,12 @@ impl BdmApp {
                         self.image_editor.crop.selection = None;
                         ui.close_menu();
                     }
-                    if ui.button("退出裁剪").clicked() {
+                    let exit_crop = ui.button("退出裁剪");
+                    #[cfg(test)]
+                    {
+                        self.media_review.exit_crop_focus = Some(exit_crop.id);
+                    }
+                    if exit_crop.clicked() {
                         self.image_editor.preview = None;
                         self.image_editor.texture = None;
                         self.image_editor.crop.selection = None;
@@ -600,6 +626,7 @@ impl BdmApp {
             #[cfg(test)]
             {
                 self.image_editor.more_button = Some(_more.response.rect);
+                self.media_review.more_focus = Some(_more.response.id);
             }
             if !self.form_error.is_empty() {
                 ui.label(RichText::new("操作失败").size(12.0).color(DANGER))
@@ -2403,6 +2430,182 @@ mod tests {
                 assert!(matches!(app.dialog, Some(Dialog::Media(3))));
             }
         }
+    }
+
+    #[test]
+    fn tool_switch_cannot_drop_crop_or_carry_a_mask_into_a_crop() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let mut app = sample();
+        let size = vec2(1050.0, 720.0);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, size, vec![]);
+        }
+        let activate = |app: &mut BdmApp, crop_ratio: bool| {
+            frame(&ctx, app, size, vec![]);
+            // Opening or hiding a sidebar can change auto-generated IDs.
+            let id = if crop_ratio {
+                app.image_editor.ratio_focus.unwrap()
+            } else {
+                app.image_editor.repair_focus.unwrap()
+            };
+            ctx.memory_mut(|m| m.request_focus(id));
+            key(&ctx, app, egui::Key::Enter);
+        };
+        activate(&mut app, true);
+        assert!(app.image_editor.cropping && app.image_editor.crop.selection.is_some());
+
+        // Simulate a hand-adjusted selection, then activate the real toolbar using the keyboard.
+        let crop = Rect::from_min_size(egui::pos2(32.0, 64.0), vec2(320.0, 180.0));
+        app.image_editor.crop.selection = Some(crop);
+        activate(&mut app, false);
+        assert!(app.image_editor.cropping);
+        assert_eq!(app.image_editor.crop.selection, Some(crop));
+
+        // The existing explicit ratio toggle cancels the crop; switching is now allowed.
+        activate(&mut app, true);
+        assert!(!app.image_editor.cropping && app.image_editor.crop.selection.is_none());
+        activate(&mut app, false);
+        assert!(app.image_editor.visible && !app.image_editor.cropping);
+
+        for open_polygon in [true, false] {
+            if open_polygon {
+                app.image_editor.draft = vec![[15.0, 20.0], [20.0, 40.0]];
+            } else {
+                app.image_editor.draft.clear();
+                app.image_editor
+                    .regions
+                    .push(bdm_domain::editing::MaskRegion::Rectangle {
+                        start: [12.0, 10.0],
+                        end: [76.0, 84.0],
+                    });
+            }
+            activate(&mut app, true);
+            assert!(!app.image_editor.cropping && app.image_editor.crop.selection.is_none());
+            assert_eq!(app.image_editor.draft.is_empty(), !open_polygon);
+            assert_eq!(app.image_editor.regions.len(), usize::from(!open_polygon));
+        }
+        app.image_editor.regions.clear();
+        activate(&mut app, true);
+        assert!(app.image_editor.cropping && app.image_editor.crop.selection.is_some());
+        assert!(matches!(app.dialog, Some(Dialog::Media(3))));
+    }
+
+    fn tab_to(
+        ctx: &egui::Context,
+        app: &mut BdmApp,
+        reverse: bool,
+        label: &str,
+        target: impl Fn(&ReviewState) -> Option<egui::Id>,
+    ) {
+        let modifiers = if reverse {
+            egui::Modifiers::SHIFT
+        } else {
+            egui::Modifiers::NONE
+        };
+        for _ in 0..48 {
+            for pressed in [true, false] {
+                frame(
+                    ctx,
+                    app,
+                    vec2(1050.0, 720.0),
+                    vec![egui::Event::Key {
+                        key: egui::Key::Tab,
+                        physical_key: Some(egui::Key::Tab),
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    }],
+                );
+            }
+            if target(&app.media_review).is_some_and(|id| ctx.memory(|m| m.has_focus(id))) {
+                return;
+            }
+        }
+        panic!(
+            "{label} not reachable with {}",
+            if reverse { "Shift+Tab" } else { "Tab" }
+        );
+    }
+
+    #[test]
+    fn keyboard_review_keeps_controls_reachable_with_mask_in_progress() {
+        for polygon in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::setup(&ctx);
+            let mut app = sample();
+            let original = app.library.media.clone();
+            app.image_editor.reset(3);
+            app.image_editor.visible = true;
+            app.media_review.sidebar = true;
+            if polygon {
+                app.image_editor.tool = crate::image_editor::Tool::Polygon;
+                app.image_editor.draft = vec![[12.0, 24.0], [60.0, 36.0]];
+            } else {
+                app.image_editor.tool = crate::image_editor::Tool::Rectangle;
+                app.image_editor
+                    .regions
+                    .push(bdm_domain::editing::MaskRegion::Rectangle {
+                        start: [12.0, 24.0],
+                        end: [60.0, 36.0],
+                    });
+            }
+            let draft = app.image_editor.draft.clone();
+            let regions = app.image_editor.regions.clone();
+            for _ in 0..3 {
+                frame(&ctx, &mut app, vec2(1050.0, 720.0), vec![]);
+            }
+            tab_to(&ctx, &mut app, false, "更多 for a repair mask", |r| {
+                r.more_focus
+            });
+            tab_to(&ctx, &mut app, true, "描述 for a repair mask", |r| {
+                r.description_focus
+            });
+            key(&ctx, &mut app, egui::Key::Enter);
+            assert!(app.media_review.sidebar && !app.image_editor.visible);
+            assert!(!app.image_editor.cropping && app.image_editor.crop.selection.is_none());
+            assert_eq!(app.image_editor.draft, draft);
+            assert_eq!(app.image_editor.regions, regions);
+            assert_eq!(app.library.media, original);
+        }
+    }
+
+    #[test]
+    fn keyboard_review_reaches_explicit_exit_without_losing_adjusted_crop() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let mut app = sample();
+        let original = app.library.media.clone();
+        app.image_editor.reset(3);
+        app.image_editor.visible = true;
+        app.image_editor.cropping = true;
+        app.image_editor.crop.ratio = 6;
+        let selection = Rect::from_min_size(egui::pos2(32.0, 64.0), vec2(320.0, 180.0));
+        app.image_editor.crop.selection = Some(selection);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec2(1050.0, 720.0), vec![]);
+        }
+        tab_to(&ctx, &mut app, false, "更多 with a crop draft", |r| {
+            r.more_focus
+        });
+        tab_to(&ctx, &mut app, true, "描述 with a crop draft", |r| {
+            r.description_focus
+        });
+        tab_to(&ctx, &mut app, false, "更多 with a crop draft", |r| {
+            r.more_focus
+        });
+        key(&ctx, &mut app, egui::Key::Enter);
+        assert!(
+            app.media_review.exit_crop_focus.is_some(),
+            "Enter opens the real crop menu"
+        );
+        assert!(app.image_editor.cropping);
+        assert_eq!(app.image_editor.crop.selection, Some(selection));
+        tab_to(&ctx, &mut app, false, "退出裁剪", |r| r.exit_crop_focus);
+        key(&ctx, &mut app, egui::Key::Enter);
+        assert!(!app.image_editor.visible && app.image_editor.crop.selection.is_none());
+        assert_eq!(app.library.media, original);
+        assert!(matches!(app.dialog, Some(Dialog::Media(3))));
     }
 
     #[test]

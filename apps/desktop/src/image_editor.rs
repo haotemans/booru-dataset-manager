@@ -74,6 +74,10 @@ pub struct EditorState {
     #[cfg(test)]
     pub crop_ratio_choices: Vec<(usize, Rect)>,
     #[cfg(test)]
+    pub(crate) ratio_focus: Option<egui::Id>,
+    #[cfg(test)]
+    pub(crate) repair_focus: Option<egui::Id>,
+    #[cfg(test)]
     pub crop_save_button: Option<Rect>,
     #[cfg(test)]
     pub more_button: Option<Rect>,
@@ -109,6 +113,10 @@ impl Default for EditorState {
             redownload_button: None,
             #[cfg(test)]
             crop_ratio_choices: Vec::new(),
+            #[cfg(test)]
+            ratio_focus: None,
+            #[cfg(test)]
+            repair_focus: None,
             #[cfg(test)]
             crop_save_button: None,
             #[cfg(test)]
@@ -257,6 +265,10 @@ impl BdmApp {
     pub(crate) fn crop_ratio_buttons(&mut self, ui: &mut egui::Ui, id: usize) {
         let active = self.image_editor.visible && self.image_editor.cropping;
         let busy = self.image_editor.active() || self.image_editor.preview.is_some();
+        // A mask is bound to the current pixels. It cannot safely survive a crop save,
+        // even if the user temporarily hid the repair panel with the description tab.
+        let mask_pending =
+            !self.image_editor.regions.is_empty() || !self.image_editor.draft.is_empty();
         let mut chosen = None;
         #[cfg(test)]
         self.image_editor.crop_ratio_choices.clear();
@@ -270,7 +282,7 @@ impl BdmApp {
             for index in crop::ordered_ratios() {
                 let (name, _) = crop::RATIOS[index];
                 let button = ui
-                    .add_enabled_ui(!busy, |ui| {
+                    .add_enabled_ui(!busy && !mask_pending, |ui| {
                         crate::widgets::segment(
                             ui,
                             name,
@@ -279,6 +291,15 @@ impl BdmApp {
                         )
                     })
                     .inner;
+                let button = if mask_pending {
+                    button.on_disabled_hover_text("请先在“修复”中保存或清空选区，再切换裁剪。")
+                } else {
+                    button
+                };
+                #[cfg(test)]
+                if index == 6 {
+                    self.image_editor.ratio_focus = Some(button.id);
+                }
                 #[cfg(test)]
                 self.image_editor
                     .crop_ratio_choices
@@ -534,12 +555,12 @@ impl BdmApp {
                                         .size(12.0)
                                         .color(MUTED),
                                 );
-                                if ui
-                                    .add_enabled(
-                                        self.image_editor.draft.len() >= 3,
-                                        egui::Button::new("完成多边形"),
-                                    )
-                                    .clicked()
+                                if crate::review_ui::add_enabled_button(
+                                    ui,
+                                    self.image_editor.draft.len() >= 3,
+                                    egui::Button::new("完成多边形"),
+                                )
+                                .clicked()
                                 {
                                     self.image_editor.regions.push(MaskRegion::Polygon {
                                         points: std::mem::take(&mut self.image_editor.draft),
@@ -636,12 +657,12 @@ impl BdmApp {
                                 .size(12.0)
                                 .color(MUTED),
                         );
-                        if ui
-                            .add_enabled(
-                                real && editing::runtime(&root).is_file(),
-                                egui::Button::new("安装所选模型"),
-                            )
-                            .clicked()
+                        if crate::review_ui::add_enabled_button(
+                            ui,
+                            real && editing::runtime(&root).is_file(),
+                            egui::Button::new("安装所选模型"),
+                        )
+                        .clicked()
                         {
                             self.editor_start(ui.ctx(), id, true);
                         }

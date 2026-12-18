@@ -13,6 +13,16 @@ pub fn primary(ui: &mut Ui, label: &str) -> Response {
     )
 }
 
+fn enabled_click(ui: &Ui) -> Sense {
+    // In egui 0.29 a disabled custom widget with click sense can still enter
+    // Tab traversal and strand focus. Keep it hoverable for its disabled hint.
+    if ui.is_enabled() {
+        Sense::click()
+    } else {
+        Sense::hover()
+    }
+}
+
 /// A shared, compact vector control for image tools. Keep the accessible name
 /// even when the toolbar only displays an icon.
 pub fn tool_button(ui: &mut Ui, kind: &str, label: &str, selected: bool) -> Response {
@@ -33,7 +43,7 @@ fn tool_control(ui: &mut Ui, kind: &str, text: &str, name: &str, selected: bool)
     } else {
         galley.size().x + 38.0
     };
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), enabled_click(ui));
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
     let color = if ui.is_enabled() {
@@ -230,7 +240,7 @@ pub fn nav_button(ui: &mut Ui, kind: &str, label: &str, selected: bool) -> Respo
 }
 
 pub fn segment(ui: &mut Ui, label: &str, selected: bool, width: f32) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), enabled_click(ui));
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
