@@ -22,7 +22,11 @@ use std::{
 #[cfg(test)]
 pub(crate) type PreviewProvider = Box<dyn FnOnce() -> Box<dyn bdm_ports::MediaProvider> + Send>;
 
-type PreviewResult = Result<image::RgbaImage, String>;
+type PreviewResult = Result<VerifiedPreview, String>;
+struct VerifiedPreview {
+    requested: PreviewBinding,
+    pixels: image::RgbaImage,
+}
 const REOPEN: &str = "图库、图片版本或来源已变化，请关闭后重新打开来源原图。";
 
 /// The source the user actually saw in the chooser, not the same numeric ID
@@ -164,8 +168,8 @@ impl BdmApp {
             return Err("示例预览模式不会下载来源原图。".into());
         }
         let binding = binding.ok_or("未能确认图库和来源身份，请重新打开图片。")?;
-        binding.ensure_current(self, id)?;
         check_source_original_preview(&binding.media).map_err(|error| error.to_string())?;
+        binding.ensure_current(self, id)?;
         let source = binding.media.post.provider;
         let mode = binding.mode;
         if mode == DownloadSource::Safebooru
@@ -214,7 +218,10 @@ impl BdmApp {
                     Ok(preview)
                 })();
                 repaint.request_repaint();
-                result
+                result.map(|pixels| VerifiedPreview {
+                    requested: binding,
+                    pixels,
+                })
             })
             .map_err(|_| "无法启动来源原图预览任务。")?;
         Ok(Download {
@@ -268,6 +275,20 @@ impl BdmApp {
             self.original_preview = None;
             return;
         }
+        let id = preview.id;
+        let result = result.and_then(|verified| {
+            // The worker verified the catalog too, but may have finished before
+            // another catalog took its path or the UI observed a source change.
+            // At delivery use one existing metadata identity check and the
+            // already-loaded UI record. Never reopen SQLite or force a sync here.
+            verified.requested.ensure_current(self, id).map_err(|_| {
+                "下载完成后图库、图片版本或来源已变化，未显示预览。请重新打开来源原图。".to_owned()
+            })?;
+            Ok(verified.pixels)
+        });
+        let Some(preview) = self.original_preview.as_mut() else {
+            return;
+        };
         preview.state = match result {
             Ok(pixels) => {
                 let size = [pixels.width() as usize, pixels.height() as usize];
@@ -349,6 +370,94 @@ mod tests {
     use crate::model::Preferences;
     use std::{sync::mpsc, time::Instant};
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn redownload_preview_drops_completed_result_if_catalog_file_or_source_changed_before_delivery()
+    {
+        use crate::image_editor::tests::imported_app;
+        use bdm_domain::ingest::SourcePost;
+        use bdm_ports::MediaProvider;
+        use std::{fs, path::Path};
+
+        struct Synthetic(Vec<u8>);
+        impl MediaProvider for Synthetic {
+            fn posts(&self, _: &str, _: Option<i64>) -> Result<Vec<SourcePost>, IngestError> {
+                panic!("preview must not fetch a list")
+            }
+            fn download(
+                &self,
+                _: &SourcePost,
+                path: &Path,
+                _: &AtomicBool,
+            ) -> Result<(), IngestError> {
+                fs::write(path, &self.0).map_err(|_| IngestError::Storage)
+            }
+        }
+
+        for replace_catalog in [true, false] {
+            let (dir, mut app, initial) = imported_app();
+            let id = initial.id as usize;
+            let catalog = dir.path().join("catalog.sqlite3");
+            let original_identity = CatalogObserver::file_identity(&catalog).unwrap();
+            let ctx = egui::Context::default();
+            let bytes = fs::read(&initial.path).unwrap();
+            app.image_editor.draft.push([32.0, 48.0]);
+            app.media_review.original_preview_provider =
+                Some(Box::new(move || Box::new(Synthetic(bytes))));
+            let binding = PreviewBinding::capture(&app, id).unwrap();
+            app.request_original_preview(&ctx, id, Some(binding));
+
+            // The real worker must pass its last DB and file checks *before*
+            // the change below. Keep the UI from polling until after it exits.
+            let worker = match &app.original_preview.as_ref().unwrap().state {
+                State::Downloading(job) => job.worker.as_ref().unwrap(),
+                _ => panic!("expected started source preview"),
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !worker.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(worker.is_finished());
+
+            if replace_catalog {
+                let next = dir.path().join("replacement.sqlite3");
+                let conn = rusqlite::Connection::open(&catalog).unwrap();
+                conn.execute("VACUUM INTO ?1", [next.to_str().unwrap()])
+                    .unwrap();
+                drop(conn);
+                let next_repo = SqliteCatalog::connect_existing(&next, true).unwrap();
+                assert_eq!(
+                    next_repo.media_by_id(initial.id).unwrap(),
+                    Some(initial.clone())
+                );
+                drop(next_repo);
+                fs::rename(&catalog, dir.path().join("retained-original.sqlite3")).unwrap();
+                fs::rename(next, &catalog).unwrap();
+                assert_ne!(
+                    CatalogObserver::file_identity(&catalog).unwrap(),
+                    original_identity
+                );
+                assert_eq!(app.ingest.stored.get(&id), Some(&initial));
+                assert_eq!(app.catalog.path.as_ref(), Some(&catalog));
+            } else {
+                app.ingest.stored.get_mut(&id).unwrap().post.id += 1;
+                assert_eq!(
+                    CatalogObserver::file_identity(&catalog).unwrap(),
+                    original_identity
+                );
+            }
+            let projected = app.ingest.stored.get(&id).unwrap().clone();
+            app.poll_original_preview(&ctx);
+            // This wording exists only in the UI's successful-receipt fence,
+            // so it also proves the worker did not already fail the request.
+            assert!(matches!(&app.original_preview.as_ref().unwrap().state,
+                State::Failed(error) if error.starts_with("下载完成后图库、图片版本或来源已变化")));
+            assert_eq!(app.ingest.stored.get(&id), Some(&projected));
+            assert_eq!(app.image_editor.draft, vec![[32.0, 48.0]]);
+            assert!(matches!(app.dialog, Some(Dialog::Media(current)) if current == id));
+        }
+    }
+
     #[test]
     fn redownload_preview_slot_survives_catalog_reset_until_worker_exits() {
         let ctx = egui::Context::default();
@@ -358,7 +467,7 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker = std::thread::spawn(move || {
             blocked.recv().unwrap();
-            Ok(image::RgbaImage::new(1, 1))
+            Err("合成：跨图库回执".into())
         });
         app.original_preview = Some(OriginalPreview {
             id: 3,
@@ -381,8 +490,8 @@ mod tests {
         app.request_original_preview(&ctx, 2, None);
         assert!(app.original_preview.as_ref().unwrap().pending());
         assert_eq!(app.original_preview.as_ref().unwrap().id, 3);
-        // Even a late success after cancellation cannot be shown in the new
-        // catalog. No new slot until this old worker has completed shutdown.
+        // No new slot until the cancelled old worker has completed shutdown.
+        // Late success is covered separately with the real preview worker.
         release.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while app.original_preview.is_some() && Instant::now() < deadline {

@@ -291,7 +291,13 @@ impl BdmApp {
                     }
                     ui.label("临时预览仅显示校验通过的来源原图，不替换当前图片。");
                     let unavailable = notice.preview_binding.as_ref().map_or_else(
-                        || Some("未能确认图库和来源身份。".to_owned()),
+                        || {
+                            Some(if cfg!(target_os = "linux") {
+                                "未能确认图库和来源身份。".to_owned()
+                            } else {
+                                "来源原图临时预览目前仅支持 Linux，未开始下载。".to_owned()
+                            })
+                        },
                         PreviewBinding::unavailable_reason,
                     );
                     let view =

@@ -1129,11 +1129,11 @@ fn preview_is_crop(editor: &EditorState) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use bdm_ports::{CollectionRepository, IngestRepository, MediaProvider};
 
-    fn imported_app() -> (tempfile::TempDir, BdmApp, bdm_domain::ingest::StoredMedia) {
+    pub(crate) fn imported_app() -> (tempfile::TempDir, BdmApp, bdm_domain::ingest::StoredMedia) {
         imported_image((800, 800), "png")
     }
     fn imported_image(
@@ -1380,7 +1380,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn redownload_preview_button_reads_source_without_touching_crop_or_manual_draft() {
         let (directory, mut app, media) = imported_app();

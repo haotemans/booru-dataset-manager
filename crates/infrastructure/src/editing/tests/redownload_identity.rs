@@ -120,7 +120,7 @@ fn redownload_stale_confirmation_does_not_contact_provider_or_undo_later_edit() 
     assert_eq!(restores(&f.repo), 0);
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn source_preview_rejects_changed_identity_before_transfer_and_changed_bytes_after() {
     let mut f = imported();
@@ -154,7 +154,7 @@ fn source_preview_rejects_changed_identity_before_transfer_and_changed_bytes_aft
     assert_eq!(restores(&f.repo), 0);
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn source_preview_bounds_display_pixels_without_publishing_or_replacing() {
     let mut f = crate::workflow_tests::fixture();
@@ -211,20 +211,20 @@ fn redownload_preview_rejects_unsupported_source_or_missing_md5_without_transfer
             .unwrap_err()
             .to_string()
     };
-    if cfg!(unix) {
+    if cfg!(target_os = "linux") {
         shown.post.md5.clear();
         assert!(error(&shown).contains("MD5"));
         shown.post.md5 = f.post.md5.clone();
         shown.post.provider = bdm_domain::sources::SourceProvider::Pixiv;
         assert!(error(&shown).contains("该来源"));
     } else {
-        assert!(error(&shown).contains("私有暂存权限尚未验证"));
+        assert!(error(&shown).contains("仅支持 Linux"));
     }
     assert_eq!(f.provider.calls.get(), calls);
     assert_eq!(restores(&f.repo), 0);
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn source_preview_cancellation_after_transfer_removes_staging_without_showing_pixels() {
     use std::cell::RefCell;

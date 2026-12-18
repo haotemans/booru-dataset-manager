@@ -2964,7 +2964,7 @@ fn original_download_digest(media: &StoredMedia) -> Result<&str, IngestError> {
 /// Check whether this recorded source can be previewed without credentials or
 /// follow-up provider requests. The original restore path is independent.
 pub fn check_source_original_preview(media: &StoredMedia) -> Result<(), IngestError> {
-    if !cfg!(unix) {
+    if !cfg!(target_os = "linux") {
         return Err(preview_platform_unsupported());
     }
     if !matches!(
@@ -3000,12 +3000,19 @@ pub fn check_source_original_preview(media: &StoredMedia) -> Result<(), IngestEr
 }
 
 fn preview_platform_unsupported() -> IngestError {
-    IngestError::StorageDetails("此平台的私有暂存权限尚未验证，已禁用来源原图临时预览。".into())
+    IngestError::StorageDetails(
+        if cfg!(target_os = "linux") {
+            "未能确认私有暂存权限，未开始下载。"
+        } else {
+            "来源原图临时预览目前仅支持 Linux，未开始下载。"
+        }
+        .into(),
+    )
 }
 
 type OriginalStaging = (tempfile::TempDir, PathBuf, Option<fs::File>);
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn private_preview_staging() -> Result<OriginalStaging, IngestError> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let dir = storage(
@@ -3033,7 +3040,7 @@ fn private_preview_staging() -> Result<OriginalStaging, IngestError> {
     Ok((dir, output, Some(file)))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 fn private_preview_staging() -> Result<OriginalStaging, IngestError> {
     Err(preview_platform_unsupported())
 }
