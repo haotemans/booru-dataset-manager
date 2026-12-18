@@ -805,3 +805,82 @@ fn bucket_projection_counts_only_final_split_members_across_parts_without_rewrit
         .is_none());
     assert!(out.join("manifest.json").is_file());
 }
+
+#[test]
+fn export_phase_added_only_to_detailed_file_failures() {
+    use std::io::{Error, ErrorKind};
+    let error = super::in_export_phase(
+        "预留配方凭据空间",
+        super::storage(Err::<(), _>(Error::from(ErrorKind::WouldBlock))),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        super::IngestError::StorageDetails(details)
+            if details.starts_with("预留配方凭据空间：") && details.contains("WouldBlock")
+    ));
+    for error in [
+        super::IngestError::DatabaseBusy,
+        super::IngestError::DiskFull,
+        super::IngestError::Integrity,
+    ] {
+        let expected = std::mem::discriminant(&error);
+        let actual = super::in_export_phase("生成冻结快照", Err::<(), _>(error)).unwrap_err();
+        assert_eq!(std::mem::discriminant(&actual), expected);
+    }
+}
+
+#[test]
+fn late_receipt_conflict_preserves_both_source_and_existing_output() {
+    let (mut f, s) = gallery();
+    let id = *s.images.first_key_value().unwrap().0;
+    f.repo.review_artifact(id, "tags").unwrap();
+    let media = f.repo.media_by_id(id).unwrap().unwrap();
+    let source = fs::read(&media.path).unwrap();
+    let retry = Selection {
+        output: s.output.with_file_name("独立重试目录"),
+        images: s.images.clone(),
+        library: s.library.clone(),
+        recipe: s.recipe.clone(),
+        related: s.related.clone(),
+    };
+    let first = s.inspect(&f.repo).unwrap();
+    let mut occupant = None;
+    let error = match first.export_inner(&mut f.repo, |path| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .unwrap()
+            .write_all(b"existing user's file")
+            .unwrap();
+        occupant = Some(path.to_owned());
+    }) {
+        Ok(_) => panic!("a conflicting receipt must not be reported as delivered"),
+        Err(error) => error,
+    };
+    assert!(matches!(error,
+        IngestError::StorageDetails(details)
+        if details.starts_with("发布配方凭据：") && details.contains("AlreadyExists")
+    ));
+    let occupant = occupant.unwrap();
+    assert_eq!(fs::read(&occupant).unwrap(), b"existing user's file");
+    assert_eq!(fs::read(&media.path).unwrap(), source);
+    assert_eq!(
+        fs::read_dir(occupant.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("recipe-"))
+            .count(),
+        1,
+    );
+
+    fs::create_dir(&retry.output).unwrap();
+    let retry = retry.inspect(&f.repo).unwrap().export(&mut f.repo).unwrap();
+    let receipt = fs::read(&retry.receipt).unwrap();
+    assert!(retry
+        .receipt
+        .ends_with(format!("recipe-{:x}.json", Sha256::digest(&receipt))));
+    assert_eq!(retry.snapshot.asset_count, 1);
+    assert_eq!(fs::read(&occupant).unwrap(), b"existing user's file");
+}
