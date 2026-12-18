@@ -1,0 +1,86 @@
+name: BDM Windows freeze diagnostics (nonshipping)
+on:
+  push:
+    branches: ['validation/bdm-v6-freeze-diagnostics/da6014e339e6e666c257a0dd5580fbf712a5da39']
+
+permissions:
+  contents: read
+
+jobs:
+  desktop-freeze:
+    if: github.ref == 'refs/heads/validation/bdm-v6-freeze-diagnostics/da6014e339e6e666c257a0dd5580fbf712a5da39'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      DIAGNOSTIC_CODE_SHA: da6014e339e6e666c257a0dd5580fbf712a5da39
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # same pin as routine CI
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable, same pin
+      - name: Run existing desktop suite once, with freeze phase diagnostics
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $checkedOut = (git rev-parse HEAD).Trim()
+          $diagnostic = (git rev-parse HEAD^).Trim()
+          if ($checkedOut -ne $env:GITHUB_SHA -or $diagnostic -ne $env:DIAGNOSTIC_CODE_SHA) {
+            throw 'Unexpected validation checkout'
+          }
+          $delta = @(git diff-tree --no-commit-id --name-only -r HEAD)
+          if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 1 -or
+              $delta[0] -ne '.github/workflows/bdm-freeze-diagnostics.yml') {
+            throw 'Validation child commit must contain only this workflow'
+          }
+          $tag = "bdm-freeze-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if (-not [IO.Path]::IsPathFullyQualified($env:RUNNER_TEMP)) {
+            throw 'RUNNER_TEMP must be absolute'
+          }
+          $root = Join-Path $env:RUNNER_TEMP $tag
+          if (Test-Path -LiteralPath $root) { throw 'Expected a fresh diagnostic root' }
+          [void](New-Item -ItemType Directory -Path $root)
+          $env:LOCALAPPDATA = (New-Item -ItemType Directory -Path (Join-Path $root 'local')).FullName
+          $env:TEMP = (New-Item -ItemType Directory -Path (Join-Path $root 'temp')).FullName
+          $env:TMP = $env:TEMP
+          Remove-Item Env:RUST_TEST_THREADS -ErrorAction SilentlyContinue
+          $report = Join-Path $env:RUNNER_TEMP 'bdm-freeze-diagnostic-filtered.txt'
+          @(
+            "checkout=$checkedOut diagnostic_code=$diagnostic run=$env:GITHUB_RUN_ID attempt=$env:GITHUB_RUN_ATTEMPT"
+            "runner=$env:RUNNER_OS image=$env:ImageOS $env:ImageVersion windows=$([Environment]::OSVersion.Version) logical_cpu=$([Environment]::ProcessorCount)"
+            "disk_free_bytes=$((Get-Item -LiteralPath $root).PSDrive.Free)"
+            (rustc --version)
+            (cargo --version)
+            "command=cargo test -p bdm-desktop --locked --features freeze-diagnostics -- --nocapture"
+            "started=$([DateTime]::UtcNow.ToString('o'))"
+          ) | Set-Content -LiteralPath $report
+          $stdout = Join-Path $root 'cargo.stdout'
+          $stderr = Join-Path $root 'cargo.stderr'
+          $start = @{
+            FilePath = (Get-Command cargo.exe).Source
+            ArgumentList = @('test','-p','bdm-desktop','--locked','--features','freeze-diagnostics','--','--nocapture')
+            WorkingDirectory = $env:GITHUB_WORKSPACE
+            RedirectStandardOutput = $stdout
+            RedirectStandardError = $stderr
+          }
+          $run = Start-Process @start -Wait -PassThru
+          # Drain only after the process exits; phase tracing never blocks on log upload.
+          foreach ($file in @($stdout, $stderr)) {
+            Get-Content -LiteralPath $file | ForEach-Object {
+              if ($_ -match '^(BDM_FREEZE_TRACE |running [0-9]+ tests|test [A-Za-z0-9_:]+ \.\.\. |test result:|failures:|dataset worker stalled;|error(?:\[[^]]+\])?:)') {
+                $_.Replace($root,'<fixture>').Replace($env:GITHUB_WORKSPACE,'<checkout>')
+              }
+            } | Add-Content -LiteralPath $report
+          }
+          "ended=$([DateTime]::UtcNow.ToString('o')) cargo_exit=$($run.ExitCode)" | Add-Content -LiteralPath $report
+          Get-Content -LiteralPath $report
+          exit $run.ExitCode
+      - name: Preserve safe phase and test-result lines
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: bdm-windows-freeze-diagnostic
+          path: ${{ runner.temp }}/bdm-freeze-diagnostic-filtered.txt
+          retention-days: 5
+          if-no-files-found: error
+
