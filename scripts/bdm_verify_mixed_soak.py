@@ -43,6 +43,7 @@ def verify(lines, seconds, digest, every, *, require_integrity=False):
     pid = take("ready")["daemon_pid"]
     require(type(pid) is int and pid > 0, "invalid daemon")
     elapsed = 0
+    last_event_pages = 0
     latencies = []
     while elapsed < seconds:
         sample = take("sample")
@@ -56,6 +57,11 @@ def verify(lines, seconds, digest, every, *, require_integrity=False):
         n = len(latencies)
         require(sample["daemon_pid"] == pid and sample["crops"] == n and sample["generated_images"] == n + 1,
                 "daemon or crop sequence changed")
+        # verify_changes drains at least one committed page for each crop.
+        # A busy cycle can span multiple pages; only a strict advance is required.
+        pages = sample.get("event_pages")
+        require(type(pages) is int and pages > last_event_pages, "event pages did not advance")
+        last_event_pages = pages
         require(sample["exports"] == n // every and sample["exported_images"] == every * (n // every),
                 "inconsistent export count")
     end = take("summary")
