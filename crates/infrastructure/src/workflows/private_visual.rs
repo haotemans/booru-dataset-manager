@@ -347,6 +347,54 @@ mod tests {
     }
 
     #[test]
+    fn private_visual_batch_metadata_connection_never_finishes_an_interrupted_image_overwrite() {
+        use bdm_ports::IngestRepository;
+        use std::{fs, sync::atomic::AtomicBool};
+        let mut f = crate::workflow_tests::fixture();
+        f.repo
+            .import(
+                &f.post,
+                &f.directory.path().join("library"),
+                f.collection,
+                1,
+                &AtomicBool::new(false),
+                &f.provider,
+            )
+            .unwrap();
+        let media = f.repo.list_media().unwrap().remove(0);
+        let dest = f.directory.path().join("catalog.sqlite3");
+        let preview = SqliteCatalog::connect_existing_metadata(&dest, true)
+            .unwrap()
+            .preview_private_visual_batch("fixture detail")
+            .unwrap();
+        // Commit a real edit, but make publishing its thumbnail fail.
+        let replacement = f.directory.path().join("new.png");
+        image::RgbImage::new(96, 64).save(&replacement).unwrap();
+        fs::remove_file(&media.thumbnail).unwrap();
+        fs::create_dir(&media.thumbnail).unwrap();
+        assert!(f
+            .repo
+            .overwrite_media_from_file(media.id, &media.sha256, &replacement, 1, false)
+            .is_err());
+        fs::remove_dir(&media.thumbnail).unwrap();
+        // Regular write-open could now publish the thumbnail, but a dictionary
+        // confirmation must return without touching either the image or journal.
+        let img = fs::read(&media.path).unwrap();
+        for read_only in [true, false] {
+            assert!(SqliteCatalog::connect_existing_metadata(&dest, read_only).is_err());
+            assert!(!media.thumbnail.exists());
+            assert_eq!(fs::read(&media.path).unwrap(), img);
+        }
+        assert!(f.repo.tag_rules().unwrap().private_visual.is_empty());
+        drop(preview);
+        let _ = SqliteCatalog::connect_existing(&dest, false).unwrap();
+        assert!(
+            media.thumbnail.is_file(),
+            "ordinary catalog recovery must still work"
+        );
+    }
+
+    #[test]
     fn private_visual_batch_rolls_back_first_insert_if_later_insert_fails() {
         let dir = tempfile::tempdir().unwrap();
         let mut db = SqliteCatalog::open(&dir.path().join("catalog.sqlite3")).unwrap();

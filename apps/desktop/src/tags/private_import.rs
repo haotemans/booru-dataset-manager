@@ -39,8 +39,8 @@ impl Draft {
         }
         // Never implicitly create a new catalog for a stale form. Check identity
         // again after open, and keep using this connection for the transaction.
-        let db =
-            SqliteCatalog::connect_existing(&self.path, read_only).map_err(|e| e.to_string())?;
+        let db = SqliteCatalog::connect_existing_metadata(&self.path, read_only)
+            .map_err(|e| e.to_string())?;
         if !self.current(app) {
             return Err(CHANGED.into());
         }
@@ -192,6 +192,40 @@ mod tests {
             .tag_rules()
             .unwrap()
             .allows_private_visual("soft_edges"));
+    }
+
+    #[test]
+    fn private_visual_batch_locked_confirmation_has_no_directory_or_catalog_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.sqlite3");
+        let observer = SqliteCatalog::open(&path).unwrap();
+        let mut app = BdmApp::from_preferences(Preferences::default(), false, None);
+        app.catalog.path = Some(path.clone());
+        let mut draft = Draft::start(&mut app).unwrap();
+        draft.text = "fixture detail".into();
+        draft.check(&mut app).unwrap();
+
+        let lock = rusqlite::Connection::open(&path).unwrap();
+        lock.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE")
+            .unwrap();
+        let snapshot = || {
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|p| {
+                    let p = p.unwrap().path();
+                    let content = std::fs::read(&p).unwrap();
+                    (p, content)
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let before = snapshot();
+        assert!(draft.confirm(&mut app).is_err());
+        assert_eq!(snapshot(), before);
+        lock.execute_batch("ROLLBACK").unwrap();
+        assert!(observer.tag_rules().unwrap().private_visual.is_empty());
+        let missing = dir.path().join("absent").join("catalog.sqlite3");
+        assert!(SqliteCatalog::connect_existing_metadata(&missing, false).is_err());
+        assert!(!missing.parent().unwrap().exists());
     }
 
     #[test]
