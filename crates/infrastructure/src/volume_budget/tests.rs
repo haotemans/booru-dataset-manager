@@ -297,3 +297,64 @@ fn wrapped_sqlite_failure_keeps_codes_not_sensitive_error_messages() {
         Err(bdm_ports::IngestError::DiskFull)
     ));
 }
+
+#[test]
+fn legacy_catalog_upgrade_waits_for_rollback_space_then_retries_cleanly() {
+    use crate::catalog::SqliteCatalog;
+    use bdm_ports::{CatalogError, CollectionRepository};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("旧图库.sqlite3");
+    let snapshot = path.with_extension("pre-v1.sqlite3");
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch(include_str!("../migrations/001_collections.sql"))
+        .unwrap();
+    old.execute_batch(
+        "INSERT INTO schema_migrations(version,checksum) VALUES
+             (1,'7a801250331f096d9d6867ef455fb02854c99bed9787145433311f0dce5135ac');
+         INSERT INTO collections(id,provider,source_tag_id,category,tag,remote_post_count)
+             VALUES(73,'danbooru',21,1,'保留',3);",
+    )
+    .unwrap();
+    drop(old);
+    let before = fs::read(&path).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let already_current = other.path().join("current.sqlite3");
+    drop(SqliteCatalog::open(&already_current).unwrap());
+    // Synthetic credit only: no GiBs are allocated. Both independent catalogs
+    // use the normal SQLite startup/migration and per-user volume ledger.
+    let held = reserve_at(
+        &budget_root().unwrap(),
+        other.path(),
+        i64::MAX as u64,
+        || Ok(u64::MAX),
+    )
+    .unwrap();
+    drop(SqliteCatalog::open(&already_current).unwrap());
+    assert!(matches!(
+        SqliteCatalog::open(&path),
+        Err(CatalogError::Storage)
+    ));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(!snapshot.exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    drop(held);
+
+    let upgraded = SqliteCatalog::open(&path).unwrap();
+    assert_eq!(upgraded.list().unwrap()[0].name, "保留");
+    let rollback =
+        Connection::open_with_flags(&snapshot, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(
+        rollback
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        rollback
+            .query_row("SELECT tag FROM collections WHERE id=73", [], |r| r
+                .get::<_, String>(0))
+            .unwrap(),
+        "保留"
+    );
+}
