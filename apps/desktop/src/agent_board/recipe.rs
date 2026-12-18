@@ -1,4 +1,5 @@
-//! Screen the recipe itself, never queue or advance a download.
+//! Recipe validation is read-only. Only a separately confirmed scoped action queues a pipeline.
+mod personal;
 use super::{icon_button, panel, BdmApp, DANGER, MUTED};
 use bdm_infrastructure::agent::{AgentService, CatalogObserver};
 use eframe::egui;
@@ -100,6 +101,7 @@ enum Request {
 pub(super) struct Panel {
     scope: Scope,
     download: Option<i64>,
+    personal: personal::Presets,
     text: String,
     validated: bool,
     error: Option<String>,
@@ -133,6 +135,7 @@ impl Panel {
         let mut panel = Self {
             scope,
             download,
+            personal: Default::default(),
             text: String::new(),
             validated: false,
             error: None,
@@ -180,7 +183,7 @@ impl Panel {
         self.error = Some(message.into());
     }
 
-    pub(super) fn show(&mut self, app: &BdmApp, ui: &mut egui::Ui) -> bool {
+    pub(super) fn show(&mut self, app: &mut BdmApp, ui: &mut egui::Ui) -> bool {
         if !self.scope.matches(app) {
             return true;
         }
@@ -200,7 +203,7 @@ impl Panel {
             ui.set_width(ui.available_width());
             ui.colored_label(
                 MUTED,
-                "可粘贴、预检或复制 JSON。不改动现有任务，不下载或上传。",
+                "筛选配方只包含最低短边与美学线。预检、保存和复制均不会创建任务。",
             );
             let ready = self.pending.is_none();
             let mut request = None;
@@ -262,6 +265,14 @@ impl Panel {
                     ui.colored_label(MUTED, "已验证");
                 }
             });
+            self.personal.controls(
+                app,
+                ui,
+                &self.scope,
+                ready && self.validated,
+                &self.text,
+                &mut request,
+            );
             if let Some(error) = &self.error {
                 ui.colored_label(DANGER, error);
             }

@@ -267,3 +267,92 @@ fn same_path_and_reused_batch_id_cannot_load_or_copy_a_stale_recipe() {
     assert_eq!(panel(&app).error.as_deref(), Some(REFRESH_CATALOG));
     assert_eq!(std::fs::read_dir(library).unwrap().count(), 0);
 }
+
+#[test]
+fn desktop_named_preset_survives_restart_and_explicitly_queues_a_frozen_zero_upload_pipeline() {
+    use eframe::App;
+    // Use real eframe serialization on disk, without a native desktop or external service.
+    struct Store(PathBuf);
+    impl eframe::Storage for Store {
+        fn get_string(&self, key: &str) -> Option<String> {
+            assert_eq!(key, eframe::APP_KEY);
+            std::fs::read_to_string(&self.0).ok()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            assert_eq!(key, eframe::APP_KEY);
+            std::fs::write(&self.0, value).unwrap();
+        }
+        fn flush(&mut self) {}
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("catalog.sqlite3");
+    let lib = dir.path().join("library");
+    std::fs::create_dir(&lib).unwrap();
+    let repo = SqliteCatalog::open(&db).unwrap();
+    let mut store = Store(dir.path().join("settings.ron"));
+    let open = |store: &Store| {
+        let mut prefs: crate::model::Preferences =
+            eframe::get_value(store, eframe::APP_KEY).unwrap_or_default();
+        prefs.root = lib.display().to_string();
+        let mut app = BdmApp::from_preferences(prefs, false, None);
+        app.catalog.path = Some(db.clone());
+        app.open_board();
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        button(&mut app, &ctx, "筛选配方");
+        wait(&mut app, &ctx, |app| panel(app).pending.is_none());
+        (app, ctx)
+    };
+    let paste_field = |app: &mut BdmApp, ctx: &egui::Context, hint, value: &str| {
+        let p = position_of(app, ctx, |s| s == hint);
+        click(app, ctx, p);
+        render(app, ctx, vec![egui::Event::Text(value.into())]);
+    };
+    let custom = json!({"version":1, "minimum_short_side":987, "illustration_minimum":8.25});
+    let (mut app, ctx) = open(&store);
+    edit(&mut app, &ctx, &custom.to_string());
+    button(&mut app, &ctx, "预检配方");
+    wait(&mut app, &ctx, |app| panel(app).pending.is_none());
+    paste_field(&mut app, &ctx, "个人配方名称", "低带宽");
+    button(&mut app, &ctx, "另存个人配方");
+    assert_eq!(app.prefs.screening_presets.len(), 1);
+    app.save(&mut store);
+    drop(app);
+    assert!(repo.list_jobs().unwrap().is_empty());
+
+    let (mut app, ctx) = open(&store);
+    assert_eq!(
+        serde_json::from_str::<Value>(&panel(&app).text).unwrap()["minimum_short_side"],
+        800
+    );
+    button(&mut app, &ctx, "读入个人配方");
+    button(&mut app, &ctx, "低带宽");
+    wait(&mut app, &ctx, |app| panel(app).pending.is_none());
+    assert_eq!(
+        serde_json::from_str::<Value>(&panel(&app).text).unwrap(),
+        custom
+    );
+    paste_field(&mut app, &ctx, "Safebooru 标签组合", "stone");
+    button(&mut app, &ctx, "预览新任务");
+    button(&mut app, &ctx, "取消预览");
+    assert!(repo.list_jobs().unwrap().is_empty());
+    button(&mut app, &ctx, "预览新任务");
+    button(&mut app, &ctx, "确认加入下载与筛选队列");
+    wait(&mut app, &ctx, |_| !repo.list_jobs().unwrap().is_empty());
+    let jobs = repo.list_jobs().unwrap();
+    assert_eq!(jobs.len(), 1);
+    let job = &jobs[0];
+    let reader = AgentService::open(&db, dir.path(), &lib, false).unwrap();
+    let receipt = reader.execute("pipeline", json!({"action":"status", "download_id":job.id}));
+    assert!(!receipt.is_error, "{}", receipt.metadata);
+    assert_eq!(receipt.metadata["recipe"], custom);
+    assert_eq!(receipt.metadata["max_uploads"], 0);
+    assert_eq!(receipt.metadata["uploads"], 0);
+    assert_eq!(receipt.metadata["download_state"], "queued");
+    assert_eq!(job.tag, "stone");
+    assert_eq!(
+        job.source_mode,
+        bdm_domain::sources::DownloadSource::Safebooru
+    );
+    assert_eq!(std::fs::read_dir(lib).unwrap().count(), 0);
+}
