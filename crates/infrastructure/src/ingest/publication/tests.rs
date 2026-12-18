@@ -145,6 +145,259 @@ fn blocked_import(after_rename: bool) -> (Fixture, PathBuf, PathBuf) {
 }
 
 #[test]
+fn unknown_intent_blocks_recovery_before_any_publication_or_new_import() {
+    let (mut f, stage, target) = blocked_import(false);
+    let root = target.parent().unwrap().parent().unwrap();
+    let token = pending(&f.repo);
+    let stage_bytes = fs::read(stage.join("original.png")).unwrap();
+    let external = f.directory.path().join("different outside.png");
+    image::RgbImage::from_pixel(96, 80, image::Rgb([29, 2, 4]))
+        .save(&external)
+        .unwrap();
+    let external_bytes = fs::read(&external).unwrap();
+    let spec = LocalImportSpec {
+        path: external.clone(),
+        collection_id: f.collection,
+        minimum_short_side: 1,
+        flatten_transparency: false,
+        keep: true,
+        artist: String::new(),
+        character: String::new(),
+        general_tags: String::new(),
+        rating: "g".into(),
+    };
+    let future_key = "ff".repeat(16);
+    assert!(
+        future_key > f.post.md5,
+        "fixture must visit the known journal first"
+    );
+    let future_payload = r#"{"PublishLocalPngV9":{"intentionally_unreadable_by_v7":true}}"#;
+    f.repo
+        .connection
+        .execute(
+            "INSERT INTO import_journal(md5,metadata) VALUES(?1,?2)",
+            params![future_key, future_payload],
+        )
+        .unwrap();
+    let pending_tokens = |db: &SqliteCatalog| {
+        let mut q = db
+            .connection
+            .prepare("SELECT metadata FROM import_journal ORDER BY md5")
+            .unwrap();
+        q.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let snapshot = |dir: &Path| {
+        let mut entries = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>();
+        entries.sort();
+        entries
+    };
+    let before = snapshot(root);
+    let reader =
+        SqliteCatalog::connect_existing(&f.directory.path().join("catalog.sqlite3"), true).unwrap();
+    assert!(reader.list_media().unwrap().is_empty());
+    drop(reader);
+    // A legacy repair/default import must not run before classifying *all*
+    // intents: this unknown token might claim a directory we otherwise write.
+    assert!(f.repo.recover_imports_report().is_err());
+    assert!(stage.is_dir() && !target.exists());
+    assert!(f.repo.list_media().unwrap().is_empty());
+    assert_eq!(
+        pending_tokens(&f.repo),
+        vec![token, future_payload.to_owned()]
+    );
+    assert_eq!(fs::read(stage.join("original.png")).unwrap(), stage_bytes);
+
+    assert!(f.repo.import_local_file(root, &spec).is_err());
+    assert_eq!(snapshot(root), before);
+    assert_eq!(fs::read(&external).unwrap(), external_bytes);
+    assert!(f.repo.list_media().unwrap().is_empty());
+    assert!(!target.exists());
+}
+
+#[test]
+fn unknown_intent_appearing_at_claim_leaves_a_recoverable_stage_without_promotion() {
+    let mut f = fixture();
+    let root = f.directory.path().join("library");
+    // Commit an unknown second row immediately after the normal journal is
+    // inserted. This exercises the real final transaction guard, not just
+    // the earlier import preflight or the recovery scan.
+    f.repo
+        .connection
+        .execute_batch(
+            r#"CREATE TEMP TRIGGER insert_future_intent AFTER INSERT ON import_journal
+           BEGIN
+               INSERT INTO import_journal VALUES('ffffffffffffffffffffffffffffffff',
+                   '{"PublishLocalPngV9":{"intent":"new-format"}}');
+           END;"#,
+        )
+        .unwrap();
+    assert!(f
+        .repo
+        .import(
+            &f.post,
+            &root,
+            f.collection,
+            800,
+            &AtomicBool::new(false),
+            &f.provider,
+        )
+        .is_err());
+    assert!(f.repo.list_media().unwrap().is_empty());
+    assert!(!root.join("originals").join(&f.post.md5).exists());
+    let known: String = f
+        .repo
+        .connection
+        .query_row(
+            "SELECT metadata FROM import_journal WHERE md5=?1",
+            [&f.post.md5],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read(staged(&root, &known).join("original.png")).unwrap(),
+        f.provider.bytes
+    );
+    assert_eq!(
+        f.repo
+            .connection
+            .query_row("SELECT count(*) FROM import_journal", [], |r| r
+                .get::<_, u32>(0))
+            .unwrap(),
+        2
+    );
+    assert!(f.repo.recover_imports_report().is_err());
+    assert!(!root.join("originals").join(&f.post.md5).exists());
+}
+
+#[test]
+fn ambiguous_legacy_tokens_before_a_valid_stage_block_the_whole_recovery() {
+    let (mut f, stage, target) = blocked_import(false);
+    let known = pending(&f.repo);
+    let Journal::PublishV1 { mut media, .. } = serde_json::from_str(&known).unwrap();
+    let earlier_key = "00".repeat(16);
+    assert!(earlier_key < f.post.md5);
+    let earlier = target.parent().unwrap().join(&earlier_key);
+    media.post.md5.clone_from(&earlier_key);
+    media.path = earlier.join("original.png");
+    media.thumbnail = earlier.join("preview.png");
+    let legacy = serde_json::to_value(&media).unwrap();
+    let mut future_root = legacy.clone();
+    future_root["schema_epoch"] = serde_json::json!(8);
+    let mut future_post = legacy.clone();
+    future_post["post"]["file_state_v2"] = serde_json::json!({"temporary": true});
+    let duplicate = format!(
+        "{{\"sha256\":{},{}",
+        serde_json::to_string(&media.sha256).unwrap(),
+        &serde_json::to_string(&legacy).unwrap()[1..],
+    );
+    assert!(
+        serde_json::from_str::<Value>(&duplicate).is_ok(),
+        "fixture is valid JSON"
+    );
+    assert!(
+        serde_json::from_str::<StoredMedia>(&duplicate).is_err(),
+        "legacy typed reader must reject the duplicate key"
+    );
+    for bad in [future_root.to_string(), future_post.to_string(), duplicate] {
+        f.repo
+            .connection
+            .execute(
+                "INSERT OR REPLACE INTO import_journal(md5,metadata) VALUES(?1,?2)",
+                params![earlier_key, bad],
+            )
+            .unwrap();
+        assert!(
+            f.repo.recover_imports_report().is_err(),
+            "ambiguous token accepted"
+        );
+        assert!(stage.is_dir() && !target.exists() && !earlier.exists());
+        assert!(f.repo.list_media().unwrap().is_empty());
+        let get = |id: &str| -> String {
+            f.repo
+                .connection
+                .query_row(
+                    "SELECT metadata FROM import_journal WHERE md5=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(get(&earlier_key), bad);
+        assert_eq!(get(&f.post.md5), known);
+    }
+}
+
+#[test]
+fn v7_reader_refuses_a_future_catalog_with_pending_overwrite_without_replay() {
+    let mut f = fixture();
+    let root = f.directory.path().join("library");
+    f.repo
+        .import(
+            &f.post,
+            &root,
+            f.collection,
+            1,
+            &AtomicBool::new(false),
+            &f.provider,
+        )
+        .unwrap();
+    let media = f.repo.list_media().unwrap().remove(0);
+    let replacement = f.directory.path().join("replacement.png");
+    image::RgbImage::from_pixel(96, 64, image::Rgb([29, 2, 4]))
+        .save(&replacement)
+        .unwrap();
+    fs::remove_file(&media.thumbnail).unwrap();
+    fs::create_dir(&media.thumbnail).unwrap();
+    assert!(f
+        .repo
+        .overwrite_media_from_file(media.id, &media.sha256, &replacement, 1, false)
+        .is_err());
+    fs::remove_dir(&media.thumbnail).unwrap();
+    let before = fs::read(&media.path).unwrap();
+    let db_path = f.directory.path().join("catalog.sqlite3");
+    let future = 8_i64;
+    f.repo
+        .connection
+        .pragma_update(None, "user_version", future)
+        .unwrap();
+    drop(f.repo);
+    for result in [
+        SqliteCatalog::open(&db_path),
+        SqliteCatalog::connect_existing(&db_path, false),
+        SqliteCatalog::connect_existing_metadata(&db_path, false),
+        SqliteCatalog::connect_existing_metadata(&db_path, true),
+    ] {
+        assert!(matches!(result, Err(bdm_ports::CatalogError::Schema)));
+        assert!(!media.thumbnail.exists());
+        assert_eq!(fs::read(&media.path).unwrap(), before);
+    }
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    assert_eq!(
+        raw.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        future
+    );
+    assert_eq!(
+        raw.query_row("SELECT count(*) FROM overwrite_journal", [], |r| r
+            .get::<_, u32>(0))
+            .unwrap(),
+        1
+    );
+    // Prove the journal was genuine: the isolated original v7 reader will
+    // apply the missing thumbnail once allowed, not merely fail on bad media.
+    raw.pragma_update(None, "user_version", 7_i64).unwrap();
+    drop(raw);
+    drop(SqliteCatalog::connect_existing(&db_path, false).unwrap());
+    assert!(media.thumbnail.is_file());
+}
+
+#[test]
 fn database_error_after_rename_preserves_the_complete_download_and_source() {
     let (mut f, _, target) = blocked_import(true);
     assert!(f.repo.list_media().unwrap().is_empty());
@@ -341,11 +594,23 @@ fn legacy_unmodified_import_without_source_sha_recovers_by_source_md5_and_workin
     let (mut f, _, target) = blocked_import(true);
     let Journal::PublishV1 { mut media, .. } = serde_json::from_str(&pending(&f.repo)).unwrap();
     media.source_sha256.clear();
+    let mut legacy = serde_json::to_value(&media).unwrap();
+    for key in [
+        "source_sha256",
+        "artist_scope",
+        "minimum_short_side",
+        "flatten_transparency",
+        "edit",
+    ] {
+        legacy.as_object_mut().unwrap().remove(key);
+    }
+    legacy["post"].as_object_mut().unwrap().remove("provider");
+    legacy["character_override"] = serde_json::json!({"keep_bases": [], "drop_bases": []});
     f.repo
         .connection
         .execute(
             "UPDATE import_journal SET metadata=?1 WHERE md5=?2",
-            rusqlite::params![serde_json::to_string(&media).unwrap(), media.post.md5],
+            rusqlite::params![legacy.to_string(), media.post.md5],
         )
         .unwrap();
     f.repo.recover_imports().unwrap();
