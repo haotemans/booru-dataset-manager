@@ -265,14 +265,16 @@ impl Panel {
                     ui.colored_label(MUTED, "已验证");
                 }
             });
-            self.personal.controls(
-                app,
-                ui,
-                &self.scope,
-                ready && self.validated,
-                &self.text,
-                &mut request,
-            );
+            ui.add_enabled_ui(ready, |ui| {
+                self.personal.controls(
+                    app,
+                    ui,
+                    &self.scope,
+                    self.validated,
+                    &self.text,
+                    &mut request,
+                );
+            });
             if let Some(error) = &self.error {
                 ui.colored_label(DANGER, error);
             }
