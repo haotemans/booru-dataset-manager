@@ -4,16 +4,158 @@
 use super::{storage, validate, IngestError, SqliteCatalog, StoredMedia};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{fs, io, path::Path};
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum Journal {
     PublishV1 {
         media: StoredMedia,
         staging: String,
         preview_hash: String,
     },
+}
+
+enum ReplayRecord {
+    Staged {
+        media: StoredMedia,
+        staging: String,
+        preview_hash: String,
+    },
+    Legacy(StoredMedia),
+}
+
+fn unsupported_intent() -> IngestError {
+    IngestError::StorageDetails(
+        "图库存在当前版本无法确认的导入日志。请保留原日志并使用兼容版本恢复。".into(),
+    )
+}
+
+// Freeze the bare v7 envelope independently of future StoredMedia fields.
+// Missing historical attributes still use the typed reader's old defaults.
+const V7_MEDIA_FIELDS: &[&str] = &[
+    "id",
+    "post",
+    "path",
+    "thumbnail",
+    "sha256",
+    "source_sha256",
+    "collections",
+    "artist_scope",
+    "character_override",
+    "keep",
+    "minimum_short_side",
+    "flatten_transparency",
+    "edit",
+];
+
+fn known_fields(raw: &Value, expected: &Value) -> bool {
+    match raw {
+        Value::Object(fields) => expected.as_object().is_some_and(|object| {
+            fields
+                .iter()
+                .all(|(key, value)| object.get(key).is_some_and(|v| known_fields(value, v)))
+        }),
+        // Sets may serialize in a different order or deduplicate scalar
+        // members. Ordered structured collections preserve their positions.
+        Value::Array(items) if items.iter().any(|v| v.is_object() || v.is_array()) => {
+            expected.as_array().is_some_and(|values| {
+                values.len() == items.len()
+                    && items
+                        .iter()
+                        .zip(values)
+                        .all(|(value, expected)| known_fields(value, expected))
+            })
+        }
+        _ => true,
+    }
+}
+
+fn check_media_vocabulary(raw: &Value, media: &StoredMedia) -> Result<(), IngestError> {
+    if raw.as_object().is_none_or(|fields| {
+        fields
+            .keys()
+            .any(|key| !V7_MEDIA_FIELDS.contains(&key.as_str()))
+    }) {
+        return Err(unsupported_intent());
+    }
+
+    // The typed reader is authoritative for values and duplicate fields.
+    // Its serialization supplies the nested vocabulary; add known defaults
+    // omitted by skip_serializing_if so explicit historical empties survive.
+    let mut known = serde_json::to_value(media).map_err(|_| unsupported_intent())?;
+    if known["character_override"].is_null() {
+        known["character_override"] = serde_json::json!({});
+    }
+    for key in ["keep_bases", "drop_bases"] {
+        if known["character_override"][key].is_null() {
+            known["character_override"][key] = serde_json::json!([]);
+        }
+    }
+    if let Some(edit) = known["edit"].as_object_mut() {
+        edit.entry("source_crop").or_insert(Value::Null);
+    }
+    if !known_fields(raw, &known) {
+        return Err(unsupported_intent());
+    }
+    Ok(())
+}
+
+fn decode_replay(md5: &str, token: &str) -> Result<ReplayRecord, IngestError> {
+    // This JSON tree is only for vocabulary checks, not semantic decoding.
+    // Both typed readers parse the original token so duplicates still fail.
+    let raw: Value = serde_json::from_str(token).map_err(|_| unsupported_intent())?;
+    if let Ok(Journal::PublishV1 {
+        media,
+        staging,
+        preview_hash,
+    }) = serde_json::from_str(token)
+    {
+        check_media_vocabulary(&raw["PublishV1"]["media"], &media)?;
+        if media.post.md5 != md5
+            || media.id != 0
+            || target_shape(&media).is_err()
+            || !staging.strip_prefix(".import-").is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+        {
+            return Err(unsupported_intent());
+        }
+        return Ok(ReplayRecord::Staged {
+            media,
+            staging,
+            preview_hash,
+        });
+    }
+
+    // A partially understood versioned envelope must never fall through
+    // as a legacy bare StoredMedia.
+    let media: StoredMedia = serde_json::from_str(token).map_err(|_| unsupported_intent())?;
+    check_media_vocabulary(&raw, &media)?;
+    if media.post.md5 != md5 || target_shape(&media).is_err() {
+        return Err(unsupported_intent());
+    }
+    Ok(ReplayRecord::Legacy(media))
+}
+
+pub(super) fn check_intent_shape(md5: &str, token: &str) -> Result<(), IngestError> {
+    decode_replay(md5, token).map(|_| ())
+}
+
+/// Classify every intent before a batch or a new publish can touch any
+/// shared import directories. No file access, replay or cleanup occurs here.
+pub(super) fn ensure_supported(conn: &rusqlite::Connection) -> Result<(), IngestError> {
+    let mut query = storage(conn.prepare("SELECT md5,metadata FROM import_journal"))?;
+    let rows = storage(query.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }))?;
+    for row in rows {
+        let (md5, token) = storage(row)?;
+        decode_replay(&md5, &token)?;
+    }
+    Ok(())
 }
 
 // Reject directory junctions as well as ordinary symlinks. A missing volume
@@ -136,14 +278,14 @@ fn verify_legacy_package(directory: &Path, media: &StoredMedia) -> Result<(), In
     Ok(())
 }
 
-fn target(media: &StoredMedia) -> Result<&Path, IngestError> {
+// Lexical checks do not require an online volume. A well-formed record
+// on a disconnected volume can be held independently of other packages.
+fn target_shape(media: &StoredMedia) -> Result<&Path, IngestError> {
     let directory = media.path.parent().ok_or(IngestError::Integrity)?;
     let originals = directory.parent().ok_or(IngestError::Integrity)?;
     let root = originals.parent().ok_or(IngestError::Integrity)?;
     let md5 = &media.post.md5;
     if !root.is_absolute()
-        || !present(root, true)?
-        || !present(originals, true)?
         || md5.len() != 32
         || !md5.bytes().all(|c| c.is_ascii_hexdigit())
         || originals.file_name().is_none_or(|v| v != "originals")
@@ -155,6 +297,16 @@ fn target(media: &StoredMedia) -> Result<&Path, IngestError> {
         || media.path != directory.join(format!("original.{}", media.post.file_ext))
         || media.thumbnail != directory.join("preview.png")
     {
+        return Err(IngestError::Integrity);
+    }
+    Ok(directory)
+}
+
+fn target(media: &StoredMedia) -> Result<&Path, IngestError> {
+    let directory = target_shape(media)?;
+    let originals = directory.parent().ok_or(IngestError::Integrity)?;
+    let root = originals.parent().ok_or(IngestError::Integrity)?;
+    if !present(root, true)? || !present(originals, true)? {
         return Err(IngestError::Integrity);
     }
     Ok(directory)
@@ -200,42 +352,30 @@ impl SqliteCatalog {
     }
 
     pub(super) fn replay_import(&mut self, md5: &str, token: &str) -> Result<(), IngestError> {
-        if let Ok(Journal::PublishV1 {
-            media,
-            staging,
-            preview_hash,
-        }) = serde_json::from_str(token)
-        {
-            if media.post.md5 != md5
-                || media.id != 0
-                || !staging.strip_prefix(".import-").is_some_and(|suffix| {
-                    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
-                })
-            {
-                return Err(IngestError::Integrity);
+        match decode_replay(md5, token)? {
+            ReplayRecord::Staged {
+                media,
+                staging,
+                preview_hash,
+            } => {
+                let directory = target(&media)?;
+                let root = directory.ancestors().nth(2).ok_or(IngestError::Integrity)?;
+                let stage = root.join(staging);
+                let from = match (present(&stage, true)?, present(directory, true)?) {
+                    (true, false) => Some(stage.as_path()),
+                    (false, true) => None,
+                    // Both or neither: ambiguous ownership or unavailable storage.
+                    _ => return Err(IngestError::Integrity),
+                };
+                if let Some(stage) = from {
+                    verify_package(stage, &media, &preview_hash)?;
+                }
+                self.commit_media(&media, Some(token), from)
             }
-            let directory = target(&media)?;
-            let root = directory.ancestors().nth(2).ok_or(IngestError::Integrity)?;
-            let stage = root.join(staging);
-            let from = match (present(&stage, true)?, present(directory, true)?) {
-                (true, false) => Some(stage.as_path()),
-                (false, true) => None,
-                // Both or neither: ambiguous ownership or unavailable storage.
-                _ => return Err(IngestError::Integrity),
-            };
-            if let Some(stage) = from {
-                verify_package(stage, &media, &preview_hash)?;
-            }
-            return self.commit_media(&media, Some(token), from);
+            // Legacy has no staging identity; never guess by enumerating
+            // stray .import-* packages.
+            ReplayRecord::Legacy(media) => self.commit_media(&media, Some(token), None),
         }
-
-        // v7 wrote bare StoredMedia with no staging identity. Never guess a
-        // source by enumerating stray .import-* directories.
-        let media: StoredMedia = storage(serde_json::from_str(token))?;
-        if media.post.md5 != md5 {
-            return Err(IngestError::Integrity);
-        }
-        self.commit_media(&media, Some(token), None)
     }
 }
 

@@ -464,6 +464,9 @@ impl SqliteCatalog {
             self.connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
         )?;
+        // Re-check within the immediate transaction: an intent inserted
+        // after preflight must not race the shared namespace publication.
+        publication::ensure_supported(&tx)?;
         if let Some(token) = journal {
             if storage(tx.execute(
                 "DELETE FROM import_journal WHERE md5=?1 AND metadata=?2",
@@ -538,6 +541,7 @@ impl SqliteCatalog {
     /// A disconnected volume or changed package must not prevent unrelated
     /// verified packages from recovering. Actual database errors still fail.
     pub fn recover_imports_report(&mut self) -> Result<ImportRecovery, IngestError> {
+        publication::ensure_supported(&self.connection)?;
         let mut report = ImportRecovery::default();
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
@@ -552,6 +556,11 @@ impl SqliteCatalog {
                     .and_then(|rows| rows.collect()),
             )?
         };
+        // Classify the exact snapshot under the media lock before processing
+        // even its first row, independent of the order affected files use.
+        for (md5, token) in &pending {
+            publication::check_intent_shape(md5, token)?;
+        }
         for (md5, token) in pending {
             match self.replay_import(&md5, &token) {
                 Ok(()) => report.recovered += 1,
@@ -884,6 +893,7 @@ impl SqliteCatalog {
             self.connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
         )?;
+        publication::ensure_supported(&tx)?;
         // Hash outside the SQLite writer transaction under the catalog media
         // lock. Reject a concurrently rebound source, edit or pending removal.
         if source_identity::lookup(&tx, key)? != Some((MediaId(id), source))
@@ -1020,6 +1030,7 @@ impl SqliteCatalog {
         {
             return Err(IngestError::InvalidMedia);
         }
+        publication::ensure_supported(&self.connection)?;
         let extension = spec
             .path
             .extension()
@@ -1103,6 +1114,7 @@ impl SqliteCatalog {
         {
             return Err(IngestError::Integrity);
         }
+        publication::ensure_supported(&self.connection)?;
         if self.has_source(post, collection)? {
             return Ok(false);
         }
@@ -1255,6 +1267,7 @@ impl SqliteCatalog {
         durable_write(&staging.path().join("original.txt"), b"")?;
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        publication::ensure_supported(&self.connection)?;
         if post.id != 0 {
             if let Some(MediaId(id)) = self.has_source_locked(post, collection, Some(&bytes))? {
                 let media = self.media_by_id(id)?.ok_or(IngestError::Storage)?;
@@ -1291,6 +1304,7 @@ impl SqliteCatalog {
                     self.connection
                         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
                 )?;
+                publication::ensure_supported(&tx)?;
                 storage(tx.execute(
                     "INSERT OR IGNORE INTO collection_media VALUES(?1,?2)",
                     params![collection, existing_id],
