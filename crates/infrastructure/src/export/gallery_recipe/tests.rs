@@ -951,3 +951,266 @@ fn scoped_export_writer_fence_rechecks_before_creating_any_output_file() {
         .is_err());
     assert!(output.read_dir().unwrap().next().is_none());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn anima_metadata_exports_verified_scoped_utf8_and_never_revives_blank_or_uses_flat_txt() {
+    use crate::export::anima_metadata::convert;
+    use bdm_domain::dataset_split::Partition;
+
+    let (mut f, mut selection) = batch_fixture(3);
+    let library = selection.library.clone();
+    let output = selection.output.clone();
+    let mut ids = f
+        .repo
+        .list_media()
+        .unwrap()
+        .into_iter()
+        .map(|item| item.id)
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    let ds = f
+        .repo
+        .dataset(
+            &library,
+            serde_json::from_value(json!({"action":"create","metadata":{"name":"Anima"}})).unwrap(),
+        )
+        .unwrap();
+    let did = ds["dataset_id"].as_i64().unwrap();
+    f.repo
+        .dataset(
+            &library,
+            serde_json::from_value(
+                json!({"action":"members","dataset_id":did,"expected_revision":1,"add":ids}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    for id in &ids {
+        let media = f.repo.media_by_id(*id).unwrap().unwrap();
+        f.repo
+            .save_annotation_details(
+                *id,
+                &AnnotationDetails {
+                    image_sha256: Some(media.sha256),
+                    training: Some(
+                        serde_json::from_value(
+                            json!({"short_caption":"Inherited English caption."}),
+                        )
+                        .unwrap(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    let root = f.directory.path();
+    let loaded = |act, id, revision, token, text| {
+        let mut cmd = json!({"action":act,"dataset_id":did,"media_id":id,"kind":"caption"});
+        if act == "set_member_text" {
+            cmd["expected_revision"] = revision;
+            cmd["expected_text_revision"] = token;
+            cmd["text"] = text;
+        }
+        serde_json::from_value::<crate::datasets::Command>(cmd).unwrap()
+    };
+    let custom = "中文 Caption — scene.\n保留换行。";
+    for (id, spec) in [
+        (ids[1], json!({"mode":"custom","content":custom})),
+        (ids[2], json!({"mode":"blank"})),
+    ] {
+        let view = f
+            .repo
+            .dataset(
+                &library,
+                loaded("member_text", id, Value::Null, Value::Null, Value::Null),
+            )
+            .unwrap();
+        f.repo
+            .dataset(
+                &library,
+                loaded(
+                    "set_member_text",
+                    id,
+                    view["revision"].clone(),
+                    view["text_revision"].clone(),
+                    spec,
+                ),
+            )
+            .unwrap();
+    }
+    selection.images.clear();
+    selection.recipe.validation_basis_points = 5000;
+    selection.recipe.seed = (0..1000)
+        .find(|&seed| {
+            let assignments = bdm_domain::dataset_split::partition_assets(
+                ids.clone(),
+                std::iter::empty(),
+                seed,
+                5000,
+            )
+            .unwrap();
+            assignments[0].partition == Partition::Train
+                && assignments[1].partition == Partition::Validation
+        })
+        .unwrap();
+    selection.recipe.caption_basis_points = CaptionWeights {
+        short_caption: 10_000,
+        ..Default::default()
+    };
+    let proposal = selection
+        .inspect_dataset(
+            &f.repo,
+            DatasetScope {
+                id: did,
+                expected_revision: 4,
+            },
+            1,
+            MissingScore::Exclude,
+            false,
+        )
+        .unwrap();
+    assert_eq!(proposal.summary().planned, 2);
+    let manifest = proposal
+        .export(&mut f.repo, &AtomicBool::new(false), |_, _| {})
+        .unwrap();
+    let sha = ContentHash::from(<[u8; 32]>::from(Sha256::digest(
+        fs::read(manifest).unwrap(),
+    )));
+    let destination = root.join("anima");
+    fs::create_dir(&destination).unwrap();
+    let target = destination.join("train.json");
+    let conversion = convert(&output, sha, Partition::Train, &target).unwrap();
+    let data: Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+    assert_eq!(conversion.images, 1);
+    assert_eq!(conversion.image_dir, output.canonicalize().unwrap());
+    assert_eq!(
+        conversion.metadata_sha256,
+        ContentHash::from(<[u8; 32]>::from(Sha256::digest(fs::read(&target).unwrap())))
+    );
+    let validation_dir = root.join("anima-validation");
+    fs::create_dir(&validation_dir).unwrap();
+    let validation_target = validation_dir.join("validation.json");
+    let validation = convert(&output, sha, Partition::Validation, &validation_target).unwrap();
+    assert_eq!(validation.images, 1);
+    let validation_data: Value =
+        serde_json::from_slice(&fs::read(&validation_target).unwrap()).unwrap();
+    let rows = data.as_object().unwrap();
+    let validation_rows = validation_data.as_object().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(validation_rows.len(), 1);
+    let path_a = rows.keys().next().unwrap().clone();
+    let path_b = validation_rows.keys().next().unwrap().clone();
+    for (key, expected, id, metadata) in [
+        (&path_a, "Inherited English caption.", ids[0], &data),
+        (&path_b, custom, ids[1], &validation_data),
+    ] {
+        let name = format!("media_{id}.png");
+        assert_eq!(Path::new(key).file_name().unwrap(), name.as_str());
+        assert_eq!(metadata[key]["caption"], expected);
+        assert!(metadata[key].get("tags").is_none());
+        assert_eq!(
+            metadata[key]["image_size"],
+            json!(f.repo.media_by_id(id).unwrap().unwrap().dimensions())
+        );
+        assert!(output.join(key).is_file());
+        assert!(!fs::read_to_string(output.join(key).with_extension("txt"))
+            .unwrap()
+            .contains(expected));
+    }
+    let stable = fs::read(&target).unwrap();
+    // Optional acceptance exercises the real bdm process and exact upstream
+    // loader on the generated conversion, never an external library or model.
+    if let Some(cli) = std::env::var_os("BDM_ANIMA_CLI") {
+        let folder = root.join("real-command");
+        fs::create_dir(&folder).unwrap();
+        let produced = folder.join("train.json");
+        let command = std::process::Command::new(cli)
+            .arg("anima-metadata")
+            .arg("--frozen-export")
+            .arg(&output)
+            .arg("--manifest-sha256")
+            .arg(sha.to_string())
+            .args(["--partition", "train"])
+            .arg("--output")
+            .arg(&produced)
+            .output()
+            .unwrap();
+        assert!(
+            command.status.success(),
+            "{}",
+            String::from_utf8_lossy(&command.stdout)
+        );
+        assert_eq!(fs::read(&produced).unwrap(), stable);
+        let val_folder = root.join("real-command-val");
+        fs::create_dir(&val_folder).unwrap();
+        let val_produced = val_folder.join("validation.json");
+        let args = [
+            std::ffi::OsStr::new("anima-metadata"),
+            std::ffi::OsStr::new("--frozen-export"),
+            output.as_os_str(),
+        ];
+        let command = std::process::Command::new(std::env::var_os("BDM_ANIMA_CLI").unwrap())
+            .args(args)
+            .arg("--manifest-sha256")
+            .arg(sha.to_string())
+            .args(["--partition", "validation"])
+            .arg("--output")
+            .arg(&val_produced)
+            .output()
+            .unwrap();
+        assert!(
+            command.status.success(),
+            "{}",
+            String::from_utf8_lossy(&command.stdout)
+        );
+        assert_eq!(
+            fs::read(&val_produced).unwrap(),
+            fs::read(&validation_target).unwrap()
+        );
+        if let Some(upstream) = std::env::var_os("BDM_ANIMA_UPSTREAM_LOADER") {
+            let verifier = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../scripts/verify_anima_loader_contract.py");
+            for generated in [produced, val_produced] {
+                let result = std::process::Command::new("python3")
+                    .arg(&verifier)
+                    .arg(&upstream)
+                    .arg("--metadata")
+                    .arg(generated)
+                    .arg("--image-dir")
+                    .arg(&output)
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                println!("{}", String::from_utf8_lossy(&result.stdout));
+            }
+        }
+    }
+    assert!(convert(&output, sha, Partition::Train, &target).is_err());
+    assert_eq!(fs::read(&target).unwrap(), stable);
+    let empty = root.join("empty");
+    fs::create_dir(&empty).unwrap();
+    let rejected = empty.join("unpublished.json");
+    assert!(convert(
+        &output,
+        ContentHash::from([0; 32]),
+        Partition::Train,
+        &rejected
+    )
+    .is_err());
+    assert!(convert(&output, sha, Partition::Train, &output.join("unsafe.json")).is_err());
+
+    // Missing exact file cannot fall back to another extension with the same stem.
+    let stored = output.join(path_a);
+    let alias = stored.with_extension("jpg");
+    fs::rename(&stored, &alias).unwrap();
+    assert!(convert(&output, sha, Partition::Train, &rejected).is_err());
+    fs::rename(alias, &stored).unwrap();
+    fs::write(stored, b"changed image bytes").unwrap();
+    assert!(convert(&output, sha, Partition::Train, &rejected).is_err());
+    assert!(fs::read_dir(empty).unwrap().next().is_none());
+}
