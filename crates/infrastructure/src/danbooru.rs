@@ -268,6 +268,11 @@ impl MediaProvider for DanbooruProvider {
         if post.provider != bdm_domain::sources::SourceProvider::Danbooru {
             return Err(IngestError::InvalidUrl);
         }
+        // Unlike Gelbooru, the original Danbooru transport requires an exact
+        // source size. Do not treat a malformed zero-size record as unbounded.
+        if post.file_size == 0 {
+            return Err(IngestError::InvalidMedia);
+        }
         Ok(Box::new(self.original_response(post, cancel)?))
     }
 

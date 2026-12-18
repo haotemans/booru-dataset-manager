@@ -1935,17 +1935,16 @@ impl SqliteCatalog {
     ) -> Result<image::RgbaImage, IngestError> {
         check_source_original_preview(shown)?;
         let expected = original_download_digest(shown)?;
-        let current_source = |verify_working: bool| -> Result<StoredMedia, IngestError> {
+        let current_source = || -> Result<StoredMedia, IngestError> {
             crate::agent::recycle::require_active(&self.connection, shown.id)?;
             let media = self
                 .media_by_id(shown.id)?
                 .ok_or(IngestError::InvalidMedia)?;
             if media.post != shown.post
                 || original_download_digest(&media).ok() != Some(expected)
-                || (verify_working
-                    && (media.sha256 != shown.sha256
-                        || media.path != shown.path
-                        || media.edit != shown.edit))
+                || media.sha256 != shown.sha256
+                || media.path != shown.path
+                || media.edit != shown.edit
             {
                 return Err(IngestError::StorageDetails(
                     "来源原图身份已变化，请重新打开图片后再尝试。".into(),
@@ -1953,7 +1952,7 @@ impl SqliteCatalog {
             }
             Ok(media)
         };
-        let current = current_source(true)?;
+        let current = current_source()?;
         let (_, _, decoded) = fetch_verified_original(&current, provider, cancel, None)?;
         let preview = if decoded.width().max(decoded.height()) > 1280 {
             decoded.thumbnail(1280, 1280)
@@ -1963,7 +1962,9 @@ impl SqliteCatalog {
         if cancel.load(Ordering::Relaxed) {
             return Err(IngestError::Cancelled);
         }
-        current_source(false)?;
+        // A different process may have saved a new working version while
+        // the provider was streaming, before the desktop observer refreshed.
+        current_source()?;
         Ok(preview.into_rgba8())
     }
 
