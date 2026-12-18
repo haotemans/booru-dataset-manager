@@ -452,6 +452,32 @@ impl TagProvider for GelbooruProvider {
             .find(|tag| tag.name == name))
     }
 }
+impl GelbooruProvider {
+    fn original_response(
+        &self,
+        post: &bdm_domain::ingest::SourcePost,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<reqwest::blocking::Response, IngestError> {
+        if post.provider != SourceProvider::Gelbooru {
+            return Err(IngestError::InvalidUrl);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(IngestError::Cancelled);
+        }
+        let response = self
+            .media_request(post.file_url.as_deref().ok_or(IngestError::InvalidUrl)?)?
+            .send()
+            .map_err(network_error)?;
+        self.check_status(&response)?;
+        if response.content_length().is_some_and(|size| {
+            size > 64 * 1024 * 1024 || (post.file_size != 0 && size != post.file_size)
+        }) {
+            return Err(IngestError::InvalidMedia);
+        }
+        Ok(response)
+    }
+}
+
 impl MediaProvider for GelbooruProvider {
     fn posts(&self, tag: &str, before: Option<i64>) -> Result<Vec<SourcePost>, IngestError> {
         let query = before.map_or_else(
@@ -463,28 +489,21 @@ impl MediaProvider for GelbooruProvider {
         self.classify(&mut posts)?;
         Ok(posts)
     }
+    fn open_preview_stream(
+        &self,
+        post: &bdm_domain::ingest::SourcePost,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Box<dyn std::io::Read + '_>, IngestError> {
+        Ok(Box::new(self.original_response(post, cancel)?))
+    }
+
     fn download(
         &self,
         post: &SourcePost,
         path: &std::path::Path,
         cancel: &AtomicBool,
     ) -> Result<(), IngestError> {
-        if post.provider != SourceProvider::Gelbooru {
-            return Err(IngestError::InvalidUrl);
-        }
-        if cancel.load(Ordering::Relaxed) {
-            return Err(IngestError::Cancelled);
-        }
-        let mut response = self
-            .media_request(post.file_url.as_deref().ok_or(IngestError::InvalidUrl)?)?
-            .send()
-            .map_err(network_error)?;
-        self.check_status(&response)?;
-        if response.content_length().is_some_and(|size| {
-            size > 64 * 1024 * 1024 || (post.file_size != 0 && size != post.file_size)
-        }) {
-            return Err(IngestError::InvalidMedia);
-        }
+        let mut response = self.original_response(post, cancel)?;
         let mut file = std::fs::File::create(path).map_err(|_| IngestError::Storage)?;
         let mut count = 0u64;
         let mut buffer = [0u8; 64 * 1024];
