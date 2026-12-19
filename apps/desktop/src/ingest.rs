@@ -1,3 +1,5 @@
+mod local_master;
+
 use crate::{
     app::BdmApp,
     model::{Media, Page},
@@ -454,6 +456,7 @@ fn download_action(managed: bool, local_active: bool, state: &str) -> Option<&'s
 
 #[derive(Default)]
 pub struct IngestSettings {
+    local_master: local_master::Dialog,
     pub(crate) pages: Option<crate::gallery::paged::Pages>,
     #[cfg(test)]
     pub(crate) reveal_original_setting: bool,
@@ -1058,6 +1061,7 @@ impl BdmApp {
     }
 
     pub fn download_controls(&mut self, ui: &mut egui::Ui) {
+        self.local_master_control(ui);
         if self.demo || self.is_capture() {
             return;
         }
