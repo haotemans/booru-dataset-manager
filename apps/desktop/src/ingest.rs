@@ -1086,7 +1086,9 @@ impl BdmApp {
             let menu = ui.add_enabled_ui(enabled, |ui| {
                 egui::menu::menu_custom_button(
                     ui,
-                    egui::Button::new("").frame(false).min_size(vec2(24.0, 40.0)),
+                    egui::Button::new("")
+                        .frame(false)
+                        .min_size(vec2(24.0, 40.0)),
                     |ui| {
                         ui.set_max_width(230.0);
                         if ui.button("保留原图并下载").clicked() {
@@ -1128,9 +1130,11 @@ impl BdmApp {
     /// `master_only` runs this one download without keeping the full originals.
     fn start_download(&mut self, ctx: &egui::Context, master_only: bool) {
         let started = if master_only {
-            self.start_ingest_policy(ctx, None, true).map(|_| "已启动下载：只存 JPEG 母版。")
+            self.start_ingest_policy(ctx, None, true)
+                .map(|_| "已启动下载：只存 JPEG 母版。")
         } else {
-            self.start_ingest(ctx, None).map(|_| "下载任务已启动，可在总览查看进度。")
+            self.start_ingest(ctx, None)
+                .map(|_| "下载任务已启动，可在总览查看进度。")
         };
         match started {
             Ok(message) => self.notify(ctx, message),
