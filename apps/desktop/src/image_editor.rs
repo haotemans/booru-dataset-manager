@@ -153,6 +153,9 @@ impl EditorState {
     }
 
     pub fn discard(&mut self) {
+        // A closed session owns its own errors. Do not rely on a later save for
+        // another image to clear them, or erase the next editor's diagnostics.
+        self.error.clear();
         self.pending_exit = None;
         self.next_order = None;
         self.exit_save = Default::default();
@@ -2021,6 +2024,7 @@ pub(crate) mod tests {
         let session = app.image_editor.session;
         app.image_editor.reset(999);
         app.image_editor.tool = Tool::Polygon;
+        app.image_editor.error = "另图当前错误".into();
         app.image_editor.draft = vec![[20.0, 30.0]];
         sender
             .send(ResultEvent::Saved(Box::new(SaveResult {
@@ -2041,6 +2045,7 @@ pub(crate) mod tests {
         assert_eq!(app.image_editor.tool, Tool::Polygon);
         assert_eq!(app.image_editor.draft, vec![[20.0, 30.0]]);
         assert!(app.image_editor.preview.is_none());
+        assert_eq!(app.image_editor.error, "另图当前错误");
     }
 
     #[test]

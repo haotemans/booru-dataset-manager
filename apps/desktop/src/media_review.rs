@@ -8,6 +8,7 @@ use bdm_domain::ingest::StoredMedia;
 use eframe::egui::{self, vec2, Rect, RichText, Sense};
 use std::sync::mpsc::Receiver;
 
+pub(crate) mod hints;
 mod training;
 
 pub struct ReviewState {
@@ -15,7 +16,6 @@ pub struct ReviewState {
     pub(crate) order_hint: std::cell::Cell<usize>,
     pub tab: usize,
     pub auto_advance: bool,
-    pub refine_hint: String,
     pub(crate) sidebar: bool,
     pub(crate) show_annotation_boxes: bool,
     region_editor: Option<training::editor::Editor>,
@@ -60,7 +60,6 @@ impl Default for ReviewState {
             order_hint: Default::default(),
             tab: 0,
             auto_advance: true,
-            refine_hint: String::new(),
             sidebar: false,
             show_annotation_boxes: false,
             region_editor: None,
@@ -1189,11 +1188,11 @@ impl BdmApp {
                                     .color(MUTED),
                             );
                             ui.add_space(4.0);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.media_review.refine_hint)
-                                    .hint_text("输入细节修正提示，重跑当前图片 V4 双输出…")
-                                    .desired_width(f32::INFINITY),
-                            );
+                            let Some(target)=hints::RefineTarget::current(self,id) else {
+                                ui.weak("无法确认当前工作图版本。");
+                                return;
+                            };
+                            let hint=hints::input(ui,&target);
                             ui.add_space(6.0);
                             if ui
                                 .add_enabled(
@@ -1204,16 +1203,7 @@ impl BdmApp {
                                 )
                                 .clicked()
                             {
-                                self.action_mode = 2;
-                                self.workflows.overwrite_optimized = true;
-                                self.workflows.optimize_hint =
-                                    self.media_review.refine_hint.trim().to_owned();
-                                match self.start_workflow(
-                                    ui.ctx(),
-                                    "optimize",
-                                    vec![id as i64],
-                                    None,
-                                ) {
+                                match self.start_review_refinement(ui.ctx(), &target, &hint) {
                                     Ok(()) => {}
                                     Err(err) => self.form_error = err,
                                 }

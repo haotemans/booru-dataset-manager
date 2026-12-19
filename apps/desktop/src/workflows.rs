@@ -70,6 +70,16 @@ pub struct ImageUploadConfirmation {
     pub resume: Option<i64>,
     pub mode: String,
     pub user_hint: String,
+    overwrite: bool,
+    target: Option<crate::media_review::hints::RefineTarget>,
+}
+
+#[derive(Clone, Copy)]
+struct OptimizeInput<'a> {
+    mode: &'a str,
+    hint: &'a str,
+    overwrite: bool,
+    target: Option<&'a crate::media_review::hints::RefineTarget>,
 }
 
 #[cfg(test)]
@@ -1213,7 +1223,28 @@ impl BdmApp {
         ids: Vec<i64>,
         resume: Option<i64>,
     ) -> Result<(), String> {
-        self.start_workflow_with_approval(ctx, kind, ids, resume, None)
+        self.start_workflow_with_approval(ctx, kind, ids, resume, None, None)
+    }
+
+    pub(crate) fn start_review_refinement(
+        &mut self,
+        ctx: &egui::Context,
+        target: &crate::media_review::hints::RefineTarget,
+        hint: &str,
+    ) -> Result<(), String> {
+        self.start_workflow_with_approval(
+            ctx,
+            "optimize",
+            vec![target.id as i64],
+            None,
+            None,
+            Some(OptimizeInput {
+                mode: "joint",
+                hint,
+                overwrite: true,
+                target: Some(target),
+            }),
+        )
     }
 
     fn start_workflow_with_approval(
@@ -1223,6 +1254,7 @@ impl BdmApp {
         ids: Vec<i64>,
         resume: Option<i64>,
         approval: Option<bdm_infrastructure::ai::UploadApproval>,
+        input: Option<OptimizeInput<'_>>,
     ) -> Result<(), String> {
         if self.demo || self.is_capture() {
             return Err("示例模式不执行后台任务。".into());
@@ -1234,6 +1266,17 @@ impl BdmApp {
             return Err("正在生成修复预览，请等待或取消后再启动处理。".into());
         }
         let mut repo = self.workflow_repo()?;
+        if let Some(target) = input.and_then(|s| s.target) {
+            if self.catalog.path.as_ref() != Some(&target.gallery)
+                || ids.as_slice() != [target.id as i64]
+                || !repo
+                    .media_by_id(target.id as i64)
+                    .map_err(|e| e.to_string())?
+                    .is_some_and(|m| m.sha256 == target.sha)
+            {
+                return Err("工作图或图库已变化，未启动。请重新核对图片和补充提示。".into());
+            }
+        }
         let mut job = if let Some(id) = resume {
             repo.list_workflows()
                 .map_err(|e| e.to_string())?
@@ -1291,14 +1334,20 @@ impl BdmApp {
             profile.validate().map_err(str::to_owned)?;
             job.profile_id = profile.id.clone();
             if resume.is_none() {
-                job.mode = match self.action_mode {
+                let mode = match self.action_mode {
                     0 => "caption",
                     1 => "tags",
                     _ => "joint",
-                }
-                .into();
-                job.user_hint = self.workflows.optimize_hint.trim().to_owned();
-                if !self.workflows.overwrite_optimized && job.user_hint.is_empty() {
+                };
+                let source = input.unwrap_or(OptimizeInput {
+                    mode,
+                    hint: &self.workflows.optimize_hint,
+                    overwrite: self.workflows.overwrite_optimized,
+                    target: None,
+                });
+                job.mode = source.mode.to_owned();
+                job.user_hint = source.hint.trim().to_owned();
+                if !source.overwrite && job.user_hint.is_empty() {
                     let existing = repo.list_artifacts().map_err(|e| e.to_string())?;
                     if job.mode == "joint" {
                         let tags_done: BTreeSet<_> = existing
@@ -1342,6 +1391,9 @@ impl BdmApp {
                         resume,
                         mode: job.mode.clone(),
                         user_hint: job.user_hint.clone(),
+                        overwrite: input
+                            .map_or(self.workflows.overwrite_optimized, |s| s.overwrite),
+                        target: input.and_then(|s| s.target).cloned(),
                     },
                 )));
                 return Ok(());
@@ -1507,6 +1559,8 @@ impl BdmApp {
                     resume: scope.resume,
                     mode: scope.mode.clone(),
                     user_hint: scope.user_hint.clone(),
+                    overwrite: scope.overwrite,
+                    target: scope.target.clone(),
                 },
             )));
         }
@@ -1536,18 +1590,18 @@ impl BdmApp {
                     .iter()
                     .position(|p| p.id == scope.profile.id)
                     .unwrap();
-                self.action_mode = match scope.mode.as_str() {
-                    "tags" => 1,
-                    "caption" => 0,
-                    _ => 2,
-                };
-                self.workflows.optimize_hint = scope.user_hint.clone();
                 match self.start_workflow_with_approval(
                     ui.ctx(),
                     "optimize",
                     selected.iter().copied().collect(),
                     scope.resume,
                     Some(approval),
+                    Some(OptimizeInput {
+                        mode: &scope.mode,
+                        hint: &scope.user_hint,
+                        overwrite: scope.overwrite,
+                        target: scope.target.as_ref(),
+                    }),
                 ) {
                     Ok(()) => close = true,
                     Err(error) => self.workflows.error = Some(error),

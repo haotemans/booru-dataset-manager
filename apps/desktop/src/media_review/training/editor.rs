@@ -154,7 +154,9 @@ impl Editor {
                 return true;
             }
             let mut discard = false;
-            let mut save = false;
+            let can_save = current && self.saving.is_none();
+            let mut save = can_save
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
             egui::Window::new("离开人物区域编辑？")
                 .collapsible(false)
                 .resizable(false)
@@ -166,11 +168,9 @@ impl Editor {
                             self.confirm_discard = false;
                         }
                         discard = ui.button("放弃修改").clicked();
-                        save = ui
-                            .add_enabled(
-                                current && self.saving.is_none(),
-                                egui::Button::new("校验并保存"),
-                            )
+                        save |= ui
+                            .add_enabled(can_save, egui::Button::new("校验并保存"))
+                            .on_hover_text("Ctrl+Enter / ⌘Enter")
                             .clicked();
                     });
                 });
@@ -418,6 +418,105 @@ fn swap_bindings(rows: &mut [SubjectInstance], a: usize, b: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exit_save_region_caption_and_geometry_reopen_from_same_database() {
+        use bdm_infrastructure::ai::TrainingAnnotation;
+        let (_dir, mut app, media) = crate::image_editor::tests::imported_app();
+        let path = app.catalog.path.clone().unwrap();
+        let mut repo = SqliteCatalog::open(&path).unwrap();
+        repo.set_media_keep(media.id, true).unwrap();
+        // Seed an already-reviewed final frame; the editor and every write under test are real.
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection.execute("INSERT INTO agent_reviews(media_id,image_sha256,decision,report) VALUES (?1,?2,'keep',?3)",
+            rusqlite::params![media.id,media.sha256,r#"{"stage":"final","retained_elements":[]}"#]).unwrap();
+        let row = SubjectInstance {
+            instance_id: "person_1".into(),
+            bbox_1000_xyxy: [10, 10, 320, 800],
+            character_tag: None,
+            variant_tag: None,
+            tags: Vec::new(),
+            caption: "Standing to the left.".into(),
+        };
+        let details = AnnotationDetails {
+            image_sha256: Some(media.sha256.clone()),
+            training: Some(TrainingAnnotation {
+                instances: vec![row],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        repo.save_annotation_details(media.id, &details).unwrap();
+        let id = media.id as usize;
+        app.workflows.annotation_details.insert(id, details);
+        app.image_editor.visible = false;
+        let mut editor = Editor::open(&app, id).unwrap();
+        editor.rows[0].bbox_1000_xyxy = [30, 15, 420, 900];
+        editor.rows[0].caption = "站在左侧，蓝色外套。".into();
+        app.media_review.region_editor = Some(editor);
+        let original = std::fs::read(&media.path).unwrap();
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let frame = |app: &mut BdmApp, key: Option<(egui::Key, egui::Modifiers)>| {
+            let events = key
+                .map(|(key, modifiers)| egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                })
+                .into_iter()
+                .collect();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1050., 720.))),
+                    modifiers: key.map(|v| v.1).unwrap_or_default(),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.show_dialog(ctx),
+            );
+        };
+        frame(&mut app, Some((egui::Key::Escape, egui::Modifiers::NONE)));
+        assert!(
+            app.media_review
+                .region_editor
+                .as_ref()
+                .unwrap()
+                .confirm_discard
+        );
+        frame(
+            &mut app,
+            Some((
+                egui::Key::Enter,
+                egui::Modifiers {
+                    ctrl: true,
+                    command: true,
+                    ..Default::default()
+                },
+            )),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while app.media_review.region_editor.is_some() && std::time::Instant::now() < deadline {
+            frame(&mut app, None);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.media_review.region_editor.is_none());
+        assert!(matches!(app.dialog,Some(crate::app::Dialog::Media(current)) if current==id));
+        let reopened = SqliteCatalog::connect_existing(&path, true)
+            .unwrap()
+            .list_annotation_details()
+            .unwrap()
+            .remove(&media.id)
+            .unwrap();
+        assert_eq!(reopened.manual_region_revision, Some(1));
+        assert_eq!(reopened.locked_instances, ["person_1"]);
+        let row = &reopened.training.as_ref().unwrap().instances[0];
+        assert_eq!(row.bbox_1000_xyxy, [30, 15, 420, 900]);
+        assert_eq!(row.caption, "站在左侧，蓝色外套。");
+        assert_eq!(std::fs::read(&media.path).unwrap(), original);
+    }
+
     #[test]
     fn dirty_bbox_escape_preserves_caption_and_lock_until_discard_click() {
         let ctx = egui::Context::default();
