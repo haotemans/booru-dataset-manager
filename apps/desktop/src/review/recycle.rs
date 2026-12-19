@@ -286,7 +286,7 @@ impl BdmApp {
                         .recycle
                         .selected
                         .as_ref()
-                        .is_none_or(|s| s.contains(*id))
+                        .is_none_or(|s| s.contains(id))
             })
             .take(64)
             .map(|id| self.ingest.stored.get(id).map(|m| (m.id, m.sha256.clone())))
@@ -318,7 +318,7 @@ impl BdmApp {
                         .recycle
                         .selected
                         .as_ref()
-                        .is_none_or(|s| s.contains(*id))
+                        .is_none_or(|s| s.contains(id))
             })
             .copied()
             .take(64)
