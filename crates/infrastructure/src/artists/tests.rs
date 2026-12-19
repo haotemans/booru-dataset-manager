@@ -70,7 +70,7 @@ fn first_write_is_atomic_and_never_rebuilds_an_unknown_extension() {
     let mut future = SqliteCatalog::in_memory().unwrap();
     future
         .connection
-        .pragma_update(None, "user_version", 8)
+        .pragma_update(None, "user_version", crate::catalog::SCHEMA_VERSION + 1)
         .unwrap();
     assert!(future
         .artist_edit(Edit::Create {

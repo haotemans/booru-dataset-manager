@@ -28,6 +28,7 @@ pub struct ImportRecovery {
 }
 mod source_identity;
 mod source_reuse;
+mod training_master;
 
 pub(crate) fn storage<T, E: std::fmt::Debug + 'static>(
     result: Result<T, E>,
@@ -377,6 +378,7 @@ impl SqliteCatalog {
             [collection_id],
         ))?;
         let job = IngestJob {
+            training_master_only: false,
             pixiv_max_works: None,
             provider: bdm_domain::sources::SourceProvider::Danbooru,
             source_mode: bdm_domain::sources::DownloadSource::Automatic,
@@ -823,6 +825,7 @@ impl IngestRepository for SqliteCatalog {
             bdm_domain::ingest::default_flatten_transparency(),
             cancel,
             provider,
+            false,
         )
     }
 
@@ -844,6 +847,20 @@ impl IngestRepository for SqliteCatalog {
             flatten_transparency,
             cancel,
             provider,
+            false,
+        )
+    }
+    fn import_training_master(
+        &mut self,
+        post: &SourcePost,
+        root: &Path,
+        collection: i64,
+        minimum: u32,
+        cancel: &AtomicBool,
+        provider: &dyn MediaProvider,
+    ) -> Result<bool, IngestError> {
+        self.import_post(
+            post, root, collection, minimum, false, cancel, provider, true,
         )
     }
 }
@@ -1014,6 +1031,30 @@ impl SqliteCatalog {
         spec: &LocalImportSpec,
         expected_source_sha256: Option<&str>,
     ) -> Result<LocalImportOutcome, IngestError> {
+        self.import_local_policy(root, spec, expected_source_sha256, false)
+    }
+
+    /// The source file is never renamed, moved, opened for writing, or deleted.
+    pub fn import_local_training_master(
+        &mut self,
+        root: &Path,
+        spec: &LocalImportSpec,
+        expected_source_sha256: Option<&str>,
+    ) -> Result<LocalImportOutcome, IngestError> {
+        if !present_local_input(&spec.path)?
+            || storage(fs::canonicalize(&spec.path))?.starts_with(storage(fs::canonicalize(root))?)
+        {
+            return Err(IngestError::InvalidMedia);
+        }
+        self.import_local_policy(root, spec, expected_source_sha256, true)
+    }
+    fn import_local_policy(
+        &mut self,
+        root: &Path,
+        spec: &LocalImportSpec,
+        expected_source_sha256: Option<&str>,
+        training: bool,
+    ) -> Result<LocalImportOutcome, IngestError> {
         if spec.collection_id <= 0
             || !valid_minimum_short_side(spec.minimum_short_side)
             || !matches!(spec.rating.as_str(), "g" | "s" | "q" | "e")
@@ -1072,9 +1113,11 @@ impl SqliteCatalog {
             root,
             spec.collection_id,
             spec.minimum_short_side,
-            spec.flatten_transparency,
+            !training && spec.flatten_transparency,
             spec.keep,
             true,
+            training,
+            None,
         )?;
         Ok(LocalImportOutcome { media, imported })
     }
@@ -1090,6 +1133,7 @@ impl SqliteCatalog {
         flatten_transparency: bool,
         cancel: &AtomicBool,
         provider: &dyn MediaProvider,
+        training: bool,
     ) -> Result<bool, IngestError> {
         if post.skip_reason_with_minimum(minimum_short_side).is_some() {
             return Err(IngestError::InvalidMedia);
@@ -1103,10 +1147,14 @@ impl SqliteCatalog {
         {
             return Err(IngestError::Integrity);
         }
-        if self.has_source(post, collection)? {
+        if !training && self.has_source(post, collection)? {
             return Ok(false);
         }
         storage(fs::create_dir_all(root.join("originals")))?;
+        // Budget the provider's temporary full-size download before requesting it.
+        let _source_lease = training
+            .then(|| storage(crate::volume_budget::reserve_existing(root, 64 << 20)))
+            .transpose()?;
         let staging = storage(
             tempfile::Builder::new()
                 .prefix(".import-")
@@ -1143,6 +1191,8 @@ impl SqliteCatalog {
             flatten_transparency,
             false,
             false,
+            training,
+            Some(cancel),
         )?;
         Ok(imported)
     }
@@ -1159,9 +1209,44 @@ impl SqliteCatalog {
         flatten_transparency: bool,
         keep: bool,
         preserve_existing_post: bool,
+        training: bool,
+        cancel: Option<&AtomicBool>,
     ) -> Result<(StoredMedia, bool), IngestError> {
         let root = storage(std::path::absolute(root))?;
         storage(fs::create_dir_all(root.join("originals")))?;
+        if training {
+            if let Some(existing) = self.reuse_training_master(&root, post, &bytes, collection)? {
+                return Ok((existing, false));
+            }
+        }
+        let retention = if existing_staging.is_some() {
+            bdm_domain::ingest::MasterRetention::RemoteSourceNotArchived
+        } else {
+            bdm_domain::ingest::MasterRetention::LocalSourceUntouched
+        };
+        let lease = training
+            .then(|| {
+                storage(crate::volume_budget::reserve_existing(
+                    &root,
+                    training_master::RESERVE.max(bytes.len() as u64 + (2 << 20)),
+                ))
+            })
+            .transpose()?;
+        let master = if training {
+            training_master::prepare(&bytes, post, minimum_short_side, retention)?
+        } else {
+            None
+        };
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(IngestError::Cancelled);
+        }
+        // A transient provider file is not the managed master. Use a fresh private
+        // package and let the original temporary download be cleaned up by its owner.
+        let existing_staging = if master.is_some() {
+            None
+        } else {
+            existing_staging
+        };
         let wrote_original = existing_staging.is_some();
         let staging = match existing_staging {
             Some(dir) => dir,
@@ -1171,26 +1256,37 @@ impl SqliteCatalog {
                     .tempdir_in(&root),
             )?,
         };
-        let filename = format!("original.{}", post.file_ext);
+        let filename = if master.is_some() {
+            "original.jpg".to_string()
+        } else {
+            format!("original.{}", post.file_ext)
+        };
         let original = staging.path().join(&filename);
         // Only preview.png may come from this reduced image. The source
         // filename/bytes/hash are never inferred from display pixels.
         let dims = (post.image_width, post.image_height);
-        let reduced = match post.file_ext.as_str() {
-            "png" => {
-                large_png::import_preview(&bytes, dims, minimum_short_side, flatten_transparency)?
-            }
-            "jpg" | "jpeg" => large_jpeg::import_preview(&bytes, dims, minimum_short_side)?,
-            "webp" => large_webp::import_preview(&bytes, dims, minimum_short_side)?,
-            _ => None,
-        };
-        let streamed = reduced.is_some();
-        let decoded = match reduced {
-            Some(thumbnail) => thumbnail,
-            None => validate(&bytes, post, minimum_short_side)?,
-        };
+        let receipt = master.as_ref().map(|(_, _, r)| r.clone());
         let source_sha256 = format!("{:x}", Sha256::digest(&bytes));
-        let (stored_image, stored_bytes) =
+        let (stored_image, stored_bytes) = if let Some((encoded, image, _)) = master {
+            durable_write(&original, &encoded)?;
+            (image, std::borrow::Cow::Owned(encoded))
+        } else {
+            let reduced = match post.file_ext.as_str() {
+                "png" => large_png::import_preview(
+                    &bytes,
+                    dims,
+                    minimum_short_side,
+                    flatten_transparency,
+                )?,
+                "jpg" | "jpeg" => large_jpeg::import_preview(&bytes, dims, minimum_short_side)?,
+                "webp" => large_webp::import_preview(&bytes, dims, minimum_short_side)?,
+                _ => None,
+            };
+            let streamed = reduced.is_some();
+            let decoded = match reduced {
+                Some(thumbnail) => thumbnail,
+                None => validate(&bytes, post, minimum_short_side)?,
+            };
             if !streamed && flatten_transparency && has_transparency(&decoded) {
                 let flattened = flatten_on_white(&decoded);
                 let format = match post.file_ext.as_str() {
@@ -1228,7 +1324,8 @@ impl SqliteCatalog {
                     )?;
                 }
                 (decoded, std::borrow::Cow::Borrowed(bytes.as_slice()))
-            };
+            }
+        };
         // Prepare files privately before locking promotion/commit against dedup deletion.
         let mut preview = storage(fs::File::create_new(staging.path().join("preview.png")))?;
         storage(
@@ -1239,7 +1336,7 @@ impl SqliteCatalog {
         storage(preview.sync_all())?;
         drop(preview);
         // The working file already is the full download unless normalization changed it.
-        if bytes.as_slice() != stored_bytes.as_ref() {
+        if receipt.is_none() && bytes.as_slice() != stored_bytes.as_ref() {
             durable_write(
                 &staging
                     .path()
@@ -1312,6 +1409,7 @@ impl SqliteCatalog {
         let directory = root.join("originals").join(&post.md5);
         let artist_scope = self.artist_scope_for_collection(collection)?;
         let media = StoredMedia {
+            training_master: receipt,
             id: 0,
             post: post.clone(),
             path: directory.join(filename),
@@ -1326,7 +1424,16 @@ impl SqliteCatalog {
             flatten_transparency,
             edit: None,
         };
-        self.publish_import(&media, staging)?;
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(IngestError::Cancelled);
+        }
+        if let Some(lease) = lease {
+            storage(lease.check(&root))?;
+            self.publish_import(&media, staging)?;
+            drop(lease);
+        } else {
+            self.publish_import(&media, staging)?;
+        }
         let json: String = storage(self.connection.query_row(
             "SELECT metadata FROM media WHERE md5=?1",
             [&post.md5],

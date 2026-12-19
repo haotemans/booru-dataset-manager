@@ -250,11 +250,23 @@ fn process_post(
     let outcome = if let Some(reason) = post.skip_reason_with_minimum(job.minimum_short_side) {
         job.progress.skipped += 1;
         reason
-    } else if retry(cancel, || repo.has_source(post, job.collection_id))? {
+    } else if !job.training_master_only
+        && retry(cancel, || repo.has_source(post, job.collection_id))?
+    {
         job.progress.duplicates += 1;
         "duplicate"
     } else {
         let imported = retry(cancel, || {
+            if job.training_master_only {
+                return repo.import_training_master(
+                    post,
+                    &job.root,
+                    job.collection_id,
+                    job.minimum_short_side,
+                    cancel,
+                    provider,
+                );
+            }
             repo.import_with_options(
                 post,
                 &job.root,
@@ -273,6 +285,13 @@ fn process_post(
             Ok(false) => {
                 job.progress.duplicates += 1;
                 "duplicate"
+            }
+            Err(IngestError::Feedback {
+                code: "training_master_unsupported" | "training_master_no_savings",
+                ..
+            }) if job.training_master_only => {
+                job.progress.skipped += 1;
+                "training_master_ineligible"
             }
             Err(IngestError::InvalidMedia) => {
                 job.progress.skipped += 1;

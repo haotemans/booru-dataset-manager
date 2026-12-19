@@ -99,8 +99,64 @@ impl CharacterHierarchyOverride {
     }
 }
 
+/// Scope of the user's per-import choice. Neither variant promises a remote
+/// backup. Local intake never removes the outside file.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MasterRetention {
+    LocalSourceUntouched,
+    RemoteSourceNotArchived,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TrainingMaster {
+    pub version: u32,
+    pub retention: MasterRetention,
+    pub source_sha256: String,
+    pub source_bytes: u64,
+    pub source_dimensions: [u32; 2],
+    pub master_sha256: String,
+    pub master_bytes: u64,
+    pub master_dimensions: [u32; 2],
+    pub jpeg_quality: u8,
+}
+impl TrainingMaster {
+    pub fn valid_for(&self, media: &StoredMedia) -> bool {
+        let hex = |s: &str| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        };
+        self.version == 1
+            && self.jpeg_quality == 92
+            && hex(&self.source_sha256)
+            && hex(&self.master_sha256)
+            && self.source_sha256 == media.source_sha256
+            && self.master_sha256 == media.sha256
+            && self.source_sha256 != self.master_sha256
+            && self.master_bytes > 0
+            && self.master_bytes < self.source_bytes
+            && self.source_bytes == media.post.file_size
+            && self.source_dimensions == [media.post.image_width, media.post.image_height]
+            && crate::training::master_downscale_projection(self.source_dimensions)
+                == Some(self.master_dimensions)
+            && media.current_extension() == "jpg"
+            && match self.retention {
+                MasterRetention::LocalSourceUntouched => {
+                    media.post.id == 0 && media.post.file_url.is_none()
+                }
+                MasterRetention::RemoteSourceNotArchived => {
+                    media.post.source_key().is_some() && media.post.file_url.is_some()
+                }
+            }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StoredMedia {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub training_master: Option<TrainingMaster>,
     pub id: i64,
     pub post: SourcePost,
     pub path: PathBuf,
@@ -165,6 +221,12 @@ impl StoredMedia {
         self.edit
             .as_ref()
             .and_then(|e| e.dimensions)
+            .or_else(|| {
+                self.training_master
+                    .as_ref()
+                    .filter(|r| r.master_sha256 == self.sha256)
+                    .map(|r| r.master_dimensions)
+            })
             .map_or((self.post.image_width, self.post.image_height), |d| {
                 (d[0], d[1])
             })
@@ -195,6 +257,8 @@ pub struct IngestProgress {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestJob {
+    #[serde(default)]
+    pub training_master_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pixiv_max_works: Option<u32>,
     #[serde(default)]

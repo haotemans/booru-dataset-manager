@@ -81,12 +81,23 @@ EVENT_SIGNATURE = "1871b968eec7522ab3711fa1d6e0125d3d7ba1f6e6d7ba541d9a36effd9b4
 EVENT_TABLE = "bdm_catalog_evt_v1"
 
 
+# Only the three v8 guards, matched by their complete SQLite DDL. These
+# may be suspended solely inside the existing transaction on a private copy.
+MASTER_SIGNATURE = "b41cc95a60b5649e1f9af5f4834f5a6b6aed0f4973bf9ae8ac0a75f795cdbcce"
+
+def master_guards(db, rows):
+    objects = pinned_extension(rows, "training_master_", MASTER_SIGNATURE, "training-master")
+    if db.execute("PRAGMA user_version").fetchone() == (8,) and not objects:
+        raise BackupError("Missing v8 training-master protections.")
+    return objects
+
+
 def tables(db):
     rows = schema_objects(db)
     feed = pinned_extension(rows, "bdm_catalog_evt_", EVENT_SIGNATURE, "change-feed")
     recycle = recycle_objects(db, rows)
     schedules = refresh_schedule_objects(db)
-    pinned = feed + recycle + schedules
+    pinned = feed + recycle + schedules + master_guards(db, rows)
     rows = [row for row in rows if row not in pinned]
     if any(kind not in ("table", "index") or table not in SAFE_TABLES
            or (kind == "table" and not sql.lstrip().upper().startswith("CREATE TABLE "))
@@ -112,8 +123,13 @@ def rewrite_copy(db, job):
     with db:
         db.execute("BEGIN IMMEDIATE")
         present, state = select_batch(db, job)
+        guards = master_guards(db, schema_objects(db))
         with suspend_recycle_guards_on_copy(db):
+            for _, name, _, _ in guards:
+                db.execute(f'DROP TRIGGER "{name}"')
             yield present, state
+            for _, _, _, ddl in guards:
+                db.execute(ddl)
         tables(db)
 
 
@@ -210,7 +226,7 @@ def media_paths(item):
     archive = edit.get("source_archive")
     if archive:
         yield archive, "path", Path(windows_path_spelling(archive["path"])), archive["sha256"], False
-    else:
+    elif not item.get("training_master"):
         ext = item["post"]["file_ext"]
         if ext in {"png", "jpg", "jpeg", "webp"}:
             source_sha = item.get("source_sha256")

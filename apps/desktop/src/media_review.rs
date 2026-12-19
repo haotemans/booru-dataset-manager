@@ -599,7 +599,7 @@ impl BdmApp {
                     .ingest
                     .stored
                     .get(&id)
-                    .is_some_and(|stored| stored.edit.is_some())
+                    .is_some_and(|stored| stored.edit.is_some() && stored.training_master.is_none())
                     && ui
                         .add_enabled(!busy, egui::Button::new("恢复完整原图"))
                         .clicked()
@@ -649,6 +649,11 @@ impl BdmApp {
     }
 
     fn review_view_controls(&mut self, ui: &mut egui::Ui, media: &Media, stage: Rect) {
+        let master = self
+            .ingest
+            .stored
+            .get(&media.id)
+            .is_some_and(|m| m.training_master.is_some());
         let texture = self.review_texture(ui.ctx(), media.id);
         let dimensions = self.review_dimensions(media);
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -693,7 +698,7 @@ impl BdmApp {
         }
         if ui
             .button("100%")
-            .on_hover_text("按屏幕物理像素查看原图")
+            .on_hover_text("按屏幕物理像素查看当前图像")
             .clicked()
         {
             self.media_review.view.zoom =
@@ -727,10 +732,12 @@ impl BdmApp {
                         .stored
                         .get(&media.id)
                         .is_some_and(|m| m.path.is_file()),
-                |ui| tool_button(ui, "image", "原图", requested),
+                |ui| tool_button(ui, "image", if master { "母版" } else { "原图" }, requested),
             )
             .inner
-            .on_hover_text(if requested {
+            .on_hover_text(if master {
+                "查看图库中的训练母版；未保存完整来源原图。"
+            } else if requested {
                 "正在查看原图 · 点击切换缩略图"
             } else {
                 "加载原图以查看完整细节"
@@ -759,7 +766,7 @@ impl BdmApp {
                     self.load_review_original(ui.ctx(), media.id);
                 }
             } else {
-                ui.spinner().on_hover_text("正在加载原图");
+                ui.spinner().on_hover_text("正在加载图像");
             }
         }
     }
@@ -2840,6 +2847,7 @@ mod tests {
         app.ingest.stored.insert(
             3,
             bdm_domain::ingest::StoredMedia {
+                training_master: None,
                 artist_scope: Default::default(),
                 character_override: Default::default(),
                 id: 3,

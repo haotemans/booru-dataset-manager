@@ -92,7 +92,11 @@ fn catalog_scale_v7_to_change_feed() {
         tx.commit().unwrap();
         drop(db);
 
-        let old = SqliteCatalog::connect_existing(&path, false).unwrap();
+        // Read the legacy schema directly for this controlled pre-migration baseline.
+        let old = SqliteCatalog {
+            connection: rusqlite::Connection::open(&path).unwrap(),
+            media_lock: crate::coordination::media_lock(&path),
+        };
         let after = count - 24;
         let expected = old_page(&old, after);
         let ready = old_pending(&old);
@@ -115,7 +119,7 @@ fn catalog_scale_v7_to_change_feed() {
         println!(
             "upgrade_and_open_ms={} backup_bytes={}",
             start.elapsed().as_millis(),
-            path.with_extension("pre-events-v1.sqlite3")
+            path.with_extension("pre-v7.sqlite3")
                 .metadata()
                 .unwrap()
                 .len()

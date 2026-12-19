@@ -102,6 +102,19 @@ pub trait IngestRepository {
         let _ = flatten_transparency;
         self.import(post, root, collection, minimum_short_side, cancel, provider)
     }
+    /// Explicit per-job permission: store only the training master for eligible
+    /// oversized sources. Unsupported implementations must not silently downgrade.
+    fn import_training_master(
+        &mut self,
+        _post: &bdm_domain::ingest::SourcePost,
+        _root: &std::path::Path,
+        _collection: i64,
+        _minimum: u32,
+        _cancel: &std::sync::atomic::AtomicBool,
+        _provider: &dyn MediaProvider,
+    ) -> Result<bool, IngestError> {
+        Err(IngestError::InvalidMedia)
+    }
     fn record_outcome(&mut self, job: i64, post: i64, outcome: &str) -> Result<(), IngestError>;
     fn record_source_outcome(
         &mut self,

@@ -346,6 +346,9 @@ pub enum DownloadMode {
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DownloadSubmitArgs {
+    /// Only for this explicitly sourced job. Oversized eligible downloads are stored as JPEG masters, not archived originals; remote originals may expire.
+    #[serde(default)]
+    pub training_master_only: bool,
     pub request_id: String,
     pub collection_id: i64,
     /// Safebooru is safebooru.donmai.us, General-only with no fallback.
@@ -431,6 +434,9 @@ pub struct SubscriptionRevision {
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DownloadQuerySubmitArgs {
+    /// Only for this explicitly sourced job. Oversized eligible downloads are stored as JPEG masters, not archived originals; remote originals may expire.
+    #[serde(default)]
+    pub training_master_only: bool,
     pub request_id: String,
     /// Booru tag query joined with spaces (AND), e.g. "kay_(arknights)".
     pub query: String,

@@ -27,8 +27,8 @@ pub struct GalleryQuery {
 // Reading in rowid order here can force SQLite to walk gigabytes of payload.
 const DIRECTORY: &str = "SELECT id FROM media WHERE id NOT IN
      (SELECT media_id FROM agent_reviews WHERE decision='recycled') ORDER BY md5";
-const DIM_W: &str = "coalesce(json_extract(m.metadata,'$.edit.dimensions[0]'),json_extract(m.metadata,'$.post.image_width'))";
-const DIM_H: &str = "coalesce(json_extract(m.metadata,'$.edit.dimensions[1]'),json_extract(m.metadata,'$.post.image_height'))";
+const DIM_W: &str = "coalesce(json_extract(m.metadata,'$.edit.dimensions[0]'),json_extract(m.metadata,'$.training_master.master_dimensions[0]'),json_extract(m.metadata,'$.post.image_width'))";
+const DIM_H: &str = "coalesce(json_extract(m.metadata,'$.edit.dimensions[1]'),json_extract(m.metadata,'$.training_master.master_dimensions[1]'),json_extract(m.metadata,'$.post.image_height'))";
 
 fn generated(kind: &str) -> String {
     format!(

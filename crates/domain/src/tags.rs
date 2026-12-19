@@ -1318,6 +1318,7 @@ mod tests {
         );
 
         let make_media = |general: &str, chars: &str| StoredMedia {
+            training_master: None,
             id: 1,
             post: SourcePost {
                 provider: SourceProvider::Danbooru,

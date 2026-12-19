@@ -25,7 +25,10 @@ fn pending(repo: &SqliteCatalog) -> String {
 }
 
 fn staged(root: &Path, token: &str) -> PathBuf {
-    let Journal::PublishV1 { staging, .. } = serde_json::from_str(token).unwrap();
+    let (_, staging, _) = serde_json::from_str::<Journal>(token)
+        .unwrap()
+        .parts()
+        .unwrap();
     root.join(staging)
 }
 
@@ -276,7 +279,10 @@ fn legacy_normalized_import_holds_unverified_original_and_recovers_verified_arch
         .connection
         .execute_batch("DROP TRIGGER reject_legacy")
         .unwrap();
-    let Journal::PublishV1 { mut media, .. } = serde_json::from_str(&pending(&f.repo)).unwrap();
+    let (mut media, _, _) = serde_json::from_str::<Journal>(&pending(&f.repo))
+        .unwrap()
+        .parts()
+        .unwrap();
     let archive = media.path.with_file_name("downloaded-original.png");
     let derived_bytes = fs::read(&media.path).unwrap();
     assert_ne!(derived_bytes, source_bytes);
@@ -339,7 +345,10 @@ fn legacy_normalized_import_holds_unverified_original_and_recovers_verified_arch
 #[test]
 fn legacy_unmodified_import_without_source_sha_recovers_by_source_md5_and_working_sha() {
     let (mut f, _, target) = blocked_import(true);
-    let Journal::PublishV1 { mut media, .. } = serde_json::from_str(&pending(&f.repo)).unwrap();
+    let (mut media, _, _) = serde_json::from_str::<Journal>(&pending(&f.repo))
+        .unwrap()
+        .parts()
+        .unwrap();
     media.source_sha256.clear();
     f.repo
         .connection
