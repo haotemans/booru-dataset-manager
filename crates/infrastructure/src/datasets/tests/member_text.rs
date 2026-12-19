@@ -221,14 +221,31 @@ fn concurrent_updates_are_atomic_and_cannot_rebind_a_token_or_revive_a_removed_m
         let service = writer.clone();
         std::thread::spawn(move || {
             start.wait();
-            service.execute("dataset", request)
+            super::super::update_trace::capture(|| service.execute("dataset", request))
         })
     });
     let replies = handles.map(|h| h.join().unwrap());
-    assert_eq!(replies.iter().filter(|r| !r.is_error).count(), 1);
+    let report = |result: &(
+        crate::agent::ServiceReply,
+        _,
+        super::super::update_trace::Trace,
+    )| { format!("{} {}", dataset_update_probe(&result.0, result.1), result.2) };
     assert_eq!(
-        replies.iter().find(|r| r.is_error).unwrap().metadata["code"],
-        "dataset_conflict"
+        replies
+            .iter()
+            .filter(|(reply, _, _)| !reply.is_error)
+            .count(),
+        1,
+        "writer[0]: {}; writer[1]: {}",
+        report(&replies[0]),
+        report(&replies[1]),
+    );
+    let loser = replies.iter().find(|(reply, _, _)| reply.is_error).unwrap();
+    assert_eq!(
+        loser.0.metadata["code"],
+        "dataset_conflict",
+        "loser: {}",
+        report(loser),
     );
     let state = ok(&writer, read.clone());
     assert_eq!(state["revision"], 3);
@@ -255,6 +272,32 @@ fn concurrent_updates_are_atomic_and_cannot_rebind_a_token_or_revive_a_removed_m
     late["expected_revision"] = json!(6);
     denied(&writer, late, "dataset_text_conflict");
     assert_eq!(ok(&writer, read)["mode"], "inherit");
+}
+
+#[test]
+fn member_trace_reports_exhausted_writer_reservation_without_changing_caption() {
+    let (f, root, media) = with_member();
+    let writer = host(&f, &root, true);
+    let id = attach(&writer, media.id, "A");
+    let read = get(id, media.id, "caption");
+    let before = ok(&writer, read.clone());
+    let request = update(&before, json!({"mode":"custom","content":"never applied"}));
+    // RESERVED allows ordinary reads at host open but holds the sole writer.
+    f.repo.connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (reply, elapsed, trace) =
+        super::super::update_trace::capture(|| writer.execute("dataset", request));
+    f.repo.connection.execute_batch("ROLLBACK").unwrap();
+    let report = format!("{} {trace}", dataset_update_probe(&reply, elapsed));
+    eprintln!("{report}");
+    assert!(reply.is_error, "{report}");
+    assert_eq!(reply.metadata["code"], "tool_failed", "{report}");
+    assert_eq!(reply.metadata["error_kind"], "database_busy", "{report}");
+    assert!(
+        report.contains("phase=transaction_begin sqlite_kind=DatabaseBusy sqlite_extended=5"),
+        "{report}"
+    );
+    assert_eq!(ok(&writer, read), before);
+    assert!(!text::installed(&f.repo.connection).unwrap());
 }
 
 #[test]

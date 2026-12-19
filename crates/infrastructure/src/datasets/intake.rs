@@ -1,11 +1,17 @@
 //! Explicit, source-preserving desktop intake into one virtual training set.
 //! A managed image can outlive a failed attachment; retry by previewing it
 //! again. Never infer permission to remove a file from a matching hash.
+mod folder;
+pub use folder::{FolderReceipt, FolderReview};
 #[cfg(target_os = "linux")]
 mod movement;
 pub(crate) mod sidecar;
 #[cfg(target_os = "linux")]
 pub use movement::{MoveReceipt, MoveReview, MoveState};
+#[cfg(windows)]
+mod windows_move;
+#[cfg(windows)]
+pub use windows_move::{MoveReceipt, MoveReview, MoveState};
 
 use super::*;
 use crate::{
@@ -224,6 +230,10 @@ impl SqliteCatalog {
     }
 
     fn copy_dataset_image(&mut self, review: &Review) -> Result<i64> {
+        self.copy_dataset_image_revision(review).map(|pair| pair.0)
+    }
+
+    fn copy_dataset_image_revision(&mut self, review: &Review) -> Result<(i64, i64)> {
         let root = &review.library;
         let dataset_id = review.dataset_id;
         let expected_revision = review.revision;
@@ -329,8 +339,9 @@ impl SqliteCatalog {
                 )?;
             }
         }
+        let committed_revision = check(&tx, dataset_id, None)?;
         storage(tx.commit())?;
-        Ok(media_id)
+        Ok((media_id, committed_revision))
     }
 }
 

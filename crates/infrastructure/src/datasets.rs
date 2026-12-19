@@ -3,6 +3,8 @@
 pub(crate) mod freeze;
 pub mod intake;
 mod text;
+#[cfg(test)]
+pub(crate) mod update_trace;
 pub use text::{TextKind, TextOverride};
 
 use crate::{catalog::SqliteCatalog, ingest::storage};
@@ -638,13 +640,19 @@ impl SqliteCatalog {
             }),
             _ => None,
         };
+        #[cfg(test)]
+        update_trace::phase("transaction_begin");
         let tx = storage(self.connection.transaction_with_behavior(if write {
             TransactionBehavior::Immediate
         } else {
             TransactionBehavior::Deferred
         }))?;
         fence()?;
+        #[cfg(test)]
+        update_trace::phase("dataset_schema");
         let exists = initialized(&tx, write)?;
+        #[cfg(test)]
+        update_trace::phase("dataset_operation");
         let response = if write {
             let response = mutate(&tx, library_root, command)?;
             if let Some(command) = readback {
@@ -656,6 +664,8 @@ impl SqliteCatalog {
             query(&tx, library_root, command, exists)?
         };
         fence()?;
+        #[cfg(test)]
+        update_trace::phase("transaction_commit");
         storage(tx.commit())?;
         Ok(response)
     }

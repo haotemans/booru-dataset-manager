@@ -44,27 +44,41 @@ impl SqliteCatalog {
         } else {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
         };
-        let connection =
-            Connection::open_with_flags(path, flags).map_err(|_| CatalogError::Storage)?;
+        #[cfg(test)]
+        crate::datasets::update_trace::phase("connection_open");
+        let open_error = |_error: rusqlite::Error| {
+            #[cfg(test)]
+            crate::datasets::update_trace::sqlite(&_error);
+            CatalogError::Storage
+        };
+        let connection = Connection::open_with_flags(path, flags).map_err(open_error)?;
+        #[cfg(test)]
+        crate::datasets::update_trace::phase("connection_options");
         connection
             .busy_timeout(match purpose {
                 OpenPurpose::General => Duration::from_secs(3),
                 OpenPurpose::MetadataOnly => Duration::from_millis(100),
             })
-            .map_err(|_| CatalogError::Storage)?;
+            .map_err(open_error)?;
+        #[cfg(test)]
+        crate::datasets::update_trace::phase("connection_schema");
         migration::require_current(&connection)?;
+        #[cfg(test)]
+        crate::datasets::update_trace::phase("connection_pragmas");
         connection
             .pragma_update(None, "foreign_keys", true)
-            .map_err(|_| CatalogError::Storage)?;
+            .map_err(open_error)?;
         if read_only {
             connection
                 .pragma_update(None, "query_only", true)
-                .map_err(|_| CatalogError::Storage)?;
+                .map_err(open_error)?;
         }
         let catalog = Self {
             connection,
             media_lock: crate::coordination::media_lock(path),
         };
+        #[cfg(test)]
+        crate::datasets::update_trace::phase("connection_recovery");
         catalog.recover_overwrites_on_open(
             read_only || matches!(purpose, OpenPurpose::MetadataOnly),
         )?;

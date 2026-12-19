@@ -37,6 +37,8 @@ static PLAN: LazyLock<Vec<Migration>> =
 
 // Preserve transient contention separately from an unsupported or damaged schema.
 fn schema_read_error(error: rusqlite::Error) -> CatalogError {
+    #[cfg(test)]
+    crate::datasets::update_trace::sqlite(&error);
     match error.sqlite_error_code() {
         Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
             CatalogError::DatabaseBusy

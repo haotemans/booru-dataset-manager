@@ -241,6 +241,8 @@ impl Member {
             TextOverride::Blank {} => Some(String::new()),
             TextOverride::Inherit {} => None,
         };
+        #[cfg(test)]
+        super::update_trace::phase("member_revision");
         let view = self.view(db, root)?;
         if expected != view.text_revision {
             return Err(err(
@@ -260,8 +262,12 @@ impl Member {
             ));
         };
         if !view.installed {
+            #[cfg(test)]
+            super::update_trace::phase("member_lazy_schema");
             storage(db.execute_batch(TABLE))?;
         }
+        #[cfg(test)]
+        super::update_trace::phase("member_update");
         storage(db.execute(
             "INSERT INTO virtual_dataset_text(dataset_id,media_id,kind,content,based_on)
              VALUES(?1,?2,?3,?4,?5)

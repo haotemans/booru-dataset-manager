@@ -42,6 +42,10 @@ pub(crate) fn storage<T, E: std::fmt::Debug + 'static>(
                 .and_then(std::io::Error::get_ref)
                 .and_then(|source| source.downcast_ref::<rusqlite::Error>())
         });
+        #[cfg(test)]
+        if let Some(error) = sqlite_error {
+            crate::datasets::update_trace::sqlite(error);
+        }
         if let Some(rusqlite::Error::SqliteFailure(code, _)) = sqlite_error {
             if code.code == rusqlite::ErrorCode::DiskFull {
                 return IngestError::DiskFull;

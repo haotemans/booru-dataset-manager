@@ -93,3 +93,210 @@ pub fn show_desktop_error(message: &str) {
         )
     };
 }
+
+/// Only local fixed drives are supported for reversible file handoff. Never
+/// treat a mapped drive-letter path as an ordinary local disk.
+#[allow(unsafe_code)]
+pub fn local_fixed_drive(path: &Path) -> io::Result<()> {
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    let drive = match path.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) if d.is_ascii_alphabetic() => d,
+            _ => return Err(ErrorKind::Unsupported.into()),
+        },
+        _ => return Err(ErrorKind::InvalidInput.into()),
+    };
+    rooted_input(path)?;
+    let name = [u16::from(drive), 58, 92, 0];
+    // SAFETY: NUL-terminated drive root is live for this synchronous query.
+    if unsafe { GetDriveTypeW(name.as_ptr()) } == 3 {
+        Ok(())
+    } else {
+        Err(ErrorKind::Unsupported.into())
+    }
+}
+
+// Volume capabilities must come from the pinned handle, not a drive letter
+// that might name the wrong volume or a mounted directory.
+#[allow(unsafe_code)]
+pub fn require_ntfs(file: &fs::File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+
+    let mut name = [0_u16; 261];
+    // SAFETY: the caller retains its File, and the only output is this
+    // correctly-sized, writable UTF-16 buffer. Other outputs are optional.
+    let success = unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    if success == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    check_ntfs_name(&name)
+}
+
+fn check_ntfs_name(name: &[u16]) -> io::Result<()> {
+    const NTFS: &[u16] = &[b'N' as u16, b'T' as u16, b'F' as u16, b'S' as u16, 0];
+    if name.starts_with(NTFS) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "Recovery handoff requires a verified NTFS volume",
+        ))
+    }
+}
+
+/// Move one already-open file into one already-open recovery directory. No
+/// replace, no pathname-based fallback, no delete, no cross-volume copy.
+/// Only fixed internal slot names; callers cannot supply a path or DOS device.
+#[allow(unsafe_code)]
+pub fn handoff_image_to_slot(file: &fs::File, directory: &fs::File) -> io::Result<()> {
+    use std::{ffi::c_void, os::windows::io::AsRawHandle};
+
+    require_ntfs(file)?;
+    require_ntfs(directory)?;
+
+    // The hosted Windows runner returned ERROR_INVALID_PARAMETER for the
+    // handle-relative Win32 FileRenameInfo request. Do not fall back to an
+    // absolute destination, which would lose the verified directory anchor.
+    // Use the documented native FileRenameInformation handle operation.
+    const FILE_RENAME_INFORMATION: i32 = 10;
+    const FILE_MODE_INFORMATION: i32 = 16;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+    const STATUS_PENDING: i32 = 0x103;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoStatus {
+        // The native union contains NTSTATUS or a pointer.
+        status_or_pointer: usize,
+        information: usize,
+    }
+    #[repr(C)]
+    struct Rename {
+        replace: u8,
+        root: *mut c_void,
+        name_bytes: u32,
+        name: [u16; 16],
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationFile(
+            file: *mut c_void,
+            status: *mut IoStatus,
+            information: *mut c_void,
+            length: u32,
+            class: i32,
+        ) -> i32;
+        fn NtSetInformationFile(
+            file: *mut c_void,
+            status: *mut IoStatus,
+            information: *mut c_void,
+            length: u32,
+            class: i32,
+        ) -> i32;
+        fn RtlNtStatusToDosError(status: i32) -> u32;
+    }
+    fn os_status(status: i32) -> io::Error {
+        // SAFETY: status is passed by value; no pointer or borrowed data.
+        io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32)
+    }
+
+    // FileModeInformation reports the mode on the *open handle*. Check it,
+    // rather than trusting future callers not to supply an overlapped handle.
+    let mut query_status = Box::new(IoStatus::default());
+    let mut mode = Box::new(0_u32);
+    // SAFETY: live File and two correctly aligned writable output buffers.
+    let queried = unsafe {
+        NtQueryInformationFile(
+            file.as_raw_handle(),
+            &mut *query_status,
+            std::ptr::from_mut(&mut *mode).cast(),
+            std::mem::size_of::<u32>() as u32,
+            FILE_MODE_INFORMATION,
+        )
+    };
+    if queried == STATUS_PENDING {
+        // Do not free buffers if an unexpected asynchronous implementation
+        // may still reference them. No rename has been scheduled in this case.
+        let _ = Box::leak(query_status);
+        let _ = Box::leak(mode);
+        return Err(ErrorKind::Unsupported.into());
+    }
+    if queried != 0 {
+        return Err(os_status(queried));
+    }
+    if *mode & FILE_SYNCHRONOUS_IO_NONALERT == 0 {
+        return Err(ErrorKind::Unsupported.into());
+    }
+
+    let slot = "source-image";
+    let mut info = Box::new(Rename {
+        replace: 0,
+        root: directory.as_raw_handle(),
+        name_bytes: (slot.len() * 2) as u32,
+        name: [0; 16],
+    });
+    for (out, unit) in info.name.iter_mut().zip(slot.encode_utf16()) {
+        *out = unit;
+    }
+    let mut io_status = Box::new(IoStatus::default());
+    // SAFETY: both handles stay open and the source handle was verified
+    // synchronous and non-alertable. The inline UTF-16 filename has an exact
+    // length and is relative to the pinned recovery directory handle. A
+    // zero ReplaceIfExists preserves a pre-existing destination.
+    let status = unsafe {
+        NtSetInformationFile(
+            file.as_raw_handle(),
+            &mut *io_status,
+            std::ptr::from_mut(&mut *info).cast(),
+            std::mem::size_of::<Rename>() as u32,
+            FILE_RENAME_INFORMATION,
+        )
+    };
+    if status == STATUS_PENDING {
+        // A non-alertable synchronous file must not return pending. Still
+        // fail closed and retain buffers, letting the recovery journal
+        // materialize the state rather than claiming a move happened.
+        let _ = Box::leak(io_status);
+        let _ = Box::leak(info);
+        return Err(ErrorKind::Unsupported.into());
+    }
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(os_status(status))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_label_is_exact_not_a_prefix_or_family() {
+        for (filesystem, expected) in [
+            ("NTFS", true),
+            ("NTFSx", false),
+            ("FAT32", false),
+            ("exFAT", false),
+            ("ReFS", false),
+            ("", false),
+        ] {
+            let name: Vec<u16> = filesystem.encode_utf16().chain([0, 0]).collect();
+            assert_eq!(check_ntfs_name(&name).is_ok(), expected, "{filesystem}");
+        }
+        assert!(check_ntfs_name(&[78, 84, 70, 83]).is_err());
+    }
+}
