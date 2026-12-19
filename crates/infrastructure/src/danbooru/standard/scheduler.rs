@@ -272,9 +272,11 @@ mod tests {
         assert!(!t.path().join(FILE).exists());
         let mut d = Dictionary::open(t.path(), true).unwrap();
         let stop = AtomicBool::new(false);
-        d.auto_batch_with(|| NOW, &stop, || -> Result<Borrowed<'_>> {
-            panic!("no consent")
-        })
+        d.auto_batch_with(
+            || NOW,
+            &stop,
+            || -> Result<Borrowed<'_>> { panic!("no consent") },
+        )
         .unwrap();
         let src = RefCell::new(Mock::default());
         let base = src.borrow().data[0][0].clone();
@@ -298,9 +300,11 @@ mod tests {
         assert!(d.lookup("tag_29").is_err());
         drop(d);
         let mut d = Dictionary::open(t.path(), true).unwrap();
-        d.auto_batch_with(|| NOW + INTER_BATCH - 1, &stop, || -> Result<Borrowed<'_>> {
-            panic!("not due")
-        })
+        d.auto_batch_with(
+            || NOW + INTER_BATCH - 1,
+            &stop,
+            || -> Result<Borrowed<'_>> { panic!("not due") },
+        )
         .unwrap();
         d.auto_batch_with(|| NOW + INTER_BATCH, &stop, || Ok(Borrowed(&src)))
             .unwrap();
@@ -326,9 +330,11 @@ mod tests {
         let mut clock = NOW;
         for count in 1..=MAX_RETRIES + 1 {
             assert!(d
-                .auto_batch_with(|| clock, &stop, || -> Result<Borrowed<'_>> {
-                    Err(Error::RetryAfter(95))
-                })
+                .auto_batch_with(
+                    || clock,
+                    &stop,
+                    || -> Result<Borrowed<'_>> { Err(Error::RetryAfter(95)) }
+                )
                 .is_err());
             let state = Dictionary::read_schedule(t.path()).unwrap();
             if count <= MAX_RETRIES {
@@ -340,9 +346,11 @@ mod tests {
                 assert_eq!(state.status, 5);
             }
         }
-        d.auto_batch_with(|| clock, &stop, || -> Result<Borrowed<'_>> {
-            panic!("retry budget exhausted")
-        })
+        d.auto_batch_with(
+            || clock,
+            &stop,
+            || -> Result<Borrowed<'_>> { panic!("retry budget exhausted") },
+        )
         .unwrap();
         d.set_auto_sync(true, 30, clock).unwrap();
         let src = RefCell::new(Mock {
@@ -357,9 +365,11 @@ mod tests {
         assert!(!state.enabled);
         assert_eq!(state.status, 4);
         assert_eq!(d.progress().unwrap().staged_rows, 0);
-        d.auto_batch_with(|| clock + DAY, &stop, || -> Result<Borrowed<'_>> {
-            panic!("hard error")
-        })
+        d.auto_batch_with(
+            || clock + DAY,
+            &stop,
+            || -> Result<Borrowed<'_>> { panic!("hard error") },
+        )
         .unwrap();
     }
 
@@ -386,9 +396,11 @@ mod tests {
             .unwrap();
         assert_eq!(p, before);
         assert!(!Dictionary::read_schedule(t.path()).unwrap().enabled);
-        d.auto_batch_with(|| NOW + DAY, &stop, || -> Result<Borrowed<'_>> {
-            panic!("revoked")
-        })
+        d.auto_batch_with(
+            || NOW + DAY,
+            &stop,
+            || -> Result<Borrowed<'_>> { panic!("revoked") },
+        )
         .unwrap();
     }
 }

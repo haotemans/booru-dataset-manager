@@ -135,11 +135,7 @@ impl AutoSync {
         self.worker.is_some() || (!self.local_pause && self.policy.is_some_and(|p| p.enabled))
     }
 
-    fn change_policy(
-        &mut self,
-        enabled: bool,
-        persist: impl FnOnce() -> Result<Schedule, String>,
-    ) {
+    fn change_policy(&mut self, enabled: bool, persist: impl FnOnce() -> Result<Schedule, String>) {
         // Stop locally before opening the DB, even if the durable revoke fails.
         // Discard old observations so neither status nor consent can be restored
         // by a worker started before the click.
@@ -254,7 +250,8 @@ mod tests {
             error: None,
             changed: false,
             revision: 0,
-        }).unwrap();
+        })
+        .unwrap();
         model.change_policy(false, || {
             assert!(worker_stop.load(Ordering::Acquire), "stop before storage");
             Err("磁盘只读".into())
@@ -266,7 +263,11 @@ mod tests {
         assert!(model.local_pause);
         assert_eq!(model.revoke_error.as_deref(), Some("磁盘只读"));
         assert!(Dictionary::read_schedule(root.path()).unwrap().enabled);
-        model.change_policy(false, || dictionary.set_auto_sync(false, 7, 1_700_000_000).map_err(|e| e.to_string()));
+        model.change_policy(false, || {
+            dictionary
+                .set_auto_sync(false, 7, 1_700_000_000)
+                .map_err(|e| e.to_string())
+        });
         assert!(model.local_pause);
         assert!(model.revoke_error.is_none());
         assert!(!Dictionary::read_schedule(root.path()).unwrap().enabled);
