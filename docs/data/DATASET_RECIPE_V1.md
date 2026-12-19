@@ -209,3 +209,5 @@ interrupted export, retain it for inspection and use a new empty directory.
 训练器通过各分片配方回执的 `samples[].text` 获取实际冻结采样文字；现有 `images/*.txt` 仍是全局 Tag 与离线快照的来源证据，不代表数据集文字。回执提供数据集版本及每个样本的文字修订。这个选项不修改图库原件、全局 Caption/Tag 或侧车文件，不为每种文字复制图库原件，也不是自动中英文识别或双语采样。不同训练包依然是用户明确请求生成的独立输出副本。
 
 带 `dataset` 的 CLI 通过只读核验现有图库身份，不启动其他文件恢复；现有 MCP 会话也在执行这项操作时禁用隐式恢复。这个保证不改变独立启动已有写权限 MCP 宿主或不带 `dataset` 的旧命令的初始化行为。待恢复的图片操作应先在原流程显式处理。
+
+需要真正消费冻结文字、双语及 OCR/BBox，请使用[数据集专用训练器](SCOPED_TRAINER.md)，而非直接扫描 TXT。

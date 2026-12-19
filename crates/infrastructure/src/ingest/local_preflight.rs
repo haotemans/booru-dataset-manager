@@ -84,6 +84,11 @@ pub(super) fn verify_reuse(
     source_sha256: &str,
     md5: &str,
 ) -> Result<(), IngestError> {
+    // This checker is also used before considering a separately authorized
+    // source move. A historical digest/working JPEG is never a managed source.
+    if media.training_master.is_some() {
+        return Err(IngestError::Integrity);
+    }
     if media.post.file_size != 0 && media.post.file_size != bytes.len() as u64 {
         return Err(IngestError::Integrity);
     }

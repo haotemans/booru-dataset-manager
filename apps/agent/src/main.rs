@@ -11,6 +11,7 @@ mod dataset_split;
 mod offline_snapshot;
 mod remote;
 mod standard_tags;
+mod trainer_records;
 mod vision_run;
 mod watch;
 
@@ -27,6 +28,7 @@ Read-only: validate_visual_tags checks supplied terms against local evidence and
 Offline dataset partition (no database required): bdm dataset-split --input FILE|-
 Danbooru standard dictionary: bdm standard-tags status|lookup|sync|abandon --root ABS_APP_DIR [--name TAG | --pages 1..32] [--full] [--allow-writes]
 Offline training recipe (no database required): bdm dataset-recipe --recipe FILE --manifest FILE
+Verified training input: bdm trainer-records --frozen-export ABS_DIR --manifest-sha256 SHA --partition train|validation --resolution 768|1024|1536|2048
 Offline snapshot (existing disjoint absolute directories required):
   bdm snapshot-create --approved-export ABS_DIR --store ABS_DIR
   bdm snapshot-verify --store ABS_DIR --snapshot SHA256
@@ -69,6 +71,17 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     if matches!(operation.as_str(), "remote-read" | "remote-read-serve") {
         remote::run(&operation, args)?;
         return Ok(true);
+    }
+    if operation == "trainer-records" {
+        // Stdout is the verified training stream. Other CLI commands keep
+        // their established JSON error envelope below.
+        return Ok(match trainer_records::run(args) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("trainer-records: {error}");
+                false
+            }
+        });
     }
     if operation == "dataset-recipe" {
         dataset_recipe::run(args)?;

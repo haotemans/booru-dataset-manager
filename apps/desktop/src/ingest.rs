@@ -36,6 +36,7 @@ mod tests {
         app.ingest.stored.insert(
             1,
             StoredMedia {
+                training_master: None,
                 artist_scope: Default::default(),
                 character_override: Default::default(),
                 id: 1,
@@ -811,6 +812,19 @@ impl BdmApp {
     }
 
     pub fn start_ingest(&mut self, ctx: &egui::Context, resume: Option<i64>) -> Result<(), String> {
+        self.start_ingest_policy(ctx, resume, false)
+    }
+
+    fn start_ingest_policy(
+        &mut self,
+        ctx: &egui::Context,
+        resume: Option<i64>,
+        master_only: bool,
+    ) -> Result<(), String> {
+        if master_only && resume.is_some() {
+            return Err("继续任务不能改变已确认的源文件保留策略。".into());
+        }
+
         if self.demo || self.is_capture() {
             return Err("示例模式不下载图片。".into());
         }
@@ -852,6 +866,21 @@ impl BdmApp {
             if ids.is_empty() {
                 return Err("请先选择画师、角色或下载查询，或进入其图库。".into());
             }
+            if master_only
+                && (ids.len() != 1
+                    || !matches!(
+                        self.prefs.download_source,
+                        bdm_domain::sources::DownloadSource::Danbooru
+                            | bdm_domain::sources::DownloadSource::Safebooru
+                            | bdm_domain::sources::DownloadSource::Gelbooru
+                    )
+                    || !self.library.collections(self.prefs.page).iter().any(|c| {
+                        ids.contains(&c.id)
+                            && c.provider != bdm_domain::sources::SourceProvider::Pixiv
+                    }))
+            {
+                return Err("仅母版下载需选择单个收藏，并在下载来源中明确选择 Danbooru、Safebooru 或 Gelbooru。".into());
+            }
             let root = if self.prefs.root.is_empty() {
                 crate::paths::library_directory()
             } else {
@@ -876,6 +905,10 @@ impl BdmApp {
                     } else {
                         self.prefs.download_source
                     };
+                    job.training_master_only = master_only;
+                    if master_only {
+                        job.flatten_transparency = false;
+                    }
                     job.provider = job.source_mode.initial_provider(c.provider);
                     bdm_ports::IngestRepository::save_job(&mut repo, &job)
                         .map_err(|e| e.to_string())?;
@@ -1048,6 +1081,19 @@ impl BdmApp {
                 }
             }
         }
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.menu_button("▾", |ui| {
+                ui.set_max_width(260.0);
+                ui.label("仅本次：超大图等比缩小为 JPEG 训练母版。图库不保存完整原件，来源失效后不能找回丢失细节。");
+                if ui.button("确认仅存母版并下载").clicked() {
+                    ui.close_menu();
+                    match self.start_ingest_policy(ui.ctx(),None,true){
+                        Ok(())=>self.notify(ui.ctx(),"已启动本次仅母版下载。"),
+                        Err(e)=>self.notify(ui.ctx(),&e),
+                    }
+                }
+            }).response.on_hover_text("本次下载的存储方式");
+        });
     }
 
     pub fn ingestion_status(&mut self, ui: &mut egui::Ui) {

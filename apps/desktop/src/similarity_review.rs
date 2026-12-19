@@ -1024,6 +1024,7 @@ mod tests {
             app.ingest.stored.insert(
                 id,
                 bdm_domain::ingest::StoredMedia {
+                    training_master: None,
                     artist_scope: Default::default(),
                     character_override: Default::default(),
                     id: id as i64,

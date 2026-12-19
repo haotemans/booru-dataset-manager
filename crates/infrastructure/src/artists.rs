@@ -196,7 +196,7 @@ const OBJECTS: &[(&str, &str)] = &[
 fn installed(db: &Connection) -> Result<bool> {
     let version: i64 = storage(db.pragma_query_value(None, "user_version", |r| r.get(0)))?;
     let fk: bool = storage(db.pragma_query_value(None, "foreign_keys", |r| r.get(0)))?;
-    if version != 7 || !fk {
+    if version != crate::catalog::SCHEMA_VERSION || !fk {
         return Err(incompatible());
     }
     let mut q = storage(db.prepare("SELECT sql FROM sqlite_schema WHERE name=?1 COLLATE NOCASE"))?;

@@ -60,6 +60,43 @@ fn files(root: &Path) -> BTreeSet<PathBuf> {
 }
 
 #[test]
+fn dataset_schema_fence_uses_current_catalog_version_and_rejects_future_changes() {
+    let (mut f, root, item) = with_member();
+    let writer = host(&f, &root, true);
+    let created = ok(
+        &writer,
+        json!({"action":"create","metadata":{"name":"dataset before schema change"}}),
+    );
+    let id = created["dataset_id"].as_i64().unwrap();
+    let edit = || Command::Members {
+        dataset_id: id,
+        expected_revision: 1,
+        add: vec![item.id],
+        remove: Vec::new(),
+    };
+    let version: i64 = f
+        .repo
+        .connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, crate::catalog::SCHEMA_VERSION);
+    let path = f.directory.path().join("catalog.sqlite3");
+    let later = Connection::open(path).unwrap();
+    later
+        .pragma_update(None, "user_version", version + 1)
+        .unwrap();
+    assert!(matches!(
+        f.repo.dataset(&root, edit()),
+        Err(IngestError::Feedback {
+            code: "dataset_schema_mismatch",
+            ..
+        })
+    ));
+    later.pragma_update(None, "user_version", version).unwrap();
+    assert_eq!(f.repo.dataset(&root, edit()).unwrap()["changed_count"], 1);
+}
+
+#[test]
 fn one_original_in_a_hundred_sets_survives_copy_removal_and_delete() {
     let (mut f, root, item) = with_member();
     let originals = files(&root);
@@ -222,6 +259,29 @@ fn readonly_and_failed_changes_leave_no_ddl_or_event_and_preserve_revision() {
     );
     assert!(!feed.to_string().contains(root.to_str().unwrap()));
 }
+// Fixed synthetic-test classifications only: no paths or payload values.
+fn dataset_update_probe(
+    reply: &crate::agent::ServiceReply,
+    elapsed: std::time::Duration,
+) -> String {
+    let classification = if !reply.is_error {
+        "success"
+    } else {
+        match reply.metadata["error_kind"].as_str() {
+            Some("database_busy") => "database_busy",
+            Some("storage") => "storage",
+            Some("incompatible_schema") => "incompatible_schema",
+            Some("invalid_request") => "invalid_request",
+            Some("conflict") => "conflict",
+            _ => "unclassified",
+        }
+    };
+    format!(
+        "dataset_update classification={classification} elapsed_us={}",
+        elapsed.as_micros()
+    )
+}
+
 #[test]
 fn concurrent_writers_do_not_overwrite_and_stale_delete_is_denied() {
     let (f, root, _) = with_member();
@@ -235,14 +295,25 @@ fn concurrent_writers_do_not_overwrite_and_stale_delete_is_denied() {
         let start=start.clone();
         std::thread::spawn(move||{
             start.wait();
-            service.execute("dataset",json!({"action":"update","dataset_id":id,"expected_revision":1,"metadata":{"name":name}}))
+            let started = std::time::Instant::now();
+            let reply = service.execute("dataset",json!({"action":"update","dataset_id":id,"expected_revision":1,"metadata":{"name":name}}));
+            (reply, started.elapsed())
         })
     });
     let replies = handles.map(|h| h.join().unwrap());
-    assert_eq!(replies.iter().filter(|r| !r.is_error).count(), 1);
     assert_eq!(
-        replies.iter().find(|r| r.is_error).unwrap().metadata["code"],
-        "dataset_conflict"
+        replies.iter().filter(|(reply, _)| !reply.is_error).count(),
+        1,
+        "writer[0]: {}; writer[1]: {}",
+        dataset_update_probe(&replies[0].0, replies[0].1),
+        dataset_update_probe(&replies[1].0, replies[1].1)
+    );
+    let (loser, elapsed) = replies.iter().find(|(reply, _)| reply.is_error).unwrap();
+    assert_eq!(
+        loser.metadata["code"],
+        "dataset_conflict",
+        "{}",
+        dataset_update_probe(loser, *elapsed)
     );
     denied(
         &service,
@@ -253,6 +324,36 @@ fn concurrent_writers_do_not_overwrite_and_stale_delete_is_denied() {
         ok(&service, json!({"action":"get","dataset_id":id}))["seq"],
         2
     );
+}
+#[test]
+fn dataset_update_probe_distinguishes_busy_from_revision_conflict() {
+    let (f, root, _) = with_member();
+    let service = host(&f, &root, true);
+    let created = ok(&service, json!({"action":"create","metadata":{"name":"A"}}));
+    let id = &created["dataset_id"];
+    let update = json!({
+        "action": "update", "dataset_id": id, "expected_revision": 1, "metadata": {"name": "B"}
+    });
+    // Hold the writer only in the fixture's disposable catalog.
+    f.repo.connection.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let started = std::time::Instant::now();
+    let reply = service.execute("dataset", update);
+    let elapsed = started.elapsed();
+    f.repo.connection.execute_batch("ROLLBACK").unwrap();
+
+    let probe = dataset_update_probe(&reply, elapsed);
+    eprintln!("{probe}");
+    assert!(reply.is_error, "{probe}");
+    assert_eq!(reply.metadata["code"], "tool_failed", "{probe}");
+    assert_eq!(reply.metadata["error_kind"], "database_busy", "{probe}");
+    assert_eq!(
+        probe.split_once(" elapsed_us=").map(|(class, _)| class),
+        Some("dataset_update classification=database_busy")
+    );
+    let unchanged = ok(&service, json!({"action":"get","dataset_id":id}));
+    assert_eq!(unchanged["seq"], 1);
+    assert_eq!(unchanged["dataset"]["revision"], 1);
+    assert_eq!(unchanged["dataset"]["metadata"]["name"], "A");
 }
 #[test]
 fn a_pending_legacy_deletion_fences_membership_even_on_a_preexisting_connection() {

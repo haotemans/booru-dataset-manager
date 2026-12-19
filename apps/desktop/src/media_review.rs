@@ -8,6 +8,7 @@ use bdm_domain::ingest::StoredMedia;
 use eframe::egui::{self, vec2, Rect, RichText, Sense};
 use std::sync::mpsc::Receiver;
 
+pub(crate) mod hints;
 mod training;
 
 pub struct ReviewState {
@@ -15,7 +16,6 @@ pub struct ReviewState {
     pub(crate) order_hint: std::cell::Cell<usize>,
     pub tab: usize,
     pub auto_advance: bool,
-    pub refine_hint: String,
     pub(crate) sidebar: bool,
     pub(crate) show_annotation_boxes: bool,
     region_editor: Option<training::editor::Editor>,
@@ -60,7 +60,6 @@ impl Default for ReviewState {
             order_hint: Default::default(),
             tab: 0,
             auto_advance: true,
-            refine_hint: String::new(),
             sidebar: false,
             show_annotation_boxes: false,
             region_editor: None,
@@ -600,7 +599,7 @@ impl BdmApp {
                     .ingest
                     .stored
                     .get(&id)
-                    .is_some_and(|stored| stored.edit.is_some())
+                    .is_some_and(|stored| stored.edit.is_some() && stored.training_master.is_none())
                     && ui
                         .add_enabled(!busy, egui::Button::new("恢复完整原图"))
                         .clicked()
@@ -650,6 +649,11 @@ impl BdmApp {
     }
 
     fn review_view_controls(&mut self, ui: &mut egui::Ui, media: &Media, stage: Rect) {
+        let master = self
+            .ingest
+            .stored
+            .get(&media.id)
+            .is_some_and(|m| m.training_master.is_some());
         let texture = self.review_texture(ui.ctx(), media.id);
         let dimensions = self.review_dimensions(media);
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -694,7 +698,7 @@ impl BdmApp {
         }
         if ui
             .button("100%")
-            .on_hover_text("按屏幕物理像素查看原图")
+            .on_hover_text("按屏幕物理像素查看当前图像")
             .clicked()
         {
             self.media_review.view.zoom =
@@ -728,10 +732,12 @@ impl BdmApp {
                         .stored
                         .get(&media.id)
                         .is_some_and(|m| m.path.is_file()),
-                |ui| tool_button(ui, "image", "原图", requested),
+                |ui| tool_button(ui, "image", if master { "母版" } else { "原图" }, requested),
             )
             .inner
-            .on_hover_text(if requested {
+            .on_hover_text(if master {
+                "查看图库中的训练母版；未保存完整来源原图。"
+            } else if requested {
                 "正在查看原图 · 点击切换缩略图"
             } else {
                 "加载原图以查看完整细节"
@@ -760,7 +766,7 @@ impl BdmApp {
                     self.load_review_original(ui.ctx(), media.id);
                 }
             } else {
-                ui.spinner().on_hover_text("正在加载原图");
+                ui.spinner().on_hover_text("正在加载图像");
             }
         }
     }
@@ -1189,11 +1195,11 @@ impl BdmApp {
                                     .color(MUTED),
                             );
                             ui.add_space(4.0);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.media_review.refine_hint)
-                                    .hint_text("输入细节修正提示，重跑当前图片 V4 双输出…")
-                                    .desired_width(f32::INFINITY),
-                            );
+                            let Some(target)=hints::RefineTarget::current(self,id) else {
+                                ui.weak("无法确认当前工作图版本。");
+                                return;
+                            };
+                            let hint=hints::input(ui,&target);
                             ui.add_space(6.0);
                             if ui
                                 .add_enabled(
@@ -1204,16 +1210,7 @@ impl BdmApp {
                                 )
                                 .clicked()
                             {
-                                self.action_mode = 2;
-                                self.workflows.overwrite_optimized = true;
-                                self.workflows.optimize_hint =
-                                    self.media_review.refine_hint.trim().to_owned();
-                                match self.start_workflow(
-                                    ui.ctx(),
-                                    "optimize",
-                                    vec![id as i64],
-                                    None,
-                                ) {
+                                match self.start_review_refinement(ui.ctx(), &target, &hint) {
                                     Ok(()) => {}
                                     Err(err) => self.form_error = err,
                                 }
@@ -2850,6 +2847,7 @@ mod tests {
         app.ingest.stored.insert(
             3,
             bdm_domain::ingest::StoredMedia {
+                training_master: None,
                 artist_scope: Default::default(),
                 character_override: Default::default(),
                 id: 3,
@@ -2983,7 +2981,9 @@ mod tests {
         assert_eq!(app.media_review.view.pan, egui::Vec2::ZERO);
         app.open_media(2);
         frame(&ctx, &mut app, size, Vec::new());
-        assert!(app.image_editor.crop.selection.is_none());
+        assert_eq!(app.image_editor.crop.selection, Some(resized));
+        assert!(matches!(app.dialog, Some(Dialog::Media(3))));
+        assert!(app.image_editor.pending_exit.is_some());
     }
     #[test]
     fn grouped_display_preserves_all_terms_and_recognizes_spaced_ordinary_labels() {

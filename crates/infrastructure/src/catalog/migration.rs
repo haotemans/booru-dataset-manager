@@ -13,9 +13,10 @@ pub(super) const SCRIPTS: &[&str] = &[
     include_str!("../migrations/005_download_queries.sql"),
     include_str!("../migrations/006_source_providers.sql"),
     include_str!("../migrations/007_pixiv.sql"),
+    include_str!("../migrations/008_training_master.sql"),
 ];
 
-pub(super) const SCHEMA_VERSION: i64 = SCRIPTS.len() as i64;
+pub(crate) const SCHEMA_VERSION: i64 = SCRIPTS.len() as i64;
 
 struct Migration {
     sql: &'static str,

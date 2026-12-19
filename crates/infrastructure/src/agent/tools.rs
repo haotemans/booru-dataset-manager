@@ -130,6 +130,11 @@ pub(super) fn media(
     Ok(m)
 }
 fn original(m: &StoredMedia, settings: &Settings) -> Result<PathBuf, IngestError> {
+    if m.training_master.is_some() {
+        return Err(fail(
+            "The library stores only a training master; the full source is not archived.",
+        ));
+    }
     let downloaded = m
         .path
         .parent()
@@ -380,7 +385,7 @@ fn info(repo: &SqliteCatalog, m: &StoredMedia) -> Result<Value, IngestError> {
     }).collect::<Vec<_>>();
     let edit=m.edit.as_ref().map(|e|json!({"operation":e.operation,"crop":e.crop,"source_crop":e.source_crop,"training":e.training,"dimensions":e.dimensions,"verified_original":e.source_archive.as_ref().is_some_and(|a|a.downloaded_original)}));
     Ok(
-        json!({"id":m.id,"sha256":m.sha256,"dimensions":m.dimensions(),"original_dimensions":[m.post.image_width,m.post.image_height],"keep":m.keep,"artists":artists,"characters":m.post.tag_string_character,"character_hierarchy":character_hierarchy_json(&char_check),"general_tags":m.post.tag_string_general.chars().take(1000).collect::<String>(),"current_edit":edit,"text":artifacts,"agent_review":review_summary(repo,m)?}),
+        json!({"id":m.id,"sha256":m.sha256,"dimensions":m.dimensions(),"original_dimensions":[m.post.image_width,m.post.image_height],"training_master":m.training_master,"keep":m.keep,"artists":artists,"characters":m.post.tag_string_character,"character_hierarchy":character_hierarchy_json(&char_check),"general_tags":m.post.tag_string_general.chars().take(1000).collect::<String>(),"current_edit":edit,"text":artifacts,"agent_review":review_summary(repo,m)?}),
     )
 }
 fn review_summary(repo: &SqliteCatalog, m: &StoredMedia) -> Result<Value, IngestError> {
@@ -1018,16 +1023,12 @@ pub(super) fn annotate(
         let protected = existing
             .iter()
             .any(|a| a.kind == kind && (a.is_generated_output() || a.reviewed));
-        let manual = match fs::read(&path) {
-            Ok(bytes) => {
-                !bytes.iter().all(u8::is_ascii_whitespace)
-                    && !existing
-                        .iter()
-                        .any(|a| a.kind == kind && a.content.as_bytes() == bytes)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(IngestError::StorageDetails(error.to_string())),
-        };
+        let manual = crate::datasets::intake::sidecar::optional(&path)?.is_some_and(|bytes| {
+            !bytes.iter().all(u8::is_ascii_whitespace)
+                && !existing
+                    .iter()
+                    .any(|a| a.kind == kind && a.content.as_bytes() == bytes)
+        });
         if (projecting || was_projected)
             && (manual || existing.iter().any(|a| a.kind == kind && a.reviewed))
         {
@@ -1345,7 +1346,9 @@ pub(super) fn annotate(
         let path = m
             .path
             .with_extension(if a.kind == "tags" { "tags.txt" } else { "txt" });
-        let matches = storage(fs::read(path))? == a.content.as_bytes();
+        let matches = crate::datasets::intake::sidecar::optional(&path)?
+            .ok_or(IngestError::Storage)?
+            == a.content.as_bytes();
         verified &= matches;
         let content = a.content.chars().take(1600).collect::<String>();
         readback.push(json!({"kind":a.kind,"content":content,"content_truncated":content.len()<a.content.len(),
@@ -1812,9 +1815,16 @@ pub(super) fn import_local(
             json!({"action":"correct_request","fields":["minimum_short_side"]}),
         ));
     }
-    let flatten_transparency = args
-        .flatten_transparency
-        .unwrap_or_else(bdm_domain::ingest::default_flatten_transparency);
+    if args.training_master_only
+        && (args.flatten_transparency == Some(true)
+            || (!args.dry_run && args.expected_plan_sha256.is_none()))
+    {
+        return Err(guidance_error("training_master_preflight_required","Preview with training_master_only=true and an existing collection, then submit the matching plan. Never flatten alpha or remove local source files.",json!({"action":"preview_again"})));
+    }
+    let flatten_transparency = !args.training_master_only
+        && args
+            .flatten_transparency
+            .unwrap_or_else(bdm_domain::ingest::default_flatten_transparency);
     let artist = args.artist.unwrap_or_default();
     let character = args.character.unwrap_or_default();
     let general_tags = args.general_tags.unwrap_or_default();
@@ -1846,14 +1856,21 @@ pub(super) fn import_local(
         collection_scope::import_target(repo, args.collection_id, args.collection.as_deref())?;
 
     let checked = if planning {
-        let plan = repo.preview_local_files_with_policy(
+        let mut plan = repo.preview_local_files_with_policy(
             &settings.library_root,
             &validated_paths,
             minimum_short_side,
             flatten_transparency,
         )?;
+        if args.training_master_only {
+            repo.check_training_plan(&mut plan, &settings.library_root, minimum_short_side)?;
+        }
         let payload = storage(serde_json::to_vec(&(
-            "local-import-v1",
+            if args.training_master_only {
+                "local-import-training-jpeg92-v1"
+            } else {
+                "local-import-v1"
+            },
             &settings.library_root,
             collection_id,
             &collection_tag,
@@ -1917,7 +1934,11 @@ pub(super) fn import_local(
                     .ok_or(IngestError::Integrity)
             })
             .transpose()?;
-        let outcome = repo.import_local_file_checked(&settings.library_root, &spec, expected)?;
+        let outcome = if args.training_master_only {
+            repo.import_local_training_master(&settings.library_root, &spec, expected)?
+        } else {
+            repo.import_local_file_checked(&settings.library_root, &spec, expected)?
+        };
         if outcome.imported {
             imported_ids.push(outcome.media.id);
         } else {
@@ -1926,6 +1947,7 @@ pub(super) fn import_local(
         items.push(json!({
             "path": path,
             "id": outcome.media.id,
+            "training_master":outcome.media.training_master,
             "sha256": outcome.media.sha256,
             "md5": outcome.media.post.md5,
             "dimensions": outcome.media.dimensions(),

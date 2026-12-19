@@ -325,6 +325,9 @@ where
 #[derive(Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImportLocalArgs {
+    /// Opt in for this import only: store eligible oversized images as quality-92 JPEG masters, never remove local originals. Requires dry_run then the matching plan.
+    #[serde(default)]
+    pub training_master_only: bool,
     /// Inspect a batch without changing media or collections. Requires an existing collection_id.
     #[serde(default)]
     pub dry_run: bool,

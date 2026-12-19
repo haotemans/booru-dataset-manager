@@ -275,6 +275,8 @@ class Catalog:
                                 'original': self.store_original(file)})
 
     def _resolve_local_original(self, media, media_id):
+        if media.get('training_master'):
+            raise BackupError(f'BDM media {media_id} is a training master, not an archived original.')
         post = media['post']
         current = Path(windows_path_spelling(media['path']))
         archive = (media.get('edit') or {}).get('source_archive')

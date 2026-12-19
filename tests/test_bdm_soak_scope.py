@@ -20,8 +20,8 @@ class SoakScope(unittest.TestCase):
                  "GITHUB_SHA": sha or self.sha, "GITHUB_REF": ref},
         )
 
-    def test_both_exact_manual_candidates_keep_their_own_artifact_names(self):
-        for version in ("v5", "v6"):
+    def test_all_exact_manual_candidates_keep_their_own_artifact_names(self):
+        for version in ("v5", "v6", "v6.1"):
             suite = f"bdm-{version}-soak"
             with self.subTest(suite=suite):
                 run = self.scope(f"refs/heads/validation/{suite}/{self.sha}")
@@ -29,9 +29,11 @@ class SoakScope(unittest.TestCase):
                 self.assertEqual(run.stdout.strip(), suite)
 
     def test_unrelated_mistyped_stale_and_cross_event_candidates_emit_no_evidence_prefix(self):
-        prefix = "refs/heads/validation/bdm-v6-soak/"
+        prefix = "refs/heads/validation/bdm-v6.1-soak/"
         for ref, changes in [
-            ("refs/heads/integration/bdm-v6", {}), (prefix + self.sha[:7], {}),
+            ("refs/heads/integration/bdm-v6", {}),
+            ("refs/heads/integration/bdm-v6.1", {}),
+            (prefix.replace("v6.1", "v61") + self.sha, {}), (prefix + self.sha[:7], {}),
             (prefix + self.sha + "/other", {}), (prefix.replace("heads", "tags") + self.sha, {}),
             (prefix + "a" * 40, {"sha": "a" * 40}),
             (prefix + self.sha, {"event": "pull_request"}), (prefix + self.sha, {"event": "push"}),

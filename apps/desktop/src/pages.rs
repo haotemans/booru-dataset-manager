@@ -55,13 +55,8 @@ impl BdmApp {
                     match i {
                         1 => self.navigate(Page::Artist),
                         2 => self.navigate(Page::Character),
-                        _ => {
-                            self.navigate(Page::Artist);
-                            self.gallery = true;
-                            if i == 3 {
-                                self.review_filter = 2;
-                            }
-                        }
+                        3 => self.open_global_gallery(Some(2)),
+                        _ => self.open_global_gallery(None),
                     }
                 }
             }
@@ -88,8 +83,7 @@ impl BdmApp {
                                 self.open_recycle(ui.ctx());
                             }
                             if tool_icon(ui, "forward", "查看全部图片", false).clicked() {
-                                self.navigate(Page::Artist);
-                                self.gallery = true;
+                                self.open_global_gallery(None);
                             }
                         });
                     });
@@ -240,9 +234,7 @@ impl BdmApp {
                                 )
                                 .clicked()
                                 {
-                                    self.navigate(Page::Artist);
-                                    self.gallery = true;
-                                    self.review_filter = [0, 5, 6, 7][i];
+                                    self.open_global_gallery(Some([0, 5, 6, 7][i]));
                                 }
                             }
                         });
@@ -736,6 +728,7 @@ mod tests {
         crate::theme::setup(&ctx);
         let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
         app.ingest.jobs = vec![bdm_domain::ingest::IngestJob {
+            training_master_only: false,
             pixiv_max_works: None,
             provider: bdm_domain::sources::SourceProvider::Danbooru,
             source_mode: bdm_domain::sources::DownloadSource::Automatic,

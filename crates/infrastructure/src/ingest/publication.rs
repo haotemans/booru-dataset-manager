@@ -14,6 +14,36 @@ enum Journal {
         staging: String,
         preview_hash: String,
     },
+    PublishMasterV1 {
+        media: StoredMedia,
+        staging: String,
+        preview_hash: String,
+    },
+}
+
+impl Journal {
+    fn parts(self) -> Result<(StoredMedia, String, String), IngestError> {
+        match self {
+            Self::PublishV1 {
+                media,
+                staging,
+                preview_hash,
+            } if media.training_master.is_none() => Ok((media, staging, preview_hash)),
+            Self::PublishMasterV1 {
+                media,
+                staging,
+                preview_hash,
+            } if media
+                .training_master
+                .as_ref()
+                .is_some_and(|r| r.valid_for(&media))
+                && media.edit.is_none() =>
+            {
+                Ok((media, staging, preview_hash))
+            }
+            _ => Err(IngestError::Integrity),
+        }
+    }
 }
 
 // Reject directory junctions as well as ordinary symlinks. A missing volume
@@ -90,7 +120,17 @@ fn verify_package(directory: &Path, media: &StoredMedia, preview: &str) -> Resul
     let original = directory.join(name);
     let empty = format!("{:x}", Sha256::digest(b""));
     let raw = format!("{:x}", Sha256::digest(media.post.tag_string.as_bytes()));
-    let normalized = media.sha256 != media.source_sha256;
+    let normalized = media.training_master.is_none() && media.sha256 != media.source_sha256;
+    if let Some(r) = &media.training_master {
+        if !r.valid_for(media)
+            || !super::present_local_input(&original)?
+            || storage(fs::metadata(&original))?.len() != r.master_bytes
+            || storage(image::image_dimensions(&original))?
+                != (r.master_dimensions[0], r.master_dimensions[1])
+        {
+            return Err(IngestError::Integrity);
+        }
+    }
     if hash(&original)? != media.sha256
         || hash(&directory.join("preview.png"))? != preview
         || hash(&original.with_extension("raw_tags.txt"))? != raw
@@ -152,7 +192,15 @@ fn target(media: &StoredMedia) -> Result<&Path, IngestError> {
             media.post.file_ext.as_str(),
             "jpg" | "jpeg" | "png" | "webp"
         )
-        || media.path != directory.join(format!("original.{}", media.post.file_ext))
+        || media.path
+            != directory.join(format!(
+                "original.{}",
+                if media.training_master.is_some() {
+                    "jpg"
+                } else {
+                    &media.post.file_ext
+                }
+            ))
         || media.thumbnail != directory.join("preview.png")
     {
         return Err(IngestError::Integrity);
@@ -184,11 +232,20 @@ impl SqliteCatalog {
         let preview_hash = hash(&stage.join("preview.png"))?;
         sync_dir(stage)?;
         sync_dir(root)?;
-        let token = storage(serde_json::to_string(&Journal::PublishV1 {
-            media: media.clone(),
-            staging: name.into(),
-            preview_hash,
-        }))?;
+        let journal = if media.training_master.is_some() {
+            Journal::PublishMasterV1 {
+                media: media.clone(),
+                staging: name.into(),
+                preview_hash,
+            }
+        } else {
+            Journal::PublishV1 {
+                media: media.clone(),
+                staging: name.into(),
+                preview_hash,
+            }
+        };
+        let token = storage(serde_json::to_string(&journal))?;
         storage(self.connection.execute(
             "INSERT INTO import_journal(md5,metadata) VALUES(?1,?2)",
             params![media.post.md5, token],
@@ -200,12 +257,8 @@ impl SqliteCatalog {
     }
 
     pub(super) fn replay_import(&mut self, md5: &str, token: &str) -> Result<(), IngestError> {
-        if let Ok(Journal::PublishV1 {
-            media,
-            staging,
-            preview_hash,
-        }) = serde_json::from_str(token)
-        {
+        if let Ok(journal) = serde_json::from_str::<Journal>(token) {
+            let (media, staging, preview_hash) = journal.parts()?;
             if media.post.md5 != md5
                 || media.id != 0
                 || !staging.strip_prefix(".import-").is_some_and(|suffix| {
@@ -232,7 +285,7 @@ impl SqliteCatalog {
         // v7 wrote bare StoredMedia with no staging identity. Never guess a
         // source by enumerating stray .import-* directories.
         let media: StoredMedia = storage(serde_json::from_str(token))?;
-        if media.post.md5 != md5 {
+        if media.post.md5 != md5 || media.training_master.is_some() {
             return Err(IngestError::Integrity);
         }
         self.commit_media(&media, Some(token), None)
@@ -262,7 +315,8 @@ pub(super) fn finish(
     if !present(directory, true)? {
         return Err(IngestError::Integrity);
     }
-    if let Ok(Journal::PublishV1 { preview_hash, .. }) = serde_json::from_str(token) {
+    if let Ok(journal) = serde_json::from_str::<Journal>(token) {
+        let (_, _, preview_hash) = journal.parts()?;
         verify_package(directory, media, &preview_hash)?;
     } else {
         verify_legacy_package(directory, media)?;
