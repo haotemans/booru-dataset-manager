@@ -2,7 +2,7 @@
 //! A managed image can outlive a failed attachment; retry by previewing it
 //! again. Never infer permission to remove a file from a matching hash.
 mod folder;
-pub use folder::{FolderReceipt, FolderReview};
+pub use folder::{FolderReceipt, FolderReview, FOLDER_PAGE_SIZE};
 #[cfg(target_os = "linux")]
 mod movement;
 #[cfg(target_os = "linux")]
@@ -233,6 +233,16 @@ impl SqliteCatalog {
     }
 
     fn copy_dataset_image_revision(&mut self, review: &Review) -> Result<(i64, i64)> {
+        self.copy_dataset_image_revision_with_blank_policy(review, true)
+    }
+
+    // A single-image review can explicitly choose a blank override. A folder
+    // confirmation never makes that choice for an empty sibling TXT.
+    fn copy_dataset_image_revision_with_blank_policy(
+        &mut self,
+        review: &Review,
+        allow_blank: bool,
+    ) -> Result<(i64, i64)> {
         let root = &review.library;
         let dataset_id = review.dataset_id;
         let expected_revision = review.revision;
@@ -299,7 +309,11 @@ impl SqliteCatalog {
                 remove: vec![],
             },
         )?;
-        if let Some(content) = &review.caption {
+        if let Some(content) = review
+            .caption
+            .as_ref()
+            .filter(|c| allow_blank || !c.is_empty())
+        {
             let revision = receipt["revision"].as_i64().ok_or(IngestError::Integrity)?;
             let current = text::Member::new(dataset_id, media_id, TextKind::Caption, revision)
                 .read(&tx, root, head(&tx)?)?;

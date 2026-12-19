@@ -3,7 +3,7 @@ use super::{friendly, BdmApp, Scope, SqliteCatalog};
 use crate::theme::{ACCENT, DANGER, MUTED};
 use bdm_infrastructure::{
     agent::CatalogObserver,
-    datasets::intake::{FolderReceipt, FolderReview, Review},
+    datasets::intake::{FolderReceipt, FolderReview, Review, FOLDER_PAGE_SIZE},
 };
 use bdm_ports::IngestError;
 use eframe::egui;
@@ -72,6 +72,7 @@ pub(super) struct Editor {
     with_txt: bool,
     folder: bool,
     folder_result: Option<FolderReceipt>,
+    folder_page: Option<(usize, Vec<Review>)>,
     #[cfg(any(target_os = "linux", windows))]
     moving: bool,
     worker: Option<Receiver<Result<Reply, &'static str>>>,
@@ -100,10 +101,6 @@ fn message(error: IngestError) -> &'static str {
             code: "move_source_retained",
             ..
         } => "已入集，但图库文件与源图并非字节相同：不移交源文件。",
-        IngestError::Feedback {
-            code: "local_folder_limit",
-            ..
-        } => "每批最多 32 张图、源图共 512 MiB、目录最多 2048 项。请缩小范围。",
         IngestError::Feedback {
             code: "missing_local_caption",
             ..
@@ -149,6 +146,7 @@ impl Editor {
             with_txt: false,
             folder: false,
             folder_result: None,
+            folder_page: None,
             #[cfg(any(target_os = "linux", windows))]
             moving: false,
             #[cfg(any(target_os = "linux", windows))]
@@ -192,6 +190,7 @@ impl Editor {
         let minimum = app.prefs.minimum_short_side;
         let flatten = app.prefs.flatten_transparency;
         let plan = self.preview.take();
+        self.folder_page = None;
         let repaint = ctx.clone();
         self.error = None;
         let (tx, rx) = mpsc::channel();
@@ -357,38 +356,90 @@ impl Editor {
         let mut close = false;
         if let Some(Plan::Folder(plan)) = &self.preview {
             ui.label(format!(
-                "本层 {} 张图片；另有 {} 个非候选项（含 TXT），不递归。",
-                plan.items().len(),
+                "含子文件夹：{} 张图片 · 缺 TXT {} · 空 TXT {} · 跳过 {} 项",
+                plan.len(),
+                plan.missing_txt(),
+                plan.empty_txt(),
                 plan.skipped()
             ));
-            ui.label("逐项复制或复用，保留源文件；遇错即停，已入集项保留。");
-            egui::ScrollArea::vertical()
-                .max_height(180.)
-                .show(ui, |ui| {
-                    for item in plan.items() {
-                        let action = if item.duplicate().is_some() {
-                            "复用"
-                        } else {
-                            "导入或同批复用"
-                        };
-                        ui.label(format!(
-                            "{} · {} 字节 · {action}",
-                            item.path()
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy(),
-                            item.source_bytes()
-                        ));
-                        if let Some(caption) = item.caption() {
-                            ui.label(format!("本集 Caption：{caption}"));
-                        }
+            ui.label("仅复制或复用预检项目。源图和 TXT 保留；空 TXT 不清除 Caption。");
+            let page_count = plan.len().div_ceil(FOLDER_PAGE_SIZE);
+            let current = self.folder_page.as_ref().map_or(0, |(page, _)| *page);
+            let mut requested = current;
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(current > 0, egui::Button::new("上一页"))
+                    .clicked()
+                {
+                    requested -= 1;
+                }
+                ui.label(format!("{}/{}", current + 1, page_count));
+                if ui
+                    .add_enabled(current + 1 < page_count, egui::Button::new("下一页"))
+                    .clicked()
+                {
+                    requested += 1;
+                }
+            });
+            if requested != current || self.folder_page.is_none() {
+                match plan.page(requested) {
+                    Ok(rows) => {
+                        self.folder_page = Some((requested, rows));
+                        self.error = None;
                     }
-                });
+                    Err(error) => {
+                        self.folder_page = None;
+                        self.error = Some(message(error));
+                    }
+                }
+            }
+            if let Some((page, items)) = &self.folder_page {
+                egui::ScrollArea::vertical()
+                    .id_salt(("folder-intake", page))
+                    .max_height(180.)
+                    .show(ui, |ui| {
+                        for item in items {
+                            let action = if item.duplicate().is_some() {
+                                "复用"
+                            } else {
+                                "导入或同批复用"
+                            };
+                            let relative = item
+                                .path()
+                                .strip_prefix(plan.folder())
+                                .unwrap_or(item.path());
+                            ui.add(
+                                egui::Label::new(format!(
+                                    "{} · {} 字节 · {action}",
+                                    relative.display(),
+                                    item.source_bytes()
+                                ))
+                                .truncate(),
+                            )
+                            .on_hover_text(relative.display().to_string());
+                            if let Some(caption) =
+                                item.caption().filter(|caption| !caption.is_empty())
+                            {
+                                ui.add(
+                                    egui::Label::new(format!("本集 Caption：{caption}")).truncate(),
+                                )
+                                .on_hover_text(caption);
+                            }
+                        }
+                    });
+            }
             ui.horizontal_wrapped(|ui| {
-                if ui.button("确认导入本批并保留源文件").clicked() {
+                if ui
+                    .add_enabled(
+                        self.folder_page.is_some(),
+                        egui::Button::new("确认导入全部预检项目"),
+                    )
+                    .clicked()
+                {
                     self.start(app, scope, ui.ctx());
                 } else if ui.button("重新选择").clicked() {
                     self.preview = None;
+                    self.folder_page = None;
                 } else if ui.button("取消").clicked() {
                     close = true;
                 }
@@ -454,6 +505,7 @@ impl Editor {
                     self.start(app, scope, ui.ctx());
                 } else if ui.button("重新选择").clicked() {
                     self.preview = None;
+                    self.folder_page = None;
                 } else if ui.button("取消").clicked() {
                     close = true;
                 }
@@ -467,7 +519,7 @@ impl Editor {
                 ),
             );
             if ui
-                .checkbox(&mut self.folder, "导入文件夹（仅本层，保留源文件）")
+                .checkbox(&mut self.folder, "导入文件夹（含子文件夹，保留源文件）")
                 .changed()
             {
                 self.dropped = None;
@@ -536,7 +588,9 @@ mod tests {
         let dataset = fixture.create().unwrap();
         fixture.app.prefs.minimum_short_side = 1;
         let picked = tempfile::tempdir().unwrap();
-        let picture = picked.path().join("selected.png");
+        let child = picked.path().join("深层").join("图文");
+        fs::create_dir_all(&child).unwrap();
+        let picture = child.join("selected.png");
         let txt = picture.with_extension("txt");
         image::RgbImage::from_pixel(48, 40, image::Rgb([27, 43, 61]))
             .save(&picture)
@@ -563,8 +617,8 @@ mod tests {
         let Plan::Folder(ref p) = *plan else {
             panic!("wrong intake route")
         };
-        assert_eq!(p.items().len(), 1);
-        assert_eq!(p.items()[0].caption(), Some("caption exactly\r\n"));
+        assert_eq!(p.len(), 1);
+        assert_eq!(p.page(0).unwrap()[0].caption(), Some("caption exactly\r\n"));
         let mut repo =
             SqliteCatalog::connect_existing_metadata(&fixture.scope.catalog, true).unwrap();
         assert_eq!(repo.list_media().unwrap().len(), 3);
