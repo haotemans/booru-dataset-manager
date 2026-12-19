@@ -61,23 +61,39 @@ fn files(root: &Path) -> BTreeSet<PathBuf> {
 
 #[test]
 fn dataset_schema_fence_uses_current_catalog_version_and_rejects_future_changes() {
-    let (f, root, item) = with_member();
+    let (mut f, root, item) = with_member();
     let writer = host(&f, &root, true);
     let created = ok(
         &writer,
         json!({"action":"create","metadata":{"name":"dataset before schema change"}}),
     );
     let id = created["dataset_id"].as_i64().unwrap();
-    let edit = json!({"action":"members","dataset_id":id,"expected_revision":1,"add":[item.id]});
-    let db = &f.repo.connection;
-    let version: i64 = db
+    let edit = || Command::Members {
+        dataset_id: id,
+        expected_revision: 1,
+        add: vec![item.id],
+        remove: Vec::new(),
+    };
+    let version: i64 = f
+        .repo
+        .connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
     assert_eq!(version, crate::catalog::SCHEMA_VERSION);
-    db.pragma_update(None, "user_version", version + 1).unwrap();
-    denied(&writer, edit.clone(), "dataset_schema_mismatch");
-    db.pragma_update(None, "user_version", version).unwrap();
-    assert_eq!(ok(&writer, edit)["changed_count"], 1);
+    let path = f.directory.path().join("catalog.sqlite3");
+    let later = Connection::open(path).unwrap();
+    later
+        .pragma_update(None, "user_version", version + 1)
+        .unwrap();
+    assert!(matches!(
+        f.repo.dataset(&root, edit()),
+        Err(IngestError::Feedback {
+            code: "dataset_schema_mismatch",
+            ..
+        })
+    ));
+    later.pragma_update(None, "user_version", version).unwrap();
+    assert_eq!(f.repo.dataset(&root, edit()).unwrap()["changed_count"], 1);
 }
 
 #[test]

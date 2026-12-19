@@ -138,6 +138,12 @@ fn blank_survives_global_changes_and_explicit_reset_follows_current_global_text(
 #[test]
 fn reset_is_field_scoped_removal_is_fenced_and_copies_only_share_references() {
     let (f, root, media) = with_member();
+    let starting_version: i64 = f
+        .repo
+        .connection
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(starting_version, crate::catalog::SCHEMA_VERSION);
     let writer = host(&f, &root, true);
     let id = attach(&writer, media.id, "原集合");
     let tags = get(id, media.id, "tags");
@@ -196,7 +202,7 @@ fn reset_is_field_scoped_removal_is_fenced_and_copies_only_share_references() {
             .connection
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        7
+        starting_version
     );
 }
 
