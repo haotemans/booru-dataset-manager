@@ -225,7 +225,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(app.dialog.is_none(), "{}", app.image_editor.error);
-        let mut repo =
+        let repo =
             SqliteCatalog::connect_existing(app.catalog.path.as_ref().unwrap(), true).unwrap();
         let after = repo.list_media().unwrap().remove(0);
         assert_eq!(after.dimensions(), (768, 768));

@@ -832,6 +832,26 @@ impl BdmApp {
             repaint.request_repaint();
         });
     }
+    // A preview is temporary output for one exact working file, not for any
+    // subsequent version sharing its row number. Preserve it for disposal only.
+    fn preview_parent_is_current(&mut self, preview: &RepairPreview) -> bool {
+        let current = self
+            .image_editor
+            .media_id
+            .and_then(|id| self.ingest.stored.get(&id))
+            .is_some_and(|media| {
+                !preview.parent_sha256.is_empty() && media.sha256 == preview.parent_sha256
+            });
+        if !current {
+            self.image_editor.stale_pixels = true;
+            self.image_editor.show_preview = false;
+            self.image_editor.texture = None;
+            self.image_editor.error =
+                "工作图已变化，旧预览未显示或写入。请保留或放弃当前草稿。".into();
+        }
+        current
+    }
+
     pub(crate) fn editor_poll(&mut self, ctx: &egui::Context) {
         let event = match self.image_editor.pending.as_ref().map(|r| r.try_recv()) {
             Some(Ok(event)) => Some(event),
@@ -866,7 +886,11 @@ impl BdmApp {
                 }
                 ResultEvent::Preview(result) => match result {
                     Ok(preview) => {
+                        let current = self.preview_parent_is_current(&preview);
                         self.image_editor.preview = Some(preview);
+                        if !current {
+                            return;
+                        }
                         if auto_commit {
                             if let Some(id) = self.image_editor.media_id {
                                 if let Err(error) = self.editor_commit(ctx, id) {
@@ -880,7 +904,11 @@ impl BdmApp {
                     Err(error) => self.image_editor.error = error,
                 },
                 ResultEvent::Prepared(preview, pixels) => {
+                    let current = self.preview_parent_is_current(&preview);
                     self.image_editor.preview = Some(preview);
+                    if !current {
+                        return;
+                    }
                     self.image_editor.show_preview = true;
                     match pixels {
                         Ok(pixels) => {
