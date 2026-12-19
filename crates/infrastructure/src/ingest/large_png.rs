@@ -2,7 +2,9 @@
 //! separate from all full-resolution edits, source hashes and export paths.
 use bdm_domain::{editing::CropRect, ingest::valid_minimum_short_side};
 use bdm_ports::IngestError;
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Rgba, RgbaImage};
+use image::{
+    DynamicImage, ImageBuffer, ImageDecoder, ImageFormat, ImageReader, Pixel, Rgb, RgbImage, Rgba,
+};
 use std::{
     io::{BufRead, Cursor, Seek},
     sync::Mutex,
@@ -73,11 +75,59 @@ pub(crate) fn render<R: BufRead + Seek>(
     edge: u32,
     require_opaque: bool,
 ) -> Result<DynamicImage, IngestError> {
+    if !rect.valid(dims) || dims.0.max(dims.1) > MAX_EDGE || !(1..=2048).contains(&edge) {
+        return Err(IngestError::InvalidMedia);
+    }
+    let longest = rect.width.max(rect.height);
+    let fit = |v: u32| ((v * edge.min(longest) + longest / 2) / longest).max(1);
+    render_rows(
+        input,
+        dims,
+        rect,
+        (fit(rect.width), fit(rect.height)),
+        require_opaque,
+        |p| p,
+    )
+    .map(DynamicImage::ImageRgba8)
+}
+
+/// The caller has checked that the file is a plain RGB8 PNG. Decode every
+/// source row and validate the trailer, but only own a master-size RGB image.
+pub(super) fn training_rgb(
+    bytes: &[u8],
+    dims: (u32, u32),
+    out: [u32; 2],
+) -> Result<RgbImage, IngestError> {
+    if u64::from(out[0]) * u64::from(out[1]) > bdm_domain::training::MASTER_PIXEL_BUDGET {
+        return Err(IngestError::InvalidMedia);
+    }
+    render_rows(
+        Cursor::new(bytes),
+        dims,
+        full(dims),
+        (out[0], out[1]),
+        true,
+        |p| Rgb([p[0], p[1], p[2]]),
+    )
+}
+
+fn render_rows<R: BufRead + Seek, P: Pixel<Subpixel = u8> + 'static>(
+    input: R,
+    dims: (u32, u32),
+    rect: CropRect,
+    out: (u32, u32),
+    require_opaque: bool,
+    convert: impl Fn(Rgba<u8>) -> P,
+) -> Result<ImageBuffer<P, Vec<u8>>, IngestError> {
     let (width, height) = dims;
+    let (w, h) = out;
     if !rect.valid(dims)
         || width.max(height) > MAX_EDGE
         || u64::from(width) * u64::from(height) > MAX_PIXELS
-        || !(1..=2048).contains(&edge)
+        || w == 0
+        || h == 0
+        || w > rect.width
+        || h > rect.height
     {
         return Err(IngestError::InvalidMedia);
     }
@@ -108,10 +158,7 @@ pub(crate) fn render<R: BufRead + Seek>(
     {
         return Err(IngestError::InvalidMedia);
     }
-    let longest = rect.width.max(rect.height);
-    let fit = |v: u32| ((v * edge.min(longest) + longest / 2) / longest).max(1);
-    let (w, h) = (fit(rect.width), fit(rect.height));
-    let mut image = RgbaImage::new(w, h);
+    let mut image = ImageBuffer::<P, Vec<u8>>::new(w, h);
     let mut sums = vec![Sum::default(); w as usize];
     let bounds: Vec<usize> = (0..=w)
         .map(|i| (rect.x + i * rect.width / w) as usize * channels)
@@ -141,7 +188,7 @@ pub(crate) fn render<R: BufRead + Seek>(
         }
         if y + 1 == rect.y + (dy + 1) * rect.height / h {
             for (x, sum) in sums.iter_mut().enumerate() {
-                image.put_pixel(x as u32, dy, std::mem::take(sum).color());
+                image.put_pixel(x as u32, dy, convert(std::mem::take(sum).color()));
             }
             dy += 1;
         }
@@ -155,7 +202,7 @@ pub(crate) fn render<R: BufRead + Seek>(
         return Err(IngestError::InvalidMedia);
     }
     reader.finish().map_err(|_| IngestError::InvalidMedia)?;
-    Ok(DynamicImage::ImageRgba8(image))
+    Ok(image)
 }
 
 /// Input bytes are already subject to the ingest cap. Small images still use

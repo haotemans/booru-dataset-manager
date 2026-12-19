@@ -9,11 +9,20 @@ use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 
 const QUALITY: u8 = 92;
-const MAX_INPUT_PIXELS: u64 = 24_000_000;
+// Separate CPU/input coverage and output allocation limits. 8192² is
+// intentionally admitted; codec work-buffer bounds still apply independently.
+const MAX_INPUT_PIXELS: u64 = 64 * 1024 * 1024;
 const MAX_EDGE: u32 = 16_384;
 const MAX_JPEG_BYTES: usize = 16 << 20;
 pub(super) const RESERVE: u64 = (MAX_JPEG_BYTES + (2 << 20)) as u64;
 static ENCODE: Mutex<()> = Mutex::new(());
+// At most one master operation owns up to the ingest input-byte cap at a time.
+// This also covers ordinary (small, passthrough) files under master mode.
+static SOURCE_BYTES: Mutex<()> = Mutex::new(());
+
+pub(super) fn source_slot() -> Result<std::sync::MutexGuard<'static, ()>, IngestError> {
+    SOURCE_BYTES.lock().map_err(|_| IngestError::Storage)
+}
 
 fn unsupported() -> IngestError {
     IngestError::Feedback {
@@ -23,56 +32,60 @@ fn unsupported() -> IngestError {
     }
 }
 
-fn plain_png(bytes: &[u8]) -> bool {
-    let Some(mut rest) = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n") else {
-        return false;
-    };
-    let mut header = false;
+fn plain_png(bytes: &[u8]) -> Option<[u32; 2]> {
+    let mut rest = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
+    let mut dims = None;
     let mut data = false;
     while rest.len() >= 12 {
         let count = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
-        let Some(tail) = count.checked_add(12).and_then(|end| rest.get(end..)) else {
-            return false;
-        };
+        let tail = rest.get(count.checked_add(12)?..)?;
         match &rest[4..8] {
-            b"IHDR" if !header && count == 13 && rest[16..21] == [8, 2, 0, 0, 0] => header = true,
-            b"IDAT" if header => data = true,
-            b"IEND" => return data && count == 0 && tail.is_empty(),
-            _ => return false,
+            b"IHDR" if dims.is_none() && count == 13 && rest[16..21] == [8, 2, 0, 0, 0] => {
+                dims = Some([
+                    u32::from_be_bytes(rest[8..12].try_into().unwrap()),
+                    u32::from_be_bytes(rest[12..16].try_into().unwrap()),
+                ]);
+            }
+            b"IDAT" if dims.is_some() => data = true,
+            b"IEND" if data && count == 0 && tail.is_empty() => return dims,
+            _ => return None,
         }
         rest = tail;
     }
-    false
+    None
 }
 
-// Single baseline scan only. Accept a plain JFIF marker with no thumbnail;
-// APP/COM, trailing frames, multi-picture and color transforms are excluded.
-fn plain_jpeg(bytes: &[u8]) -> bool {
-    let Some(mut rest) = bytes.strip_prefix(&[0xff, 0xd8]) else {
-        return false;
-    };
-    let mut frame = false;
+// Single interleaved baseline scan only. Accept a plain JFIF marker with no
+// thumbnail; APP/COM, trailing frames and other color transforms are excluded.
+fn plain_jpeg(bytes: &[u8]) -> Option<[u32; 2]> {
+    let mut rest = bytes.strip_prefix(&[0xff, 0xd8])?;
+    let mut dims = None;
     let mut jfif = false;
     while rest.len() >= 4 && rest[0] == 0xff {
         let marker = rest[1];
         let len = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
         if len < 2 || rest.len() < 2 + len {
-            return false;
+            return None;
         }
         let p = &rest[4..2 + len];
         rest = &rest[2 + len..];
         match marker {
             0xe0 if !jfif
-                && !frame
+                && dims.is_none()
                 && p.len() == 14
                 && p.starts_with(b"JFIF\0")
                 && p[12..] == [0, 0] =>
             {
-                jfif = true
+                jfif = true;
             }
-            0xc0 if !frame && p.len() == 15 && p[0] == 8 && p[5] == 3 => frame = true,
+            0xc0 if dims.is_none() && p.len() == 15 && p[0] == 8 && p[5] == 3 => {
+                dims = Some([
+                    u32::from(u16::from_be_bytes([p[3], p[4]])),
+                    u32::from(u16::from_be_bytes([p[1], p[2]])),
+                ]);
+            }
             0xdb | 0xc4 | 0xdd => {}
-            0xda if frame => {
+            0xda if dims.is_some() && p.len() == 10 && p[0] == 3 && p[7..] == [0, 63, 0] => {
                 let mut i = 0;
                 while i < rest.len() {
                     if rest[i] != 0xff {
@@ -85,29 +98,85 @@ fn plain_jpeg(bytes: &[u8]) -> bool {
                     }
                     match rest.get(i) {
                         Some(0 | 0xd0..=0xd7) => i += 1,
-                        Some(0xd9) => return i + 1 == rest.len(),
-                        _ => return false,
+                        Some(0xd9) if i + 1 == rest.len() => return dims,
+                        _ => return None,
                     }
                 }
-                return false;
+                return None;
             }
-            _ => return false,
+            _ => return None,
         }
     }
-    false
+    None
 }
 
-pub(super) fn inspect(bytes: &[u8], dims: [u32; 2]) -> Result<Option<[u32; 2]>, IngestError> {
+pub(super) fn source_dimensions(
+    bytes: &[u8],
+    format: ImageFormat,
+) -> Result<(u32, u32), IngestError> {
+    // For the large supported profiles, do not allocate another complete
+    // encoded file just to get dimensions from the ImageReader JPEG decoder.
+    let plain = match format {
+        ImageFormat::Png => plain_png(bytes),
+        ImageFormat::Jpeg => plain_jpeg(bytes),
+        _ => None,
+    };
+    match plain {
+        Some([w, h]) if w > 0 && h > 0 => Ok((w, h)),
+        _ => super::import_dimensions(bytes, format),
+    }
+}
+
+fn render(
+    bytes: &[u8],
+    dims: [u32; 2],
+    minimum: u32,
+    format: ImageFormat,
+) -> Result<Option<image::RgbImage>, IngestError> {
     let Some(out) = master_downscale_projection(dims) else {
         return Ok(None);
     };
-    if dims.into_iter().max().unwrap() > MAX_EDGE
+    if !bdm_domain::ingest::valid_minimum_short_side(minimum)
+        || out.into_iter().min().unwrap() < minimum
+        || dims.into_iter().max().unwrap() > MAX_EDGE
         || u64::from(dims[0]) * u64::from(dims[1]) > MAX_INPUT_PIXELS
-        || !(plain_png(bytes) || plain_jpeg(bytes))
     {
         return Err(unsupported());
     }
-    Ok(Some(out))
+    let wh = (dims[0], dims[1]);
+    let result = match format {
+        ImageFormat::Png if plain_png(bytes) == Some(dims) => {
+            super::large_png::training_rgb(bytes, wh, out)
+        }
+        ImageFormat::Jpeg if plain_jpeg(bytes) == Some(dims) => {
+            super::large_jpeg::training_rgb(bytes, wh, out)
+        }
+        _ => return Err(unsupported()),
+    };
+    result.map(Some).map_err(|err| {
+        if matches!(err, IngestError::InvalidMedia) {
+            unsupported()
+        } else {
+            err
+        }
+    })
+}
+
+pub(super) fn validate_pixels(
+    bytes: &[u8],
+    dims: [u32; 2],
+    minimum: u32,
+    format: ImageFormat,
+) -> Result<bool, IngestError> {
+    match render(bytes, dims, minimum, format) {
+        Ok(Some(_)) => Ok(true),
+        Ok(None) => Ok(false),
+        Err(IngestError::Feedback {
+            code: "training_master_unsupported",
+            ..
+        }) => Err(IngestError::InvalidMedia),
+        Err(e) => Err(e),
+    }
 }
 
 pub(super) fn prepare(
@@ -117,19 +186,17 @@ pub(super) fn prepare(
     retention: MasterRetention,
 ) -> Result<Option<(Vec<u8>, DynamicImage, TrainingMaster)>, IngestError> {
     let dims = [post.image_width, post.image_height];
-    let Some(out) = inspect(bytes, dims)? else {
+    let format = match post.file_ext.as_str() {
+        "png" => ImageFormat::Png,
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        _ if master_downscale_projection(dims).is_none() => return Ok(None),
+        _ => return Err(unsupported()),
+    };
+    let _permit = ENCODE.lock().map_err(|_| IngestError::Storage)?;
+    let Some(resized) = render(bytes, dims, minimum, format)? else {
         return Ok(None);
     };
-    if out.into_iter().min().unwrap() < minimum {
-        return Err(unsupported());
-    }
-    let _permit = ENCODE.lock().map_err(|_| IngestError::Storage)?;
-    let image = super::validate(bytes, post, minimum)?;
-    if image.color() != image::ColorType::Rgb8 {
-        return Err(unsupported());
-    }
-    let resized = image.resize_exact(out[0], out[1], image::imageops::FilterType::Triangle);
-    drop(image);
+    let out = [resized.width(), resized.height()];
     let mut output = Vec::new();
     struct Bounded<'a>(&'a mut Vec<u8>);
     impl std::io::Write for Bounded<'_> {
@@ -147,6 +214,7 @@ pub(super) fn prepare(
     JpegEncoder::new_with_quality(Bounded(&mut output), QUALITY)
         .encode_image(&resized)
         .map_err(|_| unsupported())?;
+    drop(resized);
     if output.len() >= bytes.len() {
         return Err(IngestError::Feedback {
             code: "training_master_no_savings",
@@ -262,67 +330,23 @@ impl super::SqliteCatalog {
     }
 }
 
-impl super::SqliteCatalog {
-    pub(crate) fn check_training_plan(
-        &self,
-        plan: &mut super::LocalImportPreview,
-        root: &std::path::Path,
-        minimum: u32,
-    ) -> Result<(), IngestError> {
-        use super::LocalDisposition::*;
-        for item in &mut plan.items {
-            let Some(dims) = item.dimensions else {
-                continue;
-            };
-            if master_downscale_projection(dims).is_none() {
-                continue;
-            }
-            let bytes = super::read_capped_bytes(&item.path)?;
-            let digest = format!("{:x}", Sha256::digest(&bytes));
-            if item.source_sha256.as_deref() != Some(&digest) {
-                return Err(IngestError::Integrity);
-            }
-            let eligible = inspect(&bytes, dims)
-                .ok()
-                .flatten()
-                .is_some_and(|out| out.into_iter().min().unwrap() >= minimum);
-            if !eligible && matches!(item.status, New | BatchDuplicate) {
-                item.status = InvalidImage;
-            } else if eligible && item.status == UnverifiedOriginal {
-                use rusqlite::OptionalExtension;
-                let md5 = format!("{:x}", md5::Md5::digest(&bytes));
-                let id: Option<i64> = storage(
-                    self.connection
-                        .query_row("SELECT id FROM media WHERE md5=?1", [&md5], |r| r.get(0))
-                        .optional(),
-                )?;
-                if let Some(id) = id {
-                    let m = self.media_by_id(id)?.ok_or(IngestError::Integrity)?;
-                    if m.path == root.join("originals").join(&md5).join("original.jpg")
-                        && m.source_sha256 == digest
-                        && verify_current(&m).is_ok()
-                    {
-                        item.status = ManagedDuplicate;
-                        item.media_id = Some(id);
-                    }
-                }
-            }
-        }
-        plan.new_count = plan.items.iter().filter(|i| i.status == New).count();
-        plan.new_source_bytes = plan
-            .items
-            .iter()
-            .filter(|i| i.status == New)
-            .filter_map(|i| i.source_bytes)
-            .sum();
-        plan.duplicate_count = plan
-            .items
-            .iter()
-            .filter(|i| matches!(i.status, ManagedDuplicate | BatchDuplicate))
-            .count();
-        plan.blocked_count = plan.items.len() - plan.new_count - plan.duplicate_count;
-        Ok(())
-    }
+pub(super) fn matches_training_master(
+    media: &super::StoredMedia,
+    root: &std::path::Path,
+    digest: &str,
+    md5: &str,
+    dims: [u32; 2],
+    bytes: usize,
+) -> bool {
+    let originals = root.join("originals");
+    let expected = originals.join(md5);
+    media.path == expected.join("original.jpg")
+        && super::publication::present(&originals, true).unwrap_or(false)
+        && super::publication::present(&expected, true).unwrap_or(false)
+        && media.source_sha256 == digest
+        && [media.post.image_width, media.post.image_height] == dims
+        && media.post.file_size == bytes as u64
+        && verify_current(media).is_ok()
 }
 
 #[cfg(test)]
