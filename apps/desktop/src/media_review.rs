@@ -361,7 +361,9 @@ impl BdmApp {
                         );
                         badge(
                             ui,
-                            if self.pending_deletion.contains(&id) {
+                            if self.agent_sync.is_agent_rejection(id) {
+                                "已拒绝"
+                            } else if self.pending_deletion.contains(&id) {
                                 "待回收"
                             } else if media.keep {
                                 "已通过"
@@ -562,11 +564,11 @@ impl BdmApp {
                         .extend(self.review_order.iter().copied());
                 }
                 if let Some(value) = decision {
-                    let success = if value == 1 {
+                    let success = if value == 1 && (self.demo || self.is_capture()) {
                         self.reject_media(id);
                         true
                     } else {
-                        self.set_review_keep(id, value == 3)
+                        self.save_review_decision(id, value)
                     };
                     if success && self.media_review.auto_advance {
                         // Decisions stop at the last item instead of wrapping and silently restarting a batch.
@@ -1678,8 +1680,14 @@ impl BdmApp {
         )
     }
 
-    fn set_review_keep(&mut self, id: usize, keep: bool) -> bool {
+    fn save_review_decision(&mut self, id: usize, value: u8) -> bool {
+        let keep = value == 3;
+        let rejected = value == 1;
         if !self.demo && !self.is_capture() {
+            if let Err(e) = self.check_catalog_identity() {
+                self.form_error = e;
+                return false;
+            }
             let result = self
                 .catalog
                 .path
@@ -1690,15 +1698,29 @@ impl BdmApp {
                         .map_err(|e| e.to_string())
                 })
                 .and_then(|mut repo| {
-                    repo.set_media_keep(id as i64, keep)
-                        .map_err(|e| e.to_string())
+                    if rejected {
+                        let media = self
+                            .ingest
+                            .stored
+                            .get(&id)
+                            .ok_or("图片已变化，请刷新图库。")?;
+                        repo.reject_from_desktop(id as i64, &media.sha256)
+                    } else {
+                        repo.set_media_keep(id as i64, keep)
+                    }
+                    .map_err(|e| e.to_string())
                 });
             if let Err(error) = result {
                 self.form_error = error;
                 return false;
             }
         }
-        self.pending_deletion.remove(&id);
+        self.agent_sync.record_review(id, rejected);
+        if rejected {
+            self.pending_deletion.insert(id);
+        } else {
+            self.pending_deletion.remove(&id);
+        }
         if let Some(stored) = self.ingest.stored.get_mut(&id) {
             stored.keep = keep;
         }

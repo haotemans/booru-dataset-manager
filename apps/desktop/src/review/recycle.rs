@@ -44,8 +44,10 @@ impl RecyclePanel {
 fn run(service: &AgentService, action: Action, plan: Option<String>) -> Result<Completed, String> {
     let output=match &action {
         Action::Page(n) => service.execute("recycle",json!({"action":"list","after_id":n,"limit":24})),
-        Action::Hold(items)=> service.desktop_recycle_review(items,plan)
-            .map_err(|_|"未能核验本批。请排除已通过、已编辑、人工标注、特殊用途、差分、任务占用或文件变化的图片，再试一次。")?,
+        Action::Hold(items)=> match plan {
+            None=>service.preview_desktop_recycle(items),
+            Some(hash)=>service.desktop_recycle_review(items,Some(hash)),
+        }.map_err(|e|format!("回收核验失败，请刷新后重新预检。{e}"))?,
         Action::RestoreItem(id)=>service.execute("recycle",json!({"action":"restore","actor":"desktop-human","media_ids":[id],"expected_plan_sha256":plan})),
         Action::RestoreBatch(batch)=>service.execute("recycle",json!({"action":"restore","actor":"desktop-human","batch_id":batch,"expected_plan_sha256":plan})),
     };
@@ -116,7 +118,10 @@ impl BdmApp {
         };
         panel.pending = None;
         match reply {
-            Err(e) => panel.error = Some(e),
+            Err(e) => {
+                panel.preview = None;
+                panel.error = Some(e);
+            }
             Ok(done) if matches!(done.action, Action::Page(_)) => panel.page = done.response,
             Ok(done) if done.response["applied"] == true => {
                 let held = matches!(done.action, Action::Hold(_));
@@ -194,10 +199,44 @@ impl BdmApp {
             ))
             .color(MUTED),
         );
+        // Associate results by stable ID, never by position after filtering.
+        let panel = &self.media_review.recycle;
+        let mut ready = Vec::new();
+        let mut problems = std::collections::BTreeMap::new();
+        if let Some(done) = &panel.preview {
+            if let Some(rows) = done.response["items"].as_array() {
+                for item in rows {
+                    if let (Some(id), Some(sha)) =
+                        (item["media_id"].as_i64(), item["image_sha256"].as_str())
+                    {
+                        ready.push((id, sha.to_owned()));
+                    }
+                }
+            }
+            if let Some(rows) = done.response["blocked"].as_array() {
+                for item in rows {
+                    if let Some(id) = item["media_id"].as_u64() {
+                        problems.insert(
+                            id as usize,
+                            format!(
+                                "{} [{}]",
+                                item["message"].as_str().unwrap_or("请核对图片"),
+                                item["code"].as_str().unwrap_or("unknown")
+                            ),
+                        );
+                    }
+                }
+            }
+            ui.label(format!(
+                "可回收 {} 张，跳过 {} 张。未通过项保留原状。",
+                ready.len(),
+                problems.len()
+            ));
+        }
         egui::ScrollArea::vertical()
             .max_height(270.0)
             .show(ui, |ui| {
-                for (index, id) in ids.iter().enumerate() {
+                for id in &ids {
                     ui.push_id(id, |ui| {
                         ui.horizontal(|ui| {
                             let (rect, _) =
@@ -206,17 +245,10 @@ impl BdmApp {
                             ui.vertical(|ui| {
                                 ui.set_max_width(288.0);
                                 ui.add(egui::Label::new(self.media_name(*id)).truncate());
-                                if let Some(done) = &self.media_review.recycle.preview {
-                                    let reason = done.response["items"][index]["reason"]
-                                        .as_str()
-                                        .unwrap_or_default();
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(reason).small().color(MUTED),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(reason);
+                                if let Some(problem) = problems.get(id) {
+                                    ui.colored_label(DANGER, problem);
+                                } else if self.media_review.recycle.preview.is_some() {
+                                    ui.colored_label(MUTED, "可回收");
                                 }
                             });
                             if ui
@@ -255,11 +287,12 @@ impl BdmApp {
                 .preview
                 .as_ref()
                 .and_then(|p| p.response["plan_sha256"].as_str())
+                .filter(|_| !ready.is_empty())
                 .map(str::to_string);
             let blocked =
                 self.ingest_active() || self.workflow_active() || self.image_editor.active();
             let label = if plan.is_some() {
-                format!("确认移入回收站 · {} 张", ids.len())
+                format!("确认移入回收站 · {} 张", ready.len())
             } else {
                 "预检本批".to_string()
             };
@@ -269,6 +302,11 @@ impl BdmApp {
                 .clicked()
             {
                 if let Some(action) = current {
+                    let action = if plan.is_some() {
+                        Action::Hold(ready)
+                    } else {
+                        action
+                    };
                     self.start_recycle(ui.ctx(), action, plan);
                 }
             }

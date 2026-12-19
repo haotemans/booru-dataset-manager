@@ -44,7 +44,7 @@ pub(super) enum Command {
 fn conflict() -> IngestError {
     feedback(
         "invalid_transition",
-        "Not an eligible final rejection or held item, or a protected dependency exists. Review the current image and its work before retrying.",
+        "审核状态或关联已改变，请刷新并重新审核。",
         None,
     )
 }
@@ -125,8 +125,7 @@ fn summary(id: i64, report: &Value) -> Value {
     json!({"media_id":id,"image_sha256":report["expected_sha256"],"decision":report["decision"],"reason":report["reason"],"model":report["model"],"recycle":report["recycle"]})
 }
 
-/// Bounded set query: do not scan every historical work item once per image.
-fn check_scope(db: &Connection, ids: &[i64], stage: bool) -> Result<()> {
+fn validate_ids(ids: &[i64]) -> Result<()> {
     if ids.is_empty()
         || ids.len() > MAX
         || ids.iter().any(|&id| id <= 0)
@@ -134,6 +133,11 @@ fn check_scope(db: &Connection, ids: &[i64], stage: bool) -> Result<()> {
     {
         return Err(invalid());
     }
+    Ok(())
+}
+/// Keep the common case to a bounded set query.
+fn check_scope(db: &Connection, ids: &[i64], stage: bool) -> Result<()> {
+    validate_ids(ids)?;
     let ids = storage(serde_json::to_string(ids))?;
     let active:bool=storage(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_work WHERE media_id IN (SELECT value FROM json_each(?1))
@@ -142,7 +146,7 @@ fn check_scope(db: &Connection, ids: &[i64], stage: bool) -> Result<()> {
     if active {
         return Err(feedback(
             "media_leased",
-            "Finish or reconcile outstanding work before changing the recycle state.",
+            "任务占用中，请等待任务结束或解除占用。",
             None,
         ));
     }
@@ -153,13 +157,17 @@ fn check_scope(db: &Connection, ids: &[i64], stage: bool) -> Result<()> {
              OR EXISTS(SELECT 1 FROM agent_reviews WHERE survivor_id IN scope)",
             [&ids],|r|r.get(0)))?;
         if linked {
-            return Err(conflict());
+            return Err(feedback(
+                "invalid_transition",
+                "存在相似图或保留图关联，请先复核配对。",
+                None,
+            ));
         }
         let datasets:bool=storage(db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='virtual_dataset_members')",[],|r|r.get(0)))?;
         if datasets && storage(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM virtual_dataset_members WHERE media_id IN (SELECT value FROM json_each(?1)))",
             [&ids], |r|r.get::<_,bool>(0)))? {
-            return Err(conflict());
+            return Err(feedback("invalid_transition","仍在虚拟数据集中，请先核对成员关系。",None));
         }
     }
     Ok(())
@@ -216,6 +224,13 @@ fn inspect(
         ),
         _ => return Err(conflict()),
     };
+    if media.keep && desktop_sha.is_some() {
+        return Err(feedback(
+            "invalid_transition",
+            "已通过，若要改判请打开图片按 S。",
+            None,
+        ));
+    }
     if media.keep
         || report["media_id"] != id
         || report["stage"] != "final"
@@ -234,12 +249,21 @@ fn inspect(
     {
         return Err(conflict());
     }
-    if stage && (media.edit.is_some() || !media.character_override.is_empty() || storage(db.query_row(
+    // A deliberate local rejection may quarantine its own edited image.
+    // Never relax the external/automatic flow, and still verify the bytes below.
+    if stage && !(desktop_sha.is_some() && desktop::human_report(&report)) && (media.edit.is_some() || !media.character_override.is_empty() || storage(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM text_artifacts WHERE media_id=?1 AND is_current=1
             AND (reviewed=1 OR provenance!='local-normalization-v1'))
          OR EXISTS(SELECT 1 FROM media_quality WHERE media_id=?1 AND coalesce(provenance,'{}')!='{}')",
         [id],|r|r.get::<_,bool>(0)))?) {
-        return Err(conflict());
+        return Err(feedback("invalid_transition","有人工编辑或标注，请先打开图片按 S 确认拒绝。",None));
+    }
+    if desktop_sha.is_some() && !media.path.is_file() {
+        return Err(feedback(
+            "missing_image",
+            "原图不可用，请检查磁盘及文件位置。",
+            None,
+        ));
     }
     if media.sha256 != sha
         || !storage(media.path.canonicalize())?.starts_with(root)
@@ -247,7 +271,7 @@ fn inspect(
     {
         return Err(feedback(
             "stale_image",
-            "The file, path or image hash changed; inspect the original before retrying.",
+            "图片内容或路径发生变化，请刷新核对。",
             None,
         ));
     }
@@ -255,7 +279,19 @@ fn inspect(
         if !fs::symlink_metadata(media.path.with_extension(ext))
             .is_ok_and(|m| m.is_file() && m.len() <= 65536)
         {
-            return Err(conflict());
+            return Err(if desktop_sha.is_some() {
+                feedback(
+                    "sidecar_unavailable",
+                    if ext == "txt" {
+                        "TXT 缺失、非普通文件或超过 64 KiB，请检查。"
+                    } else {
+                        "tags.txt 缺失、非普通文件或超过 64 KiB，请检查。"
+                    },
+                    None,
+                )
+            } else {
+                conflict()
+            });
         }
     }
     workflows::verify_delete_text(db, &media)?;
@@ -278,13 +314,14 @@ fn inspect(
 }
 
 pub(super) fn dispatch(service: &AgentService, command: Command) -> Result<ServiceReply> {
-    run(service, command, None)
+    run(service, command, None, false)
 }
 
 fn run(
     service: &AgentService,
     command: Command,
     desktop: Option<&[(i64, String)]>,
+    explain: bool,
 ) -> Result<ServiceReply> {
     let (media_ids, batch, actor, policy, expected) = match command {
         Command::List {
@@ -360,21 +397,53 @@ fn run(
             .map(|(id, _)| id)
             .collect(),
     };
-    check_scope(&tx, &ids, stage)?;
+    let partial = explain && !write && stage && desktop.is_some();
+    let scope = check_scope(&tx, &ids, stage);
+    let individual = partial
+        && matches!(
+            &scope,
+            Err(IngestError::Feedback {
+                code: "media_leased" | "invalid_transition",
+                ..
+            })
+        );
+    if !individual {
+        scope?;
+    }
     let mut evidence = Vec::new();
     let mut rows = Vec::new();
+    let mut blocked = Vec::new();
     for (index, id) in ids.iter().enumerate() {
         let desktop_sha = desktop.map(|items| items[index].1.as_str());
-        let (report, revision) = inspect(
-            &repo,
-            &service.settings.library_root,
-            *id,
-            stage,
-            desktop_sha,
-        )?;
-        evidence.push(revision);
-        rows.push((*id, report));
+        let item = (|| {
+            if individual {
+                check_scope(&tx, &[*id], stage)?;
+            }
+            inspect(
+                &repo,
+                &service.settings.library_root,
+                *id,
+                stage,
+                desktop_sha,
+            )
+        })();
+        match item {
+            Ok((report, revision)) => {
+                evidence.push(revision);
+                rows.push((*id, report));
+            }
+            Err(e) if partial => {
+                let (code, message) = match e {
+                    IngestError::Feedback { code, message, .. } => (code, message),
+                    IngestError::Integrity => ("integrity", "文件校验失败，请核对原图和 TXT。"),
+                    other => return Err(other),
+                };
+                blocked.push(json!({"media_id":id,"code":code,"message":message}));
+            }
+            Err(e) => return Err(e),
+        }
     }
+    let ids = rows.iter().map(|(id, _)| *id).collect::<Vec<_>>();
     let action = if stage {
         "recycle_stage"
     } else {
@@ -441,7 +510,10 @@ fn run(
         .iter()
         .map(|(id, r)| summary(*id, r))
         .collect::<Vec<_>>();
-    let reply = json!({"applied":write,"action":action,"plan_sha256":plan,"batch_id":batch_id,"actor":actor,"items":items,"files_deleted":0});
+    let mut reply = json!({"applied":write,"action":action,"plan_sha256":plan,"batch_id":batch_id,"actor":actor,"items":items,"files_deleted":0});
+    if partial {
+        reply["blocked"] = json!(blocked);
+    }
     if write {
         repo.audit(action, &reply.to_string())?;
     }

@@ -11,7 +11,10 @@ impl BdmApp {
         self.clear_review_original();
         self.media_review.reset_canvas();
         self.image_editor.discard();
-        if self.dialog.is_none() && !self.pending_deletion.is_empty() {
+        if self.dialog.is_none()
+            && (self.demo || self.is_capture())
+            && !self.pending_deletion.is_empty()
+        {
             self.open_deletion_review(Some(id));
         }
         self.form_error.clear();

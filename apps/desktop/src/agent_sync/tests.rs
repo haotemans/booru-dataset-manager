@@ -1207,3 +1207,42 @@ fn paged_coverage_summary_persists_json_and_tracks_deltas() {
     assert_eq!(pages.coverage(), [299, 61, 82, 23]);
     assert_eq!(pages.pending_count(), 258);
 }
+
+#[test]
+fn desktop_s_persists_without_opening_recycle_and_e_reverts() {
+    let mut f = fixture();
+    crate::theme::setup(&f.ctx);
+    let id = f.media.id as usize;
+    f.app.media_review.auto_advance = true;
+    let press = |f: &mut Fixture, key| {
+        for pressed in [true, false] {
+            let _ = f.ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1050.0, 720.0),
+                    )),
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: Some(key),
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| f.app.show_dialog(ctx),
+            );
+        }
+    };
+    press(&mut f, egui::Key::S);
+    assert!(f.app.dialog.is_none(), "{}", f.app.form_error);
+    f.app.reload_media().unwrap();
+    assert!(f.app.pending_deletion.contains(&id));
+    assert!(f.repo.recycled_media_ids().unwrap().is_empty());
+    f.app.open_media(id);
+    press(&mut f, egui::Key::E);
+    f.app.reload_media().unwrap();
+    assert!(!f.app.pending_deletion.contains(&id));
+    assert!(f.media.path.exists());
+}
