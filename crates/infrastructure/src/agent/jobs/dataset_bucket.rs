@@ -227,8 +227,9 @@ mod tests {
         drop((copy, join));
         tx.commit().unwrap();
 
-        let request = json!({"mode":"bucket","dataset":{"id":large,"expected_revision":1}});
-        let planned = ok(&reader, "job_plan", request.clone());
+        let dataset_plan_request =
+            json!({"mode":"bucket","dataset":{"id":large,"expected_revision":1}});
+        let planned = ok(&reader, "job_plan", dataset_plan_request.clone());
         assert_eq!(planned["scope_count"], 10_001);
         assert_eq!(planned["items"], json!([]));
         assert_eq!(planned["items_truncated"], true);
@@ -249,7 +250,7 @@ mod tests {
             .unwrap()
         };
         assert_eq!(counts(), (0, 0, 0)); // preview did not stage records
-        let mut confirmation = request.clone();
+        let mut confirmation = dataset_plan_request.clone();
         confirmation["request_id"] = json!("same-confirmation");
         inspect(
             &writer,
@@ -311,8 +312,8 @@ mod tests {
         let transport = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let request = json!({"operation":"jobs_tick","input":{"job_id":job}});
-        let payload = serde_json::from_value(request).unwrap();
+        let tick_request = json!({"operation":"jobs_tick","input":{"job_id":job}});
+        let payload = serde_json::from_value(tick_request).unwrap();
         let result =
             transport.block_on(mcp.bdm_job(rmcp::handler::server::wrapper::Parameters(payload)));
         let raw = serde_json::to_value(result).unwrap();
@@ -349,7 +350,12 @@ mod tests {
             json!({"job_id":job,"action":"resume"}),
             CHANGED,
         );
-        inspect(&writer, "job_plan", request, "dataset_conflict");
+        inspect(
+            &writer,
+            "job_plan",
+            dataset_plan_request,
+            "dataset_conflict",
+        );
         assert_eq!(counts(), (1, 10_001, 1));
 
         // The actual desktop proposal adapter opens an exact whole scope;
