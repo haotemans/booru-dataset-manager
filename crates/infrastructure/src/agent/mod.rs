@@ -404,7 +404,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Legacy operation/input adapter retained for compatibility. Prefer bdm_job, bdm_download and the typed bdm_work_* tools: their schemas expose exact arguments without describe. Legacy describe and doctor/status/bucket_plan/character_repair remain available. The same service enforces leases, stages, hashes and idempotency for every entry."
+        description = "Legacy operation/input adapter retained for compatibility. Prefer bdm_job, bdm_download and the typed bdm_work_* tools: their schemas expose exact arguments without describe. Legacy describe and doctor/status/bucket_plan/character_repair remain available. validate_visual_tags is an offline, read-only check of up to 64 supplied terms; it never grants permission to save. The same service enforces leases, stages, hashes and idempotency for every entry."
     )]
     async fn bdm_agent(&self, Parameters(args): Parameters<OperationArgs>) -> CallToolResult {
         if !matches!(
@@ -417,6 +417,7 @@ impl AgentServer {
                 | "quality_scan"
                 | "aesthetic_scan"
                 | "character_repair"
+                | "validate_visual_tags"
                 | "character_relations_status"
                 | "character_relations_discover"
                 | "character_relations_decide"

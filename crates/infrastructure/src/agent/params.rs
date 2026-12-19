@@ -45,6 +45,17 @@ pub(super) fn collection_tag<'de, D: serde::Deserializer<'de>>(
     Ok(Some(tag))
 }
 
+/// Offline lexical check only. Does not make a term eligible for annotation writes.
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ValidateVisualTagsArgs {
+    #[schemars(range(min = 1))]
+    pub media_id: i64,
+    /// At most 64 candidate strings, up to 256 bytes each; returned by input index.
+    #[schemars(length(min = 1, max = 64))]
+    pub tags: Vec<String>,
+}
+
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ViewArgs {

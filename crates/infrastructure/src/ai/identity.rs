@@ -64,13 +64,8 @@ pub(crate) fn check_visual_tag(tag: &str, rules: &TagRules) -> Result<String, &'
     check_visual_tag_with_source(tag, rules, &BTreeSet::new())
 }
 
-/// Reuse the local visual vocabulary for instance tags without cloning the full
-/// TagRules dictionary for each exported image. Catalog evidence has precedence.
-pub(super) fn check_visual_tag_with_source(
-    tag: &str,
-    rules: &TagRules,
-    source_general: &BTreeSet<&str>,
-) -> Result<String, &'static str> {
+/// Identical syntax normalization for writes and offline verification.
+pub(crate) fn visual_tag_key(tag: &str) -> Result<String, &'static str> {
     let candidate = tag
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -85,6 +80,17 @@ pub(super) fn check_visual_tag_with_source(
     {
         return Err("invalid_syntax");
     }
+    Ok(candidate)
+}
+
+/// Reuse the local visual vocabulary for instance tags without cloning the full
+/// TagRules dictionary for each exported image. Catalog evidence has precedence.
+pub(super) fn check_visual_tag_with_source(
+    tag: &str,
+    rules: &TagRules,
+    source_general: &BTreeSet<&str>,
+) -> Result<String, &'static str> {
+    let candidate = visual_tag_key(tag)?;
     let mut canonical = rules.canonical(&candidate);
     // Protocol enum spellings are not Danbooru tag spellings. Resolve only
     // when the actual hyphenated term is already locally verified.

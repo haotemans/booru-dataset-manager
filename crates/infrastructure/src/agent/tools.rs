@@ -213,6 +213,97 @@ fn tag_rules(
     }
     Ok(rules)
 }
+pub(super) fn validate_visual_tags(
+    repo: &SqliteCatalog,
+    settings: &Settings,
+    args: ValidateVisualTagsArgs,
+) -> Result<ServiceReply, IngestError> {
+    use crate::danbooru::standard::{Dictionary, ExactVisual, FILE};
+    if args.media_id < 1
+        || !(1..=64).contains(&args.tags.len())
+        || args.tags.iter().any(|tag| tag.len() > 256)
+    {
+        return Err(guidance_error(
+            "invalid_arguments",
+            "Provide a positive media_id and 1..64 tags of at most 256 bytes each.",
+            json!({"action":"check_schema"}),
+        ));
+    }
+    let m = media(repo, settings, args.media_id, None)?;
+    let rules = tag_rules(repo, &m)?;
+    let source_identities: BTreeSet<_> = [
+        m.post.tag_string_artist.as_str(),
+        m.post.tag_string_character.as_str(),
+        m.post.tag_string_copyright.as_str(),
+    ]
+    .into_iter()
+    .flat_map(str::split_whitespace)
+    .map(|tag| rules.canonical(tag))
+    .collect();
+
+    // The write validator is authoritative for existing gallery evidence. No
+    // private term or private display name is sent or echoed by this preflight.
+    let mut unresolved = Vec::new();
+    let mut terms = Vec::with_capacity(args.tags.len());
+    for (index, tag) in args.tags.iter().enumerate() {
+        let state = match ai::identity::check_visual_tag(tag, &rules) {
+            Ok(_) => "gallery_verified",
+            Err("unknown_category") => {
+                let key = ai::identity::visual_tag_key(tag).expect("validator checked syntax");
+                if source_identities.contains(&rules.canonical(&key)) {
+                    "identity_merged_locally"
+                } else if rules.available_for_private_visual(&key) {
+                    unresolved.push((index, key));
+                    "dictionary_unavailable"
+                } else {
+                    // Never use public evidence to mask local protections, unknown
+                    // alias targets or human artist/character corrections.
+                    "uncertain_local_rule"
+                }
+            }
+            Err(code) => code,
+        };
+        terms.push(json!({"index":index,"status":state}));
+    }
+    let mut watermark = None;
+    let root = &settings.project_root;
+    let dictionary = if unresolved.is_empty() {
+        "not_needed"
+    } else if matches!(fs::symlink_metadata(root.join(FILE)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        "absent"
+    } else {
+        let names: Vec<_> = unresolved.iter().map(|(_, key)| key.as_str()).collect();
+        match Dictionary::open(root, false).and_then(|d| d.exact_visual_tags(&names)) {
+            Ok(Some((published, results))) => {
+                watermark = Some(published);
+                for ((index, key), checked) in unresolved.into_iter().zip(results) {
+                    let status = match checked {
+                        ExactVisual::Canonical(tag_id) => {
+                            terms[index]["canonical_name"] = json!(key);
+                            terms[index]["tag_id"] = json!(tag_id);
+                            "exact_standard_general"
+                        }
+                        ExactVisual::AliasHistory => "uncertain_alias",
+                        ExactVisual::Deprecated => "deprecated_standard_tag",
+                        ExactVisual::NotGeneral => "not_standard_general",
+                        ExactVisual::Missing => "missing_from_published",
+                    };
+                    terms[index]["status"] = json!(status);
+                }
+                "published"
+            }
+            Ok(None) => "unpublished",
+            Err(_) => "unavailable",
+        }
+    };
+    Ok(result(json!({
+        "media_id":m.id,"dictionary":dictionary,"watermark_utc":watermark,"terms":terms,
+        "read_only":true,"annotation_write_policy_unchanged":true,
+        "hint":"Exact standard matches are lexical evidence only. They do not establish visual correctness or make annotation writes eligible."
+    })))
+}
+
 pub(super) const TAG_VOCABULARY_RULE: &str = "Choose only visually supported terms. Other locally verified category-0 terms are accepted; unknown terms belong in caption prose, not forced into tags.";
 
 fn tag_vocabulary(m: &StoredMedia, rules: &bdm_domain::tags::TagRules) -> Value {
