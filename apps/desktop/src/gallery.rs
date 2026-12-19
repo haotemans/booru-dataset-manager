@@ -513,18 +513,7 @@ impl BdmApp {
         ui.add_space(10.0);
         egui::Frame::none().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui
-                    .push_id("gallery-query", |ui| {
-                        search(
-                            ui,
-                            &mut self.query,
-                            "搜索 Tag",
-                            ui.available_width().min(260.0),
-                        )
-                    })
-                    .inner
-                    .changed()
-                {
+                if search(ui, &mut self.query, "搜索 Tag", 260.0).changed() {
                     if let Some(p) = &mut self.ingest.pages {
                         p.debounce();
                     }
@@ -573,6 +562,9 @@ impl BdmApp {
             });
         });
         ui.add_space(12.0);
+        // Keep the training/recipe entry points reachable even with management
+        // collapsed, and active tools in their original position and focus lane.
+        self.training_sets(ui);
         let window = if self.ingest.pages.is_some() {
             self.database_window(ui.ctx())
         } else {
@@ -583,7 +575,9 @@ impl BdmApp {
             .ok()
             .and_then(|page| page.as_ref())
             .map_or([].as_slice(), |(_, _, _, cards)| cards.as_slice());
-        if self.gallery_management(ui, page_cards) {
+        // An open tool owns this part of the viewport until the existing
+        // draft/save guards let it go. The disclosure's saved state is untouched.
+        if self.dataset_panel.is_none() && self.gallery_management(ui, page_cards) {
             return;
         }
         let (scope_count, total, page, visible) = match window {

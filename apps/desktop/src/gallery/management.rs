@@ -15,12 +15,10 @@ impl BdmApp {
         ui: &mut egui::Ui,
         visible: &[GalleryCard],
     ) -> bool {
-        let tool_open = self.dataset_panel.is_some();
         let mut expanded = ui
             .ctx()
             .data_mut(|data| data.get_persisted::<bool>(management_id()))
-            .unwrap_or(false)
-            || tool_open;
+            .unwrap_or(false);
         let (download, processing) = (
             self.ingest
                 .jobs
@@ -37,16 +35,11 @@ impl BdmApp {
         );
 
         ui.horizontal_wrapped(|ui| {
-            let toggle = ui
-                .add_enabled(
-                    !tool_open,
-                    egui::Button::new(if expanded {
-                        "收起图库管理"
-                    } else {
-                        "图库管理"
-                    }),
-                )
-                .on_disabled_hover_text("请先关闭当前训练集或导出工具；工作不会被收起按钮丢弃。");
+            let toggle = ui.button(if expanded {
+                "收起图库管理"
+            } else {
+                "图库管理"
+            });
             if toggle.clicked() {
                 expanded = !expanded;
                 ui.ctx()
@@ -87,7 +80,7 @@ impl BdmApp {
                 }
                 show_tasks = ui
                     .small_button("任务中心")
-                    .on_hover_text("前往概览查看完整任务；图库筛选、位置和选图将保留。")
+                    .on_hover_text("前往概览查看完整任务；普通图库视图保留筛选、位置和选图。")
                     .clicked();
             });
             ui.add_space(6.0);
@@ -96,8 +89,8 @@ impl BdmApp {
                 let selected = self.selected_media.iter().next().copied();
                 if let Some(media) = visible.iter().find(|m| Some(m.id) == selected) {
                     ui.horizontal_wrapped(|ui| {
-                        let (rect, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
-                        self.paint_media(ui, rect, media.id);
+                        let (rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                        icon(ui, rect.shrink(3.0), "image", MUTED);
                         ui.label(format!(
                             "#{} · {} × {}",
                             media.id, media.width, media.height
@@ -118,8 +111,6 @@ impl BdmApp {
             } else {
                 ui.colored_label(MUTED, format!("已选 {} 张图片", self.selected_media.len()));
             }
-            ui.add_space(6.0);
-            self.training_sets(ui);
         });
         ui.add_space(8.0);
 
@@ -181,6 +172,35 @@ mod tests {
         frame(app, ctx, vec![egui::Event::PointerMoved(pos), button(true)]);
         let _ = frame(app, ctx, vec![button(false)]);
         frame(app, ctx, Vec::new())
+    }
+
+    #[test]
+    fn unopened_management_does_not_hide_training_or_recipe_entry_points() {
+        let isolated = tempfile::tempdir().unwrap();
+        let catalog = isolated.path().join("catalog.sqlite3");
+        drop(bdm_infrastructure::catalog::SqliteCatalog::open(&catalog).unwrap());
+        let root = isolated.path().join("library");
+        std::fs::create_dir(&root).unwrap();
+        let prefs = Preferences {
+            root: root.to_string_lossy().into_owned(),
+            ..Preferences::default()
+        };
+        let mut app = BdmApp::from_preferences(prefs, false, None);
+        app.open_catalog(&catalog);
+        assert!(app.catalog.error.is_none());
+        app.navigate(Page::Artist);
+        app.gallery = true;
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+
+        let output = frame(&mut app, &ctx, Vec::new());
+        assert!(label(&output, "图库管理").is_some());
+        assert!(label(&output, "虚拟训练集").is_some());
+        let recipe = label(&output, "配方导出").expect("recipe available without disclosure");
+        let output = click(&mut app, &ctx, recipe);
+        assert!(app.dataset_panel.is_some());
+        assert!(label(&output, "配方导出").is_some());
+        assert!(label(&output, "图库管理").is_none());
     }
 
     #[test]
