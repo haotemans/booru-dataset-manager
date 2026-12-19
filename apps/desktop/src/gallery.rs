@@ -592,6 +592,7 @@ impl BdmApp {
                 if icon_button(ui, "close", "清空选择", false).clicked() {
                     self.selected_media.clear();
                 }
+                self.gallery_caption_handoff_button(ui);
                 if icon_button(ui, "trash", "移入回收站：先核对清单", false).clicked() {
                     if self.ingest.pages.is_some() {
                         self.pending_deletion
