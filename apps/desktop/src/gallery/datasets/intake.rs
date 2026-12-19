@@ -85,6 +85,14 @@ pub(super) struct Editor {
 fn message(error: IngestError) -> &'static str {
     match error {
         IngestError::Feedback {
+            code: "move_requires_ntfs",
+            ..
+        } => "Windows 移交仅支持已核实的本地固定 NTFS 卷。可切回复制。",
+        IngestError::Feedback {
+            code: "move_caption_changed",
+            ..
+        } => "同名 TXT 的大小已变化或超过 64 KiB。请重新预检；原 TXT 未改动。",
+        IngestError::Feedback {
             code: "move_existing_transformed",
             ..
         } => "仅找到压缩或处理后的图库图片，不能移交源文件。可切回复制。",
@@ -316,6 +324,8 @@ impl Editor {
         if let Some(receipt) = &self.moved {
             let (color, label) = match receipt.state {
                 MoveState::Quarantined => (ACCENT, "原路径已移交；备份仍在源盘，未释放空间。"),
+                #[cfg(windows)]
+                MoveState::ImageQuarantinedCaptionRetained => (ACCENT, "仅原图已移至恢复目录；源 TXT 保留在原处，本集 Caption 已保存。未释放源盘空间。"),
                 MoveState::RecoveryRequired => (DANGER, "移交未完整完成；请核对原目录与恢复目录。"),
             };
             ui.colored_label(color, format!("图片 #{} 已入集。{label}", receipt.media_id));
@@ -412,7 +422,13 @@ impl Editor {
                 );
             }
             if moving {
-                ui.colored_label(DANGER,"完成入集后，所选图文将从原路径移到同一源盘的恢复目录；不自动删除或释放源盘空间。");
+                #[cfg(windows)]
+                ui.colored_label(
+                    DANGER,
+                    "完成入集后，仅原图移到同一源盘的恢复目录；源 TXT 保留在原处，不释放源盘空间。",
+                );
+                #[cfg(target_os = "linux")]
+                ui.colored_label(DANGER, "完成入集后，所选图文将从原路径移到同一源盘的恢复目录；不自动删除或释放源盘空间。");
             } else {
                 ui.label("保留源文件。");
             }
@@ -487,7 +503,11 @@ impl Editor {
                 ui.checkbox(&mut self.with_txt, "读取同名 .txt 作为本集 Caption");
                 #[cfg(any(target_os = "linux", windows))]
                 if !self.folder {
-                    ui.checkbox(&mut self.moving, "入库后把所选图文移至源盘恢复目录");
+                    #[cfg(windows)]
+                    let move_label = "入库后只移交原图至源盘恢复目录（保留源 TXT）";
+                    #[cfg(target_os = "linux")]
+                    let move_label = "入库后把所选图文移至源盘恢复目录";
+                    ui.checkbox(&mut self.moving, move_label);
                 }
                 if ui
                     .add_enabled(!self.path.is_empty(), egui::Button::new("预检"))

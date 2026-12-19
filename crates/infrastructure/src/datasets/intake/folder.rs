@@ -4,6 +4,15 @@ use super::*;
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 
+const SOURCE_BYTES_LIMIT: u64 = 512 << 20;
+
+fn charge_bytes(prior: u64, next: u64) -> Result<u64> {
+    prior
+        .checked_add(next)
+        .filter(|&total| total <= SOURCE_BYTES_LIMIT)
+        .ok_or_else(limit)
+}
+
 pub struct FolderReview {
     items: Vec<Review>,
     skipped: usize,
@@ -90,10 +99,9 @@ impl SqliteCatalog {
         let mut items = Vec::new();
         let mut bytes: u64 = 0;
         for image in images {
-            bytes = bytes.saturating_add(storage(image.metadata())?.len());
-            if bytes > 512 << 20 {
-                return Err(limit());
-            }
+            // Quick refusal before opening an already oversized candidate.
+            // This stat is not what authorizes the actual reviewed bytes.
+            charge_bytes(bytes, storage(image.metadata())?.len())?;
             let paired = if read_txt {
                 match fs::symlink_metadata(image.with_extension("txt")) {
                     Err(e) if e.kind() == ErrorKind::NotFound => false,
@@ -120,6 +128,7 @@ impl SqliteCatalog {
             }
             let review =
                 self.preview_dataset_image(&library, target, &image, paired, minimum, flatten)?;
+            bytes = charge_bytes(bytes, review.source_bytes())?;
             if review.path != image {
                 return Err(IngestError::Integrity);
             }
@@ -196,6 +205,39 @@ mod tests {
         fs::write(folder.join("a.txt"), "画面 A\r\n").unwrap();
         folder
     }
+    #[test]
+    fn actual_review_charge_rejects_a_batch_even_if_initial_stat_fits() {
+        let (f, root, source, id) = sample();
+        let review = f
+            .repo
+            .preview_dataset_image(&root, (id, 1), &source, false, 1, false)
+            .unwrap();
+        let observed = review.source_bytes();
+        assert!(observed > 1);
+        let accumulated = SOURCE_BYTES_LIMIT - (observed - 1);
+        // Model a one-byte grow between the cheap stat and the actual
+        // verified read, without allocating a half-GiB fixture.
+        assert_eq!(
+            charge_bytes(accumulated, observed - 1).unwrap(),
+            SOURCE_BYTES_LIMIT
+        );
+        assert!(matches!(
+            charge_bytes(accumulated, observed),
+            Err(IngestError::Feedback {
+                code: "local_folder_limit",
+                ..
+            })
+        ));
+        assert!(matches!(
+            charge_bytes(u64::MAX, 1),
+            Err(IngestError::Feedback {
+                code: "local_folder_limit",
+                ..
+            })
+        ));
+        assert!(f.repo.list_media().unwrap().is_empty());
+    }
+
     #[test]
     fn batch_reuses_one_original_and_never_removes_files_or_enters_subdirs() {
         let (mut f, root, path, id) = sample();

@@ -117,12 +117,76 @@ pub fn local_fixed_drive(path: &Path) -> io::Result<()> {
     }
 }
 
+// Volume capabilities must come from the pinned handle, not a drive letter
+// that might name the wrong volume or a mounted directory.
+#[allow(unsafe_code)]
+pub fn require_ntfs(file: &fs::File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+
+    let mut name = [0_u16; 261];
+    // SAFETY: the caller retains its File, and the only output is this
+    // correctly-sized, writable UTF-16 buffer. Other outputs are optional.
+    let success = unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    if success == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    check_ntfs_name(&name)
+}
+
+fn check_ntfs_name(name: &[u16]) -> io::Result<()> {
+    const NTFS: &[u16] = &[b'N' as u16, b'T' as u16, b'F' as u16, b'S' as u16, 0];
+    if name.starts_with(NTFS) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "Recovery handoff requires a verified NTFS volume",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_label_is_exact_not_a_prefix_or_family() {
+        for (filesystem, expected) in [
+            ("NTFS", true),
+            ("NTFSx", false),
+            ("FAT32", false),
+            ("exFAT", false),
+            ("ReFS", false),
+            ("", false),
+        ] {
+            let name: Vec<u16> = filesystem.encode_utf16().chain([0, 0]).collect();
+            assert_eq!(check_ntfs_name(&name).is_ok(), expected, "{filesystem}");
+        }
+        assert!(check_ntfs_name(&[78, 84, 70, 83]).is_err());
+    }
+}
+
 /// Move one already-open file into one already-open recovery directory. No
 /// replace, no pathname-based fallback, no delete, no cross-volume copy.
 /// Only fixed internal slot names; callers cannot supply a path or DOS device.
 #[allow(unsafe_code)]
-pub fn handoff_to_slot(file: &fs::File, directory: &fs::File, caption: bool) -> io::Result<()> {
+pub fn handoff_image_to_slot(file: &fs::File, directory: &fs::File) -> io::Result<()> {
     use std::{ffi::c_void, os::windows::io::AsRawHandle};
+
+    require_ntfs(file)?;
+    require_ntfs(directory)?;
 
     // The hosted Windows runner returned ERROR_INVALID_PARAMETER for the
     // handle-relative Win32 FileRenameInfo request. Do not fall back to an
@@ -198,11 +262,7 @@ pub fn handoff_to_slot(file: &fs::File, directory: &fs::File, caption: bool) -> 
         return Err(ErrorKind::Unsupported.into());
     }
 
-    let slot = if caption {
-        "source-caption"
-    } else {
-        "source-image"
-    };
+    let slot = "source-image";
     let mut info = Box::new(Rename {
         replace: 0,
         root: directory.as_raw_handle(),

@@ -1,6 +1,8 @@
 //! Manual Windows handoff: neither a successful copy nor a matching source hash
 //! alone authorizes removing an external name. Retain the original NTFS files
-//! (including metadata/streams) in source-volume recovery slots. Never unlink.
+//! (including metadata/streams) on the source volume. Only rename the image:
+//! the sibling TXT stays in place, since other writers can create nearby names
+//! after any directory scan. Never unlink.
 use super::*;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +18,17 @@ const BACKUP: u32 = 0x0200_0000;
 const NOFOLLOW: u32 = 0x0020_0000;
 const DELETE: u32 = 0x0001_0000;
 const GENERIC_READ: u32 = 0x8000_0000;
+const MAX_IMAGE_BYTES: u64 = 64 << 20;
+const MAX_CAPTION_BYTES: u64 = 64 << 10;
+
+fn require_ntfs(file: &File) -> Result<()> {
+    bdm_windows_fs::require_ntfs(file).map_err(|_| {
+        err(
+            "move_requires_ntfs",
+            "Handoff requires verified NTFS source and library volumes. Use copy.",
+        )
+    })
+}
 
 fn id(file: &File, directory: bool) -> Result<Id> {
     let m = storage(file.metadata())?;
@@ -94,6 +107,7 @@ fn dirs(path: &Path) -> Result<Vec<File>> {
                 .custom_flags(BACKUP | NOFOLLOW)
                 .open(current),
         )?;
+        require_ntfs(&file)?;
         id(&file, true)?;
         chain.push(file);
     }
@@ -108,6 +122,10 @@ struct Stamp {
 }
 
 fn input(path: &Path, moving: bool) -> Result<(File, Stamp)> {
+    stamp_input(path, moving, None)
+}
+
+fn stamp_input(path: &Path, moving: bool, caption_len: Option<u64>) -> Result<(File, Stamp)> {
     let mut file = storage(
         File::options()
             .access_mode(GENERIC_READ | if moving { DELETE } else { 0 })
@@ -115,13 +133,25 @@ fn input(path: &Path, moving: bool) -> Result<(File, Stamp)> {
             .custom_flags(NOFOLLOW)
             .open(path),
     )?;
+    require_ntfs(&file)?;
     let before = id(&file, false)?;
     let len = storage(file.metadata())?.len();
-    if len > 64 << 20 {
+    if let Some(expected) = caption_len {
+        if len != expected || len > MAX_CAPTION_BYTES {
+            return Err(err(
+                "move_caption_changed",
+                "The source TXT size changed or exceeds 64 KiB. Inspect again or copy.",
+            ));
+        }
+    } else if len > MAX_IMAGE_BYTES {
         return Err(IngestError::Integrity);
     }
+    // The caption handle denies write/delete sharing. The exact length was
+    // checked before the first byte and is rechecked after reading; don't
+    // consume even one byte beyond the reviewed limit for text.
+    let stream_cap = if caption_len.is_some() { len } else { len + 1 };
     let mut hash = Sha256::new();
-    if storage(io::copy(&mut (&mut file).take(len + 1), &mut hash))? != len
+    if storage(io::copy(&mut (&mut file).take(stream_cap), &mut hash))? != len
         || id(&file, false)? != before
         || storage(file.metadata())?.len() != len
     {
@@ -152,6 +182,7 @@ impl MoveReview {
 #[derive(Debug, PartialEq, Eq)]
 pub enum MoveState {
     Quarantined,
+    ImageQuarantinedCaptionRetained,
     RecoveryRequired,
 }
 #[derive(Debug)]
@@ -176,7 +207,7 @@ fn metadata_file(path: &Path) -> Result<File> {
     )
 }
 
-fn checked_txt(image: &Path, caption: Option<&str>, moving: bool) -> Result<Option<(File, Stamp)>> {
+fn checked_txt(image: &Path, caption: Option<&str>) -> Result<Option<(File, Stamp)>> {
     let path = image.with_extension("txt");
     if caption.is_none() {
         return match fs::symlink_metadata(&path) {
@@ -187,8 +218,8 @@ fn checked_txt(image: &Path, caption: Option<&str>, moving: bool) -> Result<Opti
             )),
         };
     }
-    let (file, stamp) = input(&path, moving)?;
     let content = caption.unwrap_or_default();
+    let (file, stamp) = stamp_input(&path, false, Some(content.len() as u64))?;
     if stamp.sha256 != format!("{:x}", Sha256::digest(content.as_bytes()))
         || stamp.len != content.len() as u64
     {
@@ -260,7 +291,7 @@ impl SqliteCatalog {
         if image.sha256 != copy.sha256 || image.len != copy.bytes {
             return Err(IngestError::Integrity);
         }
-        let txt = checked_txt(&copy.path, copy.caption.as_deref(), false)?.map(|p| p.1);
+        let txt = checked_txt(&copy.path, copy.caption.as_deref())?.map(|p| p.1);
         Ok(MoveReview {
             copy,
             parent: ending(&source_dirs)?,
@@ -271,6 +302,14 @@ impl SqliteCatalog {
     }
 
     pub fn move_dataset_image(&mut self, plan: MoveReview) -> Result<MoveReceipt> {
+        self.move_dataset_image_after_prepare(plan, || Ok(()))
+    }
+
+    fn move_dataset_image_after_prepare(
+        &mut self,
+        plan: MoveReview,
+        after_prepare: impl FnOnce() -> Result<()>,
+    ) -> Result<MoveReceipt> {
         let path = &plan.copy.path;
         let parent = path.parent().ok_or(IngestError::Integrity)?;
         let source_dirs = dirs(parent)?;
@@ -282,7 +321,7 @@ impl SqliteCatalog {
         // Copy first. Any later failure leaves the managed member and source
         // intact unless a journaled, recoverable handoff has already started.
         let (checked_image, reviewed) = input(path, false)?;
-        let checked_caption = checked_txt(path, plan.copy.caption.as_deref(), false)?;
+        let checked_caption = checked_txt(path, plan.copy.caption.as_deref())?;
         if reviewed != plan.image || checked_caption.as_ref().map(|p| &p.1) != plan.txt.as_ref() {
             return Err(IngestError::Integrity);
         }
@@ -327,7 +366,7 @@ impl SqliteCatalog {
             }
         }
         let (image, stamp) = input(path, true)?;
-        let txt = checked_txt(path, plan.copy.caption.as_deref(), true)?;
+        let txt = checked_txt(path, plan.copy.caption.as_deref())?;
         if stamp != plan.image || txt.as_ref().map(|p| &p.1) != plan.txt.as_ref() {
             return Err(IngestError::Integrity);
         }
@@ -358,34 +397,22 @@ impl SqliteCatalog {
         )?;
         let intent = json!({"version":1,"platform":"windows","media_id":media_id,"dataset_id":plan.copy.dataset_id,
             "source_parent":plan.parent,"recovery_directory":holding_id,"image":{"name":path.file_name().and_then(|n|n.to_str()).ok_or(IngestError::Integrity)?,"slot":"source-image","stamp":plan.image},
-            "caption":plan.txt.as_ref().map(|stamp|json!({"name":path.with_extension("txt").file_name().and_then(|n|n.to_str()),"slot":"source-caption","stamp":stamp}))});
+            "caption":plan.txt.as_ref().map(|stamp|json!({"name":path.with_extension("txt").file_name().and_then(|n|n.to_str()),"disposition":"retained_in_place","stamp":stamp}))});
         storage(serde_json::to_writer(&mut journal, &intent))?;
         storage(journal.flush())?;
         storage(journal.sync_all())?;
-        // Never use remove_file, MoveFileEx(copy_allowed), or rename by path as
-        // a fallback. A partial pair remains entirely on the source disk.
-        let moved_image = bdm_windows_fs::handoff_to_slot(&image, directory, false);
+        // Never remove or rename a TXT: checking the folder above cannot
+        // prevent a concurrent program from adding another same-stem entry.
+        // The reviewed TXT handle only has read access and stays held here.
+        after_prepare()?;
+        let moved = bdm_windows_fs::handoff_image_to_slot(&image, directory);
         #[cfg(test)]
-        if let Err(error) = &moved_image {
+        if let Err(error) = &moved {
             eprintln!(
                 "windows intake: image handoff; OS code {:?}",
                 error.raw_os_error()
             );
         }
-        let moved = moved_image.and_then(|()| {
-            if let Some((file, _)) = &txt {
-                let moved_caption = bdm_windows_fs::handoff_to_slot(file, directory, true);
-                #[cfg(test)]
-                if let Err(error) = &moved_caption {
-                    eprintln!(
-                        "windows intake: caption handoff; OS code {:?}",
-                        error.raw_os_error()
-                    );
-                }
-                moved_caption?;
-            }
-            Ok(())
-        });
         let verified_slots = || -> Result<()> {
             if ending(&dirs(&recovery_dir)?)? != holding_id
                 || id(
@@ -396,11 +423,7 @@ impl SqliteCatalog {
                 return Err(IngestError::Integrity);
             }
             if let Some((_, txt_stamp)) = &txt {
-                if id(
-                    &storage(File::open(recovery_dir.join("source-caption")))?,
-                    false,
-                )? != txt_stamp.identity
-                {
+                if id(&metadata_file(&path.with_extension("txt"))?, false)? != txt_stamp.identity {
                     return Err(IngestError::Integrity);
                 }
             }
@@ -411,17 +434,17 @@ impl SqliteCatalog {
             #[cfg(test)]
             if check.is_err() {
                 eprintln!(
-                    "windows intake: post-handoff slot verification; image={}, caption={}",
+                    "windows intake: post-handoff verification; image={}, retained caption={}",
                     recovery_dir.join("source-image").is_file(),
-                    recovery_dir.join("source-caption").is_file()
+                    path.with_extension("txt").is_file()
                 );
             }
             check.is_ok()
         };
-        let state = if verified {
-            MoveState::Quarantined
-        } else {
-            MoveState::RecoveryRequired
+        let state = match (verified, txt.is_some()) {
+            (true, false) => MoveState::Quarantined,
+            (true, true) => MoveState::ImageQuarantinedCaptionRetained,
+            (false, _) => MoveState::RecoveryRequired,
         };
         drop(tx);
         Ok(MoveReceipt {
@@ -448,20 +471,24 @@ mod tests {
             .unwrap();
         assert!(source.is_file());
         let receipt = f.repo.move_dataset_image(p).unwrap();
-        assert_eq!(receipt.state, MoveState::Quarantined);
-        assert!(!source.exists() && !source.with_extension("txt").exists());
+        assert_eq!(receipt.state, MoveState::ImageQuarantinedCaptionRetained);
+        assert!(!source.exists());
+        assert!(source.with_extension("txt").is_file());
+        assert!(!receipt.recovery_dir.join("source-caption").exists());
         assert_eq!(
             fs::read(receipt.recovery_dir.join("source-image")).unwrap(),
             bytes
         );
         assert_eq!(
-            fs::read_to_string(receipt.recovery_dir.join("source-caption")).unwrap(),
+            fs::read_to_string(source.with_extension("txt")).unwrap(),
             "单元测试\r\n"
         );
         let intent: Value =
             serde_json::from_slice(&fs::read(receipt.recovery_dir.join("intent.json")).unwrap())
                 .unwrap();
         assert_eq!(intent["media_id"], receipt.media_id);
+        assert_eq!(intent["caption"]["disposition"], "retained_in_place");
+        assert!(intent["caption"].get("slot").is_none());
         assert_eq!(
             intent["image"]["stamp"]["sha256"],
             format!("{:x}", Sha256::digest(&bytes))
@@ -538,20 +565,17 @@ mod tests {
             .preview_dataset_move(&root, (dataset, 1), &picture, true, 1)
             .unwrap();
         let receipt = repo.move_dataset_image(plan).unwrap();
-        assert_eq!(receipt.state, MoveState::Quarantined);
-        assert!(!picture.exists() && !picture.with_extension("txt").exists());
+        assert_eq!(receipt.state, MoveState::ImageQuarantinedCaptionRetained);
+        assert!(!picture.exists());
+        assert!(picture.with_extension("txt").is_file());
+        assert!(!receipt.recovery_dir.join("source-caption").exists());
         assert!(
             input(&receipt.recovery_dir.join("source-image"), false)
                 .unwrap()
                 .1
                 == before
         );
-        assert!(
-            input(&receipt.recovery_dir.join("source-caption"), false)
-                .unwrap()
-                .1
-                == before_txt
-        );
+        assert!(input(&picture.with_extension("txt"), false).unwrap().1 == before_txt);
         drop(repo);
         let mut repo = SqliteCatalog::connect_existing(&dbpath, true).unwrap();
         assert_eq!(repo.list_media().unwrap().len(), 1);
@@ -582,10 +606,83 @@ mod tests {
         let dir = dirs.last().unwrap();
         let (file, _stamp) = input(&source, true).unwrap();
         fs::write(holding.join("source-image"), "occupant").unwrap();
-        let error = bdm_windows_fs::handoff_to_slot(&file, dir, false).unwrap_err();
+        let error = bdm_windows_fs::handoff_image_to_slot(&file, dir).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error:?}");
         assert!(source.is_file());
         assert_eq!(fs::read(holding.join("source-image")).unwrap(), b"occupant");
+    }
+
+    #[test]
+    fn caption_stamp_refuses_oversize_or_changed_length_and_accepts_exact_maximum() {
+        let (_f, _root, source, _id) = sample();
+        let txt = source.with_extension("txt");
+        let bytes = vec![b'a'; MAX_CAPTION_BYTES as usize];
+        fs::write(&txt, &bytes).unwrap();
+        let (_, stamp) = stamp_input(&txt, false, Some(MAX_CAPTION_BYTES)).unwrap();
+        assert_eq!(stamp.len, MAX_CAPTION_BYTES);
+        assert_eq!(stamp.sha256, format!("{:x}", Sha256::digest(&bytes)));
+        assert!(matches!(
+            stamp_input(&txt, false, Some(1)),
+            Err(IngestError::Feedback {
+                code: "move_caption_changed",
+                ..
+            })
+        ));
+        let too_large = vec![b'b'; MAX_CAPTION_BYTES as usize + 1];
+        fs::write(&txt, &too_large).unwrap();
+        assert!(matches!(
+            stamp_input(&txt, false, Some(MAX_CAPTION_BYTES + 1)),
+            Err(IngestError::Feedback {
+                code: "move_caption_changed",
+                ..
+            })
+        ));
+        assert_eq!(fs::read(&txt).unwrap(), too_large);
+    }
+
+    #[test]
+    fn late_shared_stem_keeps_caption_and_an_unrelated_file_at_original_paths() {
+        let (mut f, root, source, dataset) = sample();
+        let txt = source.with_extension("txt");
+        let unrelated = source.with_extension("psd");
+        let caption = "Caption shared after final review\r\n";
+        fs::write(&txt, caption).unwrap();
+        let (_, before) = input(&txt, false).unwrap();
+        let plan = f
+            .repo
+            .preview_dataset_move(&root, (dataset, 1), &source, true, 1)
+            .unwrap();
+        let receipt = f
+            .repo
+            .move_dataset_image_after_prepare(plan, || {
+                storage(fs::write(
+                    &unrelated,
+                    b"another editing tool owns this name",
+                ))
+            })
+            .unwrap();
+        assert_eq!(receipt.state, MoveState::ImageQuarantinedCaptionRetained);
+        assert!(!source.exists());
+        assert_eq!(
+            fs::read(&unrelated).unwrap(),
+            b"another editing tool owns this name"
+        );
+        assert_eq!(fs::read(&txt).unwrap(), caption.as_bytes());
+        assert!(input(&txt, false).unwrap().1 == before);
+        assert!(!receipt.recovery_dir.join("source-caption").exists());
+        assert_eq!(
+            f.repo
+                .dataset(
+                    &root,
+                    Command::MemberText {
+                        dataset_id: dataset,
+                        media_id: receipt.media_id,
+                        kind: TextKind::Caption,
+                    }
+                )
+                .unwrap()["effective_text"],
+            caption
+        );
     }
 
     #[test]
