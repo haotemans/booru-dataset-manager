@@ -189,7 +189,7 @@ fn initialized(db: &Connection, write: bool) -> Result<bool> {
     // process. Never mutate a future schema or assume FK cascading is active.
     let version: i64 = storage(db.pragma_query_value(None, "user_version", |r| r.get(0)))?;
     let fks: bool = storage(db.pragma_query_value(None, "foreign_keys", |r| r.get(0)))?;
-    if version != 7 || !fks {
+    if version != crate::catalog::SCHEMA_VERSION || !fks {
         return Err(incompatible());
     }
     let mut present = 0;

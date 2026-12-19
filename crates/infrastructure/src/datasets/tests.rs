@@ -60,6 +60,27 @@ fn files(root: &Path) -> BTreeSet<PathBuf> {
 }
 
 #[test]
+fn dataset_schema_fence_uses_current_catalog_version_and_rejects_future_changes() {
+    let (f, root, item) = with_member();
+    let writer = host(&f, &root, true);
+    let created = ok(
+        &writer,
+        json!({"action":"create","metadata":{"name":"dataset before schema change"}}),
+    );
+    let id = created["dataset_id"].as_i64().unwrap();
+    let edit = json!({"action":"members","dataset_id":id,"expected_revision":1,"add":[item.id]});
+    let db = &f.repo.connection;
+    let version: i64 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, crate::catalog::SCHEMA_VERSION);
+    db.pragma_update(None, "user_version", version + 1).unwrap();
+    denied(&writer, edit.clone(), "dataset_schema_mismatch");
+    db.pragma_update(None, "user_version", version).unwrap();
+    assert_eq!(ok(&writer, edit)["changed_count"], 1);
+}
+
+#[test]
 fn one_original_in_a_hundred_sets_survives_copy_removal_and_delete() {
     let (mut f, root, item) = with_member();
     let originals = files(&root);
