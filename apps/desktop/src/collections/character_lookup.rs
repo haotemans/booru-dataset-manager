@@ -133,7 +133,10 @@ impl BdmApp {
         self.query.clear();
         self.selected_media.clear();
         self.review_filter = 0;
+        self.source_filter = 0;
+        self.minimum_only = false;
         self.page_number = 0;
+        self.resume_browse();
     }
 }
 

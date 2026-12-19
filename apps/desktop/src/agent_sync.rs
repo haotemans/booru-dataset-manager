@@ -90,6 +90,7 @@ impl BdmApp {
     }
 
     pub(crate) fn reset_catalog_projection(&mut self) {
+        self.browse = Default::default();
         self.close_original_preview();
         if self.agent_sync.cursor.is_some() || !self.library.media.is_empty() {
             self.cancel_ingestion();
@@ -141,6 +142,7 @@ impl BdmApp {
         cursor: DesktopCursor,
         rejected: BTreeSet<usize>,
     ) {
+        self.browse.snapshot_reloaded();
         for id in &self.agent_sync.queued {
             self.pending_deletion.remove(id);
         }
@@ -418,6 +420,7 @@ impl BdmApp {
         rows: BTreeMap<usize, Option<DesktopMedia>>,
         covers: BTreeMap<usize, Option<usize>>,
     ) {
+        self.browse.changed(rows.keys().copied());
         let mut removed = BTreeSet::new();
         for (id, row) in rows {
             #[cfg(test)]
