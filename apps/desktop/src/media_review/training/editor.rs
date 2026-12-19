@@ -154,7 +154,8 @@ impl Editor {
                 return true;
             }
             let mut discard = false;
-            egui::Window::new("放弃未保存的人物区域修改？")
+            let mut save = false;
+            egui::Window::new("离开人物区域编辑？")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
@@ -165,8 +166,18 @@ impl Editor {
                             self.confirm_discard = false;
                         }
                         discard = ui.button("放弃修改").clicked();
+                        save = ui
+                            .add_enabled(
+                                current && self.saving.is_none(),
+                                egui::Button::new("校验并保存"),
+                            )
+                            .clicked();
                     });
                 });
+            if save {
+                self.confirm_discard = false;
+                self.save(ctx);
+            }
             return !discard;
         }
         if escape && self.saving.is_none() {
@@ -468,6 +479,12 @@ mod tests {
         };
         let editor = app.media_review.region_editor.as_mut().unwrap();
         editor.rows[0].caption = "人工修订".into();
+        app.open_review_order(2, vec![2, 3]); // alternate review entry must not wipe the open editor
+        assert!(matches!(app.dialog, Some(crate::app::Dialog::Media(3))));
+        assert_eq!(
+            app.media_review.region_editor.as_ref().unwrap().rows[0].caption,
+            "人工修订"
+        );
         escape(&mut app);
         assert!(
             app.media_review.region_editor.is_some(),

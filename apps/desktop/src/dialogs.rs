@@ -7,7 +7,7 @@ use crate::{
 use eframe::egui::{self, vec2, Color32, RichText, Sense};
 
 impl BdmApp {
-    fn finish_media_exit(&mut self, id: usize) {
+    pub(crate) fn finish_media_exit(&mut self, id: usize) {
         self.clear_review_original();
         self.media_review.reset_canvas();
         self.image_editor.discard();
@@ -25,37 +25,7 @@ impl BdmApp {
         // Never feed navigation shortcuts or clicks through the confirmation to the canvas.
         if let Some((from, next)) = self.image_editor.pending_exit.take() {
             if matches!(dialog, Dialog::Media(id) if from == id) {
-                let mut stay =
-                    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-                let mut discard = false;
-                egui::Window::new("有尚未保存的图片编辑")
-                    .id(egui::Id::new("review_discard_edits"))
-                    .order(egui::Order::Foreground)
-                    .collapsible(false)
-                    .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                    .show(ctx, |ui| {
-                        ui.label(self.media_name(from));
-                        ui.label("离开将丢弃未保存的裁剪、蒙版或修复预览。");
-                        ui.horizontal(|ui| {
-                            stay |= ui.button("继续编辑").clicked();
-                            let button = ui.button("放弃编辑并离开");
-                            #[cfg(test)]
-                            {
-                                self.image_editor.discard_button = Some(button.rect);
-                            }
-                            discard = button.clicked();
-                        });
-                    });
-                if discard && !stay {
-                    self.dialog = next;
-                    self.finish_media_exit(from);
-                } else {
-                    if !stay {
-                        self.image_editor.pending_exit = Some((from, next));
-                    }
-                    self.dialog = Some(dialog);
-                }
+                self.confirm_editor_exit(ctx, from, next);
                 return;
             }
         }

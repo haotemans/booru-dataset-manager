@@ -2983,7 +2983,9 @@ mod tests {
         assert_eq!(app.media_review.view.pan, egui::Vec2::ZERO);
         app.open_media(2);
         frame(&ctx, &mut app, size, Vec::new());
-        assert!(app.image_editor.crop.selection.is_none());
+        assert_eq!(app.image_editor.crop.selection, Some(resized));
+        assert!(matches!(app.dialog, Some(Dialog::Media(3))));
+        assert!(app.image_editor.pending_exit.is_some());
     }
     #[test]
     fn grouped_display_preserves_all_terms_and_recognizes_spaced_ordinary_labels() {

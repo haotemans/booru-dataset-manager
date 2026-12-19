@@ -29,12 +29,27 @@ impl BdmApp {
 
     pub(crate) fn open_review_order(&mut self, id: usize, order: Vec<usize>) {
         crate::diagnostics::event(format!("review_open media={id}"));
+        if !order.contains(&id) {
+            return;
+        }
+        if let Some(Dialog::Media(current)) = self.dialog {
+            // A new entry from gallery/search must obey the same guard as the
+            // previous/next buttons. Never reset a region editor under its draft.
+            if self.media_review.region_editor_open() {
+                return;
+            }
+            if current != id && self.image_editor.has_draft(current) {
+                if self.image_editor.pending_exit.is_none() {
+                    self.image_editor.pending_exit = Some((current, Some(Dialog::Media(id))));
+                    self.image_editor.next_order = Some(order);
+                }
+                return;
+            }
+        }
         self.form_error.clear();
         self.media_review.reset_canvas();
         self.review_order = order;
-        if self.review_order.contains(&id) {
-            self.dialog = Some(Dialog::Media(id));
-        }
+        self.dialog = Some(Dialog::Media(id));
     }
 
     pub(crate) fn review_media(&self, id: usize) -> Option<&crate::model::Media> {
