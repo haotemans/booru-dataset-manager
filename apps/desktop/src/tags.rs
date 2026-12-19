@@ -1,4 +1,5 @@
 mod private_import;
+mod standard;
 use crate::{app::BdmApp, model::*, theme::*, widgets::*};
 use eframe::egui::{self, vec2, RichText, Sense};
 use std::{
@@ -103,6 +104,7 @@ impl TagSummary {
 
 #[derive(Default)]
 pub struct TagPageState {
+    standard: standard::State,
     private_input: String,
     private_import: Option<private_import::Draft>,
     private_status: Option<String>,
@@ -221,6 +223,13 @@ impl BdmApp {
                     self.workflows.error = Some(e);
                 }
             }
+            egui::CollapsingHeader::new("Danbooru 标准词库").show(ui, |ui| {
+                self.tags.standard.show(
+                    ui,
+                    &crate::paths::project_root(),
+                    self.catalog.path.as_deref(),
+                )
+            });
             egui::CollapsingHeader::new("私人视觉词")
                 .show(ui, |ui| {
                     ui.label("仅确认画面中可观察到的普通用词，不用于画师或角色身份。移除词条不会更改已有标注。");

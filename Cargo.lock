@@ -220,6 +220,7 @@ dependencies = [
  "bdm-ports",
  "bdm-webp-preview",
  "bdm-windows-fs",
+ "chrono",
  "fs2",
  "image",
  "jpeg-decoder",

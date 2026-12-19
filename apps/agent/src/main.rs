@@ -10,6 +10,7 @@ mod dataset_recipe;
 mod dataset_split;
 mod offline_snapshot;
 mod remote;
+mod standard_tags;
 mod vision_run;
 mod watch;
 
@@ -23,6 +24,7 @@ Read-only remote: remote-read --host bdm-ALIAS --input FILE|- [--output ABS_JPEG
 Read-only: changes (one page), watch (JSONL stream); same --input {\"after\":0,\"limit\":64}.
 Catalog health: catalog_health scans SQLite metadata on request (no image reads).
 Offline dataset partition (no database required): bdm dataset-split --input FILE|-
+Danbooru standard dictionary: bdm standard-tags status|lookup|sync|abandon --root ABS_APP_DIR [--name TAG | --pages 1..32] [--full] [--allow-writes]
 Offline training recipe (no database required): bdm dataset-recipe --recipe FILE --manifest FILE
 Offline snapshot (existing disjoint absolute directories required):
   bdm snapshot-create --approved-export ABS_DIR --store ABS_DIR
@@ -69,6 +71,10 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     }
     if operation == "dataset-recipe" {
         dataset_recipe::run(args)?;
+        return Ok(true);
+    }
+    if operation == "standard-tags" {
+        standard_tags::run(args)?;
         return Ok(true);
     }
     if operation == "dataset-split" {

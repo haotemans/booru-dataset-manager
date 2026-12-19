@@ -1,4 +1,5 @@
 //! Fixed-origin metadata and bounded original-media transfer; credentials stay on API origin.
+pub mod standard;
 use bdm_domain::catalog::SourceTag;
 use bdm_ports::{CatalogError, IngestError, MediaProvider, SourceCredentials, TagProvider};
 use reqwest::blocking::Client;
