@@ -93,3 +93,85 @@ pub fn show_desktop_error(message: &str) {
         )
     };
 }
+
+/// Read the active per-user WinINET proxy server and bypass list when enabled.
+#[allow(unsafe_code)]
+pub fn system_proxy_settings() -> Option<(String, Option<String>)> {
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD,
+    };
+
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let enable_name: Vec<u16> = "ProxyEnable".encode_utf16().chain([0]).collect();
+    let mut enabled: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `subkey` and `enable_name` are NUL-terminated UTF-16 slices that
+    // outlive the synchronous call, and `enabled` is a 4-byte stack `u32`.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            enable_name.as_ptr(),
+            RRF_RT_REG_DWORD | RRF_RT_REG_BINARY,
+            std::ptr::null_mut(),
+            (&mut enabled as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    if status != 0 || size != 4 || enabled == 0 {
+        return None;
+    }
+    let server = read_registry_string(&subkey, "ProxyServer")?;
+    if server.trim().is_empty() {
+        return None;
+    }
+    let bypass = read_registry_string(&subkey, "ProxyOverride");
+    let bypass = bypass.filter(|s| !s.trim().is_empty());
+    Some((server, bypass))
+}
+
+#[allow(unsafe_code)]
+fn read_registry_string(subkey: &[u16], value_name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+
+    let name: Vec<u16> = value_name.encode_utf16().chain([0]).collect();
+    let mut bytes: u32 = 0;
+    // SAFETY: passing a null buffer queries only the required byte length.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut bytes,
+        )
+    };
+    if status != 0 || bytes == 0 || bytes > 16 * 1024 {
+        return None;
+    }
+    let mut units = vec![0u16; (bytes as usize).div_ceil(2) + 1];
+    let mut cap = (units.len() * 2) as u32;
+    // SAFETY: `units` owns `cap` writable bytes for the duration of the call.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            units.as_mut_ptr().cast(),
+            &mut cap,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let len = (cap as usize / 2).min(units.len());
+    let end = units[..len].iter().position(|&ch| ch == 0).unwrap_or(len);
+    Some(String::from_utf16_lossy(&units[..end]))
+}

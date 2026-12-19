@@ -321,7 +321,7 @@ impl BdmApp {
                 self.collection_delete_mode = true;
             }
         }
-        for (kind, label) in [("download", "导出"), ("spark", "优化"), ("layers", "去重")] {
+        for (kind, label) in [("export", "导出"), ("wand", "优化"), ("layers", "去重")] {
             if icon_button(ui, kind, label, false).clicked() {
                 self.open_action(label);
             }

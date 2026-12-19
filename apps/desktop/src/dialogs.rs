@@ -55,7 +55,7 @@ impl BdmApp {
                 if self.demo || self.is_capture() {
                     "确认删除示例"
                 } else {
-                    "核对回收清单"
+                    "移入回收站"
                 }
             }
             Dialog::DeleteCollections(scope) => match scope.page {
@@ -420,7 +420,7 @@ impl BdmApp {
                     )
                 ) && tool_button(ui, "settings", "打开 Gelbooru 来源设置", false).clicked()
                 {
-                    self.navigate(Page::Settings);
+                    self.open_settings_section(crate::pages::SettingsSection::Sources);
                     return true;
                 }
                 ui.hyperlink_to("在浏览器中检查 Gelbooru", "https://gelbooru.com/");
@@ -771,7 +771,7 @@ impl BdmApp {
                 ui.add_space(6.0);
                 icon_label(
                     ui,
-                    "spark",
+                    "wand",
                     "自然语言 + Danbooru 标签 + 文字 BBox + 美学评分",
                     "每张图片只调用一次多模态模型，同步产出单行英文描述与无下划线 Danbooru 视觉标签（涵盖人物、动作、服饰、场景、构图、光影、画风、细节及文字框），画师与角色名在本地强保护拼接。美学评分共用本次上传，会增加输出 Token 用量。",
                 );

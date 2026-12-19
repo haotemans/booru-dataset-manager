@@ -14,6 +14,7 @@ pub mod export;
 pub mod gelbooru;
 pub mod ingest;
 pub mod modelscope;
+mod net_proxy;
 pub mod pixiv;
 pub mod providers;
 pub mod remote;

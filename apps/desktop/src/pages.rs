@@ -8,6 +8,87 @@ use crate::{
 };
 use eframe::egui::{self, vec2, Color32, RichText, Sense};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SettingsSection {
+    #[default]
+    Storage,
+    Sources,
+    Download,
+    Viewing,
+    Editing,
+    Models,
+}
+
+impl SettingsSection {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Storage,
+        Self::Sources,
+        Self::Download,
+        Self::Viewing,
+        Self::Editing,
+        Self::Models,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Storage => "存储",
+            Self::Sources => "来源与账号",
+            Self::Download => "下载",
+            Self::Viewing => "查看",
+            Self::Editing => "编辑与文本",
+            Self::Models => "模型与关于",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SettingsUi {
+    pub(crate) section: SettingsSection,
+    pub(crate) root_error: Option<&'static str>,
+    pub(crate) model_error: Option<&'static str>,
+}
+
+fn settings_nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 34.0));
+    let response = ui.interact(
+        rect,
+        egui::Id::new(("bdm_settings_section", label)),
+        Sense::click(),
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            label,
+        )
+    });
+    if selected {
+        ui.painter().rect_filled(rect.shrink(1.0), 6.0, SOFT);
+    } else if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect.shrink(1.0), 6.0, NAV);
+    }
+    if response.has_focus() {
+        ui.painter()
+            .rect_stroke(rect.shrink(1.0), 6.0, egui::Stroke::new(1.5_f32, ACCENT));
+    }
+    let color = if selected {
+        ACCENT
+    } else if response.hovered() {
+        INK
+    } else {
+        MUTED
+    };
+    ui.painter().text(
+        egui::pos2(rect.left() + 12.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.5),
+        color,
+    );
+    response
+}
+
 impl BdmApp {
     pub fn dashboard(&mut self, ui: &mut egui::Ui) {
         let count = self
@@ -398,302 +479,323 @@ impl BdmApp {
     }
 
     pub fn settings_page(&mut self, ui: &mut egui::Ui) {
-        let max_width = ui.available_width().min(840.0);
-        ui.allocate_ui_with_layout(
-            vec2(max_width, 0.0),
-            egui::Layout::top_down(egui::Align::LEFT),
-            |ui| {
-                ui.set_width(max_width);
-                if !self.demo && !self.is_capture() {
-                    self.storage.card(ui, self.catalog.path.as_deref(), &self.prefs.root);
-                    ui.add_space(12.0);
-                    self.remote.card(ui);
-                    ui.add_space(12.0);
-                }
-                self.modelscope_settings_card(ui);
-                ui.add_space(12.0);
-                self.gelbooru_settings_card(ui);
-                ui.add_space(12.0);
-                card().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    egui::CollapsingHeader::new("Danbooru 来源设置")
-                        .default_open(matches!(
-                            self.prefs.download_source,
-                            bdm_domain::sources::DownloadSource::Danbooru
-                                | bdm_domain::sources::DownloadSource::Safebooru
-                        ))
-                        .show(ui, |ui| self.danbooru_settings_card(ui));
-                });
-                ui.add_space(12.0);
-                card().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    setting_header(ui, "image", "图片查看");
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let original = ui.checkbox(
-                            &mut self.prefs.auto_load_review_original,
-                            "审核时自动加载原图",
-                        );
-                        #[cfg(test)]
-                        {
-                            if std::mem::take(&mut self.ingest.reveal_original_setting) {
-                                original.scroll_to_me(Some(egui::Align::Center));
-                            }
-                            let hit = original.interact_rect.intersect(ui.clip_rect());
-                            self.ingest.original_setting_button =
-                                (original.enabled() && hit.is_positive()).then_some(hit);
-                        }
-                        original.on_hover_text(
-                            "默认使用缩略图。开启后，打开审核和切图自动加载原图；仍可手动切换。设置自动保存。",
-                        );
-                        let (rect, response) =
-                            ui.allocate_exact_size(vec2(110.0, 32.0), egui::Sense::hover());
-                        icon(
-                            ui,
-                            egui::Rect::from_center_size(
-                                rect.left_center() + vec2(14.0, 0.0),
-                                vec2(17.0, 17.0),
-                            ),
-                            "image",
-                            MUTED,
-                        );
-                        icon(
-                            ui,
-                            egui::Rect::from_center_size(rect.center(), vec2(13.0, 13.0)),
-                            "forward",
-                            if self.prefs.auto_load_review_original {
-                                ACCENT
-                            } else {
-                                MUTED
-                            },
-                        );
-                        icon(
-                            ui,
-                            egui::Rect::from_center_size(
-                                rect.right_center() - vec2(18.0, 0.0),
-                                vec2(29.0, 29.0),
-                            ),
-                            "image",
-                            if self.prefs.auto_load_review_original {
-                                ACCENT
-                            } else {
-                                MUTED
-                            },
-                        );
-                        response.on_hover_text(
-                            "缩略图 → 原图。裁剪和修复选区映射到原图，保存修改原图；缩放和平移只改变视图。",
-                        );
-                    });
-                });
-                ui.add_space(12.0);
-                card().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    setting_header(ui, "character", "角色关系");
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if tool_button(ui, "character", "角色关系设置", false).clicked() {
-                            self.dialog = Some(Dialog::CharacterRelations);
-                        }
-                    });
-                });
-                ui.add_space(12.0);
-                card().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    setting_header(ui, "tag", "文本姓名格式");
-                    ui.add_space(8.0);
-                    icon_label(
-                        ui,
-                        "lock",
-                        "姓名本地处理",
-                        "画师名和角色名不发送给 AI；本地合并到标签与自然语言，按画师、角色、描述排列，下划线转为空格。",
-                    );
-                    ui.add_space(12.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("画师名");
-                        egui::ComboBox::from_id_salt("artist_tag_format")
-                            .selected_text(self.prefs.artist_tag_format.artist_label())
-                            .show_ui(ui, |ui| {
-                                for format in [
-                                    ProtectedTagFormat::At,
-                                    ProtectedTagFormat::Plain,
-                                    ProtectedTagFormat::Typed,
-                                ] {
-                                    ui.selectable_value(
-                                        &mut self.prefs.artist_tag_format,
-                                        format,
-                                        format.artist_label(),
-                                    );
-                                }
-                            });
-                        ui.label("角色名");
-                        egui::ComboBox::from_id_salt("character_tag_format")
-                            .selected_text(self.prefs.character_tag_format.character_label())
-                            .show_ui(ui, |ui| {
-                                for format in
-                                    [ProtectedTagFormat::Plain, ProtectedTagFormat::Typed]
-                                {
-                                    ui.selectable_value(
-                                        &mut self.prefs.character_tag_format,
-                                        format,
-                                        format.character_label(),
-                                    );
-                                }
-                            });
-                    });
-                    ui.add_space(8.0);
-                    icon_label(
-                        ui,
-                        "text",
-                        "画师 → 角色 → 描述",
-                        "画师格式可选 @name、name 或 artist:name；角色可选 name 或 character:name。",
-                    );
-                });
-                ui.add_space(12.0);
-                card().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    setting_header(ui, "download", "下载范围");
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        badge(ui, "PNG", ACCENT);
-                        badge(ui, "JPEG", ACCENT);
-                        badge(ui, "WebP", ACCENT);
-                    })
-                    .response
-                    .on_hover_text(self.prefs.download_media.description());
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("最小短边");
-                        ui.add(
-                            egui::DragValue::new(&mut self.minimum_short_side_draft)
-                                .range(1..=bdm_domain::ingest::MAXIMUM_SHORT_SIDE)
-                                .suffix(" px"),
-                        );
-                        if icon_button(ui, "reset", "恢复默认", false).clicked() {
-                            self.minimum_short_side_draft =
-                                bdm_domain::ingest::default_minimum_short_side();
-                        }
-                        if icon_button(ui, "check", "保存下载设置", true).clicked() {
-                            match self.save_download_settings() {
-                                Ok(()) => self.notify(
-                                    ui.ctx(),
-                                    "下载设置已保存，下次新建下载任务时生效。",
-                                ),
-                                Err(error) => self.notify(ui.ctx(), error),
-                            }
-                        }
-                    });
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("已保存 ≥ {} px", self.prefs.minimum_short_side))
-                                .size(12.0)
-                                .color(MUTED),
-                        )
-                        .wrap(),
-                    )
-                    .on_hover_text(
-                        "默认 800 px。下载前筛选、下载后核验。修改用于新任务，继续旧任务沿用原阈值。",
-                    );
-                    ui.checkbox(
-                        &mut self.prefs.flatten_transparency,
-                        "下载时将透明图片自动转为白底",
-                    )
-                    .on_hover_text(
-                        "新建下载任务时生效；已下载文件不会被自动改写。关闭后保留原始透明通道。",
-                    );
-                });
-                ui.add_space(12.0);
-                card().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    setting_header(ui, "layers", "图片编辑");
-                    ui.add_space(8.0);
-                    ui.checkbox(&mut self.prefs.confirm_image_edits, "局部修复后二次确认")
-                        .on_hover_text("开启后局部修复先预览再保存；关闭后直接保存。裁剪在图片下方确认，原图另行保留。设置自动保存。");
-                });
-                ui.add_space(12.0);
-                card().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    setting_header(ui, "layers", "存储位置");
-                    ui.add_space(12.0);
-                    if let Some(path) = &self.catalog.path {
-                        ui.label(RichText::new("收藏记录位置").size(13.0).strong());
-                        ui.label(
-                            RichText::new(path.display().to_string())
-                                .size(12.0)
-                                .color(MUTED),
-                        );
-                        ui.add_space(12.0);
-                    }
-                    ui.label(RichText::new("托管根目录").size(13.0).strong());
-                    ui.add_sized(
-                        [ui.available_width().min(650.0), 36.0],
-                        egui::TextEdit::singleline(&mut self.root_draft)
-                            .hint_text(crate::paths::library_directory().display().to_string())
-                            .margin(vec2(12.0, 9.0)),
-                    );
-                    ui.add_space(12.0);
-                    if primary(ui, "保存").clicked() {
-                        let path = self.root_draft.trim();
-                        if !path.is_empty() && !std::path::Path::new(path).is_absolute() {
-                            self.notify(ui.ctx(), "请填写绝对路径，例如 D:\\BooruLibrary。");
-                        } else {
-                            self.prefs.root = path.into();
-                            self.log("INFO", "已保存工作空间路径偏好，未移动任何文件。");
-                            self.notify(ui.ctx(), "路径偏好已保存。");
+        #[cfg(test)]
+        if self.ingest.reveal_original_setting {
+            self.settings.section = SettingsSection::Viewing;
+        }
+        let nav_width = 160.0;
+        let gap = 28.0;
+        let content_width = (ui.available_width() - nav_width - gap).max(260.0);
+        let row = ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.allocate_ui_with_layout(
+                vec2(nav_width, 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.set_width(nav_width);
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for item in SettingsSection::ALL {
+                        let active = self.settings.section == item;
+                        if settings_nav_item(ui, item.label(), active).clicked() {
+                            self.settings.section = item;
                         }
                     }
-                });
-                ui.add_space(12.0);
-                card().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    section(ui, "视觉模型", "");
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("模型目录").size(13.0));
-                    ui.add_sized(
-                        [ui.available_width(), 36.0],
-                        egui::TextEdit::singleline(&mut self.model_draft)
-                            .hint_text("默认跟随托管根目录 models/")
-                            .margin(vec2(10.0, 9.0)),
-                    );
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if tool_button(ui, "check", "保存", false).clicked() {
-                            let path = self.model_draft.trim();
-                            if path.is_empty() || std::path::Path::new(path).is_absolute() {
-                                self.prefs.model_path = path.into();
-                                self.notify(ui.ctx(), "模型目录偏好已保存。");
-                            } else {
-                                self.notify(ui.ctx(), "模型目录需要使用绝对路径。");
-                            }
-                        }
-                        if ui
-                            .add_enabled_ui(
-                                !self.workflow_active() && !self.demo && !self.is_capture(),
-                                |ui| tool_button(ui, "download", "下载模型", false),
-                            )
-                            .inner
-                            .clicked()
-                        {
-                            if let Err(e) = self.start_model_download(ui.ctx()) {
-                                self.workflows.error = Some(e);
-                            }
-                        }
-                        ui.label(self.model_directory().display().to_string());
-                    });
-                    ui.add_space(5.0);
-                });
-                ui.add_space(12.0);
-                card().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        section(ui, "Booru Dataset Manager", "v0.1.0");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add_enabled(false, egui::Button::new("检查更新"))
-                                .on_hover_text("官方发布源与更新检查适配器尚未接入。");
-                        });
-                    });
-                });
-            },
+                },
+            );
+            ui.add_space(gap);
+            ui.allocate_ui_with_layout(
+                vec2(content_width, 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.set_width(content_width);
+                    match self.settings.section {
+                        SettingsSection::Storage => self.settings_storage_pane(ui),
+                        SettingsSection::Sources => self.settings_sources_pane(ui),
+                        SettingsSection::Download => self.settings_download_pane(ui),
+                        SettingsSection::Viewing => self.settings_viewing_pane(ui),
+                        SettingsSection::Editing => self.settings_editing_pane(ui),
+                        SettingsSection::Models => self.settings_models_pane(ui),
+                    }
+                },
+            );
+        });
+        let rect = row.response.rect;
+        let divider_x = rect.left() + nav_width + 12.0;
+        ui.painter().line_segment(
+            [
+                egui::pos2(divider_x, rect.top()),
+                egui::pos2(divider_x, rect.bottom()),
+            ],
+            egui::Stroke::new(1.0_f32, LINE),
         );
+    }
+
+    fn settings_storage_pane(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("存储位置").size(14.0).strong());
+        ui.add_space(10.0);
+        if let Some(path) = &self.catalog.path {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("收藏记录").color(MUTED));
+                ui.label(path.display().to_string());
+            });
+            ui.add_space(8.0);
+        }
+        let root_hint =
+            "新写入使用的图库目录；修改后不会自动移动已有文件。按 Enter 或移开焦点自动保存。";
+        ui.label("托管根目录").on_hover_text(root_hint);
+        ui.add_space(4.0);
+        let edit = ui
+            .add_sized(
+                [ui.available_width(), 36.0],
+                egui::TextEdit::singleline(&mut self.root_draft)
+                    .hint_text(crate::paths::library_directory().display().to_string())
+                    .margin(vec2(12.0, 9.0)),
+            )
+            .on_hover_text(root_hint);
+        if edit.changed() && self.settings.root_error.is_some() {
+            let trimmed = self.root_draft.trim();
+            if trimmed.is_empty() || std::path::Path::new(trimmed).is_absolute() {
+                self.settings.root_error = None;
+            }
+        }
+        if edit.lost_focus() {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.root_draft.clone_from(&self.prefs.root);
+                self.settings.root_error = None;
+            } else {
+                self.apply_root_draft();
+            }
+        }
+        if let Some(error) = self.settings.root_error {
+            ui.add_space(4.0);
+            ui.colored_label(DANGER, error);
+        }
+        if !self.demo && !self.is_capture() {
+            if self.catalog.path.is_some() {
+                ui.add_space(18.0);
+                ui.separator();
+                ui.add_space(14.0);
+                self.storage
+                    .card(ui, self.catalog.path.as_deref(), &self.prefs.root);
+            }
+            ui.add_space(18.0);
+            ui.separator();
+            ui.add_space(14.0);
+            self.remote.card(ui);
+        }
+    }
+
+    fn settings_sources_pane(&mut self, ui: &mut egui::Ui) {
+        self.gelbooru_source_selector(ui);
+        ui.add_space(18.0);
+        ui.separator();
+        ui.add_space(14.0);
+        self.danbooru_settings_card(ui);
+        ui.add_space(18.0);
+        ui.separator();
+        ui.add_space(14.0);
+        self.gelbooru_settings_card(ui);
+        ui.add_space(18.0);
+        ui.separator();
+        ui.add_space(14.0);
+        self.modelscope_settings_card(ui);
+    }
+
+    fn settings_download_pane(&mut self, ui: &mut egui::Ui) {
+        let hover = format!(
+            "{} 默认 800 px。下载前筛选、下载后核验。修改用于新任务，继续旧任务沿用原阈值。",
+            self.prefs.download_media.description()
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label("最小短边").on_hover_text(&hover);
+            let drag = ui
+                .add(
+                    egui::DragValue::new(&mut self.minimum_short_side_draft)
+                        .range(1..=bdm_domain::ingest::MAXIMUM_SHORT_SIDE)
+                        .suffix(" px"),
+                )
+                .on_hover_text(&hover);
+            if drag.changed() && self.minimum_short_side_draft != self.prefs.minimum_short_side {
+                let _ = self.save_download_settings();
+            }
+        });
+        ui.add_space(10.0);
+        ui.checkbox(
+            &mut self.prefs.flatten_transparency,
+            "下载时将透明图片自动转为白底",
+        )
+        .on_hover_text("新建下载任务时生效；已下载文件不会被自动改写。关闭后保留原始透明通道。");
+    }
+
+    fn settings_viewing_pane(&mut self, ui: &mut egui::Ui) {
+        let original = ui.checkbox(
+            &mut self.prefs.auto_load_review_original,
+            "审核时自动加载原图",
+        );
+        #[cfg(test)]
+        {
+            if std::mem::take(&mut self.ingest.reveal_original_setting) {
+                original.scroll_to_me(Some(egui::Align::Center));
+            }
+            let hit = original.interact_rect.intersect(ui.clip_rect());
+            self.ingest.original_setting_button =
+                (original.enabled() && hit.is_positive()).then_some(hit);
+        }
+        original.on_hover_text(
+            "默认使用缩略图。开启后，打开审核和切图自动加载原图；仍可手动切换。裁剪和修复选区映射到原图，保存修改原图；缩放和平移只改变视图。",
+        );
+    }
+
+    fn settings_editing_pane(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(&mut self.prefs.confirm_image_edits, "局部修复后二次确认")
+            .on_hover_text(
+                "开启后局部修复先预览再保存；关闭后直接保存。裁剪在图片下方确认，原图另行保留。",
+            );
+        ui.add_space(18.0);
+        ui.separator();
+        ui.add_space(14.0);
+        ui.label(RichText::new("文本姓名格式").size(14.0).strong())
+            .on_hover_text(
+                "画师名和角色名不发送给 AI；本地合并到标签与自然语言，按「画师 → 角色 → 描述」排列，下划线转为空格。",
+            );
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("画师名")
+                .on_hover_text("可选 @name、name 或 artist:name。");
+            egui::ComboBox::from_id_salt("artist_tag_format")
+                .selected_text(self.prefs.artist_tag_format.artist_label())
+                .show_ui(ui, |ui| {
+                    for format in [
+                        ProtectedTagFormat::At,
+                        ProtectedTagFormat::Plain,
+                        ProtectedTagFormat::Typed,
+                    ] {
+                        ui.selectable_value(
+                            &mut self.prefs.artist_tag_format,
+                            format,
+                            format.artist_label(),
+                        );
+                    }
+                });
+            ui.add_space(12.0);
+            ui.label("角色名")
+                .on_hover_text("可选 name 或 character:name。");
+            egui::ComboBox::from_id_salt("character_tag_format")
+                .selected_text(self.prefs.character_tag_format.character_label())
+                .show_ui(ui, |ui| {
+                    for format in [ProtectedTagFormat::Plain, ProtectedTagFormat::Typed] {
+                        ui.selectable_value(
+                            &mut self.prefs.character_tag_format,
+                            format,
+                            format.character_label(),
+                        );
+                    }
+                });
+        });
+        ui.add_space(18.0);
+        ui.separator();
+        ui.add_space(14.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("角色关系设置")
+                .on_hover_text("管理角色主名与别名／形态映射规则。")
+                .clicked()
+            {
+                self.dialog = Some(Dialog::CharacterRelations);
+            }
+        });
+    }
+
+    fn settings_models_pane(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("视觉模型").size(14.0).strong());
+        ui.add_space(10.0);
+        let model_hint =
+            "留空默认跟随托管根目录下的 models/；自定义时需填写绝对路径。按 Enter 或移开焦点自动保存。";
+        ui.label("模型目录").on_hover_text(model_hint);
+        ui.add_space(4.0);
+        let edit = ui
+            .add_sized(
+                [ui.available_width(), 36.0],
+                egui::TextEdit::singleline(&mut self.model_draft)
+                    .hint_text("默认跟随托管根目录 models/")
+                    .margin(vec2(10.0, 9.0)),
+            )
+            .on_hover_text(model_hint);
+        if edit.changed() && self.settings.model_error.is_some() {
+            let trimmed = self.model_draft.trim();
+            if trimmed.is_empty() || std::path::Path::new(trimmed).is_absolute() {
+                self.settings.model_error = None;
+            }
+        }
+        if edit.lost_focus() {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.model_draft.clone_from(&self.prefs.model_path);
+                self.settings.model_error = None;
+            } else {
+                self.apply_model_draft();
+            }
+        }
+        if let Some(error) = self.settings.model_error {
+            ui.add_space(4.0);
+            ui.colored_label(DANGER, error);
+        }
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            let can_download = !self.workflow_active() && !self.demo && !self.is_capture();
+            if ui
+                .add_enabled(can_download, egui::Button::new("下载模型"))
+                .clicked()
+            {
+                if let Err(e) = self.start_model_download(ui.ctx()) {
+                    self.workflows.error = Some(e);
+                }
+            }
+            ui.label(
+                RichText::new(self.model_directory().display().to_string())
+                    .size(12.0)
+                    .color(MUTED),
+            );
+        });
+        ui.add_space(18.0);
+        ui.separator();
+        ui.add_space(14.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Booru Dataset Manager").size(14.0).strong());
+            ui.label(RichText::new("v0.1.0").color(MUTED));
+        });
+    }
+
+    pub(crate) fn apply_root_draft(&mut self) {
+        let trimmed = self.root_draft.trim().to_owned();
+        if !trimmed.is_empty() && !std::path::Path::new(&trimmed).is_absolute() {
+            self.settings.root_error = Some("请填写绝对路径，例如 D:\\BooruLibrary。");
+            return;
+        }
+        self.settings.root_error = None;
+        let next = if trimmed.is_empty() {
+            crate::paths::library_directory().display().to_string()
+        } else {
+            trimmed
+        };
+        self.root_draft.clone_from(&next);
+        if self.prefs.root != next {
+            self.prefs.root = next;
+            self.log("INFO", "已保存工作空间路径偏好，未移动任何文件。");
+        }
+    }
+
+    pub(crate) fn apply_model_draft(&mut self) {
+        let trimmed = self.model_draft.trim().to_owned();
+        if !trimmed.is_empty() && !std::path::Path::new(&trimmed).is_absolute() {
+            self.settings.model_error = Some("模型目录需要使用绝对路径。");
+            return;
+        }
+        self.settings.model_error = None;
+        self.model_draft.clone_from(&trimmed);
+        if self.prefs.model_path != trimmed {
+            self.prefs.model_path = trimmed;
+            self.log("INFO", "已保存模型目录偏好。");
+        }
     }
 
     pub fn save_download_settings(&mut self) -> Result<(), &'static str> {
@@ -914,5 +1016,89 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn settings_categories_isolate_panes_autosave_paths_and_omit_dead_update_button() {
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for item in shapes {
+                        collect_texts(item, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
+        for (section, marker, excluded) in [
+            (SettingsSection::Storage, "托管根目录", "最小短边"),
+            (SettingsSection::Sources, "图片来源", "托管根目录"),
+            (SettingsSection::Download, "最小短边", "图片来源"),
+            (SettingsSection::Viewing, "审核时自动加载原图", "最小短边"),
+            (SettingsSection::Editing, "角色关系设置", "视觉模型"),
+            (
+                SettingsSection::Models,
+                "Booru Dataset Manager",
+                "角色关系设置",
+            ),
+        ] {
+            app.settings.section = section;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(1280.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.settings_page(ui));
+                },
+            );
+            let mut visible = Vec::new();
+            for item in output.shapes {
+                collect_texts(&item.shape, &mut visible);
+            }
+            for nav in SettingsSection::ALL {
+                assert!(visible.iter().any(|t| t == nav.label()));
+            }
+            assert!(
+                visible.iter().any(|t| t == marker),
+                "missing {marker} in {section:?}: {visible:?}"
+            );
+            assert!(
+                !visible.iter().any(|t| t == excluded),
+                "unexpected {excluded} in {section:?}"
+            );
+            assert!(!visible.iter().any(|t| t == "检查更新"));
+        }
+
+        let original_root = app.prefs.root.clone();
+        app.root_draft = "relative/folder".into();
+        app.apply_root_draft();
+        assert!(app.settings.root_error.is_some());
+        assert_eq!(app.prefs.root, original_root);
+
+        let temp = tempfile::tempdir().unwrap();
+        let next_root = temp.path().join("library").display().to_string();
+        app.root_draft = format!("  {next_root}  ");
+        app.apply_root_draft();
+        assert!(app.settings.root_error.is_none());
+        assert_eq!(app.prefs.root, next_root);
+
+        app.model_draft = "relative-models".into();
+        app.apply_model_draft();
+        assert!(app.settings.model_error.is_some());
+        assert!(app.prefs.model_path.is_empty());
+
+        let next_models = temp.path().join("models").display().to_string();
+        app.model_draft = next_models.clone();
+        app.apply_model_draft();
+        assert!(app.settings.model_error.is_none());
+        assert_eq!(app.prefs.model_path, next_models);
     }
 }

@@ -1071,33 +1071,78 @@ impl BdmApp {
             && !self.workflows.metadata_active
             && !self.workflow_blocks_ingest()
             && (self.context.is_some() || !self.selected.is_empty());
-        if ui
-            .add_enabled_ui(enabled, |ui| icon_button(ui, "download", "下载图片", false))
-            .inner
-            .on_disabled_hover_text("选择画师、角色或标签查询卡片，或进入单个收藏的图库。")
-            .clicked()
-        {
-            match self.start_ingest(ui.ctx(), None) {
-                Ok(()) => self.notify(ui.ctx(), "下载任务已启动，可在总览查看进度。"),
-                Err(error) => {
-                    self.notify(ui.ctx(), &error);
-                    self.ingest.error = Some(error);
-                }
+        ui.horizontal(|ui| {
+            // The arrow belongs to the download button: it only picks where this
+            // one download keeps its originals.
+            ui.spacing_mut().item_spacing.x = 0.0;
+            if ui
+                .add_enabled_ui(enabled, |ui| icon_button(ui, "download", "下载图片", false))
+                .inner
+                .on_disabled_hover_text("选择画师、角色或标签查询卡片，或进入单个收藏的图库。")
+                .clicked()
+            {
+                self.start_download(ui.ctx(), false);
+            }
+            let menu = ui.add_enabled_ui(enabled, |ui| {
+                egui::menu::menu_custom_button(
+                    ui,
+                    egui::Button::new("")
+                        .frame(false)
+                        .min_size(vec2(24.0, 40.0)),
+                    |ui| {
+                        ui.set_max_width(230.0);
+                        if ui.button("保留原图并下载").clicked() {
+                            ui.close_menu();
+                            self.start_download(ui.ctx(), false);
+                        }
+                        if ui
+                            .button("只存 JPEG 母版并下载")
+                            .on_hover_text("不留原图，来源失效后无法找回细节。")
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            self.start_download(ui.ctx(), true);
+                        }
+                    },
+                )
+            });
+            let arrow = menu.inner.response;
+            let rect = arrow.rect;
+            if arrow.hovered() {
+                ui.painter().rect_filled(rect, 8.0, NAV);
+            }
+            icon(
+                ui,
+                egui::Rect::from_center_size(rect.center(), vec2(14.0, 14.0)),
+                "chevron",
+                if enabled {
+                    INK
+                } else {
+                    MUTED.gamma_multiply(0.45)
+                },
+            );
+            arrow
+                .on_hover_text("这次的存放方式")
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+        });
+    }
+
+    /// `master_only` runs this one download without keeping the full originals.
+    fn start_download(&mut self, ctx: &egui::Context, master_only: bool) {
+        let started = if master_only {
+            self.start_ingest_policy(ctx, None, true)
+                .map(|_| "已启动下载：只存 JPEG 母版。")
+        } else {
+            self.start_ingest(ctx, None)
+                .map(|_| "下载任务已启动，可在总览查看进度。")
+        };
+        match started {
+            Ok(message) => self.notify(ctx, message),
+            Err(error) => {
+                self.notify(ctx, &error);
+                self.ingest.error = Some(error);
             }
         }
-        ui.add_enabled_ui(enabled, |ui| {
-            ui.menu_button("▾", |ui| {
-                ui.set_max_width(260.0);
-                ui.label("仅本次：超大图等比缩小为 JPEG 训练母版。图库不保存完整原件，来源失效后不能找回丢失细节。");
-                if ui.button("确认仅存母版并下载").clicked() {
-                    ui.close_menu();
-                    match self.start_ingest_policy(ui.ctx(),None,true){
-                        Ok(())=>self.notify(ui.ctx(),"已启动本次仅母版下载。"),
-                        Err(e)=>self.notify(ui.ctx(),&e),
-                    }
-                }
-            }).response.on_hover_text("本次下载的存储方式");
-        });
     }
 
     pub fn ingestion_status(&mut self, ui: &mut egui::Ui) {

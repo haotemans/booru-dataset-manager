@@ -215,130 +215,117 @@ impl BdmApp {
     }
 
     pub fn danbooru_settings_card(&mut self, ui: &mut egui::Ui) {
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                section(ui, "Danbooru / Safebooru", "");
-                let saved = self.danbooru.saved_username.as_deref()
-                    == Some(self.danbooru.username.trim())
-                    && self.danbooru.api_key.is_empty();
-                badge(
-                    ui,
-                    if saved {
-                        match self.danbooru.verification {
-                            Some(Ok(())) => "认证通过",
-                            Some(Err(_)) => "验证失败",
-                            None if self.danbooru.pending.is_some() => "正在验证",
-                            None => "已保存 · 未验证",
-                        }
-                    } else if self.danbooru.saved_username.is_some()
-                        || !self.danbooru.api_key.is_empty()
-                        || !self.danbooru.username.trim().is_empty()
-                    {
-                        "未保存"
-                    } else {
-                        "未配置"
-                    },
-                    if saved
-                        && self
-                            .danbooru
-                            .verification
-                            .is_some_and(|result| result.is_err())
-                    {
-                        AMBER
-                    } else if saved {
-                        ACCENT
-                    } else {
-                        MUTED
-                    },
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.hyperlink_to(
-                        "获取 API Key ↗",
-                        format!("{}/profile", self.prefs.download_source.danbooru_base_url()),
-                    );
-                });
-            });
-            ui.add_space(14.0);
-            ui.columns(2, |columns| {
-                let username_width = columns[0].available_width();
-                let key_width = columns[1].available_width();
-                columns[0].label("用户名");
-                columns[0].add_sized(
-                    [username_width, 36.0],
-                    egui::TextEdit::singleline(&mut self.danbooru.username)
-                        .hint_text("Danbooru 用户名")
-                        .margin(vec2(10.0, 9.0)),
-                );
-                columns[1].label("API Key");
-                let hint = if self.danbooru.saved_username.is_some() {
-                    "已保存，留空保留当前密钥"
+        let saved = self.danbooru.saved_username.as_deref() == Some(self.danbooru.username.trim())
+            && self.danbooru.api_key.is_empty();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Danbooru / Safebooru").size(14.0).strong())
+                .on_hover_text("密钥存入 Windows 凭据管理器；保存不会发起网络请求。");
+            badge(
+                ui,
+                if saved {
+                    match self.danbooru.verification {
+                        Some(Ok(())) => "认证通过",
+                        Some(Err(_)) => "验证失败",
+                        None if self.danbooru.pending.is_some() => "正在验证",
+                        None => "已保存 · 未验证",
+                    }
+                } else if self.danbooru.saved_username.is_some()
+                    || !self.danbooru.api_key.is_empty()
+                    || !self.danbooru.username.trim().is_empty()
+                {
+                    "未保存"
                 } else {
-                    "粘贴 API Key"
-                };
-                columns[1].add_sized(
-                    [key_width, 36.0],
-                    egui::TextEdit::singleline(&mut self.danbooru.api_key)
-                        .password(true)
-                        .hint_text(hint)
-                        .margin(vec2(10.0, 9.0)),
+                    "未配置"
+                },
+                if saved
+                    && self
+                        .danbooru
+                        .verification
+                        .is_some_and(|result| result.is_err())
+                {
+                    AMBER
+                } else if saved {
+                    ACCENT
+                } else {
+                    MUTED
+                },
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.hyperlink_to(
+                    "获取 API Key ↗",
+                    format!("{}/profile", self.prefs.download_source.danbooru_base_url()),
                 );
             });
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if primary(ui, "保存")
-                    .on_hover_text("密钥存入 Windows 凭据管理器；保存不会发起网络请求。")
-                    .clicked()
-                {
-                    match self.save_danbooru_settings() {
-                        Ok(()) => self.notify(ui.ctx(), "Danbooru 配置已保存"),
-                        Err(error) => self.danbooru.error = Some(error),
-                    }
+        });
+        ui.add_space(10.0);
+        ui.columns(2, |columns| {
+            let username_width = columns[0].available_width();
+            let key_width = columns[1].available_width();
+            columns[0].label("用户名");
+            columns[0].add_sized(
+                [username_width, 36.0],
+                egui::TextEdit::singleline(&mut self.danbooru.username)
+                    .hint_text("Danbooru 用户名")
+                    .margin(vec2(10.0, 9.0)),
+            );
+            columns[1].label("API Key");
+            let hint = if self.danbooru.saved_username.is_some() {
+                "已保存，留空保留当前密钥"
+            } else {
+                "粘贴 API Key"
+            };
+            columns[1].add_sized(
+                [key_width, 36.0],
+                egui::TextEdit::singleline(&mut self.danbooru.api_key)
+                    .password(true)
+                    .hint_text(hint)
+                    .margin(vec2(10.0, 9.0)),
+            );
+        });
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            if primary(ui, "保存")
+                .on_hover_text("密钥存入 Windows 凭据管理器；保存不会发起网络请求。")
+                .clicked()
+            {
+                match self.save_danbooru_settings() {
+                    Ok(()) => self.notify(ui.ctx(), "Danbooru 配置已保存"),
+                    Err(error) => self.danbooru.error = Some(error),
                 }
-                if self.danbooru.saved_username.is_some()
-                    && icon_button(ui, "trash", "移除 Danbooru 凭据", false).clicked()
-                {
-                    match self.clear_danbooru_settings() {
-                        Ok(()) => self.notify(ui.ctx(), "Danbooru 凭据已移除"),
-                        Err(error) => self.danbooru.error = Some(error),
-                    }
-                }
-                let saved = self.danbooru.saved_username.as_deref()
-                    == Some(self.danbooru.username.trim())
-                    && self.danbooru.api_key.is_empty();
-                if ui
-                    .add_enabled(
-                        saved
-                            && self.danbooru.pending.is_none()
-                            && !self.demo
-                            && !self.is_capture(),
-                        egui::Button::new("验证连接"),
-                    )
-                    .clicked()
-                {
-                    if let Err(error) = self.start_danbooru_verification(ui.ctx()) {
-                        self.danbooru.error = Some(error);
-                    }
-                }
-                ui.label(
-                    RichText::new(
-                        self.prefs
-                            .download_source
-                            .danbooru_base_url()
-                            .trim_start_matches("https://"),
-                    )
-                    .size(12.0)
-                    .color(MUTED),
-                )
-                .on_hover_text("验证连接检查已保存账号；在画师／角色页选择收藏后下载静态原图。");
-            });
-            if let Some(error) = &self.danbooru.error {
-                ui.add(egui::Label::new(RichText::new(error).color(DANGER)).wrap());
             }
-            if let Some(Err(error)) = self.danbooru.verification {
-                ui.add(egui::Label::new(RichText::new(error.to_string()).color(AMBER)).wrap());
+            if ui
+                .add_enabled(
+                    saved && self.danbooru.pending.is_none() && !self.demo && !self.is_capture(),
+                    egui::Button::new("验证连接"),
+                )
+                .on_hover_text(format!(
+                    "{} · 验证连接检查已保存账号；在画师／角色页选择收藏后下载静态原图。",
+                    self.prefs
+                        .download_source
+                        .danbooru_base_url()
+                        .trim_start_matches("https://")
+                ))
+                .clicked()
+            {
+                if let Err(error) = self.start_danbooru_verification(ui.ctx()) {
+                    self.danbooru.error = Some(error);
+                }
+            }
+            if self.danbooru.saved_username.is_some()
+                && ui.button(RichText::new("移除凭据").color(DANGER)).clicked()
+            {
+                match self.clear_danbooru_settings() {
+                    Ok(()) => self.notify(ui.ctx(), "Danbooru 凭据已移除"),
+                    Err(error) => self.danbooru.error = Some(error),
+                }
             }
         });
+        if let Some(error) = &self.danbooru.error {
+            ui.add(egui::Label::new(RichText::new(error).color(DANGER)).wrap());
+        }
+        if let Some(Err(error)) = self.danbooru.verification {
+            ui.add(egui::Label::new(RichText::new(error.to_string()).color(AMBER)).wrap());
+        }
     }
 
     pub fn danbooru_recovery_form(&mut self, ui: &mut egui::Ui) {

@@ -297,6 +297,16 @@ impl BdmApp {
         Ok(())
     }
 
+    pub(crate) fn sync_catalog_all(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        for _ in 0..64 {
+            self.sync_catalog(ctx)?;
+            if !self.agent_sync.backlog || self.sync_blocked() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn flush_paged_stats(&mut self, force: bool) {
         if self.demo || self.is_capture() || self.agent_sync.backlog {
             return;

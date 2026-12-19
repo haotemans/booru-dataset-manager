@@ -42,19 +42,19 @@ impl GelbooruProvider {
         {
             return Err(CatalogError::GelbooruCredentials);
         }
-        let client = Client::builder()
+        let client = crate::net_proxy::apply(Client::builder())
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .user_agent("BooruDatasetManager/0.1")
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(20))
+            .connect_timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(25))
             .build()
             .map_err(|_| CatalogError::Network)?;
-        let media_client = Client::builder()
+        let media_client = crate::net_proxy::apply(Client::builder())
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .user_agent("BooruDatasetManager/0.1")
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(90))
             .build()
             .map_err(|_| CatalogError::Network)?;

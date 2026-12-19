@@ -61,6 +61,7 @@ pub struct BdmApp {
     pub modelscope: crate::modelscope_settings::ModelScopeSettings,
     pub(crate) remote: crate::pages::remote::Panel,
     pub(crate) storage: crate::pages::storage::Panel,
+    pub(crate) settings: crate::pages::SettingsUi,
     pub catalog: crate::catalog::CatalogSettings,
     pub ingest: crate::ingest::IngestSettings,
     pub workflows: crate::workflows::WorkflowSettings,
@@ -170,6 +171,7 @@ impl BdmApp {
             modelscope: crate::modelscope_settings::ModelScopeSettings::default(),
             remote: Default::default(),
             storage: Default::default(),
+            settings: Default::default(),
             catalog: crate::catalog::CatalogSettings::default(),
             ingest: crate::ingest::IngestSettings::default(),
             workflows: crate::workflows::WorkflowSettings::default(),
@@ -212,6 +214,11 @@ impl BdmApp {
         self.review_filter = 0;
         self.source_filter = 0;
         self.minimum_only = false;
+    }
+
+    pub(crate) fn open_settings_section(&mut self, section: crate::pages::SettingsSection) {
+        self.navigate(Page::Settings);
+        self.settings.section = section;
     }
 
     pub fn toggle_demo(&mut self) {
@@ -506,7 +513,7 @@ impl BdmApp {
                                         {
                                             self.open_board();
                                         }
-                                        let button = tool_icon(ui, "quality", "质量中心", false);
+                                        let button = tool_icon(ui, "checklist", "质量中心", false);
                                         if button.clicked() && self.can_leave_member_caption() {
                                             self.open_quality(ctx);
                                         }
@@ -605,7 +612,7 @@ impl BdmApp {
         }
         let source_settings = std::env::args().any(|arg| arg == "--capture-source-settings");
         if source_settings && self.capture_step == 0 && self.capture_frames == 0 {
-            self.navigate(Page::Settings);
+            self.open_settings_section(crate::pages::SettingsSection::Sources);
         }
         let modelscope_upload = std::env::args().any(|arg| arg == "--capture-modelscope-upload");
         if modelscope_upload && self.capture_step == 0 && self.capture_frames == 0 {
@@ -907,7 +914,7 @@ impl BdmApp {
                     let confirming = self.capture_step == 1;
                     let config_open = self.capture_step == 2;
                     if config_open {
-                        self.navigate(Page::Settings);
+                        self.open_settings_section(crate::pages::SettingsSection::Sources);
                     }
                     self.modelscope.capture_upload(confirming, config_open);
                     continue;
@@ -1288,7 +1295,7 @@ impl BdmApp {
                     }
                     46 => {
                         self.dialog = None;
-                        self.navigate(Page::Settings);
+                        self.open_settings_section(crate::pages::SettingsSection::Editing);
                         self.workflows
                             .rules
                             .characters
@@ -1298,7 +1305,7 @@ impl BdmApp {
                     47 => self.dialog = Some(Dialog::CharacterRelations),
                     48 => {
                         self.dialog = None;
-                        self.navigate(Page::Settings);
+                        self.open_settings_section(crate::pages::SettingsSection::Viewing);
                         self.prefs.auto_load_review_original = true;
                     }
                     49 => {

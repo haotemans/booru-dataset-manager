@@ -931,8 +931,25 @@ fn recycle_click(f: &mut Fixture, label: &str) {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+/// Let the dialog finish checking the list it opened with.
+fn recycle_settle(f: &mut Fixture) {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        recycle_frame(f, vec![], "");
+        let panel = &f.app.media_review.recycle;
+        if !panel.checking() && !panel.busy() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "List check not completed: {}",
+            f.app.form_error
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 #[test]
-fn human_review_clicks_preflight_quarantine_and_restore_without_snapshot_or_file_deletion() {
+fn human_review_opens_a_checked_list_and_moves_or_restores_without_file_deletion() {
     let mut f = fixture();
     crate::theme::setup(&f.ctx);
     f.app.prefs.root = f._directory.path().join("library").display().to_string();
@@ -954,10 +971,11 @@ fn human_review_clicks_preflight_quarantine_and_restore_without_snapshot_or_file
     let before = contents();
     f.app.reject_media(id);
     f.app.open_deletion_review(Some(id));
-    recycle_click(&mut f, "预检本批");
+    recycle_settle(&mut f);
+    // Opening the dialog already checked the list; one click moves it.
     assert_eq!(f.app.ingest.stored[&id], f.media);
     assert!(f.repo.recycled_media_ids().unwrap().is_empty());
-    recycle_click(&mut f, "确认移入回收站 · 1 张");
+    recycle_click(&mut f, "移入回收站 · 1 张");
     assert!(f.app.library.media.is_empty());
     assert!(f.app.dialog.is_none());
     assert_eq!(f.repo.recycled_media_ids().unwrap(), BTreeSet::from([id]));
@@ -990,14 +1008,15 @@ fn desktop_purge_clicks_cancel_then_delete_from_queue_and_bin() {
         f.app.reject_media(id);
         if bin {
             f.app.open_deletion_review(Some(id));
-            recycle_click(&mut f, "预检本批");
-            recycle_click(&mut f, "确认移入回收站 · 1 张");
+            recycle_settle(&mut f);
+            recycle_click(&mut f, "移入回收站 · 1 张");
             f.app.open_recycle(&f.ctx);
         } else {
             // A different queue entry must not be swept into the selection.
             f.app.pending_deletion.insert(id + 900);
             f.app.selected_media.insert(id);
             f.app.review_gallery_selection();
+            recycle_settle(&mut f);
         }
         recycle_click(&mut f, "永久删除…");
         recycle_click(&mut f, "取消永久删除");
@@ -1009,6 +1028,100 @@ fn desktop_purge_clicks_cancel_then_delete_from_queue_and_bin() {
         assert!(f.repo.media_by_id(id as i64).unwrap().is_none());
         assert!(!f.app.pending_deletion.contains(&id));
     }
+}
+
+/// Another managed image beside the fixture's own.
+fn import_sibling(f: &mut Fixture, post_id: i64, shade: u8) -> StoredMedia {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(320, 256, image::Rgb([shade, 60, 30]))
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    let provider = Provider(bytes.into_inner());
+    let post = SourcePost {
+        provider: SourceProvider::Danbooru,
+        id: post_id,
+        md5: format!("{:x}", Md5::digest(&provider.0)),
+        file_url: Some("https://cdn.danbooru.donmai.us/original/sibling.png".into()),
+        file_ext: "png".into(),
+        file_size: provider.0.len() as u64,
+        image_width: 320,
+        image_height: 256,
+        tag_string: "sync_artist blue".into(),
+        tag_string_artist: "sync_artist".into(),
+        tag_string_character: String::new(),
+        tag_string_general: "blue".into(),
+        tag_string_copyright: String::new(),
+        tag_string_meta: String::new(),
+        rating: "g".into(),
+        is_deleted: false,
+    };
+    let collection = *f.media.collections.iter().next().unwrap();
+    f.repo
+        .import(
+            &post,
+            &f._directory.path().join("library"),
+            collection,
+            256,
+            &AtomicBool::new(false),
+            &provider,
+        )
+        .unwrap();
+    let count = f.repo.list_media().unwrap().len();
+    f.repo.list_media().unwrap().remove(count - 1)
+}
+
+#[test]
+fn approved_images_are_counted_apart_and_never_moved_by_the_batch() {
+    let mut f = fixture();
+    crate::theme::setup(&f.ctx);
+    f.app.prefs.root = f._directory.path().join("library").display().to_string();
+    let id = f.media.id as usize;
+    let other = import_sibling(&mut f, 100, 90);
+    f.repo.set_media_keep(f.media.id, true).unwrap();
+    f.tick();
+    assert!(f.app.ingest.stored[&id].keep);
+    assert!(f.app.ingest.stored.contains_key(&(other.id as usize)));
+    // A gallery rejection only proposes. It never overrules an approval.
+    f.app.reject_media(id);
+    f.app.reject_media(other.id as usize);
+    f.app.open_deletion_review(Some(id));
+    recycle_settle(&mut f);
+    assert!(recycle_frame(&mut f, vec![], "另有 1 张已通过，未改动。").is_some());
+    recycle_click(&mut f, "移入回收站 · 1 张");
+    assert_eq!(
+        f.repo.recycled_media_ids().unwrap(),
+        BTreeSet::from([other.id as usize])
+    );
+    assert!(f.app.pending_deletion.is_empty());
+    assert!(f.app.ingest.stored[&id].keep);
+    assert!(matches!(f.app.dialog, Some(Dialog::Media(open)) if open == id));
+    assert!(f.media.path.is_file());
+}
+
+#[test]
+fn a_list_wider_than_one_batch_moves_with_one_click() {
+    let mut f = fixture();
+    crate::theme::setup(&f.ctx);
+    f.app.prefs.root = f._directory.path().join("library").display().to_string();
+    let ids: Vec<i64> = (0..70)
+        .map(|index| import_sibling(&mut f, 200 + index, (index % 256) as u8).id)
+        .collect();
+    loop {
+        f.tick();
+        if !f.app.agent_sync.backlog {
+            break;
+        }
+    }
+    for id in &ids {
+        f.app.reject_media(*id as usize);
+    }
+    assert_eq!(f.app.pending_deletion.len(), 70);
+    f.app.open_deletion_review(None);
+    recycle_settle(&mut f);
+    recycle_click(&mut f, "移入回收站 · 70 张");
+    assert_eq!(f.repo.recycled_media_ids().unwrap().len(), 70);
+    assert!(f.app.pending_deletion.is_empty());
+    assert!(f.media.path.is_file());
 }
 
 #[test]

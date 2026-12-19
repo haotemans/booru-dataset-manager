@@ -503,6 +503,8 @@ fn desktop_purge_binds_to_files_and_review_and_requires_write_access() {
     let stale = writer.desktop_purge(&scope, false, plan).unwrap().metadata;
     assert_eq!(stale["blocked"][0]["media_id"], m.id);
     assert!(m.path.exists());
+    // The owner's approval is not something a batch may delete either.
+    f.repo.set_media_keep(m.id, false).unwrap();
     let fresh = reader.desktop_purge(&scope, false, None).unwrap().metadata;
     let extra = m.path.with_file_name("unrelated.txt");
     fs::write(&extra, "unrelated").unwrap();
@@ -545,4 +547,151 @@ fn desktop_purge_from_bin_skips_stale_item_and_removes_only_confirmed_files() {
     assert!(!m.path.exists() && !m.path.with_extension("txt").exists());
     assert!(f.repo.recycled_media_ids().unwrap().is_empty());
     assert!(f.repo.held_deletion_ids().unwrap().is_empty());
+}
+
+fn import_twin(f: &mut crate::workflow_tests::Fixture, shade: u8) -> StoredMedia {
+    let path = f.directory.path().join("twin.png");
+    image::RgbImage::from_pixel(96, 96, image::Rgb([shade, 75, 76]))
+        .save(&path)
+        .unwrap();
+    f.repo
+        .import_local_file(
+            &f.directory.path().join("library"),
+            &LocalImportSpec {
+                path,
+                collection_id: f.collection,
+                minimum_short_side: 96,
+                flatten_transparency: false,
+                keep: false,
+                artist: String::new(),
+                character: String::new(),
+                general_tags: "landscape".into(),
+                rating: "g".into(),
+            },
+        )
+        .unwrap()
+        .media
+}
+
+/// A pair decision made by a machine: the twin loses in favour of `m`, and
+/// reserving `m` as the survivor is not an approval of it.
+fn pair(f: &mut crate::workflow_tests::Fixture, m: &StoredMedia, twin: &StoredMedia) {
+    reject(&service(f, true), twin);
+    crate::agent::state::save_review(
+        &f.repo,
+        m.id,
+        &m.sha256,
+        "keep",
+        &json!({"stage":"duplicate","decision":"keep","model":"unit-test"}),
+        None,
+    )
+    .unwrap();
+    f.repo
+        .connection
+        .execute(
+            "UPDATE agent_reviews SET survivor_id=?1,survivor_sha256=?2 WHERE media_id=?3",
+            params![m.id, m.sha256, twin.id],
+        )
+        .unwrap();
+    f.repo
+        .connection
+        .execute(
+            "INSERT INTO duplicate_candidates(first_id,second_id,metadata) VALUES(?1,?2,'{}')",
+            [m.id, twin.id],
+        )
+        .unwrap();
+}
+
+fn relations(f: &crate::workflow_tests::Fixture) -> (i64, i64) {
+    f.repo
+        .connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM duplicate_candidates),
+             (SELECT count(*) FROM agent_reviews WHERE survivor_id IS NOT NULL
+                 OR survivor_sha256 IS NOT NULL)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_persons_rejection_settles_pairs_and_yields_only_to_approval() {
+    let (mut f, _, m) = fixture();
+    let twin = import_twin(&mut f, 74);
+    let writer = service(&f, true);
+    let reader = service(&f, false);
+    pair(&mut f, &m, &twin);
+    // The external flow still refuses a scope that has relations.
+    assert!(reader.execute("recycle", stage(&[m.id])).is_error);
+    assert!(reader.execute("recycle", stage(&[twin.id])).is_error);
+    f.repo.set_media_keep(m.id, true).unwrap();
+    let held = reader
+        .preview_desktop_recycle(&[(m.id, m.sha256.clone())])
+        .unwrap()
+        .metadata;
+    assert_eq!(held["items"], json!([]));
+    assert_eq!(held["blocked"][0]["code"], "approved");
+    let spared = reader
+        .desktop_purge(&[(m.id, m.sha256.clone())], false, None)
+        .unwrap()
+        .metadata;
+    assert_eq!(spared["items"], json!([]));
+    assert_eq!(spared["blocked"][0]["message"], "已通过，未改动。");
+    // A deferred image, a pair loser and the survivor reserved for it all move.
+    f.repo.set_media_keep(m.id, false).unwrap();
+    f.repo.reject_from_desktop(twin.id, &twin.sha256).unwrap();
+    let images = [(m.id, m.sha256.clone()), (twin.id, twin.sha256.clone())];
+    let plan = reader.preview_desktop_recycle(&images).unwrap().metadata;
+    assert_eq!(plan["blocked"], json!([]));
+    assert_eq!(plan["items"].as_array().unwrap().len(), 2);
+    let committed = writer
+        .desktop_recycle_review(
+            &images,
+            Some(plan["plan_sha256"].as_str().unwrap().to_owned()),
+        )
+        .unwrap()
+        .metadata;
+    assert_eq!(committed["applied"], true);
+    assert_eq!(
+        f.repo.recycled_media_ids().unwrap(),
+        BTreeSet::from([m.id as usize, twin.id as usize])
+    );
+    assert_eq!(relations(&f), (0, 0));
+    // What the person replaced stays as evidence of their decision.
+    let saved = f.repo.agent_review_value(twin.id).unwrap().unwrap();
+    assert_eq!(saved["report"]["previous_review"]["model"], "unit-test");
+    assert_eq!(saved["report"]["review_origin"], "desktop-review-v1");
+    assert!(m.path.is_file() && twin.path.is_file());
+}
+
+#[test]
+fn desktop_purge_from_the_queue_settles_pairs_and_spares_approved_images() {
+    let (mut f, _, m) = fixture();
+    let twin = import_twin(&mut f, 74);
+    let writer = service(&f, true);
+    pair(&mut f, &m, &twin);
+    f.repo.set_media_keep(twin.id, true).unwrap();
+    f.repo
+        .connection
+        .execute(
+            "UPDATE agent_reviews SET survivor_id=?1,survivor_sha256=?2 WHERE media_id=?3",
+            params![m.id, m.sha256, twin.id],
+        )
+        .unwrap();
+    let scope = [(m.id, m.sha256.clone()), (twin.id, twin.sha256.clone())];
+    let preview = writer.desktop_purge(&scope, false, None).unwrap().metadata;
+    assert_eq!(preview["items"].as_array().unwrap().len(), 1, "{preview}");
+    assert_eq!(preview["blocked"][0]["media_id"], twin.id);
+    assert_eq!(preview["blocked"][0]["message"], "已通过，未改动。");
+    let purged = writer
+        .desktop_purge(&scope, false, preview["plan_sha256"].as_str())
+        .unwrap()
+        .metadata;
+    assert_eq!(purged["items"][0]["media_id"], m.id, "{purged}");
+    assert!(!m.path.exists());
+    assert!(f.repo.media_by_id(m.id).unwrap().is_none());
+    assert!(twin.path.is_file() && twin.path.with_extension("txt").is_file());
+    assert_eq!(relations(&f), (0, 0));
+    assert!(f.repo.media_by_id(twin.id).unwrap().unwrap().keep);
 }

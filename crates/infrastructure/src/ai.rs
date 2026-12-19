@@ -605,6 +605,8 @@ pub fn run(
         .is_some_and(|u| matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
     {
         builder = builder.no_proxy();
+    } else {
+        builder = crate::net_proxy::apply(builder);
     }
     let client = builder
         .connect_timeout(Duration::from_secs(15))

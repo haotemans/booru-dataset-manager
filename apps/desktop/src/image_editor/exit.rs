@@ -122,7 +122,7 @@ impl BdmApp {
                                 save.is_ok(),
                                 egui::Button::new(save.unwrap_or("保存并离开")),
                             )
-                            .on_hover_text("Ctrl+Enter / ⌘Enter")
+                            .on_hover_text(crate::widgets::confirm_shortcut())
                             .clicked();
                     });
                 });

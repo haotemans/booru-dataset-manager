@@ -71,21 +71,25 @@ impl Check<'_> {
     ) -> Result<String> {
         let db = &repo.connection;
         let id = self.id;
-        check_scope(db, &[id], true)?;
+        check_scope(db, &[id], true, true)?;
         repo.require_no_pending_edit(item)?;
         let held: bool = storage(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM deletion_journal WHERE media_id=?1)",
             [id],
             |r| r.get(0),
         ))?;
-        let review:Option<(String,String,String,bool)>=storage(db.query_row(
-            "SELECT decision,image_sha256,report,survivor_id IS NOT NULL OR survivor_sha256 IS NOT NULL FROM agent_reviews WHERE media_id=?1",
-            [id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional())?;
+        let review: Option<(String, String)> = storage(
+            db.query_row(
+                "SELECT decision,report FROM agent_reviews WHERE media_id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional(),
+        )?;
         let decision = review.as_ref().map(|r| r.0.as_str());
         if held != journaled
             || (self.bin && decision != Some(if journaled { "defer" } else { "recycled" }))
             || (!self.bin && decision == Some("recycled"))
-            || review.as_ref().is_some_and(|r| r.3 || r.1 != item.sha256)
         {
             return Err(conflict());
         }
@@ -111,7 +115,7 @@ impl Check<'_> {
             self.bin,
             item,
             state,
-            review.as_ref().map(|r| &r.2),
+            review.as_ref().map(|r| &r.1),
             sources,
             jobs::annotation_revision(repo, item)?,
             self.files
@@ -128,7 +132,7 @@ impl AgentService {
         bin: bool,
         approval: Option<&str>,
     ) -> Result<ServiceReply> {
-        validate_ids(&images.iter().map(|x| x.0).collect::<Vec<_>>())?;
+        validate_ids(&images.iter().map(|x| x.0).collect::<Vec<_>>(), usize::MAX)?;
         let write = approval.is_some();
         if write && !self.settings.writes {
             return Err(feedback("read_only", "只读图库不能永久删除。", None));
@@ -149,6 +153,10 @@ impl AgentService {
                 let lock = repo.media_lock.clone();
                 let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
                 let item = repo.media_by_id(*id)?.ok_or_else(conflict)?;
+                if !bin && item.keep {
+                    // Nobody's batch deletes what its owner approved.
+                    return Err(feedback("approved", "已通过，未改动。", None));
+                }
                 if item.sha256 != *sha {
                     return Err(conflict());
                 }
