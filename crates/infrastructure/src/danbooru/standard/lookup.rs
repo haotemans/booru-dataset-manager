@@ -31,6 +31,14 @@ pub struct Suggestion {
     pub deprecated: bool,
 }
 
+/// Availability and matches from the same existing published-snapshot probe.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PrefixSuggestions {
+    InvalidInput,
+    Unpublished,
+    Published(Vec<Suggestion>),
+}
+
 fn normalize(input: &str) -> String {
     input.trim().to_lowercase().replace(' ', "_")
 }
@@ -106,15 +114,15 @@ fn prefix_names(
 impl Dictionary {
     /// App-wide public spellings only. Read two small indexed windows and then
     /// resolve candidates within one published snapshot, never staged entries.
-    pub fn suggestions(&self, input: &str) -> Result<Vec<Suggestion>> {
+    pub fn suggestions(&self, input: &str) -> Result<PrefixSuggestions> {
         let prefix = normalize(input);
         if prefix.chars().nth(1).is_none() || !name_ok(&prefix) {
-            return Ok(vec![]);
+            return Ok(PrefixSuggestions::InvalidInput);
         }
         let tx = self.db.unchecked_transaction()?;
         let p = progress(&tx)?;
         if p.published_since_utc == 0 {
-            return Ok(vec![]);
+            return Ok(PrefixSuggestions::Unpublished);
         }
         let slot = p.published_slot;
         let upper = prefix_end(&prefix);
@@ -160,7 +168,7 @@ impl Dictionary {
                 .then_with(|| a.spelling.cmp(&b.spelling))
         });
         matches.truncate(MAX_SUGGESTIONS);
-        Ok(matches)
+        Ok(PrefixSuggestions::Published(matches))
     }
 }
 

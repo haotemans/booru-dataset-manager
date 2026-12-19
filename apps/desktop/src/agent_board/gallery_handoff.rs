@@ -1,4 +1,4 @@
-//! An explicit global gallery selection, never the current page or a dataset.
+//! Two explicit approvals: gallery Caption fills or whole-dataset local geometry.
 use super::{BdmApp, Board, DANGER, MUTED};
 use bdm_infrastructure::agent::jobs::desktop_caption::{CatalogIdentity, Proposal, MAX_SELECTION};
 use bdm_ports::IngestError;
@@ -13,7 +13,13 @@ struct Scope {
     db: PathBuf,
     library: String,
     identity: CatalogIdentity,
-    ids: Vec<i64>,
+    subject: Subject,
+}
+
+#[derive(Clone)]
+enum Subject {
+    Gallery(Vec<i64>),
+    Dataset(i64, i64),
 }
 
 fn allowed(app: &BdmApp) -> bool {
@@ -24,18 +30,21 @@ fn allowed(app: &BdmApp) -> bool {
         && app.dialog.is_none()
         && app.dataset_panel.is_none()
         && (1..=MAX_SELECTION).contains(&app.selected_media.len())
-        && app.selected_media.iter().all(|id| {
-            !app.pending_deletion.contains(id)
-                && app.ingest.pages.as_ref().map_or_else(
-                    || app.ingest.stored.contains_key(id),
-                    |pages| pages.has(*id),
-                )
-        })
+}
+
+fn valid_ids(app: &BdmApp) -> bool {
+    app.selected_media.iter().all(|id| {
+        !app.pending_deletion.contains(id)
+            && app.ingest.pages.as_ref().map_or_else(
+                || app.ingest.stored.contains_key(id),
+                |pages| pages.has(*id),
+            )
+    })
 }
 
 impl Scope {
     fn capture(app: &BdmApp) -> Option<Self> {
-        if !allowed(app) {
+        if !allowed(app) || !valid_ids(app) {
             return None;
         }
         let db = app.catalog.path.clone()?;
@@ -44,32 +53,46 @@ impl Scope {
             db,
             library: app.prefs.root.clone(),
             identity,
-            ids: app
-                .selected_media
-                .iter()
-                .copied()
-                .map(i64::try_from)
-                .collect::<Result<Vec<_>, _>>()
-                .ok()?,
+            subject: Subject::Gallery(
+                app.selected_media
+                    .iter()
+                    .copied()
+                    .map(i64::try_from)
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()?,
+            ),
         })
     }
     fn matches(&self, app: &BdmApp) -> bool {
-        allowed(app)
+        let base = !app.demo
+            && !app.is_capture()
+            && !crate::paths::viewing_received_catalog()
+            && app.dialog.is_none()
             && app.catalog.path.as_ref() == Some(&self.db)
             && app.agent_sync.projection_file(&self.db) == Some(self.identity)
-            && self.library == app.prefs.root
-            && self
-                .ids
-                .iter()
-                .copied()
-                .eq(app.selected_media.iter().map(|&id| id as i64))
+            && self.library == app.prefs.root;
+        base && match &self.subject {
+            Subject::Gallery(ids) => {
+                allowed(app)
+                    && valid_ids(app)
+                    && ids
+                        .iter()
+                        .copied()
+                        .eq(app.selected_media.iter().map(|&id| id as i64))
+            }
+            Subject::Dataset(id, revision) => {
+                app.visible_dataset_bucket_target() == Some((*id, *revision))
+            }
+        }
     }
 }
 
 fn friendly(e: IngestError) -> &'static str {
     if let IngestError::Feedback { code, .. } = e {
         match code {
-            "plan_changed" => "图片或标注已更改。请返回图库重新预检，不会自动提交。",
+            "plan_changed" | "dataset_conflict" | "dataset_scope_changed" | "dataset_not_found" => {
+                "范围、图片或标注已更改。请返回重新预检，不会自动提交。"
+            }
             "catalog_changed" => "图库已更换。请重新打开图库并重新选图。",
             "recovery_required" | "invalid_transition" => {
                 "所选图片有待处理的恢复或回收记录，未新建任务。"
@@ -132,7 +155,13 @@ impl Panel {
             error: None,
         };
         panel.worker(ctx, move || {
-            Proposal::inspect(&copy.db, copy.identity, &copy.ids).map(Reply::Prepared)
+            match copy.subject {
+                Subject::Gallery(ids) => Proposal::inspect(&copy.db, copy.identity, &ids),
+                Subject::Dataset(id, rev) => {
+                    Proposal::inspect_dataset(&copy.db, copy.identity, id, rev)
+                }
+            }
+            .map(Reply::Prepared)
         });
         panel
     }
@@ -175,19 +204,39 @@ impl Panel {
                 Outcome::Cancel
             };
         }
-        ui.heading("委托补全 Caption");
-        ui.label(format!(
-            "仅限所选 {} 张图片，仅补缺失的图库 Caption。",
-            self.scope.ids.len()
-        ));
-        ui.colored_label(MUTED, "不改已有文本、标签、框或裁剪，不对虚拟训练集写入。");
-        ui.colored_label(
-            MUTED,
-            "确认仅创建本地任务，不启动模型、不发送图片；已连接的工作进程可能接手。",
-        );
+        let back = match &self.scope.subject {
+            Subject::Gallery(ids) => {
+                ui.heading("委托补全 Caption");
+                ui.label(format!(
+                    "仅限所选 {} 张图片，仅补缺失的图库 Caption。",
+                    ids.len()
+                ));
+                ui.colored_label(MUTED, "不改已有文本、标签、框或裁剪，不对虚拟训练集写入。");
+                ui.colored_label(
+                    MUTED,
+                    "确认仅创建本地任务，不启动模型、不发送图片；已连接的工作进程可能接手。",
+                );
+                "返回图库"
+            }
+            Subject::Dataset(id, rev) => {
+                ui.heading("整集本地分桶");
+                ui.label(format!("训练集 #{id} · 修订 {rev} · 不限于当前页"));
+                if let Some(proposal) = &self.prepared {
+                    ui.label(format!(
+                        "已核对整集 {} 张，将创建一项任务。",
+                        proposal.count()
+                    ));
+                }
+                ui.colored_label(
+                    MUTED,
+                    "仅计算分桶和尺寸；不改 Caption、标签或文件，不启动模型、不发送图片。",
+                );
+                "返回训练集"
+            }
+        };
         if !matched {
             self.prepared = None;
-            self.error = Some("选图或图库已变更，请返回图库重新预检。");
+            self.error = Some("选图或图库已变更，请返回重新预检。");
         }
         if let Some(error) = self.error {
             ui.colored_label(DANGER, error);
@@ -197,7 +246,7 @@ impl Panel {
         }
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(!self.committing, egui::Button::new("返回图库"))
+                .add_enabled(!self.committing, egui::Button::new(back))
                 .clicked()
             {
                 return Outcome::Cancel;
@@ -234,12 +283,45 @@ impl BdmApp {
                 .is_some_and(|p| self.agent_sync.projection_file(p).is_some());
         if ui
             .add_enabled(enabled, egui::Button::new("委托补 Caption"))
-            .on_disabled_hover_text("请选择 1–32 张不在回收待办中的本地图库图片。")
+            .on_disabled_hover_text("请选择 1–10000 张不在回收待办中的本地图库图片。")
             .on_hover_text("先预检所选图片；确认前不创建任务。")
             .clicked()
         {
             self.open_gallery_caption_handoff(ui.ctx());
         }
+    }
+
+    pub(crate) fn open_dataset_bucket_handoff(
+        &mut self,
+        ctx: &egui::Context,
+        id: i64,
+        revision: i64,
+    ) {
+        if self.demo
+            || self.is_capture()
+            || crate::paths::viewing_received_catalog()
+            || self.dialog.is_some()
+        {
+            return;
+        }
+        let Some(db) = self.catalog.path.clone() else {
+            return;
+        };
+        let Some(identity) = self.agent_sync.projection_file(&db) else {
+            return;
+        };
+        self.board = Some(Board {
+            gallery_handoff: Some(Panel::preview(
+                Scope {
+                    db,
+                    identity,
+                    library: self.prefs.root.clone(),
+                    subject: Subject::Dataset(id, revision),
+                },
+                ctx,
+            )),
+            ..Default::default()
+        });
     }
 
     fn open_gallery_caption_handoff(&mut self, ctx: &egui::Context) {

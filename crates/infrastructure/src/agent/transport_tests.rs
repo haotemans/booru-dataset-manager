@@ -181,7 +181,7 @@ fn typed_mcp_job_view_and_annotation_use_existing_durable_state() {
         .unwrap();
     rt.block_on(async {
         let (submitted,_)=metadata(server.bdm_job(Parameters(serde_json::from_value(json!({"operation":"job_submit","input":{"request_id":"typed-job","mode":"annotate","media_ids":[m.id],"outputs":["caption"]}})).unwrap())).await);
-        metadata(server.bdm_job(Parameters(JobRequest::Tick(EmptyArgs {}))).await);
+        metadata(server.bdm_job(Parameters(JobRequest::Tick(control_params::JobTickArgs { job_id: None }))).await);
         let (claimed,_)=metadata(server.bdm_work_claim(Parameters(serde_json::from_value(json!({"owner":"typed-test","job_id":submitted["job_id"],"limit":1})).unwrap())).await);
         assert_eq!(claimed["next"]["tool"],"bdm_work_view");
         let item=&claimed["items"][0];
