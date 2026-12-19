@@ -154,7 +154,7 @@ pub(crate) fn painted_textures(shapes: &[egui::epaint::ClippedShape]) -> Vec<egu
 mod tests {
     use super::*;
 
-    fn frame(ctx: &egui::Context, paint: impl FnOnce(&egui::Context)) -> egui::FullOutput {
+    fn frame(ctx: &egui::Context, mut paint: impl FnMut(&egui::Context)) -> egui::FullOutput {
         ctx.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(

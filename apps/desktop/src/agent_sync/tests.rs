@@ -166,6 +166,7 @@ fn closing_the_review_window_frees_its_original_only_after_the_next_frame() {
         assert!(Instant::now() < deadline, "Image decode never completed");
         std::thread::sleep(Duration::from_millis(5));
     };
+    let output = shell_frame(&mut f, Vec::new());
     let painted = crate::textures::painted_textures(&output.shapes);
     assert!(painted.contains(&original));
     assert!(!output.textures_delta.free.contains(&original));
