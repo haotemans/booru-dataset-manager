@@ -1,0 +1,64 @@
+name: BDM V6.1 Windows two-volume synthetic acceptance
+on:
+  push:
+    branches: ['qa/bdm-v6.1-windows-intake-volumes-native']
+permissions:
+  contents: read
+jobs:
+  synthetic-local-volumes:
+    if: github.repository == 'haotemans/booru-dataset-manager' && github.ref == 'refs/heads/qa/bdm-v6.1-windows-intake-volumes-native'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      BDM_CANDIDATE: 3fe88ef326784146d29f8da9966bb870e7598978
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 3fe88ef326784146d29f8da9966bb870e7598978
+          persist-credentials: false
+      - name: Identify two distinct hosted-runner temporary volumes (no allocation or mapping)
+        id: probe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'BLOCKED: this must be a GitHub-hosted runner' }
+          if ((git rev-parse HEAD) -ne $env:BDM_CANDIDATE) { throw 'Wrong source checkout' }
+          $substMappings = @(subst.exe)
+          if ($LASTEXITCODE -ne 0) { throw 'BLOCKED: unable to exclude subst mappings' }
+          $available = @()
+          foreach ($root in (@($env:RUNNER_TEMP, $env:TEMP, $env:TMP, (Join-Path $env:LOCALAPPDATA 'Temp')) | Select-Object -Unique)) {
+            if (!$root -or ![IO.Path]::IsPathFullyQualified($root) -or $root -notmatch '^[A-Za-z]:\\' -or ![IO.Directory]::Exists($root)) { continue }
+            $dir = Get-Item -LiteralPath $root -Force
+            $plain = $true
+            for ($node = $dir; $null -ne $node; $node = $node.Parent) {
+              if (($node.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { $plain = $false; break }
+            }
+            if (!$plain) { continue }
+            $letter = $dir.Root.FullName.Substring(0,2)
+            if ($substMappings | Where-Object { $_ -match ('^' + [regex]::Escape($letter)) }) { continue }
+            $volume = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$letter'"
+            if ($volume.DriveType -ne 3 -or $volume.FileSystem -ne 'NTFS' -or !$volume.VolumeSerialNumber) { continue }
+            if ($available.id -contains $volume.VolumeSerialNumber) { continue }
+            $available += [pscustomobject]@{ path=$dir.FullName; drive=$letter; id=$volume.VolumeSerialNumber }
+            if ($available.Count -eq 2) { break }
+          }
+          if ($available.Count -lt 2) {
+            "BLOCKED: did not find two distinct fixed NTFS volumes among hosted temp roots; no data was created or moved." >> $env:GITHUB_STEP_SUMMARY
+            throw 'BLOCKED: no eligible pair; never use subst or VHD as a fallback'
+          }
+          "BDM_TEST_WINDOWS_SOURCE_ROOT=$($available[0].path)" >> $env:GITHUB_ENV
+          "BDM_TEST_WINDOWS_TARGET_ROOT=$($available[1].path)" >> $env:GITHUB_ENV
+          "Candidate: $env:BDM_CANDIDATE; hosted source $($available[0].drive) serial $($available[0].id); target $($available[1].drive) serial $($available[1].id)." >> $env:GITHUB_STEP_SUMMARY
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: stable
+      - name: Exercise synthetic image and TXT through checked handoff and reopen
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $case='datasets::intake::windows_move::tests::two_windows_volumes_confirmed_pair_reopens_with_one_original_and_same_source_ids'
+          $output=@(cargo test --locked -p bdm-infrastructure --lib $case -- --ignored --exact --nocapture 2>&1 | Tee-Object -Variable evidence)
+          $rc=$LASTEXITCODE
+          $output | ForEach-Object { Write-Host "$_" }
+          if ($rc -ne 0 -or !($output -match ('test ' + [regex]::Escape($case) + ' \.\.\. ok'))) { throw 'BLOCKED or failed: the exact named test must actually pass, not just select zero tests' }
+          "PASS: synthetic pair, two distinct logical volume IDs (also asserted from Win32 file handles), exact managed bytes, source-volume recovery file IDs, committed Caption after reopen. Not physical two-disk or Explorer acceptance." >> $env:GITHUB_STEP_SUMMARY
