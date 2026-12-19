@@ -85,11 +85,10 @@ pub(crate) fn annotation_revision(
         .and_then(|r| r.collect()),
     )?;
     let sidecar = |ext: &str| -> Result<Option<String>, IngestError> {
-        match std::fs::read(m.path.with_extension(ext)) {
-            Ok(bytes) => Ok(Some(format!("{:x}", Sha256::digest(bytes)))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(_) => Err(IngestError::Storage),
-        }
+        Ok(
+            crate::datasets::intake::sidecar::optional(&m.path.with_extension(ext))?
+                .map(|bytes| format!("{:x}", Sha256::digest(bytes))),
+        )
     };
     let (regions, correction): (Option<String>,Option<String>) = storage(repo.connection.query_row(
         "SELECT (SELECT provenance FROM media_quality WHERE media_id=?1),
@@ -133,11 +132,12 @@ pub(super) fn output_complete(
     Ok(state == "complete"
         && !content.trim().is_empty()
         && (kind == "caption" || artifact.is_generated_output() || reviewed)
-        && std::fs::read(
-            m.path
-                .with_extension(if kind == "tags" { "tags.txt" } else { "txt" }),
-        )
-        .is_ok_and(|bytes| bytes == content.as_bytes()))
+        && crate::datasets::intake::sidecar::optional(&m.path.with_extension(if kind == "tags" {
+            "tags.txt"
+        } else {
+            "txt"
+        }))?
+        .is_some_and(|bytes| bytes == content.as_bytes()))
 }
 fn route(reply: &mut ServiceReply, id: i64, stage: &str, operation: &str) {
     reply.metadata["work_id"] = json!(id);
@@ -2149,3 +2149,5 @@ mod idle_poll;
 mod claim_tests;
 #[cfg(test)]
 mod daemon_tests;
+#[cfg(test)]
+mod sidecar_budget_tests;

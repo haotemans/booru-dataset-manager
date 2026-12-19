@@ -324,3 +324,91 @@ fn curation_from_cli_lease_to_typed_mcp_and_read_only_cli_queue() {
     assert_eq!(cli_status["items"][0]["stage"], "deferred");
     assert!(png.exists());
 }
+
+#[test]
+fn sidecar_budget_cli_and_mcp_reject_before_submission_or_worker_overwrite() {
+    use bdm_infrastructure::catalog::SqliteCatalog;
+    let temp = fixture();
+    let root = temp.path();
+    let source = root.join("fixture.jpg");
+    image::RgbImage::from_pixel(800, 800, image::Rgb([77, 24, 32]))
+        .save(&source)
+        .unwrap();
+    let media = call(root, "import_local", json!({"paths":[source],"collection":"local","minimum_short_side":1,"reason":"fixture","model":"synthetic"}), true, 0)["items"][0]["id"].as_i64().unwrap();
+    let db = root.join("catalog.sqlite3");
+    let repo = SqliteCatalog::connect_existing_metadata(&db, true).unwrap();
+    let file = repo
+        .media_by_id(media)
+        .unwrap()
+        .unwrap()
+        .path
+        .with_extension("txt");
+    let input =
+        json!({"mode":"annotate","outputs":["caption"],"media_ids":[media],"overwrite":false});
+    let mut request = input.clone();
+    request["request_id"] = json!("existing-caption-job");
+    let id = call(root, "job_submit", request, true, 0)["job_id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        call(root, "jobs_tick", json!({}), true, 0)["stage"],
+        "annotation"
+    );
+    let mut cmd = command(root, "mcp-serve");
+    cmd.arg("--allow-writes");
+    let mut mcp = Client::connect(cmd);
+    let mut invoke = |n: u64, name: &str, args: Value, fails: bool| {
+        mcp.send(json!({"jsonrpc":"2.0","id":n,"method":"tools/call","params":{"name":name,"arguments":args}}));
+        let reply = mcp.read();
+        assert_eq!(reply["id"], n);
+        assert_eq!(reply["result"]["isError"] == true, fails, "{reply}");
+        if name == "bdm_work_next" {
+            assert_eq!(reply["result"]["content"][1]["type"], "image");
+        }
+        serde_json::from_str::<Value>(reply["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap()
+    };
+    let claim = invoke(
+        2,
+        "bdm_work_next",
+        json!({"job_id":id,"owner":"local","request_id":"claim"}),
+        false,
+    );
+    assert_eq!(claim["claim"]["items"][0]["media_id"], media);
+    let oversized = vec![b'h'; 65537];
+    std::fs::write(&file, &oversized).unwrap();
+    let cli = call(root, "job_plan", input.clone(), false, 2);
+    assert_eq!(cli["code"], "sidecar_too_large");
+    let mcp_plan = invoke(
+        3,
+        "bdm_job",
+        json!({"operation":"job_plan","input":input}),
+        true,
+    );
+    assert_eq!(mcp_plan, cli);
+    let mut new_job = input;
+    new_job["request_id"] = json!("not-approved");
+    assert_eq!(
+        call(root, "job_submit", new_job, true, 2)["code"],
+        "sidecar_too_large"
+    );
+    let mut write = claim["work"].clone();
+    write["request_id"] = json!("old-scope");
+    write["payload"] = json!({"caption":"An image.","model":"synthetic","reason":"test"});
+    assert_eq!(
+        invoke(4, "bdm_work_annotate", write, true)["code"],
+        "sidecar_too_large"
+    );
+    assert_eq!(
+        repo.list_workflows()
+            .unwrap()
+            .iter()
+            .filter(|w| w.kind == "agent-curation")
+            .count(),
+        1
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), oversized);
+    let status = call(root, "job_status", json!({"job_id":id}), false, 0);
+    assert_ne!(status["items"][0]["stage"], "completed");
+    assert!(status["items"][0]["result"]["checkpoint"].is_null());
+}

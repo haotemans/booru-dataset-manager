@@ -360,6 +360,21 @@ For an isolated Linux smoke test, set `BDM_SAFEBOORU_TEST_IMAGE` to an absolute 
 
 复现领取查询基准：`cargo test --locked -p bdm-infrastructure --lib agent::vision::tests::benchmark_claim_selector -- --ignored --nocapture`。它在临时内存 SQLite 中创建 100 个合成任务、100 万条工作记录（99 万条已完成，末批首张已有租约），比较基准提交与当前实现对同一个下一条记录的选择。各运行 9 次、输出中位纳秒，分别检查有无 job_id 两种情况。只度量 SQL 选取，不代表图片处理、整次领取、真实图库或 Windows 资源消耗。指定 job_id 时必须为正整数，错误类型不再扩大为整队列领取。
 
+### Local sidecar reads for annotation plans
+
+`job_plan`, new job submission and the Agent's protected-text checks compare the
+exact bytes of ordinary Caption and Tag sidecars. Missing and empty are distinct.
+A sidecar over 65,536 bytes returns `sidecar_too_large`; no prefix is accepted,
+no new job is created for that selection, and no text is replaced by this
+check. Existing successful submission receipts still replay their original job.
+For compatible shorter files the revision bytes and digest are unchanged.
+
+The cap is per opened file: at most 65,537 stream bytes can be consumed
+(including the overflow probe), sequentially, for each of two sidecars per
+image per plan pass. The existing CLI/MCP scope cap remains 10,000 images.
+This is not a whole-command I/O quota, an SQLite-metadata bound, a limit on
+all image reads, or a guarantee about storage latency.
+
 ### stdio MCP overload
 
 Each stdio server allows two ordinary blocking calls and reserves two separate
