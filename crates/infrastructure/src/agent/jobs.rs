@@ -1508,11 +1508,23 @@ fn work(
                 }
                 .view();
             }
-            let summary = json!({"stage":next,"status":reply.metadata["status"],"handoff_actor":if human_turn(&repo.connection,job_id)? {"human"} else {"agent"},"screening_reason":reply.metadata["screening_reason"],"aesthetic":reply.metadata["aesthetic"],"saved":reply.metadata["saved"],"preserved":reply.metadata["preserved"],"warning":reply.metadata["warning"],"bucket_plan":reply.metadata["bucket_plan"],"sha256":new_sha});
             let tx = storage(
                 repo.connection
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
             )?;
+            let actor = if human_turn(&tx, job_id)? {
+                "human"
+            } else {
+                "agent"
+            };
+            let checkpoint = super::monitor::WorkCheckpoint {
+                work_id: id,
+                generation,
+                actor: actor.to_owned(),
+                stage: stage.clone(),
+            };
+            reply.metadata["checkpoint"] = json!(checkpoint);
+            let summary = json!({"stage":next,"status":reply.metadata["status"],"handoff_actor":actor,"checkpoint":checkpoint,"screening_reason":reply.metadata["screening_reason"],"aesthetic":reply.metadata["aesthetic"],"saved":reply.metadata["saved"],"preserved":reply.metadata["preserved"],"warning":reply.metadata["warning"],"bucket_plan":reply.metadata["bucket_plan"],"sha256":new_sha});
             let changed=storage(tx.execute("UPDATE agent_work SET stage=CASE WHEN (SELECT state FROM agent_jobs WHERE id=job_id)='cancelled' THEN 'cancelled' ELSE ?2 END,sha=?3,busy=0,viewed=CASE WHEN sha=?3 THEN viewed ELSE NULL END,preview=CASE WHEN sha=?3 THEN preview ELSE NULL END,lease=CASE WHEN ?4 OR (SELECT state FROM agent_jobs WHERE id=job_id)<>'running' THEN NULL ELSE lease END,expires=?5 WHERE id=?1 AND lease=?6 AND generation=?7 AND busy=1",params![id,next,new_sha,matches!(next.as_str(),"completed"|"review"|"deferred"),at+600,token,generation]))?;
             if changed != 1 {
                 return Err(error("recovery_required","Effect may have completed after ownership changed; inspect current artifacts before a new plan"));
@@ -1522,8 +1534,10 @@ fn work(
                 params![id, revision, summary.to_string()],
             ))?;
             storage(tx.execute("UPDATE agent_receipts SET state='complete',response=?3 WHERE work_id=?1 AND request_id=?2",params![id,request,reply.metadata.to_string()]))?;
+            // Publish the job summary with the successful receipt. If the
+            // summary fails, the prior intent remains for cautious recovery.
+            update_progress(&tx, job_id, None)?;
             storage(tx.commit())?;
-            finish(repo, job_id)?;
             Ok(reply)
         }
         Err(e) => {

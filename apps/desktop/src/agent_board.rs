@@ -146,6 +146,10 @@ impl ManualReview {
             && data.items.iter().any(|i| {
                 i.active
                     && !i.changed
+                    && i.work_id
+                        .is_some_and(|id| self.lease["work_id"].as_i64() == Some(id))
+                    && i.generation
+                        .is_some_and(|n| self.lease["generation"].as_i64() == Some(n))
                     && self.lease["media_id"].as_u64() == Some(i.id as u64)
                     && self.lease["stage"] == i.stage
             }));
@@ -154,6 +158,9 @@ impl ManualReview {
     fn submit(&self) -> Result<(), String> {
         if self.invalidated {
             return Err("审核已失效，请归还后重新领取。".into());
+        }
+        if !self.verified {
+            return Err("请先确认当前画面符合本批要求。".into());
         }
         let aesthetic = if self.minimum.is_some() {
             let value = self
@@ -782,6 +789,14 @@ impl BdmApp {
                                         .on_hover_text("美学评分 / 10");
                                 }
                             });
+                            if let Some(mark) = &item.checkpoint {
+                                let actor = if mark.actor == "human" { "人工" } else { "Agent" };
+                                ui.small(format!("已登记：{actor} · {}", label(&mark.stage)))
+                                    .on_hover_text(format!(
+                                        "最近一次成功回执：工作 #{}，第 {} 代。不代表整项任务已完成。",
+                                        mark.work_id, mark.generation
+                                    ));
+                            }
                         });
                     }
                 });

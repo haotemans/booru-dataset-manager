@@ -19,7 +19,7 @@ fn refresh(app: &mut BdmApp, ctx: &egui::Context) -> egui::FullOutput {
     }
 }
 
-fn during_review(interrupt: bool) {
+fn during_review(interrupt: bool, replace_before_next_poll: bool) {
     let root = tempfile::tempdir().unwrap();
     let db = root.path().join("catalog.sqlite3");
     let library = root.path().join("library");
@@ -70,6 +70,30 @@ fn during_review(interrupt: bool) {
     app.board.as_mut().unwrap().manual = Some(review);
     if interrupt {
         call("job_control", json!({"action":"pause","job_id":job}));
+        if replace_before_next_poll {
+            // No UI refresh between fence and replacement. Media, stage and
+            // human turn look identical to the old editor; only the lease changed.
+            call("job_control", json!({"action":"resume","job_id":job}));
+            let replacement = open_manual(&app, &ctx, -job, job).unwrap();
+            let frame = refresh(&mut app, &ctx);
+            let stale = app.board.as_mut().unwrap().manual.take().unwrap();
+            assert_eq!(stale.lease["work_id"], replacement.lease["work_id"]);
+            assert_ne!(stale.lease["generation"], replacement.lease["generation"]);
+            assert!(stale.invalidated);
+            assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(t) if t.galley.text().contains("请归还后重新领取"))));
+            assert_eq!(stale.style, "水彩");
+            assert!(stale.submit().is_err());
+            drop(stale);
+            let current = monitor::read(&db, Some(-job)).unwrap();
+            assert!(current.items[0].active);
+            assert!(current.items[0].checkpoint.is_none());
+            assert_eq!(
+                current.items[0].generation,
+                replacement.lease["generation"].as_i64()
+            );
+            return;
+        }
     } else {
         let other = call(
             "job_submit",
@@ -107,7 +131,11 @@ fn during_review(interrupt: bool) {
         drop(replacement);
         assert!(!monitor::read(&db, Some(-job)).unwrap().items[0].active);
     } else {
+        let expected = json!({"work_id":draft.lease["work_id"],
+            "generation":draft.lease["generation"], "actor":"human","stage":"triage"});
         draft.submit().unwrap();
+        let status = call("job_status", json!({"job_id":job}));
+        assert_eq!(status["items"][0]["result"]["checkpoint"], expected);
         assert_eq!(
             monitor::read(&db, Some(-job)).unwrap().items[0].stage,
             "annotation"
@@ -121,15 +149,43 @@ fn during_review(interrupt: bool) {
             board.data.selected,
             monitor::read(&db, None).unwrap().selected
         );
+        // A brand new desktop reads the durable checkpoint, not a live lease or
+        // the status text left by its predecessor. No work is reclaimed here.
+        drop(app);
+        let mut reopened = BdmApp::from_preferences(
+            crate::model::Preferences {
+                root: library.display().to_string(),
+                ..Default::default()
+            },
+            false,
+            None,
+        );
+        reopened.catalog.path = Some(db.clone());
+        reopened.open_board();
+        reopened.board.as_mut().unwrap().pinned = Some(-job);
+        let frame = refresh(&mut reopened, &ctx);
+        assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if t.galley.text() == "已登记：人工 · 视觉初审")));
+        let item = &reopened.board.as_ref().unwrap().data.items[0];
+        assert_eq!(
+            serde_json::to_value(item.checkpoint.as_ref().unwrap()).unwrap(),
+            expected
+        );
+        assert!(!item.active);
     }
 }
 
 #[test]
 fn new_job_cannot_take_focus_from_human_draft() {
-    during_review(false);
+    during_review(false, false);
 }
 
 #[test]
 fn external_pause_invalidates_save_but_preserves_human_draft() {
-    during_review(true);
+    during_review(true, false);
+}
+
+#[test]
+fn replacement_between_board_polls_preserves_input_but_blocks_the_old_editor() {
+    during_review(true, true);
 }
