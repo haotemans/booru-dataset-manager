@@ -1,5 +1,5 @@
 //! Local GUI adapter to job_plan/job_submit. No general tool dispatcher, model,
-//! download, implicit overwrite recovery, or permission to edit scoped datasets.
+//! download, implicit overwrite recovery, or permission to change scoped captions.
 use super::{digest, error, plan, submit_existing};
 use crate::{agent::CatalogObserver, catalog::SqliteCatalog};
 use bdm_ports::IngestError;
@@ -10,15 +10,16 @@ use std::{
     time::SystemTime,
 };
 
-pub const MAX_SELECTION: usize = 32;
+pub const MAX_SELECTION: usize = 10_000;
 pub type CatalogIdentity = (u64, u64, SystemTime);
 
 #[derive(Clone)]
 pub struct Proposal {
     db: PathBuf,
     identity: CatalogIdentity,
-    ids: Vec<i64>,
+    input: Value,
     sha: String,
+    count: i64,
 }
 
 fn input(ids: &[i64]) -> Value {
@@ -57,26 +58,65 @@ impl Proposal {
         {
             return Err(error(
                 "invalid_scope",
-                "Choose 1 to 32 distinct images from the current gallery.",
+                "Choose 1 to 10000 distinct images from the current gallery.",
             ));
         }
         let mut sorted = ids.to_vec();
         sorted.sort_unstable();
+        Self::inspect_input(db, identity, input(&sorted))
+    }
+
+    pub fn inspect_dataset(
+        db: &Path,
+        identity: CatalogIdentity,
+        id: i64,
+        revision: i64,
+    ) -> Result<Self, IngestError> {
+        if !db.is_absolute() {
+            return Err(error(
+                "invalid_scope",
+                "Open the current local dataset first.",
+            ));
+        }
+        Self::inspect_input(
+            db,
+            identity,
+            json!({"mode":"bucket","dataset":{"id":id,"expected_revision":revision}}),
+        )
+    }
+
+    fn inspect_input(
+        db: &Path,
+        identity: CatalogIdentity,
+        input: Value,
+    ) -> Result<Self, IngestError> {
         let repo = opened(db, identity, true)?;
-        let sha = digest(&plan(&repo, &input(&sorted))?);
+        let frozen = plan(&repo, &input)?;
         Ok(Self {
             db: db.to_owned(),
             identity,
-            ids: sorted,
-            sha,
+            input,
+            sha: digest(&frozen),
+            count: frozen["scope_count"]
+                .as_i64()
+                .ok_or(IngestError::Integrity)?,
         })
+    }
+
+    pub fn count(&self) -> i64 {
+        self.count
     }
 
     pub fn confirm(&self) -> Result<i64, IngestError> {
         let mut repo = opened(&self.db, self.identity, false)?;
-        let mut body = input(&self.ids);
+        let mut body = self.input.clone();
         body["expected_plan_sha256"] = json!(self.sha);
-        body["request_id"] = json!(format!("desktop-caption-v1-{}", self.sha));
+        let prefix = if self.input.get("dataset").is_some() {
+            "desktop-dataset-bucket-v1"
+        } else {
+            "desktop-caption-v1"
+        };
+        body["request_id"] = json!(format!("{prefix}-{}", self.sha));
         let reply = submit_existing(&mut repo, body, true)?;
         reply.metadata["job_id"]
             .as_i64()

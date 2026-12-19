@@ -1,5 +1,7 @@
 //! App-owned, cross-gallery public dictionary. User lookup is always offline.
-use bdm_infrastructure::danbooru::standard::{Dictionary, Progress, Suggestion, FILE};
+use bdm_infrastructure::danbooru::standard::{
+    Dictionary, Error, PrefixSuggestions, Progress, Suggestion, FILE,
+};
 use bdm_infrastructure::{agent::CatalogObserver, catalog::SqliteCatalog};
 use eframe::egui;
 use std::{
@@ -51,6 +53,25 @@ impl LocalEdit {
     }
 }
 use std::{path::Path, sync::mpsc};
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Availability {
+    #[default]
+    Unknown,
+    Missing,
+    Unpublished,
+    Published,
+    Unavailable,
+}
+
+impl Availability {
+    fn after_read_error(root: &Path) -> Self {
+        match std::fs::symlink_metadata(root.join(FILE)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::Missing,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     shown_gallery: Option<(PathBuf, Identity)>,
@@ -58,6 +79,9 @@ pub(super) struct State {
     query: String,
     message: String,
     suggestions: Vec<Suggestion>,
+    prefix_missed: bool,
+    dictionary_root: Option<PathBuf>,
+    availability: Availability,
     suggest_after: Option<Instant>,
     worker: Option<mpsc::Receiver<(bool, String)>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -85,7 +109,34 @@ fn status(p: Progress) -> String {
     }
 }
 impl State {
+    fn read_dictionary_status(&mut self, root: &Path) -> Result<Progress, Error> {
+        let result = Dictionary::open(root, false).and_then(|d| d.progress());
+        self.availability = match &result {
+            Ok(p) if p.published_since_utc == 0 => Availability::Unpublished,
+            Ok(_) => Availability::Published,
+            Err(_) => Availability::after_read_error(root),
+        };
+        if self.availability != Availability::Published {
+            self.prefix_missed = false;
+            self.suggestions.clear();
+        }
+        result
+    }
+
+    fn empty_hint(&self) -> Option<&'static str> {
+        match self.availability {
+            Availability::Missing => Some("标准词库尚未建立。完成首次同步后可离线查词。"),
+            Availability::Unpublished => Some("首次同步尚未发布。继续同步，发布后可离线查词。"),
+            Availability::Unavailable => Some("无法读取标准词库，请检查词库状态。"),
+            Availability::Published if self.prefix_missed => {
+                Some("已发布词库中没有该前缀的官方标签。")
+            }
+            Availability::Unknown | Availability::Published => None,
+        }
+    }
+
     fn schedule_suggestions(&mut self, ctx: &egui::Context) {
+        self.prefix_missed = false;
         self.suggestions.clear();
         self.suggest_after = None;
         if self.query.trim().chars().nth(1).is_some() {
@@ -104,9 +155,16 @@ impl State {
             return;
         }
         self.suggest_after = None;
-        self.suggestions = Dictionary::open(root, false)
-            .and_then(|d| d.suggestions(&self.query))
-            .unwrap_or_default();
+        match Dictionary::open(root, false).and_then(|d| d.suggestions(&self.query)) {
+            Ok(PrefixSuggestions::InvalidInput) => {}
+            Ok(PrefixSuggestions::Unpublished) => self.availability = Availability::Unpublished,
+            Ok(PrefixSuggestions::Published(matches)) => {
+                self.availability = Availability::Published;
+                self.prefix_missed = matches.is_empty();
+                self.suggestions = matches;
+            }
+            Err(_) => self.availability = Availability::after_read_error(root),
+        }
     }
 
     fn select_suggestion(&mut self, index: usize, root: &Path, gallery: Option<&Path>) {
@@ -117,15 +175,20 @@ impl State {
     }
 
     fn lookup(&mut self, root: &Path, gallery: Option<&Path>) {
+        self.prefix_missed = false;
         self.suggestions.clear();
         self.suggest_after = None;
         self.local = None;
-        if !root.join(FILE).exists() {
-            self.message = "尚未建立标准词库；从 Danbooru 同步完成后即可离线查词。".into();
+        if matches!(std::fs::symlink_metadata(root.join(FILE)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            self.availability = Availability::Missing;
+            self.message.clear();
             return;
         }
         self.message = match Dictionary::open(root, false).and_then(|d| d.lookup(&self.query)) {
             Ok(r) => {
+                // Exact lookup may beat debounce after an external publication.
+                self.availability = Availability::Published;
                 if let Some(tag) = r.record {
                     let category = match tag.category {
                         1 => "画师",
@@ -213,6 +276,12 @@ impl State {
         });
     }
     pub(super) fn show(&mut self, ui: &mut egui::Ui, root: &Path, gallery: Option<&Path>) {
+        if self.dictionary_root.as_deref() != Some(root) {
+            self.dictionary_root = Some(root.to_owned());
+            self.prefix_missed = false;
+            self.suggestions.clear();
+            let _ = self.read_dictionary_status(root);
+        }
         if self.local.as_ref().is_some_and(|e| {
             Some(e.path.as_path()) != gallery
                 || CatalogObserver::file_identity(&e.path) != Some(e.identity)
@@ -225,6 +294,7 @@ impl State {
         if self.shown_gallery != identity {
             self.query.clear();
             self.message.clear();
+            self.prefix_missed = false;
             self.suggestions.clear();
             self.suggest_after = None;
             self.local = None;
@@ -251,6 +321,7 @@ impl State {
             }
             if finished {
                 self.worker = None;
+                let _ = self.read_dictionary_status(root);
             } else {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(200));
@@ -272,13 +343,18 @@ impl State {
                 self.lookup(root, gallery);
             }
             if ui.button("词库状态").clicked() {
-                self.message = Dictionary::open(root, false)
-                    .and_then(|d| d.progress())
-                    .map(status)
-                    .unwrap_or_else(|e| e.to_string());
+                let result = self.read_dictionary_status(root);
+                self.message = if self.availability == Availability::Missing {
+                    String::new() // Already explained inline.
+                } else {
+                    result.map(status).unwrap_or_else(|e| e.to_string())
+                };
             }
         });
         self.refresh_suggestions(root, Instant::now(), ui.ctx());
+        if let Some(hint) = self.empty_hint() {
+            ui.colored_label(crate::theme::MUTED, hint);
+        }
         let mut chosen = None;
         if !self.suggestions.is_empty() {
             ui.horizontal_wrapped(|ui| {
@@ -353,6 +429,88 @@ impl State {
 mod tests {
     use super::*;
     use bdm_infrastructure::danbooru::standard::FILE;
+
+    #[test]
+    fn desktop_first_run_staging_and_published_prefix_miss_have_distinct_rendered_hints() {
+        fn labels(shape: &egui::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        labels(shape, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dict = root.join(FILE);
+        let ctx = egui::Context::default();
+        let mut state = State::default();
+        let frame = |state: &mut State, root: &Path| {
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| state.show(ui, root, None));
+            });
+            let mut texts = Vec::new();
+            for clipped in out.shapes {
+                labels(&clipped.shape, &mut texts);
+            }
+            texts
+        };
+        let search = |state: &mut State, input: &str| {
+            state.query = input.to_owned();
+            state.schedule_suggestions(&ctx);
+            state.suggest_after = Some(Instant::now());
+            frame(state, root)
+        };
+        let missing = "标准词库尚未建立。完成首次同步后可离线查词。";
+        let unpublished = "首次同步尚未发布。继续同步，发布后可离线查词。";
+        let no_match = "已发布词库中没有该前缀的官方标签。";
+        assert!(frame(&mut state, root).iter().any(|s| s == missing));
+        assert!(search(&mut state, "known").iter().any(|s| s == missing));
+        assert!(
+            !dict.exists(),
+            "opening the panel and typing cannot install a database"
+        );
+
+        drop(Dictionary::open(root, true).unwrap());
+        let sql = rusqlite::Connection::open(&dict).unwrap();
+        sql.execute_batch("
+            INSERT INTO entries VALUES(1,0,13,'known_after_publish',NULL,0,4,NULL,0,'2023-01-01T00:00:00Z');
+            UPDATE sync SET stream=0,staged=1,cutoff=1700000000,mode=1,before_id=13;
+        ").unwrap();
+        let staged = search(&mut state, "known");
+        assert!(staged.iter().any(|s| s == unpublished));
+        assert!(!staged.iter().any(|s| s == no_match));
+        assert!(
+            state.suggestions.is_empty(),
+            "staged entries never appear in search"
+        );
+        sql.execute_batch("UPDATE sync SET active=1,watermark=1700000000,stream=3,staged=0,cutoff=0,mode=0,before_id=2147483648;").unwrap();
+        drop(sql);
+        let before = std::fs::read(&dict).unwrap();
+        state.query = "known_after_publish".into();
+        state.lookup(root, None); // Explicit lookup before debounce recognizes publication too.
+        let exact = frame(&mut state, root);
+        assert!(exact.iter().any(|s| s.contains("known_after_publish ·")));
+        assert!(!exact.iter().any(|s| s == unpublished));
+        let unmatched = search(&mut state, "unknown");
+        assert!(unmatched.iter().any(|s| s == no_match));
+        assert!(!unmatched.iter().any(|s| s == unpublished || s == missing));
+        let matched = search(&mut state, "known");
+        assert!(matched.iter().any(|s| s == "known_after_publish"));
+        assert!(!matched.iter().any(|s| s == no_match));
+        assert_eq!(std::fs::read(&dict).unwrap(), before);
+
+        let broken = tempfile::tempdir().unwrap();
+        let invalid = broken.path().join(FILE);
+        std::fs::write(&invalid, b"unrelated file").unwrap();
+        assert!(frame(&mut state, broken.path())
+            .iter()
+            .any(|s| s == "无法读取标准词库，请检查词库状态。"));
+        assert_eq!(std::fs::read(invalid).unwrap(), b"unrelated file");
+    }
 
     #[test]
     fn desktop_prefix_panel_reads_published_choices_and_click_keeps_gallery_translation_separate() {

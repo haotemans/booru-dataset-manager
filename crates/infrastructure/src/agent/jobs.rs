@@ -23,6 +23,7 @@ use std::{
 #[cfg(test)]
 mod assessment_contention_tests;
 mod crop_pair;
+mod dataset_bucket;
 pub mod desktop_caption;
 
 pub(crate) const SCHEMA:&str="
@@ -185,6 +186,7 @@ pub fn plan(repo: &SqliteCatalog, input: &Value) -> Result<Value, IngestError> {
                 "media_ids",
                 "collection",
                 "collection_id",
+                "dataset",
                 "outputs",
                 "overwrite",
                 "destination",
@@ -201,6 +203,9 @@ pub fn plan(repo: &SqliteCatalog, input: &Value) -> Result<Value, IngestError> {
             "invalid_arguments",
             "Unknown job field; consult job_plan schema and correct misspelled options",
         ));
+    }
+    if let Some(scope) = dataset_bucket::scope(input)? {
+        return dataset_bucket::plan(repo, input, scope);
     }
     let mode = input["mode"].as_str().unwrap_or("curate");
     if !matches!(mode, "curate" | "annotate" | "bucket" | "export") {
@@ -342,6 +347,13 @@ fn submit_existing(
         }
         return Ok(ServiceReply::success(json!({"job_id":id,"replayed":true})));
     }
+    let dataset = dataset_bucket::scope(&input)?;
+    if dataset.is_some() && input["expected_plan_sha256"].as_str().is_none() {
+        return Err(error(
+            "plan_confirmation_required",
+            "Inspect and confirm the exact whole-dataset plan before submitting.",
+        ));
+    }
     let plan = plan(repo, &input)?;
     if input["expected_plan_sha256"]
         .as_str()
@@ -383,8 +395,9 @@ fn submit_existing(
         ));
     }
     if initialize_board {
-        if input["expected_plan_sha256"].as_str()
-            != Some(digest(&self::plan(repo, &input)?).as_str())
+        if dataset.is_none()
+            && input["expected_plan_sha256"].as_str()
+                != Some(digest(&self::plan(repo, &input)?).as_str())
         {
             return Err(error(
                 "plan_changed",
@@ -427,29 +440,45 @@ fn submit_existing(
             options.to_string()
         ],
     ))?;
-    for item in plan["items"].as_array().unwrap() {
-        super::recycle::require_active(
+    if let Some(scope) = dataset {
+        dataset_bucket::install_work(
             &tx,
-            item["media_id"].as_i64().ok_or(IngestError::Integrity)?,
+            scope,
+            id,
+            input["expected_plan_sha256"]
+                .as_str()
+                .ok_or(IngestError::Integrity)?,
         )?;
-        storage(tx.execute(
+    } else {
+        for item in plan["items"].as_array().unwrap() {
+            super::recycle::require_active(
+                &tx,
+                item["media_id"].as_i64().ok_or(IngestError::Integrity)?,
+            )?;
+            storage(tx.execute(
             "INSERT INTO agent_work(job_id,media_id,sha,revision,stage) VALUES(?1,?2,?3,?4,'local')",
             params![id, item["media_id"].as_i64(), item["sha256"].as_str(),item["annotation_revision"].as_str()],
         ))?;
+        }
     }
     let progress = JobProgress {
         job_id: id,
         state: TaskState::Running,
         processed: 0,
-        total: job.ids.len() as i64,
+        total: plan["scope_count"].as_i64().ok_or(IngestError::Integrity)?,
     };
     storage(tx.execute(
         "INSERT INTO audit_log(action,metadata) VALUES('agent_job_event',?1)",
         [json!({"job_id":id,"state":"submitted","progress":progress}).to_string()],
     ))?;
     storage(tx.commit())?;
+    let next = if dataset.is_some() {
+        json!({"operation":"jobs_tick","job_id":id,"hint":"Advance this local geometry-only job. No worker lease or model call is needed."})
+    } else {
+        json!({"operation":"work_claim","hint":"Run daemon serve or jobs tick for local preflight; then claim Agent work."})
+    };
     Ok(ServiceReply::success(
-        json!({"job_id":id,"progress":progress,"plan":options,"snapshot_sha256":digest(&plan),"state":"running","next":{"operation":"work_claim","hint":"Run daemon serve or jobs tick for local preflight; then claim Agent work."}}),
+        json!({"job_id":id,"progress":progress,"plan":options,"snapshot_sha256":digest(&plan),"state":"running","next":next}),
     ))
 }
 
@@ -581,7 +610,13 @@ fn update_progress(
     ))?;
     let dismissed = (terminal && !stopped) || state == "cancelled";
     storage(tx.execute("UPDATE workflow_jobs SET metadata=json_set(metadata,'$.cursor',?2,'$.state',?3,'$.dismissed',json(?4)) WHERE id=?1",params![id,finished,state,if dismissed{"true"}else{"false"}]))?;
-    if terminal {
+    if terminal
+        && !storage(tx.query_row(
+            "SELECT json_type(options,'$.dataset') IS NOT NULL FROM agent_jobs WHERE id=?1",
+            [id],
+            |r| r.get::<_, bool>(0),
+        ))?
+    {
         storage(tx.execute("UPDATE workflow_jobs SET metadata=json_set(metadata,'$.accepted',json((SELECT json_group_array(media_id) FROM agent_work WHERE job_id=?1 AND stage='completed')),'$.recovery',json((SELECT json_group_array(media_id) FROM agent_work WHERE job_id=?1 AND stage IN ('failed','recovery_required')))) WHERE id=?1",[id]))?;
     }
     let progress = JobProgress {
@@ -649,6 +684,19 @@ pub fn control(
     ))?;
     let control: JobAction = serde_json::from_value(json!(action))
         .map_err(|_| error("invalid_action", "pause, resume, cancel or retry"))?;
+    if matches!(control, JobAction::Resume | JobAction::Retry) {
+        let raw: Option<String> = storage(tx.query_row(
+            "SELECT json_extract(options,'$.dataset') FROM agent_jobs WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        ))?;
+        if let Some(raw) = raw {
+            let scope = serde_json::from_str(&raw).map_err(|_| IngestError::Integrity)?;
+            if !dataset_bucket::is_current(&tx, scope)? {
+                return Err(error(dataset_bucket::CHANGED, "Dataset revision changed. Inspect a new job; the original authorization is not reopened."));
+            }
+        }
+    }
     let state = TaskState::from_stored(&current)
         .job_transition(&control)
         .ok_or_else(|| {
@@ -806,14 +854,18 @@ fn retire_revoked_leases(tx: &rusqlite::Transaction<'_>) -> Result<BTreeSet<i64>
 
 // Publish the interruption and progress atomically, once per affected job.
 // A subsequent empty poll must not rewrite the entire recovery history.
-fn recover_expired_writes(tx: &rusqlite::Transaction<'_>, at: i64) -> Result<(), IngestError> {
+fn recover_expired_writes(
+    tx: &rusqlite::Transaction<'_>,
+    at: i64,
+    target: i64,
+) -> Result<(), IngestError> {
     let mut q = storage(tx.prepare(
         "UPDATE agent_work SET stage='recovery_required',lease=NULL,owner=NULL,busy=0,
          last_error='Ambiguous interrupted write: inspect current artifacts before retry'
-         WHERE busy=1 AND expires<=?1 RETURNING job_id",
+         WHERE busy=1 AND expires<=?1 AND (?2=0 OR job_id=?2) RETURNING job_id",
     ))?;
     let jobs: BTreeSet<i64> = storage(
-        q.query_map([at], |r| r.get(0))
+        q.query_map(params![at, target], |r| r.get(0))
             .and_then(|rows| rows.collect()),
     )?;
     drop(q);
@@ -930,7 +982,7 @@ pub(super) fn claim_for(
         }
     }
     let at = now();
-    recover_expired_writes(&tx, at)?;
+    recover_expired_writes(&tx, at, 0)?;
     storage(tx.execute("UPDATE agent_work SET lease=NULL,owner=NULL,viewed=NULL,preview=NULL WHERE lease IS NOT NULL AND busy=0 AND expires<=?1",[at]))?;
     // Older releases could stop between recording recovery_required and
     // finishing a job. Reconcile only stranded terminal jobs, never settled
@@ -1648,7 +1700,7 @@ pub(super) fn tick_for(
     )?;
     // A dead local worker may have partially exported files. Preserve diagnosis
     // and require reconciliation rather than duplicating its side effects.
-    recover_expired_writes(&tx, now())?;
+    recover_expired_writes(&tx, now(), target)?;
     let row:Option<(i64,i64,i64,String,String)>=storage(tx.query_row("SELECT w.id,w.job_id,w.media_id,j.options,w.sha FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id WHERE w.stage='local' AND j.state='running' AND (?1=0 OR w.job_id=?1) ORDER BY w.id LIMIT 1",[target],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional())?;
     let Some((id, job, media, raw, expected)) = row else {
         storage(tx.commit())?;
@@ -1661,6 +1713,31 @@ pub(super) fn tick_for(
         return super::downloads::tick(service, repo);
     };
     let mut plan: Value = serde_json::from_str(&raw).map_err(|_| IngestError::Storage)?;
+    let dataset = dataset_bucket::scope(&plan)?;
+    if let Some(scope) = dataset {
+        if !dataset_bucket::is_current(&tx, scope)? {
+            let processed = dataset_bucket::retire_pending(&tx, job)?;
+            update_progress(&tx, job, Some(dataset_bucket::CHANGED))?;
+            storage(tx.commit())?;
+            return Ok(json!({"processed":processed,"job_id":job,"stage":"failed",
+                "error":dataset_bucket::CHANGED}));
+        }
+        match super::recycle::require_active(&tx, media) {
+            Ok(()) => {}
+            Err(IngestError::Feedback { code, .. }) => {
+                storage(tx.execute(
+                    "UPDATE agent_work SET stage='failed',last_error=?2 WHERE id=?1 AND stage='local'",
+                    params![id,code],
+                ))?;
+                update_progress(&tx, job, None)?;
+                storage(tx.commit())?;
+                return Ok(
+                    json!({"processed":1,"job_id":job,"media_id":media,"stage":"failed","error":code}),
+                );
+            }
+            Err(e) => return Err(e),
+        }
+    }
     let export = plan["mode"] == "export";
     if export {
         let mut q = storage(
@@ -1695,6 +1772,7 @@ pub(super) fn tick_for(
     storage(tx.commit())?;
     let cancelled = AtomicBool::new(false);
     let done = AtomicBool::new(false);
+    let mut dataset_result = None;
     let outcome = std::thread::scope(|scope| {
         if export {
             scope.spawn(|| {
@@ -1813,6 +1891,10 @@ pub(super) fn tick_for(
                 Err(_) if plan["mode"] == "annotate" => return Ok("annotation".into()),
                 Err(message) => return Err(error("bucket_unavailable", message)),
             };
+            if dataset.is_some() {
+                dataset_result = Some(json!({"bucket_plan":choice}).to_string());
+                return Ok("completed".into());
+            }
             storage(repo.connection.execute(
                 "UPDATE agent_work SET result=?2 WHERE id=?1",
                 params![id, json!({"bucket_plan":choice}).to_string()],
@@ -1840,6 +1922,50 @@ pub(super) fn tick_for(
         }
         Err(e) => ("failed".into(), Some(super::contract::safe_message(&e))),
     };
+    if let Some(scope) = dataset {
+        let tx = storage(
+            repo.connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
+        )?;
+        let current = dataset_bucket::is_current(&tx, scope)?;
+        if !current {
+            dataset_bucket::retire_pending(&tx, job)?;
+        }
+        let (stage, err, result) = if !current {
+            ("failed", Some(dataset_bucket::CHANGED.into()), None)
+        } else {
+            let sha: Option<String> = storage(
+                tx.query_row(
+                    "SELECT json_extract(metadata,'$.sha256') FROM media WHERE id=?1",
+                    [media],
+                    |r| r.get(0),
+                )
+                .optional(),
+            )?
+            .flatten();
+            let active = match super::recycle::require_active(&tx, media) {
+                Ok(()) => true,
+                Err(IngestError::Feedback { .. }) => false,
+                Err(e) => return Err(e),
+            };
+            if sha.as_deref() != Some(expected.as_str()) || !active {
+                ("failed", Some("revision_conflict".into()), None)
+            } else {
+                (stage.as_str(), err, dataset_result)
+            }
+        };
+        let changed = storage(tx.execute(
+            "UPDATE agent_work SET stage=CASE WHEN (SELECT state FROM agent_jobs WHERE id=job_id)='cancelled'
+             THEN 'cancelled' ELSE ?3 END,busy=0,last_error=?4,result=?5
+             WHERE job_id=?1 AND id=?2 AND stage='local_running'",
+            params![job,id,stage,err,result],
+        ))?;
+        update_progress(&tx, job, None)?;
+        storage(tx.commit())?;
+        return Ok(
+            json!({"processed":changed,"job_id":job,"media_id":media,"stage":stage,"error":err}),
+        );
+    }
     // Respect a concurrent pause/cancel. A paused local operation is replanned
     // only after an explicit resume; completed atomic effects are not replayed.
     storage(repo.connection.execute("UPDATE agent_work SET stage=CASE WHEN (SELECT state FROM agent_jobs WHERE id=job_id)='cancelled' THEN 'cancelled' ELSE ?3 END,busy=0,last_error=?4 WHERE job_id=?1 AND (id=?2 OR ?5) AND stage='local_running'",params![job,id,stage,err,export]))?;
@@ -1883,12 +2009,13 @@ pub(super) fn dispatch(
         let mut value = plan(repo, &input)?;
         let sha = digest(&value);
         value["plan_sha256"] = json!(sha);
+        let paged = value.get("dataset").is_some();
         let truncated =
             value["items"].as_array().unwrap().len() > 16 && input["include_items"] != true;
         if truncated {
             value["items"].as_array_mut().unwrap().truncate(16);
         }
-        value["items_truncated"] = json!(truncated);
+        value["items_truncated"] = json!(truncated || paged);
         return Ok(ServiceReply::success(value));
     }
     if operation == "job_status" {
@@ -1926,7 +2053,14 @@ pub(super) fn dispatch(
             text(&input, "action")?,
             &input,
         )?)),
-        "jobs_tick" => Ok(ServiceReply::success(tick(service, repo)?)),
+        "jobs_tick" => {
+            let target = if input.get("job_id").is_some() {
+                number(&input, "job_id")?
+            } else {
+                0
+            };
+            Ok(ServiceReply::success(tick_for(service, repo, target)?))
+        }
         "work_claim" => claim(repo, &input),
         "daemon_stop" => stop_daemon(service, repo, &input),
         op if op.starts_with("work_") => work(service, repo, &op[5..], input),

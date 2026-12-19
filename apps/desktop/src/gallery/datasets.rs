@@ -348,6 +348,16 @@ impl Panel {
                         action = Some(first());
                     }
                     ui.strong(format!("#{id} · {} 张 · v{rev}", dataset.member_count));
+                    if dataset.member_count > 0
+                        && self.review.is_none()
+                        && ui
+                            .button("整集本地分桶")
+                            .on_hover_text("核对整集而非当前页；确认前不创建任务")
+                            .clicked()
+                    {
+                        app.open_dataset_bucket_handoff(ui.ctx(), id, rev);
+                    }
+
                     if ui
                         .button("本地导入")
                         .on_hover_text("预检图像，可选同名 TXT；确认后保留源文件")
@@ -541,6 +551,22 @@ impl Panel {
 }
 
 impl BdmApp {
+    pub(crate) fn visible_dataset_bucket_target(&self) -> Option<(i64, i64)> {
+        let panel = self.dataset_panel.as_ref()?;
+        if panel.busy.is_some()
+            || panel.review.is_some()
+            || panel.caption.is_some()
+            || panel.intake.is_some()
+            || panel.recipe.open
+        {
+            return None;
+        }
+        match panel.view.as_ref()? {
+            View::Detail { dataset, .. } => Some((dataset.dataset_id, dataset.revision)),
+            _ => None,
+        }
+    }
+
     // Keep unrelated navigation unchanged. Only the present caption editor
     // can veto an action that would dispose of or hide it.
     pub(crate) fn can_leave_member_caption(&mut self) -> bool {
