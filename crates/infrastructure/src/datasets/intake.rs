@@ -2,7 +2,7 @@
 //! A managed image can outlive a failed attachment; retry by previewing it
 //! again. Never infer permission to remove a file from a matching hash.
 mod folder;
-pub use folder::{FolderReceipt, FolderReview, FOLDER_PAGE_SIZE};
+pub use folder::{FolderReceipt, FolderReview, SavedFolderPlan, FOLDER_PAGE_SIZE};
 #[cfg(target_os = "linux")]
 mod movement;
 #[cfg(target_os = "linux")]
@@ -243,6 +243,16 @@ impl SqliteCatalog {
         review: &Review,
         allow_blank: bool,
     ) -> Result<(i64, i64)> {
+        self.copy_dataset_image_recorded(review, allow_blank, None)
+            .map(|(id, rev, _)| (id, rev))
+    }
+
+    fn copy_dataset_image_recorded(
+        &mut self,
+        review: &Review,
+        allow_blank: bool,
+        row: Option<&folder::RowIntent<'_>>,
+    ) -> Result<(i64, i64, bool)> {
         let root = &review.library;
         let dataset_id = review.dataset_id;
         let expected_revision = review.revision;
@@ -259,6 +269,9 @@ impl SqliteCatalog {
                 "stale_import_plan",
                 "Image, caption, library or catalog changed.",
             ));
+        }
+        if let Some(row) = row {
+            row.verify_inputs(review)?;
         }
         let lease = storage(crate::volume_budget::reserve_existing(
             root,
@@ -287,6 +300,9 @@ impl SqliteCatalog {
         )?;
         storage(lease.check(root))?;
         let media_id = outcome.media.id;
+        if let Some(row) = row {
+            row.verify_inputs(review)?;
+        }
         let tx = storage(
             self.connection
                 .transaction_with_behavior(TransactionBehavior::Immediate),
@@ -353,8 +369,15 @@ impl SqliteCatalog {
             }
         }
         let committed_revision = check(&tx, dataset_id, None)?;
+        let inserted = receipt["changed_count"]
+            .as_i64()
+            .ok_or(IngestError::Integrity)?
+            != 0;
+        if let Some(row) = row {
+            folder::record_row(&tx, row, review, &media, committed_revision, inserted)?;
+        }
         storage(tx.commit())?;
-        Ok((media_id, committed_revision))
+        Ok((media_id, committed_revision, inserted))
     }
 }
 

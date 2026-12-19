@@ -3,7 +3,7 @@ use super::{friendly, BdmApp, Scope, SqliteCatalog};
 use crate::theme::{ACCENT, DANGER, MUTED};
 use bdm_infrastructure::{
     agent::CatalogObserver,
-    datasets::intake::{FolderReceipt, FolderReview, Review, FOLDER_PAGE_SIZE},
+    datasets::intake::{FolderReceipt, FolderReview, Review, SavedFolderPlan, FOLDER_PAGE_SIZE},
 };
 use bdm_ports::IngestError;
 use eframe::egui;
@@ -56,7 +56,15 @@ impl Plan {
     }
 }
 
+enum SavedAction {
+    Discover,
+    Inspect(String),
+    Confirm(String),
+}
+
 enum Reply {
+    SavedNames(Vec<String>),
+    SavedPreview(SavedFolderPlan),
     Folder(FolderReceipt),
     Preview(Box<Plan>),
     Added(i64),
@@ -72,6 +80,9 @@ pub(super) struct Editor {
     with_txt: bool,
     folder: bool,
     folder_result: Option<FolderReceipt>,
+    saved_tokens: Vec<String>,
+    saved_input: String,
+    saved_preview: Option<SavedFolderPlan>,
     folder_page: Option<(usize, Vec<Review>)>,
     #[cfg(any(target_os = "linux", windows))]
     moving: bool,
@@ -129,6 +140,30 @@ fn message(error: IngestError) -> &'static str {
             code: "move_caption_shared" | "move_directory_too_large",
             ..
         } => "无法确认 TXT 独占归属。请使用复制导入。",
+        IngestError::Feedback {
+            code: "folder_plan_changed",
+            ..
+        } => "恢复计划不存在或校验不符。不会处理源文件。",
+        IngestError::Feedback {
+            code: "folder_catalog_changed",
+            ..
+        } => "恢复计划绑定另一图库，不能继续。",
+        IngestError::Feedback {
+            code: "folder_source_changed",
+            ..
+        } => "源图、TXT 或文件夹已更换。请保留源文件并重新预检。",
+        IngestError::Feedback {
+            code: "folder_dataset_changed",
+            ..
+        } => "训练集或已登记图片已修改，需重新预检。",
+        IngestError::Feedback {
+            code: "folder_resume_busy",
+            ..
+        } => "此计划正在另一窗口处理。",
+        IngestError::Feedback {
+            code: "folder_receipt_schema",
+            ..
+        } => "图库内的恢复记录版本不兼容，未继续。",
         IngestError::InvalidMedia => "请检查图片格式、路径和最短边限制；不要选择图库内部文件。",
         IngestError::Integrity => "无法核实原件或图库身份。请检查文件链接、重复图编辑状态和磁盘。",
         IngestError::DiskFull => "空间不足，源文件未删除。请腾出空间后重新核对图库。",
@@ -146,6 +181,9 @@ impl Editor {
             with_txt: false,
             folder: false,
             folder_result: None,
+            saved_tokens: Vec::new(),
+            saved_input: String::new(),
+            saved_preview: None,
             folder_page: None,
             #[cfg(any(target_os = "linux", windows))]
             moving: false,
@@ -256,6 +294,62 @@ impl Editor {
             self.error = Some("后台任务未能启动。");
         }
     }
+    fn start_saved(
+        &mut self,
+        app: &mut BdmApp,
+        scope: &Scope,
+        ctx: &egui::Context,
+        action: SavedAction,
+    ) {
+        let Some(identity) = self.identity else {
+            self.error = Some(CHANGED);
+            return;
+        };
+        if self.identity != CatalogObserver::file_identity(&scope.catalog)
+            || app.check_catalog_identity().is_err()
+        {
+            self.error = Some(CHANGED);
+            self.saved_preview = None;
+            return;
+        }
+        let scope = scope.clone();
+        let dataset = self.target.0;
+        let repaint = ctx.clone();
+        self.error = None;
+        let (tx, rx) = mpsc::channel();
+        if std::thread::Builder::new()
+            .name("dataset-folder-recovery".into())
+            .spawn(move || {
+                let read_only = !matches!(action, SavedAction::Confirm(_));
+                let response =
+                    connect_bound(&scope.catalog, identity, read_only).and_then(|mut db| {
+                        match action {
+                            SavedAction::Discover => db
+                                .saved_folder_plans(&scope.library, dataset)
+                                .map(Reply::SavedNames)
+                                .map_err(message),
+                            SavedAction::Inspect(token) => db
+                                .inspect_saved_folder(&scope.library, dataset, &token)
+                                .map(Reply::SavedPreview)
+                                .map_err(message),
+                            SavedAction::Confirm(token) => db
+                                .resume_saved_folder(&scope.library, dataset, &token)
+                                .map(Reply::Folder)
+                                .map_err(message),
+                        }
+                    });
+                let _ = tx.send(response);
+                repaint.request_repaint();
+            })
+            .is_ok()
+        {
+            self.worker = Some(rx);
+            ctx.request_repaint();
+        } else {
+            self.error = Some("恢复后台任务未能启动。");
+        }
+    }
+
     fn handle_drop(&mut self, ctx: &egui::Context) {
         let selection = ctx.input(|input| match input.raw.dropped_files.as_slice() {
             [] => None,
@@ -311,7 +405,17 @@ impl Editor {
                         Some("任务中断，请核对训练集、原路径和 .bdm-intake-* 恢复目录后再试。")
                 }
                 Ok(Err(e)) => self.error = Some(e),
-                Ok(Ok(Reply::Folder(receipt))) => self.folder_result = Some(receipt),
+                Ok(Ok(Reply::Folder(receipt))) => {
+                    self.saved_preview = None;
+                    self.folder_result = Some(receipt);
+                }
+                Ok(Ok(Reply::SavedNames(tokens))) => {
+                    self.saved_tokens = tokens;
+                    if self.saved_tokens.is_empty() {
+                        self.error = Some("这个训练集没有已确认的本地计划。");
+                    }
+                }
+                Ok(Ok(Reply::SavedPreview(plan))) => self.saved_preview = Some(plan),
                 Ok(Ok(Reply::Preview(plan))) => self.preview = Some(*plan),
                 Ok(Ok(Reply::Added(id))) => self.added = Some(id),
                 #[cfg(any(target_os = "linux", windows))]
@@ -333,9 +437,19 @@ impl Editor {
         }
         if let Some(receipt) = &mut self.folder_result {
             ui.label(format!(
-                "已处理 {}/{} 项；全部源图和 TXT 保留。",
-                receipt.completed, receipt.total
+                "已确认 {}/{} 项 · 新关联 {} · 原已匹配 {} · 找回记录 {}；源图和 TXT 保留。",
+                receipt.completed,
+                receipt.total,
+                receipt.inserted,
+                receipt.matching,
+                receipt.replayed
             ));
+            if let Some(token) = &receipt.recovery {
+                ui.label(format!("本地计划 {token}"));
+                if receipt.completed < receipt.total {
+                    ui.label("可返回训练集，再从本地导入打开此计划。不会自动续跑。");
+                }
+            }
             if let Some((path, reason)) = receipt.stopped.take() {
                 self.error = Some(message(reason));
                 self.path = path.display().to_string();
@@ -354,6 +468,31 @@ impl Editor {
             ui.label("若图片已入库而加入训练集失败，重新预检可复用原件。");
         }
         let mut close = false;
+        if let Some(saved) = self.saved_preview.as_ref() {
+            ui.label(format!("已确认的文件夹：{}", saved.folder.display()));
+            ui.label(format!(
+                "图库已记录 {}/{} 项；不会重新扫描。",
+                saved.recorded, saved.total
+            ));
+            ui.label("续跑只复制或复用；不会移动或删除原图，也不会清空 TXT。");
+            let token = saved.token.clone();
+            let terminal = saved.terminal;
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(!terminal, egui::Button::new("确认续跑并保留源文件"))
+                    .clicked()
+                {
+                    self.start_saved(app, scope, ui.ctx(), SavedAction::Confirm(token));
+                }
+                if ui.button("返回").clicked() {
+                    self.saved_preview = None;
+                }
+            });
+            if terminal {
+                ui.label("这是已完成的计划记录，不再续跑。");
+            }
+            return false;
+        }
         if let Some(Plan::Folder(plan)) = &self.preview {
             ui.label(format!(
                 "含子文件夹：{} 张图片 · 缺 TXT {} · 空 TXT {} · 跳过 {} 项",
@@ -530,6 +669,46 @@ impl Editor {
                     self.moving = false;
                 }
             }
+            if self.folder {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("查找可恢复计划").clicked() {
+                        self.start_saved(app, scope, ui.ctx(), SavedAction::Discover);
+                    }
+                    if !self.saved_tokens.is_empty() {
+                        egui::ComboBox::from_id_salt("saved-folder-copy")
+                            .selected_text("选择本地计划")
+                            .show_ui(ui, |ui| {
+                                for token in &self.saved_tokens {
+                                    if ui
+                                        .selectable_label(self.saved_input == *token, token)
+                                        .clicked()
+                                    {
+                                        self.saved_input = token.clone();
+                                    }
+                                }
+                            });
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.saved_input)
+                            .desired_width(170.)
+                            .hint_text("本地计划号"),
+                    );
+                    if ui
+                        .add_enabled(
+                            !self.saved_input.trim().is_empty(),
+                            egui::Button::new("核对计划"),
+                        )
+                        .clicked()
+                    {
+                        self.start_saved(
+                            app,
+                            scope,
+                            ui.ctx(),
+                            SavedAction::Inspect(self.saved_input.trim().to_owned()),
+                        );
+                    }
+                });
+            }
             self.handle_drop(ui.ctx());
             ui.label(if self.folder {
                 "拖入一个文件夹或粘贴其绝对路径；不会自动开始导入。"
@@ -648,6 +827,96 @@ mod tests {
             .unwrap()["effective_text"],
             "caption exactly\r\n"
         );
+    }
+
+    #[test]
+    fn desktop_folder_resume_worker_discovers_reviews_and_resumes_existing_plan() {
+        use crate::gallery::datasets::capture::Fixture;
+        let mut fixture = Fixture::new().unwrap();
+        let dataset = fixture.create().unwrap();
+        fixture.app.prefs.minimum_short_side = 1;
+        let picked = tempfile::tempdir().unwrap();
+        let child = picked.path().join("子档");
+        fs::create_dir_all(&child).unwrap();
+        for i in 0..2 {
+            let picture = child.join(format!("picture{i}.png"));
+            image::RgbImage::from_pixel(48, 40, image::Rgb([27, i, 61]))
+                .save(&picture)
+                .unwrap();
+            fs::write(picture.with_extension("txt"), format!("caption {i}\r\n")).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(dataset, 1, &fixture.scope.catalog);
+        editor.folder = true;
+        editor.with_txt = true;
+        editor.dropped = Some(picked.path().into());
+        let recv = |editor: &mut Editor| {
+            editor
+                .worker
+                .take()
+                .expect("real desktop worker")
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap()
+                .unwrap()
+        };
+        editor.start(&mut fixture.app, &fixture.scope, &ctx);
+        let Reply::Preview(plan) = recv(&mut editor) else {
+            panic!("folder preview expected");
+        };
+        let Plan::Folder(ref folder) = *plan else {
+            panic!("folder route expected");
+        };
+        let rows = folder.page(0).unwrap();
+        let txt = rows[1].path().with_extension("txt");
+        let approved = fs::read(&txt).unwrap();
+        fs::write(&txt, b"changed since preview").unwrap();
+        editor.preview = Some(*plan);
+        editor.start(&mut fixture.app, &fixture.scope, &ctx);
+        let Reply::Folder(partial) = recv(&mut editor) else {
+            panic!("folder receipt expected");
+        };
+        assert_eq!(partial.completed, 1);
+        assert!(partial.stopped.is_some());
+        let token = partial.recovery.unwrap();
+        fs::write(&txt, &approved).unwrap();
+        drop(editor);
+
+        let mut next = Editor::new(dataset, 1, &fixture.scope.catalog);
+        next.start_saved(
+            &mut fixture.app,
+            &fixture.scope,
+            &ctx,
+            SavedAction::Discover,
+        );
+        let Reply::SavedNames(tokens) = recv(&mut next) else {
+            panic!("recovery list expected");
+        };
+        assert!(tokens.contains(&token));
+        next.start_saved(
+            &mut fixture.app,
+            &fixture.scope,
+            &ctx,
+            SavedAction::Inspect(token.clone()),
+        );
+        let Reply::SavedPreview(view) = recv(&mut next) else {
+            panic!("read-only preview expected");
+        };
+        assert_eq!((view.recorded, view.total, view.terminal), (1, 2, false));
+        next.start_saved(
+            &mut fixture.app,
+            &fixture.scope,
+            &ctx,
+            SavedAction::Confirm(view.token),
+        );
+        let Reply::Folder(done) = recv(&mut next) else {
+            panic!("recovery result expected");
+        };
+        assert!(done.stopped.is_none(), "{:?}", done.stopped);
+        assert_eq!((done.completed, done.inserted, done.replayed), (2, 2, 1));
+        assert!(rows
+            .iter()
+            .all(|row| row.path().is_file() && row.path().with_extension("txt").is_file()));
+        assert_eq!(fs::read(txt).unwrap(), approved);
     }
 
     #[test]
