@@ -1,7 +1,10 @@
 //! Image decoding and SQLite writes never run on the egui thread.
 use super::{friendly, BdmApp, Scope, SqliteCatalog};
 use crate::theme::{ACCENT, DANGER, MUTED};
-use bdm_infrastructure::{agent::CatalogObserver, datasets::intake::Review};
+use bdm_infrastructure::{
+    agent::CatalogObserver,
+    datasets::intake::{FolderReceipt, FolderReview, Review, FOLDER_PAGE_SIZE},
+};
 use bdm_ports::IngestError;
 use eframe::egui;
 use std::{
@@ -10,7 +13,7 @@ use std::{
     time::SystemTime,
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use bdm_infrastructure::datasets::intake::{MoveReceipt, MoveReview, MoveState};
 
 type CatalogIdentity = (u64, u64, SystemTime);
@@ -34,16 +37,18 @@ fn connect_bound(
 }
 
 enum Plan {
+    Folder(FolderReview),
     Copy(Review),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     Move(MoveReview),
 }
 impl Plan {
-    fn review(&self) -> &Review {
+    fn review(&self) -> Option<&Review> {
         match self {
-            Self::Copy(p) => p,
-            #[cfg(target_os = "linux")]
-            Self::Move(p) => p.copy(),
+            Self::Folder(_) => None,
+            Self::Copy(p) => Some(p),
+            #[cfg(any(target_os = "linux", windows))]
+            Self::Move(p) => Some(p.copy()),
         }
     }
     fn moving(&self) -> bool {
@@ -52,9 +57,10 @@ impl Plan {
 }
 
 enum Reply {
-    Preview(Plan),
+    Folder(FolderReceipt),
+    Preview(Box<Plan>),
     Added(i64),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     Moved(MoveReceipt),
 }
 
@@ -64,11 +70,14 @@ pub(super) struct Editor {
     path: String,
     dropped: Option<PathBuf>,
     with_txt: bool,
-    #[cfg(target_os = "linux")]
+    folder: bool,
+    folder_result: Option<FolderReceipt>,
+    folder_page: Option<(usize, Vec<Review>)>,
+    #[cfg(any(target_os = "linux", windows))]
     moving: bool,
     worker: Option<Receiver<Result<Reply, &'static str>>>,
     preview: Option<Plan>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     moved: Option<MoveReceipt>,
     added: Option<i64>,
     error: Option<&'static str>,
@@ -76,6 +85,22 @@ pub(super) struct Editor {
 
 fn message(error: IngestError) -> &'static str {
     match error {
+        IngestError::Feedback {
+            code: "move_requires_ntfs",
+            ..
+        } => "Windows 移交仅支持已核实的本地固定 NTFS 卷。可切回复制。",
+        IngestError::Feedback {
+            code: "move_caption_changed",
+            ..
+        } => "同名 TXT 的大小已变化或超过 64 KiB。请重新预检；原 TXT 未改动。",
+        IngestError::Feedback {
+            code: "move_existing_transformed",
+            ..
+        } => "仅找到压缩或处理后的图库图片，不能移交源文件。可切回复制。",
+        IngestError::Feedback {
+            code: "move_source_retained",
+            ..
+        } => "已入集，但图库文件与源图并非字节相同：不移交源文件。",
         IngestError::Feedback {
             code: "missing_local_caption",
             ..
@@ -119,9 +144,12 @@ impl Editor {
             path: String::new(),
             dropped: None,
             with_txt: false,
-            #[cfg(target_os = "linux")]
+            folder: false,
+            folder_result: None,
+            folder_page: None,
+            #[cfg(any(target_os = "linux", windows))]
             moving: false,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             moved: None,
             worker: None,
             preview: None,
@@ -152,7 +180,8 @@ impl Editor {
         let scope = scope.clone();
         let target = self.target;
         let with_txt = self.with_txt;
-        #[cfg(target_os = "linux")]
+        let folder = self.folder;
+        #[cfg(any(target_os = "linux", windows))]
         let moving = self.moving;
         let path = self
             .dropped
@@ -161,6 +190,7 @@ impl Editor {
         let minimum = app.prefs.minimum_short_side;
         let flatten = app.prefs.flatten_transparency;
         let plan = self.preview.take();
+        self.folder_page = None;
         let repaint = ctx.clone();
         self.error = None;
         let (tx, rx) = mpsc::channel();
@@ -170,7 +200,19 @@ impl Editor {
                 let result =
                     connect_bound(&scope.catalog, identity, plan.is_none()).and_then(|mut db| {
                         match plan {
-                            #[cfg(target_os = "linux")]
+                            None if folder => db
+                                .preview_dataset_folder(
+                                    &scope.library,
+                                    target,
+                                    &path,
+                                    with_txt,
+                                    minimum,
+                                    flatten,
+                                )
+                                .map(|p| Reply::Preview(Box::new(Plan::Folder(p))))
+                                .map_err(message),
+                            Some(Plan::Folder(p)) => Ok(Reply::Folder(db.import_dataset_folder(p))),
+                            #[cfg(any(target_os = "linux", windows))]
                             None if moving => db
                                 .preview_dataset_move(
                                     &scope.library,
@@ -179,7 +221,7 @@ impl Editor {
                                     with_txt,
                                     minimum,
                                 )
-                                .map(|p| Reply::Preview(Plan::Move(p)))
+                                .map(|p| Reply::Preview(Box::new(Plan::Move(p))))
                                 .map_err(message),
                             None => db
                                 .preview_dataset_image(
@@ -190,9 +232,9 @@ impl Editor {
                                     minimum,
                                     flatten,
                                 )
-                                .map(|p| Reply::Preview(Plan::Copy(p)))
+                                .map(|p| Reply::Preview(Box::new(Plan::Copy(p))))
                                 .map_err(message),
-                            #[cfg(target_os = "linux")]
+                            #[cfg(any(target_os = "linux", windows))]
                             Some(Plan::Move(plan)) => db
                                 .move_dataset_image(plan)
                                 .map(Reply::Moved)
@@ -222,14 +264,14 @@ impl Editor {
                     .as_ref()
                     .filter(|path| {
                         path.is_absolute()
-                            && path
-                                .extension()
-                                .and_then(|ext| ext.to_str())
-                                .is_some_and(|ext| {
-                                    ["png", "jpg", "jpeg", "webp"]
-                                        .iter()
-                                        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
-                                })
+                            && (self.folder
+                                || path.extension().and_then(|ext| ext.to_str()).is_some_and(
+                                    |ext| {
+                                        ["png", "jpg", "jpeg", "webp"]
+                                            .iter()
+                                            .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+                                    },
+                                ))
                     })
                     .cloned(),
             ),
@@ -237,7 +279,7 @@ impl Editor {
         });
         match selection {
             Some(Some(path)) => {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 {
                     self.moving = false;
                 }
@@ -269,21 +311,38 @@ impl Editor {
                         Some("任务中断，请核对训练集、原路径和 .bdm-intake-* 恢复目录后再试。")
                 }
                 Ok(Err(e)) => self.error = Some(e),
-                Ok(Ok(Reply::Preview(plan))) => self.preview = Some(plan),
+                Ok(Ok(Reply::Folder(receipt))) => self.folder_result = Some(receipt),
+                Ok(Ok(Reply::Preview(plan))) => self.preview = Some(*plan),
                 Ok(Ok(Reply::Added(id))) => self.added = Some(id),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 Ok(Ok(Reply::Moved(receipt))) => self.moved = Some(receipt),
             }
             self.worker = None;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(receipt) = &self.moved {
             let (color, label) = match receipt.state {
                 MoveState::Quarantined => (ACCENT, "原路径已移交；备份仍在源盘，未释放空间。"),
+                #[cfg(windows)]
+                MoveState::ImageQuarantinedCaptionRetained => (ACCENT, "仅原图已移至恢复目录；源 TXT 保留在原处，本集 Caption 已保存。未释放源盘空间。"),
                 MoveState::RecoveryRequired => (DANGER, "移交未完整完成；请核对原目录与恢复目录。"),
             };
             ui.colored_label(color, format!("图片 #{} 已入集。{label}", receipt.media_id));
             ui.label(format!("恢复目录：{}", receipt.recovery_dir.display()));
+            return ui.button("返回训练集").clicked();
+        }
+        if let Some(receipt) = &mut self.folder_result {
+            ui.label(format!(
+                "已处理 {}/{} 项；全部源图和 TXT 保留。",
+                receipt.completed, receipt.total
+            ));
+            if let Some((path, reason)) = receipt.stopped.take() {
+                self.error = Some(message(reason));
+                self.path = path.display().to_string();
+            }
+            if let Some(error) = self.error {
+                ui.colored_label(DANGER, format!("已停止：{} · {error}", self.path));
+            }
             return ui.button("返回训练集").clicked();
         }
         if let Some(id) = self.added {
@@ -295,8 +354,101 @@ impl Editor {
             ui.label("若图片已入库而加入训练集失败，重新预检可复用原件。");
         }
         let mut close = false;
-        if let Some(prepared) = &self.preview {
-            let plan = prepared.review();
+        if let Some(Plan::Folder(plan)) = &self.preview {
+            ui.label(format!(
+                "含子文件夹：{} 张图片 · 缺 TXT {} · 空 TXT {} · 跳过 {} 项",
+                plan.len(),
+                plan.missing_txt(),
+                plan.empty_txt(),
+                plan.skipped()
+            ));
+            ui.label("仅复制或复用预检项目。源图和 TXT 保留；空 TXT 不清除 Caption。");
+            let page_count = plan.len().div_ceil(FOLDER_PAGE_SIZE);
+            let current = self.folder_page.as_ref().map_or(0, |(page, _)| *page);
+            let mut requested = current;
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(current > 0, egui::Button::new("上一页"))
+                    .clicked()
+                {
+                    requested -= 1;
+                }
+                ui.label(format!("{}/{}", current + 1, page_count));
+                if ui
+                    .add_enabled(current + 1 < page_count, egui::Button::new("下一页"))
+                    .clicked()
+                {
+                    requested += 1;
+                }
+            });
+            if requested != current || self.folder_page.is_none() {
+                match plan.page(requested) {
+                    Ok(rows) => {
+                        self.folder_page = Some((requested, rows));
+                        self.error = None;
+                    }
+                    Err(error) => {
+                        self.folder_page = None;
+                        self.error = Some(message(error));
+                    }
+                }
+            }
+            if let Some((page, items)) = &self.folder_page {
+                egui::ScrollArea::vertical()
+                    .id_salt(("folder-intake", page))
+                    .max_height(180.)
+                    .show(ui, |ui| {
+                        for item in items {
+                            let action = if item.duplicate().is_some() {
+                                "复用"
+                            } else {
+                                "导入或同批复用"
+                            };
+                            let relative = item
+                                .path()
+                                .strip_prefix(plan.folder())
+                                .unwrap_or(item.path());
+                            ui.add(
+                                egui::Label::new(format!(
+                                    "{} · {} 字节 · {action}",
+                                    relative.display(),
+                                    item.source_bytes()
+                                ))
+                                .truncate(),
+                            )
+                            .on_hover_text(relative.display().to_string());
+                            if let Some(caption) =
+                                item.caption().filter(|caption| !caption.is_empty())
+                            {
+                                ui.add(
+                                    egui::Label::new(format!("本集 Caption：{caption}")).truncate(),
+                                )
+                                .on_hover_text(caption);
+                            }
+                        }
+                    });
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        self.folder_page.is_some(),
+                        egui::Button::new("确认导入全部预检项目"),
+                    )
+                    .clicked()
+                {
+                    self.start(app, scope, ui.ctx());
+                } else if ui.button("重新选择").clicked() {
+                    self.preview = None;
+                    self.folder_page = None;
+                } else if ui.button("取消").clicked() {
+                    close = true;
+                }
+            });
+        } else if let Some((prepared, plan)) = self
+            .preview
+            .as_ref()
+            .and_then(|p| p.review().map(|r| (p, r)))
+        {
             let moving = prepared.moving();
             ui.add(egui::Label::new(plan.path().display().to_string()).truncate())
                 .on_hover_text(plan.path().display().to_string());
@@ -321,7 +473,13 @@ impl Editor {
                 );
             }
             if moving {
-                ui.colored_label(DANGER,"完成入集后，所选图文将从原路径移到同一源盘的恢复目录；不自动删除或释放源盘空间。");
+                #[cfg(windows)]
+                ui.colored_label(
+                    DANGER,
+                    "完成入集后，仅原图移到同一源盘的恢复目录；源 TXT 保留在原处，不释放源盘空间。",
+                );
+                #[cfg(target_os = "linux")]
+                ui.colored_label(DANGER, "完成入集后，所选图文将从原路径移到同一源盘的恢复目录；不自动删除或释放源盘空间。");
             } else {
                 ui.label("保留源文件。");
             }
@@ -347,6 +505,7 @@ impl Editor {
                     self.start(app, scope, ui.ctx());
                 } else if ui.button("重新选择").clicked() {
                     self.preview = None;
+                    self.folder_page = None;
                 } else if ui.button("取消").clicked() {
                     close = true;
                 }
@@ -359,13 +518,33 @@ impl Editor {
                     app.prefs.minimum_short_side
                 ),
             );
+            if ui
+                .checkbox(&mut self.folder, "导入文件夹（含子文件夹，保留源文件）")
+                .changed()
+            {
+                self.dropped = None;
+                self.path.clear();
+                self.error = None;
+                #[cfg(any(target_os = "linux", windows))]
+                {
+                    self.moving = false;
+                }
+            }
             self.handle_drop(ui.ctx());
-            ui.label("拖入一张本地图片，也可粘贴绝对路径。拖入不会开始导入。");
+            ui.label(if self.folder {
+                "拖入一个文件夹或粘贴其绝对路径；不会自动开始导入。"
+            } else {
+                "拖入一张本地图片，也可粘贴绝对路径。拖入不会开始导入。"
+            });
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut self.path)
                         .desired_width(ui.available_width())
-                        .hint_text("粘贴图片绝对路径"),
+                        .hint_text(if self.folder {
+                            "粘贴文件夹绝对路径"
+                        } else {
+                            "粘贴图片绝对路径"
+                        }),
                 )
                 .changed()
             {
@@ -374,8 +553,14 @@ impl Editor {
             }
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.with_txt, "读取同名 .txt 作为本集 Caption");
-                #[cfg(target_os = "linux")]
-                ui.checkbox(&mut self.moving, "入库后把所选图文移至源盘恢复目录");
+                #[cfg(any(target_os = "linux", windows))]
+                if !self.folder {
+                    #[cfg(windows)]
+                    let move_label = "入库后只移交原图至源盘恢复目录（保留源 TXT）";
+                    #[cfg(target_os = "linux")]
+                    let move_label = "入库后把所选图文移至源盘恢复目录";
+                    ui.checkbox(&mut self.moving, move_label);
+                }
                 if ui
                     .add_enabled(!self.path.is_empty(), egui::Button::new("预检"))
                     .clicked()
@@ -394,6 +579,76 @@ impl Editor {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn desktop_folder_worker_previews_without_writes_then_confirms_reviewed_pair() {
+        use crate::gallery::datasets::capture::Fixture;
+        use bdm_infrastructure::datasets::{Command, TextKind};
+        let mut fixture = Fixture::new().unwrap();
+        let dataset = fixture.create().unwrap();
+        fixture.app.prefs.minimum_short_side = 1;
+        let picked = tempfile::tempdir().unwrap();
+        let child = picked.path().join("深层").join("图文");
+        fs::create_dir_all(&child).unwrap();
+        let picture = child.join("selected.png");
+        let txt = picture.with_extension("txt");
+        image::RgbImage::from_pixel(48, 40, image::Rgb([27, 43, 61]))
+            .save(&picture)
+            .unwrap();
+        fs::write(&txt, "caption exactly\r\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(dataset, 1, &fixture.scope.catalog);
+        editor.folder = true;
+        editor.with_txt = true;
+        editor.dropped = Some(picked.path().into());
+        let recv = |editor: &mut Editor| {
+            editor
+                .worker
+                .take()
+                .expect("real worker")
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap()
+                .unwrap()
+        };
+        editor.start(&mut fixture.app, &fixture.scope, &ctx);
+        let Reply::Preview(plan) = recv(&mut editor) else {
+            panic!("folder preview expected")
+        };
+        let Plan::Folder(ref p) = *plan else {
+            panic!("wrong intake route")
+        };
+        assert_eq!(p.len(), 1);
+        assert_eq!(p.page(0).unwrap()[0].caption(), Some("caption exactly\r\n"));
+        let mut repo =
+            SqliteCatalog::connect_existing_metadata(&fixture.scope.catalog, true).unwrap();
+        assert_eq!(repo.list_media().unwrap().len(), 3);
+        editor.preview = Some(*plan);
+        editor.start(&mut fixture.app, &fixture.scope, &ctx);
+        let Reply::Folder(result) = recv(&mut editor) else {
+            panic!("receipt expected")
+        };
+        assert_eq!(result.completed, 1, "{:?}", result.stopped);
+        let media = repo
+            .list_media()
+            .unwrap()
+            .into_iter()
+            .find(|m| !fixture.ids.contains(&m.id))
+            .unwrap();
+        assert_eq!(fs::read(&media.path).unwrap(), fs::read(&picture).unwrap());
+        assert_eq!(fs::read_to_string(txt).unwrap(), "caption exactly\r\n");
+        assert_eq!(
+            repo.dataset(
+                &fixture.scope.library,
+                Command::MemberText {
+                    dataset_id: dataset,
+                    media_id: media.id,
+                    kind: TextKind::Caption
+                }
+            )
+            .unwrap()["effective_text"],
+            "caption exactly\r\n"
+        );
+    }
 
     #[test]
     fn dropped_intake_never_replays_edits_after_same_path_catalog_replacement() {
