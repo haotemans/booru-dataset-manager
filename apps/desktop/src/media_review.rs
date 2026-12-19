@@ -50,6 +50,10 @@ pub struct ReviewState {
     #[cfg(test)]
     actual_pixels_focus: Option<egui::Id>,
     #[cfg(test)]
+    fit_focus: Option<egui::Id>,
+    #[cfg(test)]
+    back_focus: Option<egui::Id>,
+    #[cfg(test)]
     pub(crate) redownload_confirm_button: Option<Rect>,
     #[cfg(test)]
     pub(crate) redownload_cancel_button: Option<Rect>,
@@ -96,6 +100,10 @@ impl Default for ReviewState {
             #[cfg(test)]
             actual_pixels_focus: None,
             #[cfg(test)]
+            fit_focus: None,
+            #[cfg(test)]
+            back_focus: None,
+            #[cfg(test)]
             redownload_confirm_button: None,
             #[cfg(test)]
             redownload_cancel_button: None,
@@ -118,6 +126,7 @@ impl ReviewState {
 pub(crate) struct CanvasView {
     pub(crate) zoom: f32,
     pan: egui::Vec2,
+    actual_pixels: bool,
 }
 
 impl Default for CanvasView {
@@ -125,6 +134,7 @@ impl Default for CanvasView {
         Self {
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
+            actual_pixels: false,
         }
     }
 }
@@ -141,7 +151,22 @@ impl CanvasView {
         (stage.width() / dimensions.x).min(stage.height() / dimensions.y)
     }
 
+    fn set_actual_pixels(&mut self, stage: Rect, dimensions: egui::Vec2, pixels_per_point: f32) {
+        self.actual_pixels = true;
+        self.pan = egui::Vec2::ZERO;
+        self.match_actual_pixels(stage, dimensions, pixels_per_point);
+    }
+
+    fn match_actual_pixels(&mut self, stage: Rect, dimensions: egui::Vec2, pixels_per_point: f32) {
+        // 1:1 is a display mode, not a multiplier tied to yesterday's fit box.
+        // Folding the inspector, resizing or changing display scale must not zoom.
+        if self.actual_pixels {
+            self.zoom = 1.0 / (self.fit(stage, dimensions) * pixels_per_point);
+        }
+    }
+
     fn zoom_at(&mut self, stage: Rect, pointer: egui::Pos2, factor: f32) {
+        self.actual_pixels = false;
         let zoom = (self.zoom * factor).clamp(0.1, 32.0);
         let offset = pointer - stage.center();
         self.pan = offset - (offset - self.pan) * (zoom / self.zoom);
@@ -282,7 +307,7 @@ impl BdmApp {
         self.editor_poll(ctx);
         let size = screen.size() - vec2(16.0, 16.0);
         let mut close = false;
-        let response = egui::Window::new("图片审核")
+        let response = egui::Window::new("图片工作台")
             .id(egui::Id::new("media_review_dialog"))
             .order(egui::Order::Foreground)
             .enabled(!redownload_blocks_review)
@@ -304,8 +329,36 @@ impl BdmApp {
                 }
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(layout.header), |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 12.0;
-                        ui.label(RichText::new("图片审核").font(medium(17.0)));
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let from_gallery =
+                            self.gallery && self.board.is_none() && self.quality.is_none();
+                        let back = tool_button(
+                            ui,
+                            "back",
+                            if from_gallery {
+                                "返回图库"
+                            } else {
+                                "返回工作区"
+                            },
+                            false,
+                        )
+                        .on_hover_text("返回原位置 · Esc；未保存的编辑会先询问。");
+                        #[cfg(test)]
+                        {
+                            self.media_review.back_focus = Some(back.id);
+                        }
+                        close |= back.clicked();
+                        ui.separator();
+                        ui.label(
+                            RichText::new(if inpainting {
+                                "修复工作台"
+                            } else if self.image_editor.visible && self.image_editor.cropping {
+                                "裁剪工作台"
+                            } else {
+                                "图片工作台"
+                            })
+                            .font(medium(16.0)),
+                        );
                         badge(
                             ui,
                             if self.pending_deletion.contains(&id) {
@@ -323,7 +376,7 @@ impl BdmApp {
                                 AMBER
                             },
                         );
-                        let name_width = (ui.available_width() - 340.0).clamp(80.0, 340.0);
+                        let name_width = (ui.available_width() - 248.0).clamp(48.0, 340.0);
                         ui.add_sized(
                             [name_width, 28.0],
                             egui::Label::new(RichText::new(self.media_name(id)).size(13.0))
@@ -336,7 +389,6 @@ impl BdmApp {
                                 .color(MUTED),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            close |= icon_button(ui, "close", "结束审核 · Esc", false).clicked();
                             if !self.pending_deletion.is_empty()
                                 && ui
                                     .add(
@@ -575,22 +627,29 @@ impl BdmApp {
             if edit.clicked() {
                 self.image_editor.visible = !inpainting;
                 self.image_editor.cropping = false;
-                self.media_review.sidebar = !inpainting;
+                ui.ctx().request_repaint();
             }
+            let inspecting = self.media_review.sidebar && !inpainting;
             let description = ui
                 .add_enabled_ui(!busy || !inpainting, |ui| {
-                    tool_button(ui, "text", "描述", self.media_review.sidebar && !inpainting)
+                    tool_button(ui, "text", "检查器", inspecting)
                 })
-                .inner;
+                .inner
+                .on_hover_text(if inspecting {
+                    "收起检查器"
+                } else {
+                    "检查这张图的标签、Caption 与标注"
+                });
             #[cfg(test)]
             {
                 self.media_review.description_focus = Some(description.id);
             }
             if description.clicked() {
-                self.media_review.sidebar = !(self.media_review.sidebar && !inpainting);
+                self.media_review.sidebar = !inspecting;
                 if inpainting {
                     self.image_editor.visible = false;
                 }
+                ui.ctx().request_repaint();
             }
             ui.separator();
             self.review_view_controls(ui, media, stage, pixels);
@@ -608,8 +667,7 @@ impl BdmApp {
                     if exit_crop.clicked() {
                         self.image_editor.preview = None;
                         self.image_editor.texture = None;
-                        self.image_editor.crop.selection = None;
-                        self.image_editor.visible = false;
+                        self.image_editor.close_tools();
                         self.image_editor.error.clear();
                         self.media_review.view = CanvasView::default();
                         ui.close_menu();
@@ -718,14 +776,29 @@ impl BdmApp {
         if download.clicked() {
             self.request_redownload(ui.ctx(), media.id);
         }
-        if tool_icon(ui, "fit", "适应窗口", false).clicked() {
+        let view = self.media_review.view;
+        let fit = tool_icon(
+            ui,
+            "fit",
+            "适应窗口",
+            !view.actual_pixels && view.zoom == 1.0 && view.pan == egui::Vec2::ZERO,
+        );
+        #[cfg(test)]
+        {
+            self.media_review.fit_focus = Some(fit.id);
+        }
+        if fit.clicked() {
             self.media_review.view = CanvasView::default();
+            ui.ctx().request_repaint();
         }
         let within_texture_limit = pixels != ReviewPixels::Thumbnail || {
             let max = ui.input(|i| i.max_texture_side);
             media.width <= max && media.height <= max
         };
-        let actual_pixels = ui.add_enabled(within_texture_limit, egui::Button::new("100%"));
+        let actual_pixels = ui.add_enabled(
+            within_texture_limit,
+            egui::Button::new("100%").selected(self.media_review.view.actual_pixels),
+        );
         let actual_pixels = if within_texture_limit {
             actual_pixels.on_hover_text("按屏幕物理像素查看；需要时加载当前本地图，不联网。")
         } else {
@@ -737,9 +810,11 @@ impl BdmApp {
             self.media_review.actual_pixels_focus = Some(actual_pixels.id);
         }
         if actual_pixels.clicked() {
-            self.media_review.view.zoom =
-                1.0 / (self.media_review.view.fit(stage, dimensions) * ui.ctx().pixels_per_point());
-            self.media_review.view.pan = egui::Vec2::ZERO;
+            self.media_review.view.set_actual_pixels(
+                stage,
+                dimensions,
+                ui.ctx().pixels_per_point(),
+            );
             // Fit and ordinary zoom can stay cheap. Actual pixels on a thumbnail
             // explicitly opts into the existing, identity-bound local detail loader.
             if pixels == ReviewPixels::Thumbnail && self.ingest.detail_requested != Some(media.id) {
@@ -839,6 +914,9 @@ impl BdmApp {
             None
         };
         let dimensions = self.review_dimensions(media);
+        self.media_review
+            .view
+            .match_actual_pixels(stage, dimensions, ui.ctx().pixels_per_point());
         ui.painter().rect_filled(stage, 0.0, PANEL);
         let response = ui.interact(
             stage,
@@ -2038,6 +2116,239 @@ mod tests {
     }
 
     #[test]
+    fn workspace_inspector_reclaims_canvas_without_reopening_or_resetting_repair() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let size = vec2(1050.0, 720.0);
+        let mut app = sample();
+        let press = |app: &mut BdmApp, id: egui::Id| {
+            ctx.memory_mut(|m| m.request_focus(id));
+            key(&ctx, app, egui::Key::Enter);
+            frame(&ctx, app, size, vec![]);
+        };
+        for _ in 0..3 {
+            frame(&ctx, &mut app, size, vec![]);
+        }
+        let full_width = app.media_review.canvas.unwrap().width();
+        let inspector = app.media_review.description_focus.unwrap();
+        press(&mut app, inspector);
+        let narrowed = app.media_review.canvas.unwrap().width();
+        assert!(narrowed < full_width - 250.0);
+        assert!(has_painted_text(
+            &actual_pixels_frame(&ctx, &mut app, vec![]),
+            |text| text == "原始标签"
+        ));
+
+        let repair = app.image_editor.repair_focus.unwrap();
+        press(&mut app, repair);
+        assert!(app.image_editor.visible && !app.image_editor.cropping);
+        assert!(has_painted_text(
+            &actual_pixels_frame(&ctx, &mut app, vec![]),
+            |text| text == "修复工作台"
+        ));
+        app.image_editor
+            .regions
+            .push(bdm_domain::editing::MaskRegion::Rectangle {
+                start: [12.0, 24.0],
+                end: [60.0, 36.0],
+            });
+        let regions = app.image_editor.regions.clone();
+        let repair = app.image_editor.repair_focus.unwrap();
+        press(&mut app, repair);
+        assert!(!app.image_editor.visible && app.media_review.sidebar);
+        assert_eq!(app.image_editor.regions, regions);
+        assert_eq!(app.media_review.canvas.unwrap().width(), narrowed);
+
+        let inspector = app.media_review.description_focus.unwrap();
+        press(&mut app, inspector);
+        assert!(!app.media_review.sidebar && !app.image_editor.visible);
+        assert_eq!(app.media_review.canvas.unwrap().width(), full_width);
+        assert_eq!(app.image_editor.regions, regions);
+        let output = actual_pixels_frame(&ctx, &mut app, vec![]);
+        assert!(!has_painted_text(&output, |text| text == "原始标签" || text == "修复工作台"));
+        assert!(has_painted_text(&output, |text| text == "图片工作台"));
+        assert!(matches!(app.dialog, Some(Dialog::Media(3))));
+    }
+
+    #[test]
+    fn workspace_thirty_local_images_and_guarded_back_retain_gallery_position() {
+        use bdm_domain::{
+            catalog::{CollectionKind, SourceTag},
+            sources::SourceProvider,
+        };
+        use bdm_infrastructure::{catalog::SqliteCatalog, ingest::LocalImportSpec};
+        use bdm_ports::CollectionRepository;
+        use std::{
+            collections::BTreeSet,
+            time::{Duration, Instant},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.sqlite3");
+        let mut repo = SqliteCatalog::open(&path).unwrap();
+        let collection_id = repo
+            .add(
+                CollectionKind::Character,
+                &SourceTag {
+                    provider: SourceProvider::Danbooru,
+                    id: 1,
+                    name: "workspace_fixture".into(),
+                    post_count: 30,
+                    category: 4,
+                },
+            )
+            .unwrap()
+            .record
+            .id;
+        let files: Vec<_> = (0..30)
+            .map(|idx| {
+                let source = dir.path().join(format!("fixture-{idx}.png"));
+                image::RgbImage::from_fn(320, 256, |x, y| {
+                    image::Rgb([idx as u8, (x / 4) as u8, (y / 4) as u8])
+                })
+                .save(&source)
+                .unwrap();
+                let original = std::fs::read(&source).unwrap();
+                let item = repo
+                    .import_local_file(
+                        &dir.path().join("library"),
+                        &LocalImportSpec {
+                            path: source,
+                            collection_id,
+                            minimum_short_side: 256,
+                            flatten_transparency: false,
+                            keep: false,
+                            artist: String::new(),
+                            character: "workspace_fixture".into(),
+                            general_tags: "workspace_probe".into(),
+                            rating: "g".into(),
+                        },
+                    )
+                    .unwrap();
+                assert!(item.imported);
+                (item.media.id as usize, item.media.path, original)
+            })
+            .collect();
+        let mut app = BdmApp::from_preferences(Preferences::default(), false, None);
+        app.catalog.path = Some(path);
+        app.reload_media().unwrap();
+        app.open_global_gallery(None);
+        app.sort = 1;
+        app.prefs.page_size = 15;
+        app.prefs.auto_load_review_original = true;
+        app.query = "workspace_probe".into();
+        app.page_number = 1;
+        app.browse.restore_scroll = Some(175.0);
+        app.selected_media = BTreeSet::from([files[15].0, files[18].0]);
+        let picked = app.selected_media.clone();
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let shell_frame = |app: &mut BdmApp, input: Option<(egui::Key, bool)>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1050.0, 720.0))),
+                    events: input
+                        .map(|(key, pressed)| egui::Event::Key {
+                            key,
+                            pressed,
+                            physical_key: Some(key),
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        })
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+                |ctx| app.shell(ctx),
+            )
+        };
+        let press = |app: &mut BdmApp, key| {
+            shell_frame(app, Some((key, true)));
+            shell_frame(app, Some((key, false)))
+        };
+        for _ in 0..3 {
+            shell_frame(&mut app, None);
+        }
+        let offset = app.browse.scroll;
+        assert!(offset > 100.0, "the real page must scroll, got {offset}");
+        assert_eq!(app.page_number, 1);
+        // The same callback that opens a gallery thumbnail. All review navigation
+        // below uses the keyboard through the actual shell, with no mouse injection.
+        let first = files[16].0;
+        app.open_media(first);
+        assert_eq!(
+            app.review_order,
+            files.iter().map(|(id, _, _)| *id).collect::<Vec<_>>()
+        );
+        for (id, _, _) in files.iter().cycle().skip(16).take(30) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let output = shell_frame(&mut app, None);
+                assert!(matches!(app.dialog, Some(Dialog::Media(open)) if open == *id));
+                if let Some((loaded, texture)) = &app.ingest.detail_texture {
+                    assert_eq!(loaded, id, "local full image must belong to this session");
+                    assert_eq!(texture.size(), [320, 256]);
+                    assert!(painted_size(&ctx, output, texture.id()).is_some());
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "local review loader didn't complete for {id}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            press(&mut app, egui::Key::ArrowRight);
+        }
+        assert!(matches!(app.dialog, Some(Dialog::Media(open)) if open == first));
+        press(&mut app, egui::Key::ArrowLeft);
+        assert!(matches!(app.dialog, Some(Dialog::Media(open)) if open == files[15].0));
+
+        let ratio = app.image_editor.ratio_focus.unwrap();
+        ctx.memory_mut(|m| m.request_focus(ratio));
+        press(&mut app, egui::Key::Enter);
+        let crop = app
+            .image_editor
+            .crop
+            .selection
+            .expect("ratio created a draft");
+        let output = shell_frame(&mut app, None);
+        assert!(has_painted_text(&output, |label| label == "返回图库"));
+        assert!(has_painted_text(&output, |label| label == "裁剪工作台"));
+        tab_to(&ctx, &mut app, false, "返回图库", |r| r.back_focus);
+        press(&mut app, egui::Key::Enter);
+        assert!(app.image_editor.pending_exit.is_some());
+        press(&mut app, egui::Key::Escape);
+        assert!(app.image_editor.pending_exit.is_none());
+        assert_eq!(app.image_editor.crop.selection, Some(crop));
+
+        // Explicitly exit this one crop workflow, then verify that shortcuts
+        // resume and the labeled Back command returns to the originating page.
+        tab_to(&ctx, &mut app, false, "更多", |r| r.more_focus);
+        press(&mut app, egui::Key::Enter);
+        tab_to(&ctx, &mut app, false, "退出裁剪", |r| r.exit_crop_focus);
+        press(&mut app, egui::Key::Enter);
+        assert!(!app.image_editor.cropping && app.image_editor.crop.selection.is_none());
+        press(&mut app, egui::Key::ArrowRight);
+        assert!(matches!(app.dialog, Some(Dialog::Media(open)) if open == first));
+        tab_to(&ctx, &mut app, true, "返回图库", |r| r.back_focus);
+        press(&mut app, egui::Key::Enter);
+        let gallery = shell_frame(&mut app, None);
+        assert!(app.dialog.is_none() && app.gallery);
+        assert!(has_painted_text(&gallery, |label| label == "30 / 30"));
+        assert_eq!(app.page_number, 1);
+        assert_eq!(app.query, "workspace_probe");
+        assert_eq!(app.selected_media, picked);
+        assert!(
+            (app.browse.scroll - offset).abs() < 1.0,
+            "{} vs {offset}",
+            app.browse.scroll
+        );
+        for (_, stored, original) in files {
+            assert_eq!(std::fs::read(stored).unwrap(), original);
+        }
+    }
+
+    #[test]
     fn empty_optimization_tabs_follow_target_job_history_and_ignore_stale_flags() {
         let mut app = sample();
         app.demo = false;
@@ -2304,7 +2615,7 @@ mod tests {
             })
     }
 
-    fn has_scale_label(output: &egui::FullOutput, label: impl Fn(&str) -> bool) -> bool {
+    fn has_painted_text(output: &egui::FullOutput, label: impl Fn(&str) -> bool) -> bool {
         fn matches(shape: &egui::Shape, label: &impl Fn(&str) -> bool) -> bool {
             match shape {
                 egui::Shape::Text(text) => label(text.galley.text()),
@@ -2335,7 +2646,7 @@ mod tests {
             let frame = actual_pixels_frame(&ctx, &mut app, vec![]);
             if let Some(texture) = app.ingest.textures.get(&id) {
                 assert_eq!(frame.pixels_per_point, 1.5);
-                assert!(has_scale_label(&frame, |text| text.ends_with("% · 缩略图")));
+                assert!(has_painted_text(&frame, |text| text.ends_with("% · 缩略图")));
                 assert!(painted_size(&ctx, frame, texture.id()).is_some());
                 assert!(
                     texture.size()[0] < 800,
@@ -2361,7 +2672,7 @@ mod tests {
             let frame = actual_pixels_frame(&ctx, &mut app, vec![]);
             if let Some((requested, texture)) = &app.ingest.detail_texture {
                 assert_eq!(*requested, id);
-                assert!(!has_scale_label(&frame, |text| text.ends_with("% · 缩略图")));
+                assert!(!has_painted_text(&frame, |text| text.ends_with("% · 缩略图")));
                 let drawn = painted_size(&ctx, frame, texture.id())
                     .expect("canvas must paint the full image");
                 assert!(
@@ -2377,6 +2688,52 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
+        // On a tall pane, inspector width and DPI each affect the fit factor.
+        // Neither can change the geometry of a selected 1:1 view.
+        let taller = vec2(1050.0, 1020.0);
+        frame(&ctx, &mut app, taller, vec![]);
+        let full_canvas = app.media_review.canvas.unwrap();
+        ctx.memory_mut(|m| m.request_focus(app.media_review.description_focus.unwrap()));
+        key(&ctx, &mut app, egui::Key::Enter);
+        assert!(app.media_review.sidebar);
+        for ppp in [1.5, 1.25] {
+            ctx.set_pixels_per_point(ppp);
+            frame(&ctx, &mut app, taller, vec![]);
+            let painted = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, taller)),
+                    ..Default::default()
+                },
+                |ctx| app.show_dialog(ctx),
+            );
+            let stage = app.media_review.canvas.unwrap();
+            assert!(stage.width() < full_canvas.width());
+            assert!(
+                app.media_review.view.fit(stage, vec2(800.0, 800.0))
+                    < app.media_review.view.fit(full_canvas, vec2(800.0, 800.0)),
+                "the fixture must cause a real fit-factor change"
+            );
+            assert_eq!(painted.pixels_per_point, ppp);
+            assert!(has_painted_text(&painted, |text| text == "100%"));
+            let drawn =
+                painted_size(&ctx, painted, full).expect("inspector keeps the image visible");
+            assert!(
+                (drawn - vec2(800.0, 800.0)).length() < 0.5,
+                "opening the inspector or changing scale changed actual size to {drawn:?}"
+            );
+        }
+        ctx.memory_mut(|m| m.request_focus(app.media_review.fit_focus.unwrap()));
+        key(&ctx, &mut app, egui::Key::Enter);
+        let fitted = actual_pixels_frame(&ctx, &mut app, vec![]);
+        assert!(!app.media_review.view.actual_pixels);
+        let dims = vec2(800.0, 800.0);
+        let stage = app.media_review.canvas.unwrap();
+        let expected = dims * app.media_review.view.fit(stage, dims) * fitted.pixels_per_point;
+        let drawn = painted_size(&ctx, fitted, full).expect("fit keeps the image visible");
+        assert!(
+            (drawn - expected).length() < 0.5,
+            "{drawn:?} vs {expected:?}"
+        );
         assert_ne!(full, thumbnail);
         assert_eq!(app.image_editor.crop.selection, Some(selection));
         assert!(app.image_editor.preview.is_none());
@@ -2423,7 +2780,7 @@ mod tests {
         });
         activate_actual_pixels(&ctx, &mut app);
         let frame = actual_pixels_frame(&ctx, &mut app, vec![]);
-        assert!(has_scale_label(&frame, |text| text == "100% · 预览"));
+        assert!(has_painted_text(&frame, |text| text == "100% · 预览"));
         let drawn =
             painted_size(&ctx, frame, texture.id()).expect("derived preview remains on canvas");
         assert!(
@@ -2842,6 +3199,11 @@ mod tests {
         tab_to(&ctx, &mut app, false, "退出裁剪", |r| r.exit_crop_focus);
         key(&ctx, &mut app, egui::Key::Enter);
         assert!(!app.image_editor.visible && app.image_editor.crop.selection.is_none());
+        assert!(
+            !app.image_editor.cropping,
+            "explicit exit must restore review shortcuts"
+        );
+
         assert_eq!(app.library.media, original);
         assert!(matches!(app.dialog, Some(Dialog::Media(3))));
     }
