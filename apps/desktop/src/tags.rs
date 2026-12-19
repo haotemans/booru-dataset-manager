@@ -404,7 +404,11 @@ impl BdmApp {
                                             .clicked()
                                         {
                                             self.navigate(Page::Artist);
+                                            if self.dataset_panel.is_some() {
+                                                return;
+                                            }
                                             self.gallery = true;
+                                            self.browse.start_transient();
                                             self.query = if kind == "通用" {
                                                 tag.clone()
                                             } else {

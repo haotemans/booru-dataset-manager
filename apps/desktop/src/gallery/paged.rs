@@ -29,7 +29,7 @@ const OPT_BIT: u8 = 2;
 const CAP_BIT: u8 = 4;
 const BOTH_BITS: u8 = OPT_BIT | CAP_BIT;
 type Rank = (i64, usize);
-type Window = (usize, usize, usize, Vec<Media>);
+type Window = (usize, usize, usize, Vec<super::GalleryCard>);
 struct Pending {
     query: GalleryQuery,
     cancel: Arc<AtomicBool>,
@@ -781,7 +781,7 @@ impl BdmApp {
         self.cache_rows(&ids)?;
         let cards = ids
             .into_iter()
-            .filter_map(|id| self.review_media(id).cloned())
+            .filter_map(|id| self.review_media(id).map(super::GalleryCard::from))
             .collect();
         Ok(Some((scope, total, page, cards)))
     }

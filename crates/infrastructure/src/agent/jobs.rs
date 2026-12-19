@@ -23,6 +23,7 @@ use std::{
 #[cfg(test)]
 mod assessment_contention_tests;
 mod crop_pair;
+pub mod desktop_caption;
 
 pub(crate) const SCHEMA:&str="
 CREATE TABLE IF NOT EXISTS agent_jobs(id INTEGER PRIMARY KEY REFERENCES workflow_jobs(id),request_id TEXT UNIQUE NOT NULL,fingerprint TEXT NOT NULL,plan TEXT NOT NULL,options TEXT NOT NULL,state TEXT NOT NULL);
@@ -85,11 +86,10 @@ pub(crate) fn annotation_revision(
         .and_then(|r| r.collect()),
     )?;
     let sidecar = |ext: &str| -> Result<Option<String>, IngestError> {
-        match std::fs::read(m.path.with_extension(ext)) {
-            Ok(bytes) => Ok(Some(format!("{:x}", Sha256::digest(bytes)))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(_) => Err(IngestError::Storage),
-        }
+        Ok(
+            crate::datasets::intake::sidecar::optional(&m.path.with_extension(ext))?
+                .map(|bytes| format!("{:x}", Sha256::digest(bytes))),
+        )
     };
     let (regions, correction): (Option<String>,Option<String>) = storage(repo.connection.query_row(
         "SELECT (SELECT provenance FROM media_quality WHERE media_id=?1),
@@ -133,11 +133,12 @@ pub(super) fn output_complete(
     Ok(state == "complete"
         && !content.trim().is_empty()
         && (kind == "caption" || artifact.is_generated_output() || reviewed)
-        && std::fs::read(
-            m.path
-                .with_extension(if kind == "tags" { "tags.txt" } else { "txt" }),
-        )
-        .is_ok_and(|bytes| bytes == content.as_bytes()))
+        && crate::datasets::intake::sidecar::optional(&m.path.with_extension(if kind == "tags" {
+            "tags.txt"
+        } else {
+            "txt"
+        }))?
+        .is_some_and(|bytes| bytes == content.as_bytes()))
 }
 fn route(reply: &mut ServiceReply, id: i64, stage: &str, operation: &str) {
     reply.metadata["work_id"] = json!(id);
@@ -311,6 +312,14 @@ pub fn plan(repo: &SqliteCatalog, input: &Value) -> Result<Value, IngestError> {
 }
 
 fn submit(repo: &mut SqliteCatalog, input: Value) -> Result<ServiceReply, IngestError> {
+    submit_existing(repo, input, false)
+}
+
+fn submit_existing(
+    repo: &mut SqliteCatalog,
+    input: Value,
+    initialize_board: bool,
+) -> Result<ServiceReply, IngestError> {
     let request = text(&input, "request_id")?;
     let mut intent = input.clone();
     intent.as_object_mut().unwrap().remove("request_id");
@@ -345,10 +354,12 @@ fn submit(repo: &mut SqliteCatalog, input: Value) -> Result<ServiceReply, Ingest
     }
     let mut options = plan.clone();
     options.as_object_mut().unwrap().remove("items");
-    let tx = storage(
-        repo.connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
-    )?;
+    // Keep the reviewed desktop snapshot and resulting job under the same
+    // reserved writer. The existing CLI/MCP path keeps its transaction mode.
+    let tx = storage(rusqlite::Transaction::new_unchecked(
+        &repo.connection,
+        rusqlite::TransactionBehavior::Immediate,
+    ))?;
     if let Some((id, previous)) = storage(
         tx.query_row(
             "SELECT id,fingerprint FROM agent_jobs WHERE request_id=?1",
@@ -370,6 +381,19 @@ fn submit(repo: &mut SqliteCatalog, input: Value) -> Result<ServiceReply, Ingest
             "plan_changed",
             "Collection changed during submission; inspect a new job_plan",
         ));
+    }
+    if initialize_board {
+        if input["expected_plan_sha256"].as_str()
+            != Some(digest(&self::plan(repo, &input)?).as_str())
+        {
+            return Err(error(
+                "plan_changed",
+                "The inspected selection changed before confirmation.",
+            ));
+        }
+        // A freshly initialized local gallery may not have opened an Agent host
+        // yet. Install only the existing board query schema with the actual job.
+        storage(tx.execute_batch(super::pipeline::SCHEMA))?;
     }
     storage(tx.execute(
         "INSERT INTO workflow_jobs(kind,metadata) VALUES('agent-curation','{}')",
@@ -1508,11 +1532,23 @@ fn work(
                 }
                 .view();
             }
-            let summary = json!({"stage":next,"status":reply.metadata["status"],"handoff_actor":if human_turn(&repo.connection,job_id)? {"human"} else {"agent"},"screening_reason":reply.metadata["screening_reason"],"aesthetic":reply.metadata["aesthetic"],"saved":reply.metadata["saved"],"preserved":reply.metadata["preserved"],"warning":reply.metadata["warning"],"bucket_plan":reply.metadata["bucket_plan"],"sha256":new_sha});
             let tx = storage(
                 repo.connection
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
             )?;
+            let actor = if human_turn(&tx, job_id)? {
+                "human"
+            } else {
+                "agent"
+            };
+            let checkpoint = super::monitor::WorkCheckpoint {
+                work_id: id,
+                generation,
+                actor: actor.to_owned(),
+                stage: stage.clone(),
+            };
+            reply.metadata["checkpoint"] = json!(checkpoint);
+            let summary = json!({"stage":next,"status":reply.metadata["status"],"handoff_actor":actor,"checkpoint":checkpoint,"screening_reason":reply.metadata["screening_reason"],"aesthetic":reply.metadata["aesthetic"],"saved":reply.metadata["saved"],"preserved":reply.metadata["preserved"],"warning":reply.metadata["warning"],"bucket_plan":reply.metadata["bucket_plan"],"sha256":new_sha});
             let changed=storage(tx.execute("UPDATE agent_work SET stage=CASE WHEN (SELECT state FROM agent_jobs WHERE id=job_id)='cancelled' THEN 'cancelled' ELSE ?2 END,sha=?3,busy=0,viewed=CASE WHEN sha=?3 THEN viewed ELSE NULL END,preview=CASE WHEN sha=?3 THEN preview ELSE NULL END,lease=CASE WHEN ?4 OR (SELECT state FROM agent_jobs WHERE id=job_id)<>'running' THEN NULL ELSE lease END,expires=?5 WHERE id=?1 AND lease=?6 AND generation=?7 AND busy=1",params![id,next,new_sha,matches!(next.as_str(),"completed"|"review"|"deferred"),at+600,token,generation]))?;
             if changed != 1 {
                 return Err(error("recovery_required","Effect may have completed after ownership changed; inspect current artifacts before a new plan"));
@@ -1522,8 +1558,10 @@ fn work(
                 params![id, revision, summary.to_string()],
             ))?;
             storage(tx.execute("UPDATE agent_receipts SET state='complete',response=?3 WHERE work_id=?1 AND request_id=?2",params![id,request,reply.metadata.to_string()]))?;
+            // Publish the job summary with the successful receipt. If the
+            // summary fails, the prior intent remains for cautious recovery.
+            update_progress(&tx, job_id, None)?;
             storage(tx.commit())?;
-            finish(repo, job_id)?;
             Ok(reply)
         }
         Err(e) => {
@@ -2135,3 +2173,5 @@ mod idle_poll;
 mod claim_tests;
 #[cfg(test)]
 mod daemon_tests;
+#[cfg(test)]
+mod sidecar_budget_tests;

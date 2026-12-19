@@ -8,6 +8,40 @@ fn sha(bytes: impl AsRef<[u8]>) -> String {
 
 #[test]
 fn scoped_cli_trainer_reads_two_sets_and_japanese_ocr_without_touching_global_text() {
+    // This Rust integration test links production volume reservation code,
+    // which uses the user's HOME (Unix) or LOCALAPPDATA (Windows). The
+    // gallery is already synthetic; isolate the process-wide state too.
+    // Re-exec rather than changing environment variables in the test process.
+    const CHILD: &str = "BDM_SCOPED_TRAINER_FIXTURE_CHILD";
+    const TEST: &str =
+        "scoped_cli_trainer_reads_two_sets_and_japanese_ocr_without_touching_global_text";
+    if std::env::var_os(CHILD).is_none() {
+        let state = tempfile::tempdir().unwrap();
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env(CHILD, state.path())
+            .env("HOME", state.path())
+            .env("USERPROFILE", state.path())
+            .env("LOCALAPPDATA", state.path())
+            .env("TMPDIR", state.path())
+            .env("TEMP", state.path())
+            .env("TMP", state.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{stderr}"
+        );
+        print!("{stdout}");
+        return;
+    }
+    // Guard the inner fixture against re-exec outside the isolated state.
+    let state = std::env::var_os(CHILD).unwrap();
+    for key in ["HOME", "LOCALAPPDATA", "TMPDIR"] {
+        assert_eq!(std::env::var_os(key).as_ref(), Some(&state));
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let db = root.join("catalog.sqlite3");

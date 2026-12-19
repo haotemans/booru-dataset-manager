@@ -74,6 +74,8 @@ impl Worker {
 pub struct Thumbnails {
     worker: Option<Worker>,
     pending: BTreeMap<usize, Arc<u64>>,
+    // Used only by the main desktop viewport, not other standalone preview workers.
+    wanted: Option<BTreeSet<usize>>,
     failed: BTreeSet<usize>,
     failed_order: VecDeque<usize>,
     used: BTreeMap<usize, u64>,
@@ -81,6 +83,16 @@ pub struct Thumbnails {
 }
 
 impl Thumbnails {
+    pub fn begin_viewport(&mut self) {
+        self.wanted = Some(BTreeSet::new());
+    }
+
+    pub fn end_viewport(&mut self) {
+        if let Some(wanted) = self.wanted.take() {
+            self.pending.retain(|id, _| wanted.contains(id));
+        }
+    }
+
     pub fn invalidate(&mut self, id: usize) {
         self.pending.remove(&id);
         if self.failed.remove(&id) {
@@ -110,6 +122,12 @@ impl Thumbnails {
 
     pub fn request(&mut self, ctx: &egui::Context, id: usize, path: PathBuf) {
         self.request_image(ctx, id, path, false);
+        // Keep at most the outstanding queue, not all IDs from a long scroll.
+        if self.pending.contains_key(&id) {
+            if let Some(wanted) = &mut self.wanted {
+                wanted.insert(id);
+            }
+        }
     }
 
     pub fn request_preview(&mut self, ctx: &egui::Context, id: usize, path: PathBuf) {
@@ -284,6 +302,48 @@ mod tests {
         assert!(!cache.contains_key(&201));
         assert_eq!(*thumbnails.pending[&201], 3);
     }
+    #[test]
+    fn scrolling_retires_abandoned_pngs_but_does_not_cancel_visible_ones() {
+        // Deterministic backlog: actual distinct PNGs and the production decoder.
+        // This is worker work avoided, not a desktop frame-rate measurement.
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let (sender, requests) = mpsc::sync_channel(QUEUE_LIMIT);
+        let (results, receiver) = mpsc::sync_channel(QUEUE_LIMIT);
+        let mut thumbs = Thumbnails {
+            worker: Some(Worker { sender, receiver }),
+            ..Default::default()
+        };
+        let mut paths = Vec::new();
+        thumbs.begin_viewport();
+        for id in 0..QUEUE_LIMIT {
+            let path = dir.path().join(format!("gallery-{id}.png"));
+            image::RgbImage::from_pixel(120 + id as u32, 80, image::Rgb([id as u8, 20, 200]))
+                .save(&path)
+                .unwrap();
+            thumbs.request(&ctx, id, path.clone());
+            paths.push(path);
+        }
+        thumbs.end_viewport();
+        thumbs.begin_viewport();
+        for id in [1, 7] {
+            thumbs.request(&ctx, id, paths[id].clone());
+        }
+        thumbs.end_viewport();
+        let mut reads = vec![];
+        Worker::run(requests.try_iter(), results, &ctx, |path, is_original| {
+            assert!(!is_original);
+            reads.push(path.to_owned());
+            decode(path, is_original)
+        });
+        assert_eq!(reads, vec![paths[1].clone(), paths[7].clone()]);
+        let mut textures = BTreeMap::new();
+        thumbs.poll(&ctx, &mut textures);
+        assert_eq!(textures[&1].size(), [121, 80]);
+        assert_eq!(textures[&7].size(), [127, 80]);
+        assert!(thumbs.pending.is_empty());
+    }
+
     // Simulate the shared catalog switching selections while its bounded worker
     // is busy. Populate the real queue before allowing it to consume any item,
     // so OS scheduler timing cannot decide whether this test passes.

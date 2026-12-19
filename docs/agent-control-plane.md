@@ -312,11 +312,37 @@ A screening tick handles up to 64 local decisions or cache hits, yielding after 
 3. 每次缓存未命中、且在预算内，重新核对范围；许可供所有服务克隆合计使用一次，失败也不自动重放。来源按稳定键排序，并在进程内绑定完整来源元数据的 SHA-256 修订摘要，不向调用端返回原始元数据。即使来源 ID 不变，元数据刷新后也须重新复核。无有效许可时，在读密钥、占用预算、创建上传意图和发出请求之前拒绝；本地筛选、缓存命中仍可用。旧批准不能推广到云备份、训练、再分发、其他图源、图片或其他服务。
 4. 这里不替代完整 L4 策略、来源授权证明、桌面其他独立外发路径或历史魔搭备份复核。未作真实收费请求。来源专项验证：`cargo test --locked -p bdm-infrastructure --lib -- agent::source_use ingest::source_identity`；其他验证：`cargo test --locked -p bdm-infrastructure --lib agent::`、`cargo test --locked -p bdm-agent --test cli`。使用临时库与合成图，不连接生产图库。
 
+## Explicit gallery Caption handoff
+
+In the ordinary local image gallery, select **1–32 explicit images**, choose
+**委托补 Caption**, review the count and scope, then **确认创建本地任务**. Opening
+the preview or returning to the gallery creates no job. Confirmation creates
+the existing `annotate` job with *only* Caption and `overwrite:false`, and
+pins that job in the Agent workbench. It does not run a worker, call a model,
+send images, export or start a download. An already connected worker can pick
+up the job normally. Use `job_status` or typed MCP `bdm_job` to inspect it.
+A changed catalog, selection, image or annotation requires a new inspection;
+reconfirming the identical plan returns the same job. A pending image
+replacement is never replayed as a side effect. This command is not enabled
+in received galleries or the virtual dataset panel: dataset-scoped text is
+not authorized as global gallery text.
+
 ## Desktop / Agent curation handoff
 
 A running curation job has one active turn: `agent` by default or `human`. The workbench controls “我来继续” and “交给 Agent” use the same job state as `bdm_job` with `operation: job_control` and `action: handoff_human` / `handoff_agent`. Use a handoff only when the user authorizes that transfer. In-flight writes block a transfer; a completed transfer invalidates old idle leases and previews but keeps the same batch, image revisions, saved work, and upload budget. `job_status.handoff` identifies the current turn. An Agent must not claim or create a duplicate job while the human has the turn.
 
 The first desktop slice can claim and actually view initial or post-crop review images, then explicitly approve unchanged pixels for annotation when no further crop or retained-element boxes are needed. The same assessment validator applies (including the configured illustration threshold). Returning the task to the Agent resumes from annotation, with a fresh inspection on the new lease, not a second initial review. Desktop crop/annotation controls outside this handoff screen do not yet count as queue steps. Upgrade desktop and MCP together before testing on one catalog.
+
+V6.1 records the latest accepted leased step at `job_status.items[].result.checkpoint`
+and in the original successful `work_*` reply. The desktop shows it on the same
+image card as “已登记”. Its `work_id`, `generation`, `actor` and **completed step**
+`stage` describe the last receipt, not ownership, permission, current stage, or
+success of the whole job. Read the separate current stage and `handoff` before
+continuing. No checkpoint is fabricated for older work, a failure, or an
+unconfirmed effect; an earlier confirmed checkpoint may remain. Do not use it
+to overwrite human annotations or replay uncertain writes. After a reconnect,
+use normal scoped claim/view; the old desktop draft is disabled if generation
+has changed, even when the new owner has the same media and stage.
 
 For an isolated Linux smoke test, set `BDM_SAFEBOORU_TEST_IMAGE` to an absolute path to one static General-rated PNG/JPEG with short side at least 800, then run the ignored `safebooru_linux_curation_handoff` test. The test imports the file into a disposable catalog and writes a synthetic caption; it does not call a model or contact backup services. It does not establish live BDM provider ingestion or human GUI input.
 
@@ -348,6 +374,21 @@ For an isolated Linux smoke test, set `BDM_SAFEBOORU_TEST_IMAGE` to an absolute 
 - `job_status` 指定 `include_usage:true` 才聚合此任务的成功写入回执，重放与复合父回执不重复计入。命中率为 `cached_input_tokens > 0` 的报告数除以报告缓存计量的数量；没有分母时为 `null`，不代表全量计费审计或已验证的模型执行。测试：`cargo test --locked -p bdm-infrastructure --lib agent::vision::`，使用本地合成图和合成计量，不调用模型。
 
 复现领取查询基准：`cargo test --locked -p bdm-infrastructure --lib agent::vision::tests::benchmark_claim_selector -- --ignored --nocapture`。它在临时内存 SQLite 中创建 100 个合成任务、100 万条工作记录（99 万条已完成，末批首张已有租约），比较基准提交与当前实现对同一个下一条记录的选择。各运行 9 次、输出中位纳秒，分别检查有无 job_id 两种情况。只度量 SQL 选取，不代表图片处理、整次领取、真实图库或 Windows 资源消耗。指定 job_id 时必须为正整数，错误类型不再扩大为整队列领取。
+
+### Local sidecar reads for annotation plans
+
+`job_plan`, new job submission and the Agent's protected-text checks compare the
+exact bytes of ordinary Caption and Tag sidecars. Missing and empty are distinct.
+A sidecar over 65,536 bytes returns `sidecar_too_large`; no prefix is accepted,
+no new job is created for that selection, and no text is replaced by this
+check. Existing successful submission receipts still replay their original job.
+For compatible shorter files the revision bytes and digest are unchanged.
+
+The cap is per opened file: at most 65,537 stream bytes can be consumed
+(including the overflow probe), sequentially, for each of two sidecars per
+image per plan pass. The existing CLI/MCP scope cap remains 10,000 images.
+This is not a whole-command I/O quota, an SQLite-metadata bound, a limit on
+all image reads, or a guarantee about storage latency.
 
 ### stdio MCP overload
 

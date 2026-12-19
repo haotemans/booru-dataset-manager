@@ -39,6 +39,10 @@ pub struct CropState {
     drag: Option<(egui::Pos2, Rect, bool)>,
 }
 impl CropState {
+    pub(super) fn clear_session(&mut self) {
+        self.selection = None;
+        self.drag = None;
+    }
     pub fn ratio_value(&self, size: Vec2) -> Option<f32> {
         if self.ratio == RATIOS.len() - 1 {
             Some(size.x / size.y)

@@ -2,10 +2,30 @@ use crate::{app::BdmApp, model::*, theme::*, widgets::*};
 use eframe::egui::{self, vec2, RichText, Sense, Stroke};
 use std::collections::BTreeSet;
 
+pub(crate) mod browse;
 pub(crate) mod datasets;
 pub(crate) mod paged;
 pub(crate) mod selection;
 mod thumbnail_zoom;
+
+// A repaint needs geometry, an ID and a review mark, not owned tag strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GalleryCard {
+    pub(crate) id: usize,
+    width: usize,
+    height: usize,
+    keep: bool,
+}
+impl From<&Media> for GalleryCard {
+    fn from(media: &Media) -> Self {
+        Self {
+            id: media.id,
+            width: media.width,
+            height: media.height,
+            keep: media.keep,
+        }
+    }
+}
 
 fn collection_search_key(value: &str) -> String {
     value
@@ -416,7 +436,7 @@ impl BdmApp {
 
     // The page owns only the displayed cards so that callbacks may mutate the
     // library. Selection still refers to the entire filtered scope, not the page.
-    fn gallery_window(&self) -> (usize, usize, usize, Vec<Media>) {
+    fn gallery_window(&self) -> (usize, usize, usize, Vec<GalleryCard>) {
         // The catalog projection keeps media in ascending row-ID order. A
         // normal unfiltered page needs only its visible slice, not a million
         // references allocated, filtered and sorted on each repaint.
@@ -433,13 +453,16 @@ impl BdmApp {
             let offset = page * size;
             let page_len = size.min(total - offset);
             let visible = if self.sort == 1 {
-                self.library.media[offset..offset + page_len].to_vec()
+                self.library.media[offset..offset + page_len]
+                    .iter()
+                    .map(GalleryCard::from)
+                    .collect()
             } else {
                 let end = total - offset;
                 self.library.media[end - page_len..end]
                     .iter()
                     .rev()
-                    .cloned()
+                    .map(GalleryCard::from)
                     .collect()
             };
             return (total, total, page, visible);
@@ -452,7 +475,7 @@ impl BdmApp {
             .into_iter()
             .skip(page * self.prefs.page_size)
             .take(self.prefs.page_size)
-            .cloned()
+            .map(GalleryCard::from)
             .collect();
         (scope_count, total, page, visible)
     }
@@ -463,6 +486,7 @@ impl BdmApp {
             if icon_button(ui, "back", "返回列表", false).clicked()
                 && self.can_leave_member_caption()
             {
+                self.park_browse();
                 self.gallery = false;
                 self.context = None;
                 self.query.clear();
@@ -490,32 +514,9 @@ impl BdmApp {
                 }
                 egui::ComboBox::from_id_salt("review_filter")
                     .width(110.0)
-                    .selected_text(
-                        [
-                            "状态",
-                            "已保留",
-                            "待审核",
-                            "缺少优化标签",
-                            "缺少描述",
-                            "已有优化标签",
-                            "已有描述",
-                            "三份文本齐全",
-                        ][self.review_filter],
-                    )
+                    .selected_text(browse::STATES[self.review_filter])
                     .show_ui(ui, |ui| {
-                        for (i, text) in [
-                            "状态",
-                            "已保留",
-                            "待审核",
-                            "缺少优化标签",
-                            "缺少描述",
-                            "已有优化标签",
-                            "已有描述",
-                            "三份文本齐全",
-                        ]
-                        .iter()
-                        .enumerate()
-                        {
+                        for (i, text) in browse::STATES.iter().enumerate() {
                             if ui
                                 .selectable_value(&mut self.review_filter, i, *text)
                                 .changed()
@@ -526,9 +527,9 @@ impl BdmApp {
                     });
                 egui::ComboBox::from_id_salt("source_filter")
                     .width(90.0)
-                    .selected_text(["来源", "Danbooru", "Gelbooru"][self.source_filter])
+                    .selected_text(browse::SOURCES[self.source_filter])
                     .show_ui(ui, |ui| {
-                        for (i, s) in ["来源", "Danbooru", "Gelbooru"].iter().enumerate() {
+                        for (i, s) in browse::SOURCES.iter().enumerate() {
                             if ui
                                 .selectable_value(&mut self.source_filter, i, *s)
                                 .changed()
@@ -543,6 +544,7 @@ impl BdmApp {
                 {
                     self.page_number = 0;
                 }
+                self.filter_menu(ui);
                 if icon_button(ui, "reset", "重置筛选", false).clicked() {
                     self.query.clear();
                     self.review_filter = 0;
@@ -570,8 +572,9 @@ impl BdmApp {
             self.gallery_window()
         };
         self.page_number = page;
-        let mut select_visible = self.ingest.pages.is_some()
-            && self.dialog.is_none()
+        self.bind_range_page(&visible);
+        self.browse.ready = true;
+        let mut select_visible = self.dialog.is_none()
             && !ui.ctx().wants_keyboard_input()
             && ui
                 .input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::A));
@@ -580,7 +583,7 @@ impl BdmApp {
             if icon_button(ui, "check", "选择筛选结果", false).clicked() {
                 self.select_gallery_results();
             }
-            if self.ingest.pages.is_some() {
+            {
                 if ui.button("选本页").clicked() {
                     self.selected_media.extend(visible.iter().map(|m| m.id));
                 }
@@ -592,8 +595,10 @@ impl BdmApp {
             if !self.selected_media.is_empty() {
                 ui.colored_label(ACCENT, format!("已选 {}", self.selected_media.len()));
                 if icon_button(ui, "close", "清空选择", false).clicked() {
+                    self.browse.clear_range();
                     self.selected_media.clear();
                 }
+                self.gallery_caption_handoff_button(ui);
                 if icon_button(ui, "trash", "移入回收站：先核对清单", false).clicked() {
                     if self.ingest.pages.is_some() {
                         self.pending_deletion
@@ -626,12 +631,9 @@ impl BdmApp {
                 zoom.controls(ui);
                 egui::ComboBox::from_id_salt("media_sort")
                     .width(100.0)
-                    .selected_text(["最新导入", "文件名", "图片尺寸", "评分"][self.sort])
+                    .selected_text(browse::SORTS[self.sort])
                     .show_ui(ui, |ui| {
-                        for (i, s) in ["最新导入", "文件名", "图片尺寸", "评分"]
-                            .iter()
-                            .enumerate()
-                        {
+                        for (i, s) in browse::SORTS.iter().enumerate() {
                             ui.selectable_value(&mut self.sort, i, *s);
                         }
                     });
@@ -699,7 +701,7 @@ impl BdmApp {
         ui.horizontal(|ui| self.jump_id(ui));
     }
 
-    fn media_card(&mut self, ui: &mut egui::Ui, m: &Media, width: f32, height: f32) -> bool {
+    fn media_card(&mut self, ui: &mut egui::Ui, m: &GalleryCard, width: f32, height: f32) -> bool {
         let mut on_screen = false;
         ui.allocate_ui_with_layout(
             vec2(width, 0.0),
@@ -743,30 +745,34 @@ impl BdmApp {
                                 );
                             }
                             if response
-                                .on_hover_text(format!(
-                                    "{} · {}",
-                                    self.media_name(m.id),
-                                    if !self.demo {
-                                        self.ingest
-                                            .stored
-                                            .get(&m.id)
-                                            .map_or("来源未知", |media| {
-                                                media.post.provider.label()
-                                            })
-                                    } else if m.id.is_multiple_of(2) {
-                                        "Danbooru"
-                                    } else {
-                                        "Gelbooru"
-                                    }
-                                ))
+                                .on_hover_ui(|ui| {
+                                    ui.label(format!(
+                                        "{} · {}",
+                                        self.media_name(m.id),
+                                        if !self.demo {
+                                            self.ingest
+                                                .stored
+                                                .get(&m.id)
+                                                .map_or("来源未知", |media| {
+                                                    media.post.provider.label()
+                                                })
+                                        } else if m.id.is_multiple_of(2) {
+                                            "Danbooru"
+                                        } else {
+                                            "Gelbooru"
+                                        }
+                                    ));
+                                })
                                 .clicked()
                             {
-                                if ui.input(|i| i.modifiers.command || i.modifiers.ctrl) {
-                                    if self.selected_media.contains(&m.id) {
-                                        self.selected_media.remove(&m.id);
-                                    } else {
-                                        self.selected_media.insert(m.id);
-                                    }
+                                if ui.input(|i| {
+                                    i.modifiers.command || i.modifiers.ctrl || i.modifiers.shift
+                                }) {
+                                    self.card_selection(
+                                        m.id,
+                                        ui.input(|i| i.modifiers.shift),
+                                        !self.selected_media.contains(&m.id),
+                                    );
                                 } else {
                                     self.open_media(m.id);
                                 }
@@ -778,12 +784,16 @@ impl BdmApp {
                                     vec2(28.0, 28.0),
                                 ),
                             ));
-                            if check_ui.checkbox(&mut selected, "").changed() {
-                                if selected {
-                                    self.selected_media.insert(m.id);
-                                } else {
-                                    self.selected_media.remove(&m.id);
-                                }
+                            if check_ui
+                                .checkbox(&mut selected, "")
+                                .on_hover_text("选择 · 按住 Shift 可扩选本页范围")
+                                .changed()
+                            {
+                                self.card_selection(
+                                    m.id,
+                                    ui.input(|i| i.modifiers.shift),
+                                    selected,
+                                );
                             }
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -871,7 +881,7 @@ mod tests {
                     },
                     |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
-                            app.media_card(ui, &media, 180.0, 130.0);
+                            app.media_card(ui, &GalleryCard::from(&media), 180.0, 130.0);
                         });
                     },
                 );
@@ -1131,8 +1141,9 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    egui::CentralPanel::default()
-                        .show(ctx, |ui| app.media_card(ui, &media, 230.0, 200.0));
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.media_card(ui, &GalleryCard::from(&media), 230.0, 200.0)
+                    });
                 },
             );
         }
@@ -1150,9 +1161,11 @@ mod tests {
                 let (count, total, page, visible) = app.gallery_window();
                 let reference = app.filtered_media();
                 assert_eq!((count, total, page), (24, 24, requested.min(4)));
-                assert!(visible
-                    .iter()
-                    .eq(reference.into_iter().skip(page * 5).take(5)));
+                assert!(visible.iter().copied().eq(reference
+                    .into_iter()
+                    .skip(page * 5)
+                    .take(5)
+                    .map(GalleryCard::from)));
             }
         }
         app.library.media.clear();
@@ -1190,7 +1203,7 @@ mod tests {
             let start = std::time::Instant::now();
             let (_, _, _, fast) = app.gallery_window();
             new.push(start.elapsed().as_micros());
-            assert_eq!(fast, visible);
+            assert!(fast.into_iter().eq(visible.iter().map(GalleryCard::from)));
         }
         old.sort_unstable();
         new.sort_unstable();
@@ -1284,5 +1297,52 @@ mod tests {
         let media = app.filtered_media();
         assert_eq!(media[0].rating, 5);
         assert!(media.windows(2).all(|p| p[0].rating >= p[1].rating));
+    }
+}
+
+/// Isolate CPU work for the display projection from SQLite, decode and GPU work.
+#[cfg(test)]
+mod card_cost {
+    use super::*;
+    #[test]
+    #[ignore = "synthetic metadata; six sizes and paired 50-card preparations"]
+    fn rich_tag_card_matrix() {
+        use std::{hint::black_box, time::Instant};
+        let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
+        let mut template = app.library.media.pop().unwrap();
+        template.tags.clear();
+        for n in [1_000, 10_000, 50_000, 100_000, 500_000, 1_000_000] {
+            app.library.media = (0..n)
+                .map(|id| Media {
+                    id,
+                    ..template.clone()
+                })
+                .collect();
+            app.prefs.page_size = 50;
+            app.page_number = n / 100;
+            let end = n - app.page_number * 50;
+            for m in &mut app.library.media[end - 50..end] {
+                m.tags = (0..100)
+                    .map(|i| format!("synthetic_{}_{}", m.id, i))
+                    .collect();
+            }
+            let (mut full, mut small) = (Vec::new(), Vec::new());
+            for _ in 0..21 {
+                let start = Instant::now();
+                let old: Vec<_> = black_box(&app.library.media[end - 50..end])
+                    .iter()
+                    .rev()
+                    .cloned()
+                    .collect();
+                full.push(start.elapsed());
+                let start = Instant::now();
+                let (_, _, _, new) = black_box(&app).gallery_window();
+                small.push(start.elapsed());
+                assert!(new.into_iter().eq(old.iter().map(GalleryCard::from)));
+            }
+            full.sort_unstable();
+            small.sort_unstable();
+            println!("metadata_rows={n} page_cards=50 tags_per_card=100 old_p50_ns={} old_p95_ns={} new_p50_ns={} new_p95_ns={}",full[10].as_nanos(),full[19].as_nanos(),small[10].as_nanos(),small[19].as_nanos());
+        }
     }
 }

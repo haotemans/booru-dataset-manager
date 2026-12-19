@@ -42,6 +42,12 @@ impl AgentSync {
         self.queued.contains(&id)
     }
 
+    /// Identity that actually populated the on-screen selection; never infer
+    /// it from a fresh stat after the catalog might have been exchanged.
+    pub(crate) fn projection_file(&self, path: &Path) -> Option<(u64, u64, std::time::SystemTime)> {
+        self.bound_to(path).then_some(self.file).flatten()
+    }
+
     fn bound_to(&self, path: &Path) -> bool {
         self.cursor.as_ref().is_some_and(|(p, _)| p == path)
     }
@@ -84,6 +90,7 @@ impl BdmApp {
     }
 
     pub(crate) fn reset_catalog_projection(&mut self) {
+        self.browse = Default::default();
         self.close_original_preview();
         if self.agent_sync.cursor.is_some() || !self.library.media.is_empty() {
             self.cancel_ingestion();
@@ -135,6 +142,7 @@ impl BdmApp {
         cursor: DesktopCursor,
         rejected: BTreeSet<usize>,
     ) {
+        self.browse.snapshot_reloaded();
         for id in &self.agent_sync.queued {
             self.pending_deletion.remove(id);
         }
@@ -412,6 +420,7 @@ impl BdmApp {
         rows: BTreeMap<usize, Option<DesktopMedia>>,
         covers: BTreeMap<usize, Option<usize>>,
     ) {
+        self.browse.changed(rows.keys().copied());
         let mut removed = BTreeSet::new();
         for (id, row) in rows {
             #[cfg(test)]

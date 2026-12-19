@@ -3,6 +3,7 @@
 //! again. Never infer permission to remove a file from a matching hash.
 #[cfg(target_os = "linux")]
 mod movement;
+pub(crate) mod sidecar;
 #[cfg(target_os = "linux")]
 pub use movement::{MoveReceipt, MoveReview, MoveState};
 

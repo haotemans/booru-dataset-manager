@@ -927,16 +927,12 @@ pub(super) fn annotate(
         let protected = existing
             .iter()
             .any(|a| a.kind == kind && (a.is_generated_output() || a.reviewed));
-        let manual = match fs::read(&path) {
-            Ok(bytes) => {
-                !bytes.iter().all(u8::is_ascii_whitespace)
-                    && !existing
-                        .iter()
-                        .any(|a| a.kind == kind && a.content.as_bytes() == bytes)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(IngestError::StorageDetails(error.to_string())),
-        };
+        let manual = crate::datasets::intake::sidecar::optional(&path)?.is_some_and(|bytes| {
+            !bytes.iter().all(u8::is_ascii_whitespace)
+                && !existing
+                    .iter()
+                    .any(|a| a.kind == kind && a.content.as_bytes() == bytes)
+        });
         if (projecting || was_projected)
             && (manual || existing.iter().any(|a| a.kind == kind && a.reviewed))
         {
@@ -1254,7 +1250,9 @@ pub(super) fn annotate(
         let path = m
             .path
             .with_extension(if a.kind == "tags" { "tags.txt" } else { "txt" });
-        let matches = storage(fs::read(path))? == a.content.as_bytes();
+        let matches = crate::datasets::intake::sidecar::optional(&path)?
+            .ok_or(IngestError::Storage)?
+            == a.content.as_bytes();
         verified &= matches;
         let content = a.content.chars().take(1600).collect::<String>();
         readback.push(json!({"kind":a.kind,"content":content,"content_truncated":content.len()<a.content.len(),
