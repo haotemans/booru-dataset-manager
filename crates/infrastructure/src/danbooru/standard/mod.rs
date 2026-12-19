@@ -3,12 +3,18 @@ use super::{status_error, CatalogError, DanbooruProvider};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::{io::Read, path::Path, time::Duration};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use thiserror::Error;
 mod display_names;
 mod lookup;
+mod scheduler;
 pub(crate) use lookup::ExactVisual;
 pub use lookup::{Lookup, PrefixSuggestions, Record, Suggestion};
+pub use scheduler::{now_utc, Schedule};
 #[cfg(test)]
 mod tests;
 
@@ -26,6 +32,12 @@ pub enum Error {
     Db(#[from] rusqlite::Error),
     #[error("{0}")]
     Invalid(&'static str),
+    #[error("另一窗口或进程正在同步标准词库。")]
+    SyncBusy,
+    #[error("自动同步授权已暂停。")]
+    SyncStopped,
+    #[error("来源暂时不可用或限流，请稍后再试。")]
+    RetryAfter(i64),
 }
 type Result<T> = std::result::Result<T, Error>;
 fn invalid<T>(why: &'static str) -> Result<T> {
@@ -73,6 +85,7 @@ fn progress(c: &Connection) -> Result<Progress> {
 }
 pub struct Dictionary {
     db: Connection,
+    root: PathBuf,
 }
 impl Dictionary {
     /// Root must already exist. Refuse unrelated SQLite files (in particular gallery databases).
@@ -114,13 +127,17 @@ impl Dictionary {
         {
             return invalid("文件不是兼容的 BDM 标准词库。");
         }
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            root: root.to_owned(),
+        })
     }
     pub fn progress(&self) -> Result<Progress> {
         progress(&self.db)
     }
     /// Poll a bounded number of pages; returns immediately on denial (no fallback or automatic retry).
     pub fn sync(&mut self, pages: usize, full: bool) -> Result<Progress> {
+        let _lock = scheduler::sync_lock(&self.root)?;
         self.run(pages, full, &mut Official(DanbooruProvider::new(None)?))
     }
     /// GUI-only user-started session; no daemon, auto-start or unbounded loop. Pause after the in-flight request.
@@ -134,6 +151,7 @@ impl Dictionary {
         if !(1..=1024).contains(&steps) {
             return invalid("单次同步限 1–1024 步。");
         }
+        let _lock = scheduler::sync_lock(&self.root)?;
         self.sync_session_with_feed(
             steps,
             full,
@@ -171,10 +189,21 @@ impl Dictionary {
         Ok(p)
     }
     fn run(&mut self, pages: usize, full: bool, source: &mut impl Feed) -> Result<Progress> {
+        self.run_guarded(pages, full, source, |_| Ok(()), |_| Ok(()))
+    }
+    fn run_guarded(
+        &mut self,
+        pages: usize,
+        full: bool,
+        source: &mut impl Feed,
+        fence: impl Fn(&Connection) -> Result<()>,
+        on_publish: impl Fn(&Connection) -> Result<()>,
+    ) -> Result<Progress> {
         if !(1..=MAX_STEPS).contains(&pages) {
             return invalid("每批限 1–32 页。");
         }
         for step in 0..pages {
+            fence(&self.db)?;
             let prev = self.progress()?;
             let idle = prev.stream >= 3;
             if full && prev.stream != 3 && !prev.full_scan {
@@ -189,14 +218,15 @@ impl Dictionary {
             let before = if idle { FIRST } else { prev.before_id };
             let since = if is_full { 0 } else { prev.published_since_utc };
             let stage = 1 - prev.published_slot;
-            // A previous full generation is kept until the NEXT explicitly requested round.
+            // A previous full generation is kept until the next authorized round.
             // Reclaim in small transactions rather than deleting a million rows at once.
-            if idle && self.prune(&prev, stage, is_full)? {
+            if idle && self.prune(&prev, stage, is_full, &fence)? {
                 continue;
             }
             if step > 0 {
                 source.pause();
             }
+            fence(&self.db)?;
             let (server_time, bytes) = source.page(stream, before, since)?;
             if server_time <= 300 || server_time < prev.published_since_utc {
                 return invalid("来源时间不可用或早于已发布水位。");
@@ -205,6 +235,7 @@ impl Dictionary {
             let tx = self
                 .db
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            fence(&tx)?;
             if progress(&tx)? != prev {
                 return invalid("另一进程已更新词库，请刷新后继续。");
             }
@@ -249,6 +280,7 @@ impl Dictionary {
                     prev.published_slot
                 };
                 tx.execute("UPDATE sync SET rev=rev+1,active=?,watermark=?,stream=3,before_id=?,cutoff=0,mode=0,staged=0 WHERE id=1",params![active,(start-300).max(prev.published_since_utc),FIRST])?;
+                on_publish(&tx)?;
             } else {
                 tx.execute("UPDATE sync SET rev=rev+1,stream=?,before_id=?,cutoff=?,mode=?,staged=? WHERE id=1",params![next,if next!=stream {FIRST}else{last},start,is_full,total])?;
             }
@@ -259,10 +291,17 @@ impl Dictionary {
         }
         self.progress()
     }
-    fn prune(&mut self, prev: &Progress, stage: i64, full: bool) -> Result<bool> {
+    fn prune(
+        &mut self,
+        prev: &Progress,
+        stage: i64,
+        full: bool,
+        fence: impl Fn(&Connection) -> Result<()>,
+    ) -> Result<bool> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        fence(&tx)?;
         if progress(&tx)? != *prev {
             return invalid("另一进程已更新词库，请重新读取进度。");
         }
@@ -278,6 +317,7 @@ impl Dictionary {
     }
     /// Discard ONLY staging logically; reclamation is bounded on subsequent sync.
     pub fn abandon_staging(&mut self) -> Result<()> {
+        let _lock = scheduler::sync_lock(&self.root)?;
         self.db.execute("UPDATE sync SET rev=rev+1,stream=3,before_id=?,cutoff=0,mode=0,staged=0 WHERE id=1 AND stream<>3",[FIRST])?;
         Ok(())
     }
@@ -334,7 +374,33 @@ impl Feed for Official {
                 CatalogError::Network
             }
         })?;
-        status_error(resp.status().as_u16(), resp.headers())?;
+        let status = resp.status().as_u16();
+        match status_error(status, resp.headers()) {
+            Err(CatalogError::RateLimited) | Err(CatalogError::Service)
+                if matches!(status, 429 | 500 | 502 | 503 | 504) =>
+            {
+                let value = resp.headers().get("retry-after");
+                let delay = match value {
+                    None => 0,
+                    Some(value) => value
+                        .to_str()
+                        .ok()
+                        .and_then(|text| {
+                            text.parse::<u64>()
+                                .ok()
+                                .and_then(|n| i64::try_from(n).ok())
+                                .or_else(|| {
+                                    DateTime::parse_from_rfc2822(text)
+                                        .ok()
+                                        .map(|t| t.timestamp().saturating_sub(now_utc()).max(0))
+                                })
+                        })
+                        .unwrap_or(i64::MAX),
+                };
+                return Err(Error::RetryAfter(delay));
+            }
+            other => other?,
+        }
         if resp.content_length().is_some_and(|n| n > BYTE_CAP) {
             return Err(CatalogError::InvalidResponse.into());
         }

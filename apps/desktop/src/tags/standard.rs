@@ -1,4 +1,5 @@
 //! App-owned, cross-gallery public dictionary. User lookup is always offline.
+mod auto_sync;
 use bdm_infrastructure::danbooru::standard::{
     Dictionary, Error, PrefixSuggestions, Progress, Suggestion, FILE,
 };
@@ -86,6 +87,7 @@ pub(super) struct State {
     worker: Option<mpsc::Receiver<(bool, String)>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     extended: bool,
+    auto_sync: auto_sync::AutoSync,
 }
 fn status(p: Progress) -> String {
     let published = if p.published_since_utc == 0 {
@@ -109,6 +111,12 @@ fn status(p: Progress) -> String {
     }
 }
 impl State {
+    pub(super) fn poll_auto_sync(&mut self, root: &Path, ctx: &egui::Context) {
+        if self.auto_sync.poll(root, ctx, self.worker.is_some()) {
+            self.dictionary_root = None; // Refresh read-only hints when the panel next renders.
+        }
+    }
+
     fn read_dictionary_status(&mut self, root: &Path) -> Result<Progress, Error> {
         let result = Dictionary::open(root, false).and_then(|d| d.progress());
         self.availability = match &result {
@@ -381,7 +389,9 @@ impl State {
         if let Some(index) = chosen {
             self.select_suggestion(index, root, gallery);
         }
-        ui.add_enabled_ui(self.worker.is_none(), |ui| {
+        self.auto_sync.show(ui, root, self.worker.is_some());
+        let can_start = self.worker.is_none() && !self.auto_sync.blocks_manual();
+        ui.add_enabled_ui(can_start, |ui| {
             ui.checkbox(&mut self.extended, "连续分段同步（最多 1024 页 / 256 MiB）")
         });
         if self.worker.is_some() && ui.button("本页后暂停").clicked() {
@@ -389,13 +399,13 @@ impl State {
         }
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(self.worker.is_none(), egui::Button::new("从 Danbooru 同步"))
+                .add_enabled(can_start, egui::Button::new("从 Danbooru 同步"))
                 .clicked()
             {
                 self.start(root, false, ui.ctx());
             }
             if ui
-                .add_enabled(self.worker.is_none(), egui::Button::new("全量重校"))
+                .add_enabled(can_start, egui::Button::new("全量重校"))
                 .clicked()
             {
                 self.start(root, true, ui.ctx());

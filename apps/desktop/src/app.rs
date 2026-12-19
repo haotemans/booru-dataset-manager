@@ -1371,6 +1371,7 @@ impl BdmApp {
 impl eframe::App for BdmApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_tag_lookup(ctx);
+        self.poll_standard_dictionary(ctx);
         self.poll_danbooru_verification(ctx);
         self.poll_gelbooru_verification(ctx);
         self.modelscope.shared.update(ctx);
