@@ -200,7 +200,8 @@ impl Panel {
                 self.page = Some(page);
             }
             Ok(Update::Picture { id, edge, pixels }) => {
-                let texture = ctx.load_texture("remote-read", pixels, egui::TextureOptions::LINEAR);
+                let texture =
+                    crate::textures::load(ctx, "remote-read", pixels, egui::TextureOptions::LINEAR);
                 if edge == THUMB {
                     self.thumbs.insert(id, texture);
                 } else {

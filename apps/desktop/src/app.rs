@@ -318,6 +318,7 @@ impl BdmApp {
     }
 
     pub(crate) fn shell(&mut self, ctx: &egui::Context) {
+        crate::textures::release_unused(ctx);
         self.poll_redownload(ctx);
         self.poll_original_preview(ctx);
         self.ingest.thumbnails.begin_viewport();
@@ -712,7 +713,8 @@ impl BdmApp {
                     let pixels = image.thumbnail(1800, 1800).to_rgba8();
                     self.ingest.textures.insert(
                         3,
-                        ctx.load_texture(
+                        crate::textures::load(
+                            ctx,
                             "capture-review-reference",
                             egui::ColorImage::from_rgba_unmultiplied(
                                 [pixels.width() as usize, pixels.height() as usize],
@@ -1127,7 +1129,8 @@ impl BdmApp {
                             let _ = pixels.save(&image);
                             let _ = image::GrayImage::from_pixel(480, 480, image::Luma([255]))
                                 .save(&mask);
-                            self.image_editor.texture = Some(ctx.load_texture(
+                            self.image_editor.texture = Some(crate::textures::load(
+                                ctx,
                                 "capture-inpainting-preview",
                                 egui::ColorImage::from_rgba_unmultiplied(
                                     [480, 480],
@@ -1180,7 +1183,8 @@ impl BdmApp {
                             image::Rgba([170 + (x / 10) as u8, 190, 200 + (y / 16) as u8, 255])
                         });
                         pixels.save(&image).unwrap();
-                        self.image_editor.texture = Some(ctx.load_texture(
+                        self.image_editor.texture = Some(crate::textures::load(
+                            ctx,
                             "capture-crop-preview",
                             egui::ColorImage::from_rgba_unmultiplied([270, 480], pixels.as_raw()),
                             egui::TextureOptions::LINEAR,

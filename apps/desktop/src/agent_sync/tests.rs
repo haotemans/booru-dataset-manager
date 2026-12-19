@@ -121,6 +121,87 @@ fn loaded_size(f: &mut Fixture) -> [usize; 2] {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+fn shell_frame(f: &mut Fixture, events: Vec<egui::Event>) -> egui::FullOutput {
+    let Fixture { app, ctx, .. } = f;
+    ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1050.0, 720.0),
+            )),
+            events,
+            ..Default::default()
+        },
+        |ctx| app.shell(ctx),
+    )
+}
+fn escape() -> Vec<egui::Event> {
+    vec![egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]
+}
+#[test]
+fn closing_the_review_window_frees_its_original_only_after_the_next_frame() {
+    let mut f = fixture();
+    let id = f.media.id as usize;
+    f.app.prefs.auto_load_review_original = true;
+    crate::theme::setup(&f.ctx);
+    // Opening the review loads the original by itself; the canvas paints it once delivered.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let original = loop {
+        let _ = shell_frame(&mut f, Vec::new());
+        if let Some((current, texture)) = &f.app.ingest.detail_texture {
+            assert_eq!(*current, id);
+            break texture.id();
+        }
+        assert!(
+            f.app.ingest.detail_error.is_none(),
+            "{:?}",
+            f.app.ingest.detail_error
+        );
+        assert!(Instant::now() < deadline, "Image decode never completed");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let output = shell_frame(&mut f, Vec::new());
+    let painted = crate::textures::painted_textures(&output.shapes);
+    assert!(painted.contains(&original));
+    assert!(!output.textures_delta.free.contains(&original));
+
+    // Escape closes the window after its canvas already painted the original.
+    let output = shell_frame(&mut f, escape());
+    assert!(f.app.dialog.is_none());
+    assert!(f.app.ingest.detail_texture.is_none());
+    let painted = crate::textures::painted_textures(&output.shapes);
+    assert!(painted.contains(&original));
+    assert!(!output.textures_delta.free.contains(&original));
+
+    // Only the next frame, which paints without it, may hand the texture back.
+    let output = shell_frame(&mut f, Vec::new());
+    let painted = crate::textures::painted_textures(&output.shapes);
+    assert!(!painted.contains(&original));
+    assert!(output.textures_delta.free.contains(&original));
+}
+#[test]
+fn oversized_originals_are_uploaded_within_the_texture_limit() {
+    let mut f = fixture();
+    let id = f.media.id as usize;
+    let limit = f.ctx.input(|i| i.max_texture_side);
+    let path = f._directory.path().join("tall.png");
+    let rgba = image::Rgba([10, 200, 30, 255]);
+    image::RgbaImage::from_pixel(96, (limit * 2) as u32, rgba)
+        .save(&path)
+        .unwrap();
+    f.app.ingest.stored.get_mut(&id).unwrap().path = path;
+    f.app.load_review_original(&f.ctx, id);
+    let size = loaded_size(&mut f);
+    assert!(size[0] <= limit && size[1] <= limit, "{size:?}");
+    assert_eq!(size[1], limit);
+    assert!((size[0] as i64 - 48).abs() <= 1);
+}
 #[test]
 fn native_changes_without_audit_refresh_the_desktop() {
     let mut f = fixture();

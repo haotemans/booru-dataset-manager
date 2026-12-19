@@ -41,7 +41,12 @@ fn brand_texture(ctx: &egui::Context, pixels: f32) -> Option<BrandTexture> {
     // Do not call load_texture under the context's data lock. Cache failures too.
     let texture = eframe::icon_data::from_png_bytes(png).ok().map(|icon| {
         let image = egui::ColorImage::from_rgba_unmultiplied([edge, edge], &icon.rgba);
-        BrandTexture::new(ctx.load_texture("titlebar-yuntuan", image, egui::TextureOptions::LINEAR))
+        BrandTexture::new(crate::textures::load(
+            ctx,
+            "titlebar-yuntuan",
+            image,
+            egui::TextureOptions::LINEAR,
+        ))
     });
     ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
     texture

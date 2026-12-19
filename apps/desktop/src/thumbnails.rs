@@ -209,7 +209,8 @@ impl Thumbnails {
                 }
                 cache.insert(
                     reply.id,
-                    ctx.load_texture(
+                    crate::textures::load(
+                        ctx,
                         format!("thumbnail-{}-{}", reply.id, reply.ticket),
                         image,
                         egui::TextureOptions::LINEAR,
@@ -266,7 +267,8 @@ mod tests {
         for id in 0..CACHE_LIMIT {
             cache.insert(
                 id,
-                ctx.load_texture(
+                crate::textures::load(
+                    &ctx,
                     format!("fixture-{id}"),
                     egui::ColorImage::example(),
                     Default::default(),

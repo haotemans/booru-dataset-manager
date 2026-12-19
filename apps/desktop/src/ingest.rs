@@ -734,7 +734,8 @@ impl BdmApp {
                 Ok(Ok(decoded)) => {
                     self.ingest.detail_texture = Some((
                         *pending_id,
-                        ctx.load_texture(
+                        crate::textures::load(
+                            ctx,
                             format!("original-{pending_id}"),
                             decoded,
                             egui::TextureOptions::LINEAR,
@@ -770,6 +771,7 @@ impl BdmApp {
             if let Some(media) = self.ingest.stored.get(&id) {
                 let path = media.path.clone();
                 let repaint = ctx.clone();
+                let limit = crate::textures::side_limit(ctx);
                 let (sender, receiver) = mpsc::channel();
                 std::thread::spawn(move || {
                     let result = (|| {
@@ -780,8 +782,10 @@ impl BdmApp {
                         reader.limits(limits);
                         let decoded = reader
                             .decode()
-                            .map_err(|_| "无法解码原图，请检查文件。".to_owned())?
-                            .to_rgba8();
+                            .map_err(|_| "无法解码原图，请检查文件。".to_owned())?;
+                        // The canvas maps the texture onto the stored dimensions,
+                        // so an oversized original is shrunk before it is uploaded.
+                        let decoded = crate::textures::fit_side(decoded, limit).to_rgba8();
                         Ok(egui::ColorImage::from_rgba_unmultiplied(
                             [decoded.width() as usize, decoded.height() as usize],
                             decoded.as_raw(),

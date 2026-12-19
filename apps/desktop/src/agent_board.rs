@@ -109,7 +109,7 @@ fn open_manual(
             image.as_raw(),
         );
         Ok::<_, String>((
-            ctx.load_texture("BDM 人工初审", color, egui::TextureOptions::LINEAR),
+            crate::textures::load(ctx, "BDM 人工初审", color, egui::TextureOptions::LINEAR),
             view.metadata["illustration_filter"]["minimum"].as_f64(),
             view.metadata["illustration_filter"]["screened_score"].as_f64(),
         ))
