@@ -1,0 +1,27 @@
+name: BDM V6.1 Windows member-text concurrency diagnosis
+on:
+  push:
+    branches: ['qa/bdm-v6.1-intake-member-trace']
+permissions:
+  contents: read
+jobs:
+  windows-member-trace:
+    if: github.repository == 'haotemans/booru-dataset-manager' && github.ref == 'refs/heads/qa/bdm-v6.1-intake-member-trace'
+    runs-on: windows-latest
+    timeout-minutes: 55
+    env:
+      BDM_DIAG_SHA: fa8d50e345e551609025912261960fb33d0ba9c2
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: fa8d50e345e551609025912261960fb33d0ba9c2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: stable
+      - name: Run the infrastructure suite once with typed synthetic race evidence
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or (git rev-parse HEAD) -ne $env:BDM_DIAG_SHA) { throw 'Wrong runner or verified source checkout' }
+          cargo test --locked -p bdm-infrastructure --lib -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
