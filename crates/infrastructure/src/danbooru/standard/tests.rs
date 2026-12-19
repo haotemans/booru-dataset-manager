@@ -308,9 +308,17 @@ fn prefix_only_sees_published_entries_with_bounded_literal_results_and_alias_pre
     )
     .unwrap();
     let reader = Dictionary::open(temp.path(), false).unwrap();
-    assert!(reader.suggestions("RAIN").unwrap().is_empty());
+    assert_eq!(
+        reader.suggestions("RAIN").unwrap(),
+        PrefixSuggestions::Unpublished
+    );
     sql.execute("UPDATE sync SET watermark=?", [NOW]).unwrap();
-    let result = reader.suggestions(" RAIN ").unwrap();
+    let published = |query| match reader.suggestions(query).unwrap() {
+        PrefixSuggestions::Published(matches) => matches,
+        state => panic!("expected a published dictionary, got {state:?}"),
+    };
+    assert!(published("unknown").is_empty());
+    let result = published(" RAIN ");
     let matches: Vec<_> = result
         .iter()
         .map(|r| (r.spelling.as_str(), r.canonical_name.as_str(), r.deprecated))
@@ -335,23 +343,19 @@ fn prefix_only_sees_published_entries_with_bounded_literal_results_and_alias_pre
             .canonical_name,
         "background"
     );
+    assert_eq!(published("lit%_")[0].spelling, "lit%_only");
+    assert_eq!(published("lit%").len(), 1, "percent is literal");
     assert_eq!(
-        reader.suggestions("lit%_").unwrap()[0].spelling,
-        "lit%_only"
+        reader.suggestions("r").unwrap(),
+        PrefixSuggestions::InvalidInput
     );
-    assert_eq!(
-        reader.suggestions("lit%").unwrap().len(),
-        1,
-        "percent is literal"
-    );
-    assert!(reader.suggestions("r").unwrap().is_empty());
-    let capped = reader.suggestions("cap_").unwrap();
+    let capped = published("cap_");
     assert_eq!(capped.len(), 8);
     assert_eq!(capped.first().unwrap().spelling, "cap_00");
     assert_eq!(capped.last().unwrap().spelling, "cap_07");
-    assert_eq!(reader.suggestions("cap_").unwrap(), capped);
+    assert_eq!(published("cap_"), capped);
     sql.execute("UPDATE sync SET active=1", []).unwrap();
-    let switched = reader.suggestions("rain").unwrap();
+    let switched = published("rain");
     assert_eq!(switched.len(), 1);
     assert_eq!(switched[0].spelling, "rain_in_staging");
 }
