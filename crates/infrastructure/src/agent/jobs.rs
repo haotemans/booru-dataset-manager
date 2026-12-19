@@ -10,7 +10,7 @@ use super::{
 use crate::aesthetic_screen::preferences::{local_reason, tag_hits, ALL, RULES};
 use crate::{catalog::SqliteCatalog, ingest::storage, workflows::WorkflowJob};
 use bdm_ports::IngestError;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{named_params, params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -854,18 +854,20 @@ fn retire_revoked_leases(tx: &rusqlite::Transaction<'_>) -> Result<BTreeSet<i64>
 
 // Publish the interruption and progress atomically, once per affected job.
 // A subsequent empty poll must not rewrite the entire recovery history.
+const EXPIRED_WRITE_SCOPE: &str = "busy=1 AND expires<=:at AND (:target=0 OR job_id=:target)";
+
 fn recover_expired_writes(
     tx: &rusqlite::Transaction<'_>,
     at: i64,
     target: i64,
 ) -> Result<(), IngestError> {
-    let mut q = storage(tx.prepare(
+    let mut q = storage(tx.prepare(&format!(
         "UPDATE agent_work SET stage='recovery_required',lease=NULL,owner=NULL,busy=0,
          last_error='Ambiguous interrupted write: inspect current artifacts before retry'
-         WHERE busy=1 AND expires<=?1 AND (?2=0 OR job_id=?2) RETURNING job_id",
-    ))?;
+         WHERE {EXPIRED_WRITE_SCOPE} RETURNING job_id",
+    )))?;
     let jobs: BTreeSet<i64> = storage(
-        q.query_map(params![at, target], |r| r.get(0))
+        q.query_map(named_params! {":at":at, ":target":target}, |r| r.get(0))
             .and_then(|rows| rows.collect()),
     )?;
     drop(q);
@@ -1694,6 +1696,58 @@ pub(super) fn tick_for(
     repo: &mut SqliteCatalog,
     target: i64,
 ) -> Result<Value, IngestError> {
+    tick_with_idle_probe(service, repo, target, false)
+}
+
+const LOCAL_TICK_CANDIDATE: &str = "SELECT w.id,w.job_id,w.media_id,j.options,w.sha
+    FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id
+    WHERE w.stage='local' AND j.state='running' AND (:target=0 OR w.job_id=:target)
+    ORDER BY w.id LIMIT 1";
+
+fn local_work_due(db: &Connection, target: i64, at: i64) -> Result<bool, IngestError> {
+    // This autocommit SELECT is only a hint. The statement and any read
+    // snapshot are gone before the old IMMEDIATE claim/recovery begins.
+    storage(db.query_row(
+        &format!(
+            "SELECT EXISTS({LOCAL_TICK_CANDIDATE}) OR
+                  EXISTS(SELECT 1 FROM agent_work WHERE {EXPIRED_WRITE_SCOPE})"
+        ),
+        named_params! {":target":target, ":at":at},
+        |row| row.get(0),
+    ))
+}
+
+fn daemon_tick(service: &AgentService, repo: &mut SqliteCatalog) -> Result<Value, IngestError> {
+    tick_with_idle_probe(service, repo, 0, true)
+}
+
+fn tick_after_local(
+    service: &AgentService,
+    repo: &mut SqliteCatalog,
+    target: i64,
+    probe_idle: bool,
+) -> Result<Value, IngestError> {
+    if target != 0 {
+        return Ok(json!({"processed":0}));
+    }
+    if let Some(progress) = super::pipeline::pending(service, repo)? {
+        return Ok(progress);
+    }
+    if probe_idle && !super::downloads::daemon_work_due(&repo.connection, now())? {
+        return Ok(json!({"processed":0}));
+    }
+    super::downloads::tick(service, repo)
+}
+
+fn tick_with_idle_probe(
+    service: &AgentService,
+    repo: &mut SqliteCatalog,
+    target: i64,
+    probe_idle: bool,
+) -> Result<Value, IngestError> {
+    if probe_idle && !local_work_due(&repo.connection, target, now())? {
+        return tick_after_local(service, repo, target, probe_idle);
+    }
     let tx = storage(
         repo.connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
@@ -1701,16 +1755,17 @@ pub(super) fn tick_for(
     // A dead local worker may have partially exported files. Preserve diagnosis
     // and require reconciliation rather than duplicating its side effects.
     recover_expired_writes(&tx, now(), target)?;
-    let row:Option<(i64,i64,i64,String,String)>=storage(tx.query_row("SELECT w.id,w.job_id,w.media_id,j.options,w.sha FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id WHERE w.stage='local' AND j.state='running' AND (?1=0 OR w.job_id=?1) ORDER BY w.id LIMIT 1",[target],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional())?;
+    let row: Option<(i64, i64, i64, String, String)> = storage(
+        tx.query_row(
+            LOCAL_TICK_CANDIDATE,
+            named_params! {":target":target},
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional(),
+    )?;
     let Some((id, job, media, raw, expected)) = row else {
         storage(tx.commit())?;
-        if target != 0 {
-            return Ok(json!({"processed":0}));
-        }
-        if let Some(progress) = super::pipeline::pending(service, repo)? {
-            return Ok(progress);
-        }
-        return super::downloads::tick(service, repo);
+        return tick_after_local(service, repo, target, probe_idle);
     };
     let mut plan: Value = serde_json::from_str(&raw).map_err(|_| IngestError::Storage)?;
     let dataset = dataset_bucket::scope(&plan)?;
@@ -2280,7 +2335,7 @@ fn daemon_loop(
             }
             last_heartbeat = Instant::now();
         }
-        if tick(service, repo)?["processed"] == 0 {
+        if daemon_tick(service, repo)?["processed"] == 0 {
             if let Some(binding) = schedule_binding.filter(|_| Instant::now() >= next_schedule_poll)
             {
                 // Check only on idle ticks; never catch up missed poll intervals.
