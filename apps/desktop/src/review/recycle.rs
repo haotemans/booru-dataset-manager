@@ -474,7 +474,10 @@ impl BdmApp {
         let restart = {
             let panel = &mut self.media_review.recycle;
             panel.tasks_seen |= tasks;
-            if panel.retry_at.is_some_and(|at| std::time::Instant::now() >= at) {
+            if panel
+                .retry_at
+                .is_some_and(|at| std::time::Instant::now() >= at)
+            {
                 panel.retry_at = None;
                 panel.restart = true;
             }
@@ -502,9 +505,7 @@ impl BdmApp {
             self.check_hold(ui.ctx());
         }
         if approved > 0 {
-            ui.label(
-                RichText::new(format!("另有 {approved} 张已通过，未改动。")).color(MUTED),
-            );
+            ui.label(RichText::new(format!("另有 {approved} 张已通过，未改动。")).color(MUTED));
         }
         let panel = &self.media_review.recycle;
         // Associate results by stable ID, never by position after filtering.
@@ -536,9 +537,11 @@ impl BdmApp {
         let purging = matches!(panel.inflight, Some((Action::Purge(..), _)));
         let skipped = !panel.skip.is_empty();
         let count = images.len();
-        egui::ScrollArea::vertical()
-            .max_height(270.0)
-            .show_rows(ui, 48.0, images.len(), |ui, range| {
+        egui::ScrollArea::vertical().max_height(270.0).show_rows(
+            ui,
+            48.0,
+            images.len(),
+            |ui, range| {
                 for (id, _) in &images[range] {
                     let id = *id as usize;
                     ui.push_id(id, |ui| {
@@ -565,7 +568,8 @@ impl BdmApp {
                         });
                     });
                 }
-            });
+            },
+        );
         if let Some(error) = &self.media_review.recycle.error {
             ui.colored_label(DANGER, error);
         }

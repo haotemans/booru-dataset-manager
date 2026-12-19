@@ -170,7 +170,7 @@ fn check_scope(db: &Connection, ids: &[i64], stage: bool, human: bool) -> Result
         let datasets:bool=storage(db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='virtual_dataset_members')",[],|r|r.get(0)))?;
         if datasets && storage(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM virtual_dataset_members WHERE media_id IN (SELECT value FROM json_each(?1)))",
-            [&ids], |r|r.get::<_,bool>(0))? {
+            [&ids], |r|r.get::<_,bool>(0)))? {
             return Err(feedback("invalid_transition","已加入数据集，请先移出数据集。",None));
         }
     }
