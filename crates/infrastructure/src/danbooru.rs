@@ -25,20 +25,20 @@ impl DanbooruProvider {
         credentials: Option<SourceCredentials>,
         mode: bdm_domain::sources::DownloadSource,
     ) -> Result<Self, CatalogError> {
-        let client = Client::builder()
+        let client = crate::net_proxy::apply(Client::builder())
             .user_agent("BooruDatasetManager/0.1")
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(12))
+            .connect_timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(25))
             .build()
             .map_err(|_| CatalogError::Network)?;
         Ok(Self {
-            media_client: Client::builder()
+            media_client: crate::net_proxy::apply(Client::builder())
                 .user_agent("BooruDatasetManager/0.1")
                 .https_only(true)
                 .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(10))
+                .connect_timeout(Duration::from_secs(15))
                 .timeout(Duration::from_secs(90))
                 .build()
                 .map_err(|_| CatalogError::Network)?,

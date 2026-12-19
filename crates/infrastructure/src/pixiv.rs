@@ -170,9 +170,9 @@ impl PixivProvider {
     }
 
     pub fn new(user_id: i64, tag: String, max_works: Option<u32>) -> Result<Self, CatalogError> {
-        let client = Client::builder()
+        let client = crate::net_proxy::apply(Client::builder())
             .https_only(true)
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(12))
             .timeout(Duration::from_secs(45))
             .redirect(reqwest::redirect::Policy::none())
             .user_agent("BooruDatasetManager/0.1")

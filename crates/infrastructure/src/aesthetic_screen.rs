@@ -56,8 +56,8 @@ pub enum ScreenError {
 
 impl Client {
     pub fn new(key: String) -> Result<Self, &'static str> {
-        let http = reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
+        let http = crate::net_proxy::apply(reqwest::blocking::Client::builder())
+            .connect_timeout(Duration::from_secs(12))
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .build()
