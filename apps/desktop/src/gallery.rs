@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 pub(crate) mod browse;
 pub(crate) mod datasets;
+mod management;
 pub(crate) mod paged;
 pub(crate) mod selection;
 mod thumbnail_zoom;
@@ -482,6 +483,7 @@ impl BdmApp {
 
     pub fn gallery_page(&mut self, ui: &mut egui::Ui) {
         let mut zoom = thumbnail_zoom::ThumbnailZoom::load(ui.ctx());
+        let mut left = false;
         ui.horizontal_wrapped(|ui| {
             if icon_button(ui, "back", "返回列表", false).clicked()
                 && self.can_leave_member_caption()
@@ -492,6 +494,8 @@ impl BdmApp {
                 self.query.clear();
                 self.selected_media.clear();
                 self.page_number = 0;
+                left = true;
+                return;
             }
             let tag = self
                 .context
@@ -503,10 +507,13 @@ impl BdmApp {
                 self.action_buttons(ui);
             });
         });
+        if left {
+            return;
+        }
         ui.add_space(10.0);
         egui::Frame::none().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if search(ui, &mut self.query, "Tag", 260.0).changed() {
+                if search(ui, &mut self.query, "搜索 Tag", 260.0).changed() {
                     if let Some(p) = &mut self.ingest.pages {
                         p.debounce();
                     }
@@ -555,21 +562,34 @@ impl BdmApp {
             });
         });
         ui.add_space(12.0);
+        // Keep the training/recipe entry points reachable even with management
+        // collapsed, and active tools in their original position and focus lane.
         self.training_sets(ui);
-        let (scope_count, total, page, visible) = if self.ingest.pages.is_some() {
-            match self.database_window(ui.ctx()) {
-                Ok(Some(w)) => w,
-                Ok(None) => {
-                    ui.colored_label(MUTED, "正在筛选…");
-                    return;
-                }
-                Err(e) => {
-                    ui.colored_label(DANGER, e);
-                    return;
-                }
-            }
+        let window = if self.ingest.pages.is_some() {
+            self.database_window(ui.ctx())
         } else {
-            self.gallery_window()
+            Ok(Some(self.gallery_window()))
+        };
+        let page_cards = window
+            .as_ref()
+            .ok()
+            .and_then(|page| page.as_ref())
+            .map_or([].as_slice(), |(_, _, _, cards)| cards.as_slice());
+        // An open tool owns this part of the viewport until the existing
+        // draft/save guards let it go. The disclosure's saved state is untouched.
+        if self.dataset_panel.is_none() && self.gallery_management(ui, page_cards) {
+            return;
+        }
+        let (scope_count, total, page, visible) = match window {
+            Ok(Some(w)) => w,
+            Ok(None) => {
+                ui.colored_label(MUTED, "正在筛选…");
+                return;
+            }
+            Err(e) => {
+                ui.colored_label(DANGER, e);
+                return;
+            }
         };
         self.page_number = page;
         self.bind_range_page(&visible);
