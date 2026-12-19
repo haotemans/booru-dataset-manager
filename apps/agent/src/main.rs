@@ -10,6 +10,7 @@ mod dataset_recipe;
 mod dataset_split;
 mod offline_snapshot;
 mod remote;
+mod trainer_records;
 mod vision_run;
 mod watch;
 
@@ -24,6 +25,7 @@ Read-only: changes (one page), watch (JSONL stream); same --input {\"after\":0,\
 Catalog health: catalog_health scans SQLite metadata on request (no image reads).
 Offline dataset partition (no database required): bdm dataset-split --input FILE|-
 Offline training recipe (no database required): bdm dataset-recipe --recipe FILE --manifest FILE
+Verified training input: bdm trainer-records --frozen-export ABS_DIR --manifest-sha256 SHA --partition train|validation --resolution 768|1024|1536|2048
 Offline snapshot (existing disjoint absolute directories required):
   bdm snapshot-create --approved-export ABS_DIR --store ABS_DIR
   bdm snapshot-verify --store ABS_DIR --snapshot SHA256
@@ -66,6 +68,17 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     if matches!(operation.as_str(), "remote-read" | "remote-read-serve") {
         remote::run(&operation, args)?;
         return Ok(true);
+    }
+    if operation == "trainer-records" {
+        // Stdout is the verified training stream. Other CLI commands keep
+        // their established JSON error envelope below.
+        return Ok(match trainer_records::run(args) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("trainer-records: {error}");
+                false
+            }
+        });
     }
     if operation == "dataset-recipe" {
         dataset_recipe::run(args)?;

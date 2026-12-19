@@ -483,7 +483,9 @@ impl BdmApp {
     pub fn gallery_page(&mut self, ui: &mut egui::Ui) {
         let mut zoom = thumbnail_zoom::ThumbnailZoom::load(ui.ctx());
         ui.horizontal_wrapped(|ui| {
-            if icon_button(ui, "back", "返回列表", false).clicked() {
+            if icon_button(ui, "back", "返回列表", false).clicked()
+                && self.can_leave_member_caption()
+            {
                 self.park_browse();
                 self.gallery = false;
                 self.context = None;
