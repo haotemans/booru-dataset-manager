@@ -295,10 +295,7 @@ impl BdmApp {
             }
             if ui
                 .add_enabled(
-                    saved
-                        && self.danbooru.pending.is_none()
-                        && !self.demo
-                        && !self.is_capture(),
+                    saved && self.danbooru.pending.is_none() && !self.demo && !self.is_capture(),
                     egui::Button::new("验证连接"),
                 )
                 .on_hover_text(format!(

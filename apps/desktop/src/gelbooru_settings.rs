@@ -189,9 +189,7 @@ impl BdmApp {
             DownloadSource::Safebooru => {
                 "仅 General 分级，共用 Danbooru 账号与收藏。设置只影响新任务，续传沿用已保存的来源与进度。"
             }
-            DownloadSource::Danbooru | DownloadSource::Gelbooru => {
-                "设置影响新任务；续传沿用任务已保存的来源与进度。"
-            }
+            _ => "设置影响新任务；续传沿用任务已保存的来源与进度。",
         };
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("图片来源").size(14.0).strong())
@@ -223,8 +221,8 @@ impl BdmApp {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Gelbooru").size(14.0).strong())
                 .on_hover_text(
-                    "凭据独立存入 Windows 凭据管理器；保存不联网，也不会复用 Danbooru 或 AI API 密钥。",
-                );
+                "凭据独立存入 Windows 凭据管理器；保存不联网，也不会复用 Danbooru 或 AI API 密钥。",
+            );
             badge(
                 ui,
                 if saved {

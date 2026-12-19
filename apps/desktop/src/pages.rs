@@ -575,7 +575,8 @@ impl BdmApp {
                 ui.add_space(18.0);
                 ui.separator();
                 ui.add_space(14.0);
-                self.storage.card(ui, self.catalog.path.as_deref(), &self.prefs.root);
+                self.storage
+                    .card(ui, self.catalog.path.as_deref(), &self.prefs.root);
             }
             ui.add_space(18.0);
             ui.separator();
@@ -1039,7 +1040,11 @@ mod tests {
             (SettingsSection::Download, "最小短边", "图片来源"),
             (SettingsSection::Viewing, "审核时自动加载原图", "最小短边"),
             (SettingsSection::Editing, "角色关系设置", "视觉模型"),
-            (SettingsSection::Models, "Booru Dataset Manager", "角色关系设置"),
+            (
+                SettingsSection::Models,
+                "Booru Dataset Manager",
+                "角色关系设置",
+            ),
         ] {
             app.settings.section = section;
             let output = ctx.run(
