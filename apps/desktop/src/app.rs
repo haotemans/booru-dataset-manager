@@ -506,7 +506,7 @@ impl BdmApp {
                                         {
                                             self.open_board();
                                         }
-                                        let button = tool_icon(ui, "quality", "质量中心", false);
+                                        let button = tool_icon(ui, "checklist", "质量中心", false);
                                         if button.clicked() && self.can_leave_member_caption() {
                                             self.open_quality(ctx);
                                         }

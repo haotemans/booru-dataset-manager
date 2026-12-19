@@ -170,7 +170,7 @@ impl Editor {
                         discard = ui.button("放弃修改").clicked();
                         save |= ui
                             .add_enabled(can_save, egui::Button::new("校验并保存"))
-                            .on_hover_text("Ctrl+Enter / ⌘Enter")
+                            .on_hover_text(crate::widgets::confirm_shortcut())
                             .clicked();
                     });
                 });

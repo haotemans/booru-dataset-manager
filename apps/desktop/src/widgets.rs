@@ -105,6 +105,16 @@ pub fn hint(ui: &mut Ui, detail: &str) {
     response.on_hover_text(detail);
 }
 
+/// The key that confirms, named for this platform. Segoe UI and YaHei have no
+/// glyph for the Mac command sign, so it would show as an empty box on Windows.
+pub fn confirm_shortcut() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘Enter"
+    } else {
+        "Ctrl+Enter"
+    }
+}
+
 pub fn icon_label(ui: &mut Ui, kind: &str, label: &str, detail: &str) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -571,6 +581,49 @@ pub fn icon(ui: &Ui, rect: Rect, kind: &str, color: Color32) {
             line((0.12, 0.7), (0.12, 0.91));
             line((0.12, 0.91), (0.88, 0.91));
             line((0.88, 0.91), (0.88, 0.7));
+        }
+        "export" => {
+            line((0.5, 0.08), (0.5, 0.65));
+            line((0.26, 0.32), (0.5, 0.08));
+            line((0.5, 0.08), (0.74, 0.32));
+            line((0.12, 0.7), (0.12, 0.91));
+            line((0.12, 0.91), (0.88, 0.91));
+            line((0.88, 0.91), (0.88, 0.7));
+        }
+        "wand" => {
+            line((0.06, 0.94), (0.5, 0.5));
+            p.add(Shape::closed_line(
+                vec![
+                    at(0.76, 0.04),
+                    at(0.81, 0.19),
+                    at(0.96, 0.24),
+                    at(0.81, 0.29),
+                    at(0.76, 0.44),
+                    at(0.71, 0.29),
+                    at(0.56, 0.24),
+                    at(0.71, 0.19),
+                ],
+                Stroke::new(1.4_f32, color),
+            ));
+            line((0.22, 0.1), (0.22, 0.3));
+            line((0.12, 0.2), (0.32, 0.2));
+            line((0.84, 0.58), (0.84, 0.78));
+            line((0.74, 0.68), (0.94, 0.68));
+        }
+        "checklist" => {
+            p.rect_stroke(
+                Rect::from_min_max(at(0.12, 0.06), at(0.88, 0.94)),
+                2.5,
+                Stroke::new(1.6_f32, color),
+            );
+            line((0.28, 0.26), (0.72, 0.26));
+            line((0.28, 0.44), (0.6, 0.44));
+            line((0.27, 0.68), (0.39, 0.8));
+            line((0.39, 0.8), (0.73, 0.56));
+        }
+        "chevron" => {
+            line((0.28, 0.4), (0.5, 0.62));
+            line((0.5, 0.62), (0.72, 0.4));
         }
         "spark" => {
             p.add(Shape::closed_line(
