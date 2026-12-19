@@ -4,13 +4,20 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::{ffi::OsString, io::ErrorKind};
 
+mod resume;
+pub use resume::SavedFolderPlan;
+pub(super) use resume::{record_row, RowIntent};
+
 pub const FOLDER_PAGE_SIZE: usize = 32;
 const SCAN_WRITE_ROWS: usize = 64;
 
 pub struct FolderReview {
     // Drop SQLite before removing its files (especially on Windows).
     manifest: Connection,
-    _scratch: tempfile::TempDir,
+    scratch: Option<tempfile::TempDir>,
+    location: PathBuf,
+    source_root: (u64, u64),
+    library_root: (u64, u64),
     folder: PathBuf,
     library: PathBuf,
     target: (i64, i64),
@@ -91,6 +98,10 @@ pub struct FolderReceipt {
     pub completed: usize,
     pub total: usize,
     pub stopped: Option<(PathBuf, IngestError)>,
+    pub recovery: Option<String>,
+    pub inserted: usize,
+    pub matching: usize,
+    pub replayed: usize,
 }
 
 #[cfg(unix)]
@@ -210,18 +221,14 @@ impl SqliteCatalog {
             use std::os::unix::fs::PermissionsExt;
             scratch_builder.permissions(fs::Permissions::from_mode(0o700));
         }
-        // On Windows inherit the current user's LocalAppData ACL rather
-        // than putting private Caption text in an arbitrary TMP override.
-        #[cfg(all(windows, not(test)))]
-        let scratch = {
-            let state = std::env::var_os("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .ok_or(IngestError::Integrity)?;
-            check_dir(&state)?;
-            storage(scratch_builder.tempdir_in(state))?
-        };
-        #[cfg(not(all(windows, not(test))))]
-        let scratch = storage(scratch_builder.tempdir())?;
+        let source_root = resume::directory_id(&folder)?;
+        let library_root = resume::directory_id(&library)?;
+        let vault = resume::vault(&library, catalog, true)?;
+        let private_root = vault.parent().ok_or(IngestError::Integrity)?;
+        if folder.starts_with(private_root) {
+            return Err(IngestError::InvalidMedia);
+        }
+        let scratch = storage(scratch_builder.tempdir_in(&vault))?;
         let mut db = storage(Connection::open(scratch.path().join("review.sqlite3")))?;
         storage(db.execute_batch(
             "PRAGMA journal_mode=DELETE;
@@ -232,10 +239,13 @@ impl SqliteCatalog {
              CREATE TABLE reviewed (
                 seq INTEGER PRIMARY KEY, path BLOB NOT NULL, sha256 TEXT NOT NULL,
                 bytes INTEGER NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL,
-                duplicate INTEGER, caption TEXT);
+                duplicate INTEGER, caption TEXT, image_stamp TEXT NOT NULL, txt_stamp TEXT);
              CREATE TABLE stems (path BLOB PRIMARY KEY) WITHOUT ROWID;
              CREATE TABLE seen (sha256 TEXT PRIMARY KEY, caption_digest TEXT NOT NULL) WITHOUT ROWID;
-             CREATE TABLE applied (sha256 TEXT PRIMARY KEY, media_id INTEGER NOT NULL) WITHOUT ROWID;",
+             CREATE TABLE applied (sha256 TEXT PRIMARY KEY, media_id INTEGER NOT NULL) WITHOUT ROWID;
+             CREATE TABLE progress (slot INTEGER PRIMARY KEY CHECK(slot=1), completed INTEGER NOT NULL, terminal INTEGER NOT NULL);
+             INSERT INTO progress VALUES(1,0,0);
+             CREATE TABLE seal (slot INTEGER PRIMARY KEY CHECK(slot=1), header TEXT NOT NULL, digest TEXT NOT NULL);",
         ))?;
         storage(db.execute(
             "INSERT INTO pending_dirs VALUES(?1)",
@@ -287,7 +297,8 @@ impl SqliteCatalog {
                 let entry = storage(entry)?;
                 let path = entry.path();
                 let kind = storage(entry.file_type())?;
-                if reparse(&entry)? || path.starts_with(&library) {
+                if reparse(&entry)? || path.starts_with(&library) || path.starts_with(private_root)
+                {
                     skipped += 1;
                     continue;
                 }
@@ -331,9 +342,19 @@ impl SqliteCatalog {
                         }
                     }
                     check_dir(&dir)?;
+                    let image_stamp = resume::input_stamp(&path)?;
+                    let txt_stamp = paired
+                        .then(|| resume::input_stamp(&path.with_extension("txt")))
+                        .transpose()?;
                     let item = self
                         .preview_dataset_image(&library, target, &path, paired, minimum, flatten)?;
-                    if item.path != path || item.catalog != catalog {
+                    if item.path != path
+                        || item.catalog != catalog
+                        || image_stamp != resume::input_stamp(&path)?
+                        || (paired
+                            && txt_stamp.as_ref()
+                                != Some(&resume::input_stamp(&path.with_extension("txt"))?))
+                    {
                         return Err(IngestError::Integrity);
                     }
                     if item.caption.as_deref() == Some("") {
@@ -359,8 +380,8 @@ impl SqliteCatalog {
                     // Freeze discovery order. Preview and execution use the
                     // same row sequence even if enumeration order changes.
                     storage(tx.execute(
-                        "INSERT INTO reviewed(path,sha256,bytes,width,height,duplicate,caption) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                        params![encode_path(&item.path),item.sha256,item.bytes,width,height,item.duplicate,item.caption],
+                        "INSERT INTO reviewed(path,sha256,bytes,width,height,duplicate,caption,image_stamp,txt_stamp) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                        params![encode_path(&item.path),item.sha256,item.bytes,width,height,item.duplicate,item.caption,image_stamp,txt_stamp],
                     ))?;
                     count += 1;
                 }
@@ -385,7 +406,10 @@ impl SqliteCatalog {
         check(&self.connection, target.0, Some(target.1))?;
         Ok(FolderReview {
             manifest: db,
-            _scratch: scratch,
+            location: scratch.path().to_owned(),
+            scratch: Some(scratch),
+            source_root,
+            library_root,
             folder,
             library,
             target,
@@ -400,49 +424,7 @@ impl SqliteCatalog {
     }
 
     pub fn import_dataset_folder(&mut self, plan: FolderReview) -> FolderReceipt {
-        let total = plan.len();
-        let mut completed = 0;
-        let mut revision = plan.target.1;
-        let mut path = plan.folder.clone();
-        let result = (|| -> Result<()> {
-            for page in 0..total.div_ceil(FOLDER_PAGE_SIZE) {
-                for mut item in plan.page(page)? {
-                    path = item.path.clone();
-                    if !path.starts_with(&plan.folder) || path.starts_with(&plan.library) {
-                        return Err(IngestError::Integrity);
-                    }
-                    check_dir(path.parent().ok_or(IngestError::Integrity)?)?;
-                    // Advance only to the revision returned from OUR own
-                    // transaction; never silently rebase another writer's edits.
-                    item.revision = revision;
-                    if item.duplicate.is_none() {
-                        item.duplicate = storage(
-                            plan.manifest
-                                .query_row(
-                                    "SELECT media_id FROM applied WHERE sha256=?1",
-                                    [&item.sha256],
-                                    |r| r.get(0),
-                                )
-                                .optional(),
-                        )?;
-                    }
-                    let (id, next_revision) =
-                        self.copy_dataset_image_revision_with_blank_policy(&item, false)?;
-                    completed += 1;
-                    revision = next_revision;
-                    storage(plan.manifest.execute(
-                        "INSERT OR IGNORE INTO applied VALUES(?1,?2)",
-                        params![item.sha256, id],
-                    ))?;
-                }
-            }
-            Ok(())
-        })();
-        FolderReceipt {
-            completed,
-            total,
-            stopped: result.err().map(|e| (path, e)),
-        }
+        self.import_folder_with_hook(plan, || Ok(()))
     }
 }
 
