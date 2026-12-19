@@ -247,32 +247,41 @@ impl image::GenericImageView for Chart {
 }
 
 fn write_chart(path: &Path, chart: &Chart, jpeg: bool) {
-    use image::GenericImageView;
-    use std::io::Write;
-    let output = std::io::BufWriter::new(fs::File::create(path).unwrap());
     if jpeg {
+        let output = std::io::BufWriter::new(fs::File::create(path).unwrap());
         JpegEncoder::new_with_quality(output, 98)
             .encode_image(chart)
             .unwrap();
     } else {
-        let mut encoder = png::Encoder::new(output, chart.0, chart.1);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        encoder.set_filter(png::Filter::NoFilter);
-        let mut writer = encoder.write_header().unwrap();
-        let mut pixels = writer.stream_writer().unwrap();
-        let mut row = Vec::with_capacity(chart.0 as usize * 3);
-        for y in 0..chart.1 {
-            row.clear();
-            for x in 0..chart.0 {
-                row.extend_from_slice(&chart.get_pixel(x, y).0);
-            }
-            pixels.write_all(&row).unwrap();
-        }
-        pixels.finish().unwrap();
-        writer.finish().unwrap();
+        // Preserve exactly the same RGB raster and unfiltered streaming.
+        // General DEFLATE can compress its repeating nonzero patterns;
+        // fdeflate's zero-run-only matcher cannot, so Fast + NoFilter
+        // produces inputs larger than the production encoded-byte cap.
+        write_png_chart(path, chart, png::DeflateCompression::Level(1));
     }
+}
+
+fn write_png_chart(path: &Path, chart: &Chart, compression: png::DeflateCompression) {
+    use image::GenericImageView;
+    use std::io::Write;
+    let output = std::io::BufWriter::new(fs::File::create(path).unwrap());
+    let mut encoder = png::Encoder::new(output, chart.0, chart.1);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_deflate_compression(compression);
+    encoder.set_filter(png::Filter::NoFilter);
+    let mut writer = encoder.write_header().unwrap();
+    let mut pixels = writer.stream_writer().unwrap();
+    let mut row = Vec::with_capacity(chart.0 as usize * 3);
+    for y in 0..chart.1 {
+        row.clear();
+        for x in 0..chart.0 {
+            row.extend_from_slice(&chart.get_pixel(x, y).0);
+        }
+        pixels.write_all(&row).unwrap();
+    }
+    pixels.finish().unwrap();
+    writer.finish().unwrap();
 }
 
 fn file_sha(path: &Path) -> (String, u64) {
@@ -291,6 +300,10 @@ fn large_png_and_jpeg_masters_preserve_geometry_pixels_and_source_bytes() {
             let src = f.directory.path().join(format!("chart-{w}x{h}.{ext}"));
             write_chart(&src, &Chart(w, h), ext == "jpg");
             let (sha, len) = file_sha(&src);
+            assert!(
+                (1..=(64 << 20)).contains(&len),
+                "{w}×{h} {ext} fixture encoded to {len} bytes, outside the production input bound"
+            );
             assert_eq!(image::image_dimensions(&src).unwrap(), (w, h));
             let dry = f
                 .repo
@@ -352,6 +365,36 @@ fn large_png_and_jpeg_masters_preserve_geometry_pixels_and_source_bytes() {
         }
     }
     assert_eq!(f.repo.list_media().unwrap().len(), 6);
+}
+
+#[test]
+fn real_large_png_above_encoded_input_cap_is_not_imported() {
+    let f = fixture();
+    let root = f.directory.path().join("library");
+    fs::create_dir(&root).unwrap();
+    let src = f.directory.path().join("same-raster-over-cap.png");
+    write_png_chart(
+        &src,
+        &Chart(10_000, 3_000),
+        png::DeflateCompression::FdeflateUltraFast,
+    );
+    let size = fs::metadata(&src).unwrap().len();
+    assert_eq!(image::image_dimensions(&src).unwrap(), (10_000, 3_000));
+    assert!(size > 64 << 20, "negative fixture encoded to {size} bytes");
+    eprintln!("unchanged 10000x3000 PNG raster encoded above cap: {size} bytes");
+    let preview = f
+        .repo
+        .preview_local_training_masters(&root, std::slice::from_ref(&src), 768)
+        .unwrap();
+    assert_eq!(preview.blocked_count, 1);
+    assert_eq!(
+        preview.items[0].status,
+        crate::ingest::LocalDisposition::InvalidImage
+    );
+    assert!(preview.items[0].source_sha256.is_none());
+    assert_eq!(fs::metadata(&src).unwrap().len(), size);
+    assert!(!root.join("originals").exists());
+    assert!(f.repo.list_media().unwrap().is_empty());
 }
 
 #[test]
