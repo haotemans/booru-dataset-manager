@@ -1034,15 +1034,15 @@ fn desktop_purge_clicks_cancel_then_delete_from_queue_and_bin() {
 fn import_sibling(f: &mut Fixture, post_id: i64, shade: u8) -> StoredMedia {
     let mut bytes = std::io::Cursor::new(Vec::new());
     image::RgbImage::from_pixel(320, 256, image::Rgb([shade, 60, 30]))
-        .write_to(&mut bytes, image::ImageFormat::Jpeg)
+        .write_to(&mut bytes, image::ImageFormat::Png)
         .unwrap();
     let provider = Provider(bytes.into_inner());
     let post = SourcePost {
         provider: SourceProvider::Danbooru,
         id: post_id,
         md5: format!("{:x}", Md5::digest(&provider.0)),
-        file_url: Some("https://cdn.danbooru.donmai.us/original/sibling.jpg".into()),
-        file_ext: "jpg".into(),
+        file_url: Some("https://cdn.danbooru.donmai.us/original/sibling.png".into()),
+        file_ext: "png".into(),
         file_size: provider.0.len() as u64,
         image_width: 320,
         image_height: 256,
