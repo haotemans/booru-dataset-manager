@@ -42,7 +42,8 @@ download_submit, download_query_submit, download_refresh, download_subscription,
 download_x_preflight (offline X post links only; never fetches or queues media),
 work_claim, work_view, work_preview, work_apply, work_assess, work_annotate,
 work_next (claim+view), work_apply_view (apply+view), work_finish (final assessment+annotation),
-work_heartbeat, work_release, recycle, daemon-serve, daemon_stop, mcp-serve, init.
+work_heartbeat, work_release, recycle, approved_cleanup, daemon-serve, daemon_stop, mcp-serve, init.
+approved_cleanup uses an exact capability from local user approval; pass its JSON via stdin, never an argument. No operation issues approval.
 download_submit source: automatic|danbooru|safebooru|gelbooru. Safebooru uses safebooru.donmai.us (General only, shared Danbooru account/IDs).
 daemon-serve --enable-refresh-schedules explicitly permits eligible subscriptions on this catalog.
 Readonly by default. Inputs are JSON objects; '-' reads stdin. View output requires
@@ -213,7 +214,9 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         operation.as_str(),
         "changes" | "watch" | "catalog_health" | "validate_visual_tags"
     );
-    let service = if recipe_input
+    let service = if operation == "approved_cleanup" {
+        AgentService::open_for_local_cleanup(&catalog, &project, &library, writes)?
+    } else if recipe_input
         .as_ref()
         .is_some_and(|i| i.get("dataset").is_some())
     {

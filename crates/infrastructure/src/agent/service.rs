@@ -52,6 +52,24 @@ pub struct AgentService {
     resources: AgentResources,
 }
 impl AgentService {
+    /// Whether this explicitly opted-in synthetic test build can approve or
+    /// advance scoped physical cleanup. This is display information only;
+    /// each trusted write entry independently enforces the same gate.
+    pub const fn rejected_cleanup_enabled() -> bool {
+        super::cleanup_gate::ENABLED
+    }
+
+    pub(crate) fn require_rejected_cleanup() -> Result<(), IngestError> {
+        if Self::rejected_cleanup_enabled() {
+            return Ok(());
+        }
+        Err(super::contract::feedback(
+            "cleanup_disabled",
+            "Scoped physical cleanup is disabled in this build. No approval or deletion was started.",
+            Some(json!({"action":"report_cleanup_unavailable"})),
+        ))
+    }
+
     pub(super) fn runtime_probe(&self) -> Value {
         use std::io::Read;
         use std::process::Stdio;
@@ -89,6 +107,24 @@ impl AgentService {
             library_root,
             writes,
             AgentResources::default(),
+        )
+    }
+
+    /// A dedicated no-replay opener for a single scoped cleanup operation or
+    /// the local approval panel. Normal MCP host initialization is unchanged.
+    pub fn open_for_local_cleanup(
+        catalog: &Path,
+        project_root: &Path,
+        library_root: &Path,
+        writes: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_operation(
+            catalog,
+            project_root,
+            library_root,
+            writes,
+            AgentResources::default(),
+            true,
         )
     }
 
@@ -304,6 +340,12 @@ impl AgentService {
         }
         if operation == "edit_pair" {
             return super::edit_pair::dispatch(self, args!(super::edit_pair::Command));
+        }
+        if operation == "approved_cleanup" {
+            return tools::approved_cleanup(
+                self,
+                args!(super::control_params::ApprovedCleanupArgs),
+            );
         }
         if operation == "recycle" {
             return super::recycle::dispatch(self, args!(super::recycle::Command));
