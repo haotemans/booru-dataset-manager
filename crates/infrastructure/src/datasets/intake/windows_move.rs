@@ -626,10 +626,9 @@ mod tests {
             b"unrelated layered source that shares this caption",
         )
         .unwrap();
-        assert!(
-            f.repo
-                .preview_dataset_move(&root, (id, 1), &source, true, 1)
-                .is_err()
-        );
+        assert!(f
+            .repo
+            .preview_dataset_move(&root, (id, 1), &source, true, 1)
+            .is_err());
     }
 }
