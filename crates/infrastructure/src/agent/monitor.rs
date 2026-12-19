@@ -31,6 +31,16 @@ pub struct Batch {
     pub problem: Option<String>,
 }
 
+/// Non-secret marker for the latest successfully recorded step, not a lease,
+/// a new authorization, or a claim that the entire job is finished.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkCheckpoint {
+    pub work_id: i64,
+    pub generation: i64,
+    pub actor: String,
+    pub stage: String,
+}
+
 #[derive(Default)]
 pub struct Item {
     pub id: usize,
@@ -40,6 +50,9 @@ pub struct Item {
     pub cached: bool,
     pub active: bool,
     pub changed: bool,
+    pub work_id: Option<i64>,
+    pub generation: Option<i64>,
+    pub checkpoint: Option<WorkCheckpoint>,
 }
 
 impl Item {
@@ -132,7 +145,8 @@ pub fn read(path: &Path, selected: Option<i64>) -> Result<Snapshot, IngestError>
             coalesce(json_extract(w.result,'$.aesthetic'),json_extract(s.screen,'$.score')),
             coalesce(json_extract(s.screen,'$.cached'),0),
             coalesce(w.lease IS NOT NULL AND w.expires>?3,0),
-            m.id IS NULL OR json_extract(m.metadata,'$.sha256') IS NOT coalesce(w.sha,s.sha)
+            m.id IS NULL OR json_extract(m.metadata,'$.sha256') IS NOT coalesce(w.sha,s.sha),
+            w.id,w.generation,json_extract(w.result,'$.checkpoint')
         FROM scope s LEFT JOIN agent_work w ON w.job_id=?2 AND w.media_id=s.media
         LEFT JOIN media m ON m.id=s.media ORDER BY s.media",
     ))?;
@@ -146,6 +160,12 @@ pub fn read(path: &Path, selected: Option<i64>) -> Result<Snapshot, IngestError>
                 cached: r.get(4)?,
                 active: r.get(5)?,
                 changed: r.get(6)?,
+                work_id: r.get(7)?,
+                generation: r.get(8)?,
+                checkpoint: r
+                    .get::<_, Option<String>>(9)?
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str(raw).ok()),
             })
         })
         .and_then(|rows| rows.collect()),

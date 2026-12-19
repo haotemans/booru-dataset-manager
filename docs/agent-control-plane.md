@@ -318,6 +318,17 @@ A running curation job has one active turn: `agent` by default or `human`. The w
 
 The first desktop slice can claim and actually view initial or post-crop review images, then explicitly approve unchanged pixels for annotation when no further crop or retained-element boxes are needed. The same assessment validator applies (including the configured illustration threshold). Returning the task to the Agent resumes from annotation, with a fresh inspection on the new lease, not a second initial review. Desktop crop/annotation controls outside this handoff screen do not yet count as queue steps. Upgrade desktop and MCP together before testing on one catalog.
 
+V6.1 records the latest accepted leased step at `job_status.items[].result.checkpoint`
+and in the original successful `work_*` reply. The desktop shows it on the same
+image card as “已登记”. Its `work_id`, `generation`, `actor` and **completed step**
+`stage` describe the last receipt, not ownership, permission, current stage, or
+success of the whole job. Read the separate current stage and `handoff` before
+continuing. No checkpoint is fabricated for older work, a failure, or an
+unconfirmed effect; an earlier confirmed checkpoint may remain. Do not use it
+to overwrite human annotations or replay uncertain writes. After a reconnect,
+use normal scoped claim/view; the old desktop draft is disabled if generation
+has changed, even when the new owner has the same media and stage.
+
 For an isolated Linux smoke test, set `BDM_SAFEBOORU_TEST_IMAGE` to an absolute path to one static General-rated PNG/JPEG with short side at least 800, then run the ignored `safebooru_linux_curation_handoff` test. The test imports the file into a disposable catalog and writes a synthetic caption; it does not call a model or contact backup services. It does not establish live BDM provider ingestion or human GUI input.
 
 ## BDM Next：外部视觉宿主、租约上限与计量

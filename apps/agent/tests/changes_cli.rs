@@ -303,5 +303,24 @@ fn curation_from_cli_lease_to_typed_mcp_and_read_only_cli_queue() {
         queue["images"][0]["curation_route"]["eligible_for"],
         json!(["contact_sheet"])
     );
+    // A second, read-only MCP process and a fresh CLI see exactly what the
+    // workbench projection reads after a process exit; no worker claim needed.
+    drop(mcp);
+    let mut observer = Client::mcp(root);
+    let status_args = json!({"job_id":job["job_id"]});
+    observer.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+        "params":{"name":"bdm_job","arguments":{"operation":"job_status","input":status_args}}}));
+    let response = observer.read();
+    assert_eq!(response["id"], 2);
+    assert_ne!(response["result"]["isError"], true, "{response}");
+    let mcp_status: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let cli_status = call(root, "job_status", status_args, false, 0);
+    assert_eq!(cli_status, mcp_status);
+    let expected = json!({"work_id":claim["work"]["work_id"],
+        "generation":claim["work"]["generation"],"actor":"agent","stage":"triage"});
+    assert_eq!(result["checkpoint"], expected);
+    assert_eq!(cli_status["items"][0]["result"]["checkpoint"], expected);
+    assert_eq!(cli_status["items"][0]["stage"], "deferred");
     assert!(png.exists());
 }
