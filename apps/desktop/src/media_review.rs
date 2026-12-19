@@ -48,6 +48,8 @@ pub struct ReviewState {
     #[cfg(test)]
     pub(crate) load_original_button: Option<Rect>,
     #[cfg(test)]
+    actual_pixels_focus: Option<egui::Id>,
+    #[cfg(test)]
     pub(crate) redownload_confirm_button: Option<Rect>,
     #[cfg(test)]
     pub(crate) redownload_cancel_button: Option<Rect>,
@@ -91,6 +93,8 @@ impl Default for ReviewState {
             canvas: None,
             #[cfg(test)]
             load_original_button: None,
+            #[cfg(test)]
+            actual_pixels_focus: None,
             #[cfg(test)]
             redownload_confirm_button: None,
             #[cfg(test)]
@@ -149,6 +153,14 @@ impl CanvasView {
             .max(egui::Vec2::ZERO);
         self.pan = self.pan.clamp(-excess, excess);
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReviewPixels {
+    Detail,
+    Thumbnail,
+    Derived,
+    Sample,
 }
 
 struct ReviewLayout {
@@ -349,10 +361,12 @@ impl BdmApp {
                     [layout.header.left_bottom(), layout.header.right_bottom()],
                     egui::Stroke::new(1.0_f32, LINE),
                 );
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(layout.image), |ui| {
-                    ui.set_clip_rect(layout.image);
-                    self.review_canvas(ui, &media, layout.image);
-                });
+                let pixels = ui
+                    .allocate_new_ui(egui::UiBuilder::new().max_rect(layout.image), |ui| {
+                        ui.set_clip_rect(layout.image);
+                        self.review_canvas(ui, &media, layout.image)
+                    })
+                    .inner;
                 if let Some(info_rect) = layout.info {
                     ui.painter().vline(
                         info_rect.left(),
@@ -373,7 +387,7 @@ impl BdmApp {
                     self.crop_ratio_buttons(ui, id);
                 });
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(layout.tools), |ui| {
-                    self.review_toolbar(ui, &media, layout.image);
+                    self.review_toolbar(ui, &media, layout.image, pixels);
                 });
                 ui.painter().line_segment(
                     [layout.footer.left_top(), layout.footer.right_top()],
@@ -527,7 +541,13 @@ impl BdmApp {
         close
     }
 
-    fn review_toolbar(&mut self, ui: &mut egui::Ui, media: &Media, stage: Rect) {
+    fn review_toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        media: &Media,
+        stage: Rect,
+        pixels: ReviewPixels,
+    ) {
         let id = media.id;
         let inpainting = self.image_editor.visible && !self.image_editor.cropping;
         let busy = self.image_editor.active() || self.image_editor.preview.is_some();
@@ -573,7 +593,7 @@ impl BdmApp {
                 }
             }
             ui.separator();
-            self.review_view_controls(ui, media, stage);
+            self.review_view_controls(ui, media, stage, pixels);
             let _more = ui.menu_button("更多", |ui| {
                 if self.image_editor.visible && self.image_editor.cropping && !busy {
                     if ui.button("重新框选").clicked() {
@@ -648,13 +668,18 @@ impl BdmApp {
         vec2(media.width.max(1) as f32, media.height.max(1) as f32)
     }
 
-    fn review_view_controls(&mut self, ui: &mut egui::Ui, media: &Media, stage: Rect) {
+    fn review_view_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        media: &Media,
+        stage: Rect,
+        pixels: ReviewPixels,
+    ) {
         let master = self
             .ingest
             .stored
             .get(&media.id)
             .is_some_and(|m| m.training_master.is_some());
-        let texture = self.review_texture(ui.ctx(), media.id);
         let dimensions = self.review_dimensions(media);
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.spacing_mut().button_padding = vec2(10.0, 5.0);
@@ -696,14 +721,31 @@ impl BdmApp {
         if tool_icon(ui, "fit", "适应窗口", false).clicked() {
             self.media_review.view = CanvasView::default();
         }
-        if ui
-            .button("100%")
-            .on_hover_text("按屏幕物理像素查看当前图像")
-            .clicked()
+        let within_texture_limit = pixels != ReviewPixels::Thumbnail || {
+            let max = ui.input(|i| i.max_texture_side);
+            media.width <= max && media.height <= max
+        };
+        let actual_pixels = ui.add_enabled(within_texture_limit, egui::Button::new("100%"));
+        let actual_pixels = if within_texture_limit {
+            actual_pixels.on_hover_text("按屏幕物理像素查看；需要时加载当前本地图，不联网。")
+        } else {
+            actual_pixels
+                .on_disabled_hover_text("当前图片超过本设备的纹理尺寸上限；可用系统查看器查看。")
+        };
+        #[cfg(test)]
         {
+            self.media_review.actual_pixels_focus = Some(actual_pixels.id);
+        }
+        if actual_pixels.clicked() {
             self.media_review.view.zoom =
                 1.0 / (self.media_review.view.fit(stage, dimensions) * ui.ctx().pixels_per_point());
             self.media_review.view.pan = egui::Vec2::ZERO;
+            // Fit and ordinary zoom can stay cheap. Actual pixels on a thumbnail
+            // explicitly opts into the existing, identity-bound local detail loader.
+            if pixels == ReviewPixels::Thumbnail && self.ingest.detail_requested != Some(media.id) {
+                self.load_review_original(ui.ctx(), media.id);
+            }
+            ui.ctx().request_repaint();
         }
         for (kind, label, factor) in [("minus", "缩小", 1.0 / 1.25), ("plus", "放大", 1.25)] {
             if tool_icon(ui, kind, label, false).clicked() {
@@ -715,8 +757,13 @@ impl BdmApp {
         let scale = self.media_review.view.fit(stage, dimensions)
             * self.media_review.view.zoom
             * ui.ctx().pixels_per_point();
+        let source = match pixels {
+            ReviewPixels::Thumbnail => " · 缩略图",
+            ReviewPixels::Derived => " · 预览",
+            ReviewPixels::Detail | ReviewPixels::Sample => "",
+        };
         ui.label(
-            RichText::new(format!("{:.0}%", scale * 100.0))
+            RichText::new(format!("{:.0}%{source}", scale * 100.0))
                 .size(12.0)
                 .color(MUTED),
         );
@@ -753,7 +800,12 @@ impl BdmApp {
                 self.load_review_original(ui.ctx(), media.id);
             }
         }
-        if requested && texture.is_none() {
+        let detail_ready = self
+            .ingest
+            .detail_texture
+            .as_ref()
+            .is_some_and(|(ready, _)| *ready == media.id);
+        if requested && !detail_ready {
             if let Some((_, error)) = self
                 .ingest
                 .detail_error
@@ -771,9 +823,10 @@ impl BdmApp {
         }
     }
 
-    fn review_canvas(&mut self, ui: &mut egui::Ui, media: &Media, stage: Rect) {
-        let texture = self.review_texture(ui.ctx(), media.id);
-        let texture = texture.or_else(|| {
+    fn review_canvas(&mut self, ui: &mut egui::Ui, media: &Media, stage: Rect) -> ReviewPixels {
+        let detail = self.review_texture(ui.ctx(), media.id);
+        let detail_ready = detail.is_some();
+        let texture = detail.or_else(|| {
             if self.is_capture() {
                 self.ingest.textures.get(&media.id).cloned()
             } else {
@@ -831,7 +884,15 @@ impl BdmApp {
         let image_rect = self.media_review.view.image_rect(stage, dimensions);
         let mut canvas_ui = ui.new_child(egui::UiBuilder::new().max_rect(stage));
         canvas_ui.set_clip_rect(stage);
-        let current_pixels = preview.is_none();
+        let pixels = if preview.is_some() {
+            ReviewPixels::Derived
+        } else if detail_ready {
+            ReviewPixels::Detail
+        } else if self.demo || self.is_capture() {
+            ReviewPixels::Sample
+        } else {
+            ReviewPixels::Thumbnail
+        };
         if let Some(texture) = preview.or(texture) {
             canvas_ui.painter().image(
                 texture.id(),
@@ -842,10 +903,11 @@ impl BdmApp {
         } else {
             self.paint_media(&canvas_ui, image_rect, media.id);
         }
-        if current_pixels {
+        if pixels != ReviewPixels::Derived {
             self.paint_annotation_boxes(canvas_ui.painter(), image_rect, media.id);
         }
         self.editor_canvas(&canvas_ui, &response, image_rect, dimensions);
+        pixels
     }
     fn paint_annotation_boxes(&self, painter: &egui::Painter, image: Rect, id: usize) {
         if !self.media_review.show_annotation_boxes {
@@ -2192,6 +2254,185 @@ mod tests {
         assert!(matches!(app.dialog, Some(Dialog::Media(3))));
         assert!(app.pending_deletion.contains(&3));
         assert!(!app.form_error.is_empty());
+    }
+
+    fn actual_pixels_frame(
+        ctx: &egui::Context,
+        app: &mut BdmApp,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1050.0, 720.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.show_dialog(ctx),
+        )
+    }
+
+    fn activate_actual_pixels(ctx: &egui::Context, app: &mut BdmApp) {
+        actual_pixels_frame(ctx, app, vec![]);
+        ctx.memory_mut(|m| m.request_focus(app.media_review.actual_pixels_focus.unwrap()));
+        for pressed in [true, false] {
+            actual_pixels_frame(
+                ctx,
+                app,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: Some(egui::Key::Enter),
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+    }
+
+    fn painted_size(
+        ctx: &egui::Context,
+        output: egui::FullOutput,
+        texture: egui::TextureId,
+    ) -> Option<egui::Vec2> {
+        ctx.tessellate(output.shapes, output.pixels_per_point)
+            .iter()
+            .find_map(|shape| match &shape.primitive {
+                egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == texture => {
+                    Some(mesh.calc_bounds().size() * output.pixels_per_point)
+                }
+                _ => None,
+            })
+    }
+
+    fn has_scale_label(output: &egui::FullOutput, label: impl Fn(&str) -> bool) -> bool {
+        fn matches(shape: &egui::Shape, label: &impl Fn(&str) -> bool) -> bool {
+            match shape {
+                egui::Shape::Text(text) => label(text.galley.text()),
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| matches(shape, label)),
+                _ => false,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .any(|shape| matches(&shape.shape, &label))
+    }
+
+    #[test]
+    fn actual_pixels_loads_the_current_local_image_instead_of_enlarging_the_thumbnail() {
+        let (_dir, mut app, media) = crate::image_editor::tests::imported_app();
+        let id = media.id as usize;
+        let original = std::fs::read(&media.path).unwrap();
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        ctx.set_pixels_per_point(1.5);
+        app.image_editor.cropping = true;
+        let selection = Rect::from_min_size(egui::pos2(96.0, 128.0), vec2(320.0, 224.0));
+        app.image_editor.crop.selection = Some(selection);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let thumbnail = loop {
+            app.ingest.thumbnails.poll(&ctx, &mut app.ingest.textures);
+            let frame = actual_pixels_frame(&ctx, &mut app, vec![]);
+            if let Some(texture) = app.ingest.textures.get(&id) {
+                assert_eq!(frame.pixels_per_point, 1.5);
+                assert!(has_scale_label(&frame, |text| text.ends_with("% · 缩略图")));
+                assert!(painted_size(&ctx, frame, texture.id()).is_some());
+                assert!(
+                    texture.size()[0] < 800,
+                    "fixture actually starts at thumbnail resolution"
+                );
+                break texture.id();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "thumbnail did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(app.ingest.detail_requested.is_none());
+        activate_actual_pixels(&ctx, &mut app);
+        assert_eq!(
+            app.ingest.detail_requested,
+            Some(id),
+            "100% must request actual pixels through the local review loader"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let full = loop {
+            let frame = actual_pixels_frame(&ctx, &mut app, vec![]);
+            if let Some((requested, texture)) = &app.ingest.detail_texture {
+                assert_eq!(*requested, id);
+                assert!(!has_scale_label(&frame, |text| text.ends_with("% · 缩略图")));
+                let drawn = painted_size(&ctx, frame, texture.id())
+                    .expect("canvas must paint the full image");
+                assert!(
+                    (drawn - vec2(800.0, 800.0)).length() < 0.5,
+                    "{drawn:?} physical pixels"
+                );
+                assert_eq!(texture.size(), [800, 800]);
+                break texture.id();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "full image did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_ne!(full, thumbnail);
+        assert_eq!(app.image_editor.crop.selection, Some(selection));
+        assert!(app.image_editor.preview.is_none());
+        assert!(app.media_review.redownload.is_none());
+        assert_eq!(std::fs::read(&media.path).unwrap(), original);
+        assert_eq!(app.ingest.stored[&id].sha256, media.sha256);
+    }
+
+    #[test]
+    fn actual_pixels_during_a_derived_preview_does_not_switch_to_the_current_file() {
+        let (_dir, mut app, media) = crate::image_editor::tests::imported_app();
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        ctx.set_pixels_per_point(1.5);
+        let derived = image::open(&media.path)
+            .unwrap()
+            .crop_imm(32, 64, 320, 256)
+            .to_rgba8();
+        let directory = tempfile::tempdir().unwrap();
+        let preview_image = directory.path().join("crop.png");
+        derived.save(&preview_image).unwrap();
+        app.image_editor.cropping = true;
+        app.image_editor.show_preview = true;
+        let texture = ctx.load_texture(
+            "derived-preview-test",
+            egui::ColorImage::from_rgba_unmultiplied([320, 256], derived.as_raw()),
+            egui::TextureOptions::LINEAR,
+        );
+        app.image_editor.texture = Some(texture.clone());
+        app.image_editor.preview = Some(bdm_infrastructure::editing::RepairPreview {
+            image: preview_image.clone(),
+            mask: directory.path().join("mask.png"),
+            directory,
+            parent_sha256: media.sha256,
+            model: "crop fixture".into(),
+            regions: vec![],
+            crop: Some(bdm_domain::editing::CropRect {
+                x: 32,
+                y: 64,
+                width: 320,
+                height: 256,
+            }),
+            training: None,
+        });
+        activate_actual_pixels(&ctx, &mut app);
+        let frame = actual_pixels_frame(&ctx, &mut app, vec![]);
+        assert!(has_scale_label(&frame, |text| text == "100% · 预览"));
+        let drawn =
+            painted_size(&ctx, frame, texture.id()).expect("derived preview remains on canvas");
+        assert!(
+            (drawn - vec2(320.0, 256.0)).length() < 0.5,
+            "{drawn:?} physical pixels"
+        );
+        assert!(app.ingest.detail_requested.is_none());
+        assert!(app.media_review.redownload.is_none());
+        assert!(preview_image.is_file());
     }
 
     #[test]
