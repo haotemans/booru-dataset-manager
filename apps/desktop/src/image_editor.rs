@@ -12,6 +12,7 @@ use std::sync::{
     Arc,
 };
 mod crop;
+mod exit;
 pub use crop::CropState;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq)]
@@ -30,6 +31,8 @@ enum ResultEvent {
     Saved(Box<SaveResult>),
 }
 struct SaveResult {
+    catalog: std::path::PathBuf,
+    session: u64,
     id: usize,
     preview: RepairPreview,
     media: Result<bdm_domain::ingest::StoredMedia, String>,
@@ -60,6 +63,10 @@ pub struct EditorState {
     pub(crate) pending_exit: Option<(usize, Option<crate::app::Dialog>)>,
     #[cfg(test)]
     pub(crate) discard_button: Option<Rect>,
+    pub(crate) exit_save: exit::ExitSave,
+    pub(crate) next_order: Option<Vec<usize>>,
+    session: u64,
+    stale_pixels: bool,
     media_id: Option<usize>,
     pending: Option<Receiver<ResultEvent>>,
     cancel: Option<Arc<AtomicBool>>,
@@ -100,6 +107,10 @@ impl Default for EditorState {
             pending_exit: None,
             #[cfg(test)]
             discard_button: None,
+            exit_save: Default::default(),
+            next_order: None,
+            session: 0,
+            stale_pixels: false,
             media_id: None,
             pending: None,
             cancel: None,
@@ -142,7 +153,14 @@ impl EditorState {
     }
 
     pub fn discard(&mut self) {
+        // A closed session owns its own errors. Do not rely on a later save for
+        // another image to clear them, or erase the next editor's diagnostics.
+        self.error.clear();
         self.pending_exit = None;
+        self.next_order = None;
+        self.exit_save = Default::default();
+        self.session = self.session.wrapping_add(1);
+        self.stale_pixels = false;
         if let Some(cancel) = &self.cancel {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -157,7 +175,7 @@ impl EditorState {
         self.regions.clear();
         self.draft.clear();
         self.media_id = None;
-        self.crop.selection = None;
+        self.crop.clear_session();
     }
     pub fn reset(&mut self, id: usize) {
         if self.media_id == Some(id) {
@@ -177,9 +195,13 @@ impl EditorState {
         self.draft.clear();
         self.error.clear();
         self.pending_exit = None;
+        self.next_order = None;
+        self.exit_save = Default::default();
+        self.session = self.session.wrapping_add(1);
+        self.stale_pixels = false;
         self.media_id = Some(id);
         self.tool = Tool::Pan;
-        self.crop.selection = None;
+        self.crop.clear_session();
     }
     pub fn active(&self) -> bool {
         self.pending.is_some()
@@ -272,6 +294,22 @@ impl BdmApp {
         let mut chosen = None;
         #[cfg(test)]
         self.image_editor.crop_ratio_choices.clear();
+        if mask_pending {
+            ui.horizontal_centered(|ui| {
+                icon_label(
+                    ui,
+                    "brush",
+                    "修复选区",
+                    "保存或清空修复选区后，可重新选择裁剪比例。",
+                );
+                ui.weak(if self.image_editor.draft.is_empty() {
+                    "先保存或清空选区，再裁剪"
+                } else {
+                    "选区尚未完成"
+                });
+            });
+            return;
+        }
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             ui.spacing_mut().button_padding = vec2(3.0, 4.0);
@@ -282,7 +320,7 @@ impl BdmApp {
             for index in crop::ordered_ratios() {
                 let (name, _) = crop::RATIOS[index];
                 let button = ui
-                    .add_enabled_ui(!busy && !mask_pending, |ui| {
+                    .add_enabled_ui(!busy, |ui| {
                         crate::widgets::segment(
                             ui,
                             name,
@@ -291,11 +329,6 @@ impl BdmApp {
                         )
                     })
                     .inner;
-                let button = if mask_pending {
-                    button.on_disabled_hover_text("请先在“修复”中保存或清空选区，再切换裁剪。")
-                } else {
-                    button
-                };
                 #[cfg(test)]
                 if index == 6 {
                     self.image_editor.ratio_focus = Some(button.id);
@@ -476,16 +509,22 @@ impl BdmApp {
                     .font(medium(16.0)),
                 );
                 if !self.image_editor.error.is_empty() {
-                    ui.label(RichText::new(&self.image_editor.error).size(12.0).color(DANGER));
+                    ui.label(
+                        RichText::new(&self.image_editor.error)
+                            .size(12.0)
+                            .color(DANGER),
+                    );
                 }
                 ui.label(
-                    RichText::new(if !self.prefs.confirm_image_edits && self.image_editor.preview.is_none() {
-                        "直接保存 · 处理成功后替换当前图片"
-                    } else if cropping {
-                        "拖动选区 → 预览裁剪 → 确认保存"
-                    } else {
-                        "圈选区域 → 生成预览 → 确认替换"
-                    })
+                    RichText::new(
+                        if !self.prefs.confirm_image_edits && self.image_editor.preview.is_none() {
+                            "直接保存 · 处理成功后替换当前图片"
+                        } else if cropping {
+                            "拖动选区 → 预览裁剪 → 确认保存"
+                        } else {
+                            "圈选区域 → 生成预览 → 确认替换"
+                        },
+                    )
                     .size(12.0)
                     .color(MUTED),
                 );
@@ -517,7 +556,7 @@ impl BdmApp {
                             ui.add_space(8.0);
                             ui.label(RichText::new("选区工具").size(12.0).color(MUTED));
                             ui.label(
-                                RichText::new("请覆盖水印本体，四周再留约 16 px 的干净背景，用于匹配底色和平滑边缘；先预览再替换。")
+                                RichText::new("圈选待修复区域，边缘留约 16 px。")
                                     .size(12.0)
                                     .color(MUTED),
                             );
@@ -595,7 +634,11 @@ impl BdmApp {
                 if busy {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(if self.image_editor.saving { "正在保存…" } else { "正在处理…" });
+                        ui.label(if self.image_editor.saving {
+                            "正在保存…"
+                        } else {
+                            "正在处理…"
+                        });
                     });
                     if ui.button("取消任务").clicked() {
                         if let Some(cancel) = &self.image_editor.cancel {
@@ -604,8 +647,12 @@ impl BdmApp {
                     }
                 } else if self.image_editor.preview.is_some() {
                     if let Some(crop) = self.image_editor.preview.as_ref().and_then(|p| p.crop) {
-                        let dimensions = self.image_editor.preview.as_ref().and_then(|p| p.training.as_ref())
-                            .map_or([crop.width,crop.height], |plan| plan.output);
+                        let dimensions = self
+                            .image_editor
+                            .preview
+                            .as_ref()
+                            .and_then(|p| p.training.as_ref())
+                            .map_or([crop.width, crop.height], |plan| plan.output);
                         ui.label(
                             RichText::new(format!(
                                 "裁剪预览 · {} × {} px",
@@ -628,9 +675,9 @@ impl BdmApp {
                     });
                     ui.label(
                         RichText::new(if cropping {
-                            "确认后替换当前图片，不保留裁剪前副本；取消保留当前文件。"
+                            "仅更新工作图，保留已有来源归档；取消不写入文件。"
                         } else {
-                            "检查预览后确认替换；取消保留当前文件。"
+                            "仅更新工作图。取消不写入文件。"
                         })
                         .size(12.0)
                         .color(AMBER),
@@ -644,7 +691,9 @@ impl BdmApp {
                     )
                     .clicked()
                     {
-                        if let Err(error) = self.editor_commit(ui.ctx(),id) { self.image_editor.error = error; }
+                        if let Err(error) = self.editor_commit(ui.ctx(), id) {
+                            self.image_editor.error = error;
+                        }
                     }
                     if crate::review_ui::action(ui, "取消预览", true, false).clicked() {
                         self.image_editor.preview = None;
@@ -679,7 +728,11 @@ impl BdmApp {
                     if crate::review_ui::action(
                         ui,
                         if !self.prefs.confirm_image_edits {
-                            if cropping { "裁剪并保存" } else { "去水印并保存" }
+                            if cropping {
+                                "裁剪并保存"
+                            } else {
+                                "去水印并保存"
+                            }
                         } else if cropping {
                             "预览裁剪"
                         } else {
@@ -728,6 +781,11 @@ impl BdmApp {
             return;
         }
         self.image_editor.reset(id);
+        if self.image_editor.stale_pixels {
+            self.image_editor.error =
+                "工作图已变化。当前草稿未应用，请放弃旧草稿后重新编辑。".into();
+            return;
+        }
         let root = crate::paths::project_root();
         let model = self.image_editor.model_name();
         let media = self.ingest.stored.get(&id).cloned();
@@ -777,6 +835,26 @@ impl BdmApp {
             repaint.request_repaint();
         });
     }
+    // A preview is temporary output for one exact working file, not for any
+    // subsequent version sharing its row number. Preserve it for disposal only.
+    fn preview_parent_is_current(&mut self, preview: &RepairPreview) -> bool {
+        let current = self
+            .image_editor
+            .media_id
+            .and_then(|id| self.ingest.stored.get(&id))
+            .is_some_and(|media| {
+                !preview.parent_sha256.is_empty() && media.sha256 == preview.parent_sha256
+            });
+        if !current {
+            self.image_editor.stale_pixels = true;
+            self.image_editor.show_preview = false;
+            self.image_editor.texture = None;
+            self.image_editor.error =
+                "工作图已变化，旧预览未显示或写入。请保留或放弃当前草稿。".into();
+        }
+        current
+    }
+
     pub(crate) fn editor_poll(&mut self, ctx: &egui::Context) {
         let event = match self.image_editor.pending.as_ref().map(|r| r.try_recv()) {
             Some(Ok(event)) => Some(event),
@@ -811,7 +889,11 @@ impl BdmApp {
                 }
                 ResultEvent::Preview(result) => match result {
                     Ok(preview) => {
+                        let current = self.preview_parent_is_current(&preview);
                         self.image_editor.preview = Some(preview);
+                        if !current {
+                            return;
+                        }
                         if auto_commit {
                             if let Some(id) = self.image_editor.media_id {
                                 if let Err(error) = self.editor_commit(ctx, id) {
@@ -825,7 +907,11 @@ impl BdmApp {
                     Err(error) => self.image_editor.error = error,
                 },
                 ResultEvent::Prepared(preview, pixels) => {
+                    let current = self.preview_parent_is_current(&preview);
                     self.image_editor.preview = Some(preview);
+                    if !current {
+                        return;
+                    }
                     self.image_editor.show_preview = true;
                     match pixels {
                         Ok(pixels) => {
@@ -843,12 +929,47 @@ impl BdmApp {
                 }
                 ResultEvent::Saved(result) => {
                     self.image_editor.saving = false;
-                    let SaveResult { id, preview, media } = *result;
+                    let SaveResult {
+                        catalog,
+                        session,
+                        id,
+                        preview,
+                        media,
+                    } = *result;
+                    if self.catalog.path.as_ref() != Some(&catalog) {
+                        return;
+                    }
+                    let same_session = self.image_editor.media_id == Some(id)
+                        && self.image_editor.session == session;
                     match media {
                         Ok(media) => {
-                            self.editor_apply_saved(ctx, media);
+                            // Never apply an older receipt over a newer external edit.
+                            if self.ingest.stored.get(&id).is_some_and(|m| {
+                                m.sha256 != preview.parent_sha256 && m.sha256 != media.sha256
+                            }) {
+                                if same_session {
+                                    self.image_editor.stale_pixels = true;
+                                    self.image_editor.error =
+                                        "工作图已再次变化，未覆盖新版本。".into();
+                                }
+                                return;
+                            }
+                            if !same_session
+                                && self.image_editor.media_id == Some(id)
+                                && self.image_editor.has_draft(id)
+                            {
+                                self.image_editor.stale_pixels = true;
+                                self.image_editor.error =
+                                    "工作图已变化。当前草稿未应用，请放弃旧草稿后重新编辑。".into();
+                            }
+                            self.apply_editor_receipt(ctx, media, same_session);
+                            if same_session
+                                && self.image_editor.exit_save == exit::ExitSave::Waiting
+                            {
+                                self.image_editor.exit_save = exit::ExitSave::Committed;
+                            }
                         }
-                        Err(error) if !cancelled && Some(id) == self.image_editor.media_id => {
+                        Err(error) if !cancelled && same_session => {
                             self.image_editor.error = error;
                             self.image_editor.preview = Some(preview);
                             if self.image_editor.texture.is_none() {
@@ -856,7 +977,7 @@ impl BdmApp {
                             }
                         }
                         Err(error) => {
-                            if Some(id) == self.image_editor.media_id {
+                            if same_session {
                                 self.image_editor.error = error;
                                 self.image_editor.texture = None;
                                 self.image_editor.show_preview = false;
@@ -893,6 +1014,7 @@ impl BdmApp {
             || self.workflow_active()
             || self.image_editor.active()
             || self.image_editor.media_id != Some(id)
+            || self.image_editor.stale_pixels
         {
             return Err("当前无法保存编辑，请等待其他任务结束后重试。".into());
         }
@@ -909,6 +1031,7 @@ impl BdmApp {
         self.image_editor.pending = Some(receiver);
         self.image_editor.cancel = Some(cancel);
         self.image_editor.saving = true;
+        let session = self.image_editor.session;
         std::thread::spawn(move || {
             let media = bdm_infrastructure::catalog::SqliteCatalog::open(&path)
                 .map_err(|e| e.to_string())
@@ -917,6 +1040,8 @@ impl BdmApp {
                         .map_err(|e| e.to_string())
                 });
             let _ = sender.send(ResultEvent::Saved(Box::new(SaveResult {
+                session,
+                catalog: path,
                 id,
                 preview,
                 media,
@@ -931,6 +1056,9 @@ impl BdmApp {
         ctx: &egui::Context,
         id: usize,
     ) -> Result<(), String> {
+        if self.image_editor.has_draft(id) || self.media_review.region_editor_open() {
+            return Err("请先保存或放弃当前草稿，再恢复图片。".into());
+        }
         if self.demo || self.is_capture() || self.ingest_active() || self.workflow_active() {
             return Err("当前无法恢复编辑，请等待其他任务结束。".into());
         }
@@ -946,7 +1074,17 @@ impl BdmApp {
     pub(crate) fn editor_apply_saved(
         &mut self,
         ctx: &egui::Context,
+        media: bdm_domain::ingest::StoredMedia,
+    ) {
+        let current = self.image_editor.media_id == Some(media.id as usize);
+        self.apply_editor_receipt(ctx, media, current);
+    }
+
+    fn apply_editor_receipt(
+        &mut self,
+        ctx: &egui::Context,
         mut media: bdm_domain::ingest::StoredMedia,
+        current: bool,
     ) {
         let id = media.id as usize;
         let cropping = media.edit.as_ref().is_some_and(|e| e.operation == "crop");
@@ -958,7 +1096,8 @@ impl BdmApp {
         }
         self.ingest.stored.insert(id, media);
         self.invalidate_review_texture(id);
-        if self.image_editor.media_id == Some(id) {
+        if current {
+            self.image_editor.error.clear();
             self.image_editor.preview = None;
             self.image_editor.texture = None;
             self.image_editor.regions.clear();
@@ -969,7 +1108,6 @@ impl BdmApp {
             }
             self.media_review.view = crate::media_review::CanvasView::default();
         }
-        self.image_editor.error.clear();
         self.workflows
             .candidates
             .retain(|pair| pair.first != id as i64 && pair.second != id as i64);
@@ -993,6 +1131,7 @@ impl BdmApp {
         if !ui.is_enabled()
             || !self.image_editor.visible
             || self.image_editor.saving
+            || self.image_editor.stale_pixels
             || self
                 .image_editor
                 .media_id
@@ -1882,11 +2021,15 @@ pub(crate) mod tests {
         app.image_editor.pending = Some(receiver);
         app.image_editor.cancel = Some(Arc::new(AtomicBool::new(false)));
         app.image_editor.saving = true;
+        let session = app.image_editor.session;
         app.image_editor.reset(999);
         app.image_editor.tool = Tool::Polygon;
+        app.image_editor.error = "另图当前错误".into();
         app.image_editor.draft = vec![[20.0, 30.0]];
         sender
             .send(ResultEvent::Saved(Box::new(SaveResult {
+                session,
+                catalog: app.catalog.path.clone().unwrap(),
                 id: media.id as usize,
                 preview,
                 media: Ok(edited),
@@ -1902,6 +2045,7 @@ pub(crate) mod tests {
         assert_eq!(app.image_editor.tool, Tool::Polygon);
         assert_eq!(app.image_editor.draft, vec![[20.0, 30.0]]);
         assert!(app.image_editor.preview.is_none());
+        assert_eq!(app.image_editor.error, "另图当前错误");
     }
 
     #[test]
