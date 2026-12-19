@@ -10,11 +10,11 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     env:
-      BDM_CANDIDATE: 240293a08809947a2b295ddfeb931ee431c95ab1
+      BDM_CANDIDATE: f4df626ed89cf8e44ace4430246607242158d915
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 240293a08809947a2b295ddfeb931ee431c95ab1
+          ref: f4df626ed89cf8e44ace4430246607242158d915
           persist-credentials: false
       - name: Identify two distinct hosted-runner temporary volumes (no allocation or mapping)
         id: probe
