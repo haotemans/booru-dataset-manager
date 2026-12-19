@@ -181,6 +181,9 @@ impl BdmApp {
     }
 
     pub fn navigate(&mut self, page: Page) {
+        if !self.can_leave_member_caption() {
+            return;
+        }
         self.modelscope.cancel_upload_confirmation();
         self.cancel_tag_lookup();
         self.catalog.kind = None;
@@ -209,6 +212,9 @@ impl BdmApp {
     }
 
     pub fn toggle_demo(&mut self) {
+        if !self.can_leave_member_caption() {
+            return;
+        }
         self.tags.invalidate();
         self.pending_deletion.clear();
         self.review_order.clear();
@@ -367,6 +373,7 @@ impl BdmApp {
                                 && nav_button(ui, "image", "图库", global_gallery, expanded)
                                     .clicked()
                                 && !global_gallery
+                                && self.can_leave_member_caption()
                             {
                                 // Use the dashboard's existing all-images route. Clicking it
                                 // again must not reset a search, selection or page in progress.
@@ -376,6 +383,7 @@ impl BdmApp {
                         }
                         if nav_button(ui, "spark", "Agent 工作台", self.board.is_some(), expanded)
                             .clicked()
+                            && self.can_leave_member_caption()
                         {
                             self.open_board();
                         }
@@ -485,11 +493,12 @@ impl BdmApp {
                                         if !self.gallery
                                             && tool_icon(ui, "spark", "Agent 工作台", false)
                                                 .clicked()
+                                            && self.can_leave_member_caption()
                                         {
                                             self.open_board();
                                         }
                                         let button = tool_icon(ui, "quality", "质量中心", false);
-                                        if button.clicked() {
+                                        if button.clicked() && self.can_leave_member_caption() {
                                             self.open_quality(ctx);
                                         }
                                     }

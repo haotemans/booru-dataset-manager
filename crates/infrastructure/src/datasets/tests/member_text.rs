@@ -313,3 +313,68 @@ fn invalid_or_interrupted_updates_preserve_previous_state_and_never_install_inco
         "dataset_schema_mismatch",
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn local_member_caption_rolls_back_when_catalog_identity_changes_before_commit() {
+    // The synthetic alias is the selected path. SQLite pins its original file;
+    // changing the alias does not touch that file or another actual catalog.
+    let (f, root, media) = with_member();
+    let id = attach(&host(&f, &root, true), media.id, "最初图库");
+    let path = f.directory.path().join("catalog.sqlite3");
+    let second = f.directory.path().join("second.sqlite3");
+    drop(SqliteCatalog::open(&second).unwrap());
+    let alias = f.directory.path().join("selected.sqlite3");
+    std::os::unix::fs::symlink(&path, &alias).unwrap();
+    let identity = crate::agent::CatalogObserver::file_identity(&alias).unwrap();
+    let target = Command::MemberText {
+        dataset_id: id,
+        media_id: media.id,
+        kind: TextKind::Caption,
+    };
+    let preview =
+        SqliteCatalog::dataset_member_text_action(&alias, identity, &root, target.clone()).unwrap();
+    let cmd = Command::SetMemberText {
+        dataset_id: id,
+        media_id: media.id,
+        kind: TextKind::Caption,
+        expected_revision: preview["revision"].as_i64().unwrap(),
+        expected_text_revision: preview["text_revision"].as_str().unwrap().to_owned(),
+        text: TextOverride::Custom {
+            content: "不得跨图库提交".into(),
+        },
+    };
+    let image = fs::read(&media.path).unwrap();
+    let mut pinned = SqliteCatalog::connect_existing_metadata(&alias, false).unwrap();
+    let calls = std::cell::Cell::new(0);
+    let problem = pinned.dataset_transaction(
+        &root,
+        cmd,
+        || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                let switched = f.directory.path().join("switched.sqlite3");
+                std::os::unix::fs::symlink(&second, &switched).unwrap();
+                fs::rename(switched, &alias).unwrap();
+            }
+            member_catalog_fence(&alias, identity)
+        },
+        true,
+    );
+    assert_eq!(calls.get(), 2, "test must reach the pre-commit fence");
+    assert!(matches!(
+        problem,
+        Err(IngestError::Feedback {
+            code: "catalog_identity_changed",
+            ..
+        })
+    ));
+    assert_eq!(pinned.dataset(&root, target).unwrap()["mode"], "inherit");
+    assert!(!text::installed(&pinned.connection).unwrap());
+    assert_eq!(fs::read(&media.path).unwrap(), image);
+    let mut other = SqliteCatalog::connect_existing_metadata(&second, true).unwrap();
+    assert_eq!(
+        other.dataset(&root, Command::List { after_id: 0 }).unwrap()["datasets"],
+        json!([])
+    );
+}

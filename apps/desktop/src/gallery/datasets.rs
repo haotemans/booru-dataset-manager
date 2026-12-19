@@ -1,4 +1,5 @@
 //! Virtual training sets are references, never download collections or deletion marks.
+mod caption;
 #[cfg(any(debug_assertions, test))]
 pub(crate) mod capture;
 mod intake;
@@ -147,6 +148,8 @@ pub(crate) struct Panel {
     scope: Scope,
     recipe: recipe::Editor,
     intake: Option<intake::Editor>,
+    caption: Option<caption::Editor>,
+    identity: Option<caption::Identity>,
     name: String,
     view: Option<View>,
     busy: Option<Receiver<Result<Loaded>>>,
@@ -159,8 +162,11 @@ pub(crate) struct Panel {
 
 impl Panel {
     fn new(scope: Scope) -> Self {
+        let identity = bdm_infrastructure::agent::CatalogObserver::file_identity(&scope.catalog);
         Self {
             scope,
+            caption: None,
+            identity,
             recipe: recipe::Editor::default(),
             intake: None,
             name: String::new(),
@@ -222,6 +228,14 @@ impl Panel {
     }
 
     fn show(&mut self, app: &mut BdmApp, ui: &mut egui::Ui) {
+        if let Some(editor) = &mut self.caption {
+            if editor.show(ui) {
+                let dataset = editor.dataset_id();
+                self.caption = None;
+                self.start(ui.ctx(), detail(dataset, None, 0));
+            }
+            return;
+        }
         if let Some(editor) = &mut self.intake {
             if editor.show(app, &self.scope, ui) {
                 let id = editor.dataset_id();
@@ -393,7 +407,7 @@ impl Panel {
                                         "当前视图缺少缩略图".into()
                                     };
                                     if response
-                                        .on_hover_text(format!("#{m} · {label} · 选择移出"))
+                                        .on_hover_text(format!("#{m} · {label} · 选择成员"))
                                         .clicked()
                                         && !self.marked.remove(&m)
                                     {
@@ -402,6 +416,28 @@ impl Panel {
                                 }
                             });
                         });
+                }
+                if self.review.is_none() && !media_ids.is_empty() {
+                    let target = self
+                        .marked
+                        .iter()
+                        .next()
+                        .copied()
+                        .filter(|m| self.marked.len() == 1 && media_ids.contains(m))
+                        .zip(self.identity);
+                    if let Some((media, identity)) = target {
+                        if ui.button("编辑本集成员 Caption").clicked() {
+                            self.caption = Some(caption::Editor::open(
+                                &self.scope,
+                                identity,
+                                dataset,
+                                media,
+                                ui.ctx(),
+                            ));
+                        }
+                    } else {
+                        ui.colored_label(MUTED, "选中一张本页成员后，可编辑该图的本集 Caption。");
+                    }
                 }
                 let selected = &app.selected_media;
                 if let Some(review) = &self.review {
@@ -489,7 +525,10 @@ impl Panel {
                         if selected.len() > 256 {
                             ui.colored_label(DANGER, "每次最多加入 256 张，请减少选择。");
                         } else if !media_ids.is_empty() {
-                            ui.colored_label(MUTED, "点击上方缩略图选择移出，不删原图");
+                            ui.colored_label(
+                                MUTED,
+                                "点击缩略图选择成员，可编辑本集文字或移出。移出不删原图。",
+                            );
                         }
                     });
                 }
@@ -502,6 +541,15 @@ impl Panel {
 }
 
 impl BdmApp {
+    // Keep unrelated navigation unchanged. Only the present caption editor
+    // can veto an action that would dispose of or hide it.
+    pub(crate) fn can_leave_member_caption(&mut self) -> bool {
+        self.dataset_panel
+            .as_mut()
+            .and_then(|panel| panel.caption.as_mut())
+            .is_none_or(caption::Editor::can_leave)
+    }
+
     pub(super) fn training_sets(&mut self, ui: &mut egui::Ui) {
         let Some(path) = self.catalog.path.as_ref() else {
             self.dataset_panel = None;
@@ -539,6 +587,7 @@ impl BdmApp {
                         .selectable_label(self.dataset_panel.is_some() && !exporting, "虚拟训练集")
                         .on_hover_text("管理图片引用，不复制原图")
                         .clicked()
+                        && self.can_leave_member_caption()
                     {
                         if self.dataset_panel.is_some() && !exporting {
                             self.dataset_panel = None;
@@ -551,6 +600,7 @@ impl BdmApp {
                             .selectable_label(exporting, "配方导出")
                             .on_hover_text("按图库所选图片制作训练包和离线快照")
                             .clicked()
+                        && self.can_leave_member_caption()
                     {
                         if exporting {
                             self.dataset_panel = None;

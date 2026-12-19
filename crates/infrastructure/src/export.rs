@@ -689,3 +689,5 @@ fn write_managed_pair(
     }
     Ok(())
 }
+
+pub mod trainer_records;

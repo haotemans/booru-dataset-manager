@@ -1,0 +1,213 @@
+use bdm_infrastructure::{agent::AgentService, ai::AnnotationDetails, catalog::SqliteCatalog};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{fs, path::Path, process::Command};
+fn sha(bytes: impl AsRef<[u8]>) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+#[test]
+fn scoped_cli_trainer_reads_two_sets_and_japanese_ocr_without_touching_global_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let db = root.join("catalog.sqlite3");
+    let library = root.join("library");
+    fs::create_dir(&library).unwrap();
+    let mut repo = SqliteCatalog::open(&db).unwrap();
+    let host = AgentService::open(&db, root, &library, true).unwrap();
+    let call = |op, payload| {
+        let r = host.execute(op, payload);
+        assert!(!r.is_error, "{op}: {}", r.metadata);
+        r.metadata
+    };
+    let mut ids = vec![];
+    let mut unchanged = vec![];
+    for k in 0..2 {
+        let original = root.join(format!("input{k}.jpg"));
+        image::RgbImage::from_fn(803, 801, |x, y| {
+            image::Rgb([(x % 251) as u8, (y % 241) as u8, 100 + k])
+        })
+        .save(&original)
+        .unwrap();
+        fs::write(original.with_extension("txt"), "Original author prompt.").unwrap();
+        let import = call(
+            "import_local",
+            json!({"paths":[original],"collection":"local smoke","minimum_short_side":1,"model":"offline","reason":"generated fixture"}),
+        );
+        let id = import["items"][0]["id"].as_i64().unwrap();
+        ids.push(id);
+        let m = repo.media_by_id(id).unwrap().unwrap();
+        repo.set_media_keep(id, true).unwrap();
+        repo.write_artifact(&m, "tags", "water, sky", "test", "complete")
+            .unwrap();
+        repo.review_artifact(id, "tags").unwrap();
+        repo.write_artifact(&m, "caption", "Global English caption.", "test", "complete")
+            .unwrap();
+        repo.save_annotation_details(id,&AnnotationDetails{
+            image_sha256:Some(m.sha256.clone()),training:Some(serde_json::from_value(json!({"short_caption":"Global short training description.","instances":[{"instance_id":"a","bbox_1000_xyxy":[250,250,750,750],"caption":"A rectangle near the middle."}]})).unwrap()),
+            text_regions:serde_json::from_value(json!([{"bbox_1000_xyxy":[130,125,350,280],"kind":"sign","text":"空の店","language":"ja","legibility":"readable"}])).unwrap(),..Default::default()
+        }).unwrap();
+        for p in [
+            original.with_extension("txt"),
+            original,
+            m.path.with_extension("txt"),
+            m.path.with_extension("tags.txt"),
+            m.path,
+        ] {
+            unchanged.push((p.clone(), fs::read(p).unwrap()));
+        }
+    }
+    let annotation_before = serde_json::to_value(repo.list_annotation_details().unwrap()).unwrap();
+    for (name, caption, source_language, translation) in [
+        ("A", "集合甲：一幅画。", "zh", "Set A: a painting."),
+        ("B", "Set B: clouds in the sky.", "en", "集合乙：云。"),
+    ] {
+        let ds = call(
+            "dataset",
+            json!({"action":"create","metadata":{"name":name}}),
+        )["dataset_id"]
+            .clone();
+        let mut rev = call(
+            "dataset",
+            json!({"action":"members","dataset_id":ds,"expected_revision":1,"add":ids}),
+        )["revision"]
+            .clone();
+        for id in &ids {
+            let p = call(
+                "dataset",
+                json!({"action":"member_text","dataset_id":ds,"media_id":id,"kind":"caption"}),
+            );
+            rev=call("dataset",json!({"action":"set_member_text","dataset_id":ds,"expected_revision":rev,"media_id":id,"kind":"caption","expected_text_revision":p["text_revision"],"text":{"mode":"custom","content":caption}}))["revision"].clone();
+        }
+        let output = root.join(name);
+        fs::create_dir(&output).unwrap();
+        let mut req = json!({"action":"inspect","dataset":{"id":ds,"expected_revision":rev},"output":output,"recipe":{"schema":"bdm-dataset-recipe-v1","name":"scoped training","version":1,"seed":42,"validation_basis_points":0,"caption_basis_points":{"short_caption":10000}}});
+        req["expected_selection_sha256"] =
+            call("gallery_recipe", req.clone())["selection_sha256"].clone();
+        req["action"] = json!("export");
+        call("gallery_recipe", req);
+        let manifest = sha(fs::read(output.join("manifest.json")).unwrap());
+        let cli = env!("CARGO_BIN_EXE_bdm");
+        let records = |digest: &str| {
+            Command::new(cli)
+                .arg("trainer-records")
+                .arg("--frozen-export")
+                .arg(&output)
+                .args([
+                    "--manifest-sha256",
+                    digest,
+                    "--partition",
+                    "train",
+                    "--resolution",
+                    "1024",
+                ])
+                .output()
+                .unwrap()
+        };
+        let r = records(&manifest);
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        let bundle: Value = serde_json::from_slice(&r.stdout).unwrap();
+        assert_eq!(records(&manifest).stdout, r.stdout);
+        let wrong = records(&"0".repeat(64));
+        assert!(!wrong.status.success());
+        assert!(wrong.stdout.is_empty());
+        let mut entries = vec![];
+        for row in bundle["samples"].as_array().unwrap() {
+            assert_eq!(row["caption"], caption);
+            assert_eq!(row["regions"][0]["kind"], "ocr");
+            assert_eq!(row["regions"][0]["text"], "空の店");
+            assert_eq!(row["regions"][1]["text"], "A rectangle near the middle.");
+            assert_eq!(row["bucket"]["output"], json!([800, 800]));
+            let path = output.join(row["image"].as_str().unwrap());
+            assert_eq!(
+                fs::read_to_string(path.with_extension("txt"))
+                    .unwrap()
+                    .trim(),
+                "water, sky"
+            );
+            entries.push(json!({"id":row["id"],"image_sha256":row["image_sha256"],"caption_sha256":sha(caption),"source_language":source_language,"translation":translation}));
+        }
+        assert_eq!(entries.len(), 2);
+        // Exercise both actual training languages on the same batch, not merely
+        // a chance outcome from two draws. Never edit or reorder frozen inputs.
+        let seed = (0u64..1000)
+            .find(|seed| {
+                let draws: Vec<bool> = entries
+                    .iter()
+                    .map(|r| {
+                        let key = serde_json::to_vec(&json!([
+                            "bdm-language-v1",
+                            seed,
+                            0,
+                            r["id"],
+                            r["image_sha256"]
+                        ]))
+                        .unwrap();
+                        Sha256::digest(key)[0] < 128
+                    })
+                    .collect();
+                draws[0] != draws[1]
+            })
+            .unwrap()
+            .to_string();
+        let langs = root.join(format!("{name}-lang.json"));
+        fs::write(&langs,serde_json::to_vec(&json!({"schema":"bdm-language-supplement-v1","dataset":bundle["dataset"],"manifest_sha256":manifest,"members":entries})).unwrap()).unwrap();
+        if let Some(python) = std::env::var_os("BDM_CPU_TRAINER_PYTHON") {
+            let script =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/bdm_train_cpu.py");
+            let run = || {
+                Command::new(&python)
+                    .arg(&script)
+                    .arg("--bdm")
+                    .arg(cli)
+                    .arg("--package")
+                    .arg(&output)
+                    .arg("--manifest-sha256")
+                    .arg(&manifest)
+                    .arg("--languages")
+                    .arg(&langs)
+                    .args(["--seed", &seed, "--zh-bps", "5000", "--resolution", "1024"])
+                    .output()
+                    .unwrap()
+            };
+            let r = run();
+            assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+            let log_path = root.join(format!("{name}-training.json"));
+            fs::write(&log_path, &r.stdout).unwrap();
+            let log: Value = serde_json::from_slice(&fs::read(&log_path).unwrap()).unwrap();
+            assert_ne!(log["before_sha256"], log["after_sha256"]);
+            assert!(log["steps"][0]["loss"].as_f64().unwrap().is_finite());
+            let samples = log["steps"][0]["samples"].as_array().unwrap();
+            assert_eq!(samples.len(), 2);
+            assert_ne!(samples[0]["language"], samples[1]["language"]);
+            for sample in samples {
+                let text = if sample["language"] == source_language {
+                    caption
+                } else {
+                    translation
+                };
+                assert_eq!(sample["caption_sha256"], sha(text));
+                assert_eq!(sample["regions"][0]["text_sha256"], sha("空の店"));
+                assert_eq!(
+                    sample["regions"][1]["text_sha256"],
+                    sha("A rectangle near the middle.")
+                );
+            }
+            let replay = run();
+            assert!(
+                replay.status.success(),
+                "{}",
+                String::from_utf8_lossy(&replay.stderr)
+            );
+            assert_eq!(r.stdout, replay.stdout);
+            println!("{name} {}", log);
+        }
+    }
+    for (p, bytes) in unchanged {
+        assert_eq!(fs::read(p).unwrap(), bytes);
+    }
+    assert_eq!(
+        serde_json::to_value(repo.list_annotation_details().unwrap()).unwrap(),
+        annotation_before
+    );
+}
