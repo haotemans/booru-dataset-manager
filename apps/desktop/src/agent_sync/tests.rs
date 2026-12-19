@@ -872,67 +872,67 @@ fn replacing_catalog_at_same_path_stops_replay_until_explicit_reopen() {
     assert!(app.agent_sync.cursor.is_some());
 }
 
+fn recycle_frame(f: &mut Fixture, events: Vec<egui::Event>, label: &str) -> Option<egui::Pos2> {
+    let output = f.ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1050.0, 720.0),
+            )),
+            events,
+            ..Default::default()
+        },
+        |ctx| f.app.show_dialog(ctx),
+    );
+    output.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(text) if text.galley.text() == label => {
+            Some(text.visual_bounding_rect().center())
+        }
+        _ => None,
+    })
+}
+fn recycle_click(f: &mut Fixture, label: &str) {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let center = loop {
+        if recycle_frame(f, vec![], label).is_some() {
+            recycle_frame(f, vec![], label);
+            if let Some(point) = recycle_frame(f, vec![], label) {
+                break point;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Button missing: {label}; {}",
+            f.app.form_error
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    for pressed in [true, false] {
+        recycle_frame(
+            f,
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            label,
+        );
+    }
+    while f.app.media_review.recycle.busy() {
+        assert!(
+            Instant::now() < deadline,
+            "Background check not completed: {label}"
+        );
+        recycle_frame(f, vec![], label);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 #[test]
 fn human_review_clicks_preflight_quarantine_and_restore_without_snapshot_or_file_deletion() {
-    fn frame(f: &mut Fixture, events: Vec<egui::Event>, label: &str) -> Option<egui::Pos2> {
-        let output = f.ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1050.0, 720.0),
-                )),
-                events,
-                ..Default::default()
-            },
-            |ctx| f.app.show_dialog(ctx),
-        );
-        output.shapes.iter().find_map(|s| match &s.shape {
-            egui::Shape::Text(text) if text.galley.text() == label => {
-                Some(text.visual_bounding_rect().center())
-            }
-            _ => None,
-        })
-    }
-    fn click(f: &mut Fixture, label: &str) {
-        let deadline = Instant::now() + Duration::from_secs(12);
-        let center = loop {
-            if frame(f, vec![], label).is_some() {
-                frame(f, vec![], label);
-                if let Some(point) = frame(f, vec![], label) {
-                    break point;
-                }
-            }
-            assert!(
-                Instant::now() < deadline,
-                "Button missing: {label}; {}",
-                f.app.form_error
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        for pressed in [true, false] {
-            frame(
-                f,
-                vec![
-                    egui::Event::PointerMoved(center),
-                    egui::Event::PointerButton {
-                        pos: center,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-                label,
-            );
-        }
-        while f.app.media_review.recycle.busy() {
-            assert!(
-                Instant::now() < deadline,
-                "Background check not completed: {label}"
-            );
-            frame(f, vec![], label);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
     let mut f = fixture();
     crate::theme::setup(&f.ctx);
     f.app.prefs.root = f._directory.path().join("library").display().to_string();
@@ -954,10 +954,10 @@ fn human_review_clicks_preflight_quarantine_and_restore_without_snapshot_or_file
     let before = contents();
     f.app.reject_media(id);
     f.app.open_deletion_review(Some(id));
-    click(&mut f, "预检本批");
+    recycle_click(&mut f, "预检本批");
     assert_eq!(f.app.ingest.stored[&id], f.media);
     assert!(f.repo.recycled_media_ids().unwrap().is_empty());
-    click(&mut f, "确认移入回收站 · 1 张");
+    recycle_click(&mut f, "确认移入回收站 · 1 张");
     assert!(f.app.library.media.is_empty());
     assert!(f.app.dialog.is_none());
     assert_eq!(f.repo.recycled_media_ids().unwrap(), BTreeSet::from([id]));
@@ -971,13 +971,44 @@ fn human_review_clicks_preflight_quarantine_and_restore_without_snapshot_or_file
     assert_eq!(f.app.catalog.path, current);
     assert!(!other.exists());
     assert!(f.app.form_error.contains("切换图库"));
-    click(&mut f, "恢复整批");
+    recycle_click(&mut f, "恢复整批");
     assert_eq!(f.repo.recycled_media_ids().unwrap(), BTreeSet::from([id]));
-    click(&mut f, "确认恢复");
+    recycle_click(&mut f, "确认恢复");
     assert!(f.repo.recycled_media_ids().unwrap().is_empty());
     assert_eq!(f.app.ingest.stored[&id], f.media);
     assert_eq!(f.app.agent_sync.snapshots, 1);
     assert_eq!(contents(), before);
+}
+
+#[test]
+fn desktop_purge_clicks_cancel_then_delete_from_queue_and_bin() {
+    for bin in [false, true] {
+        let mut f = fixture();
+        crate::theme::setup(&f.ctx);
+        f.app.prefs.root = f._directory.path().join("library").display().to_string();
+        let id = f.media.id as usize;
+        f.app.reject_media(id);
+        if bin {
+            f.app.open_deletion_review(Some(id));
+            recycle_click(&mut f, "预检本批");
+            recycle_click(&mut f, "确认移入回收站 · 1 张");
+            f.app.open_recycle(&f.ctx);
+        } else {
+            // A different queue entry must not be swept into the selection.
+            f.app.pending_deletion.insert(id + 900);
+            f.app.selected_media.insert(id);
+            f.app.review_gallery_selection();
+        }
+        recycle_click(&mut f, "永久删除…");
+        recycle_click(&mut f, "取消永久删除");
+        assert!(f.media.path.is_file());
+        recycle_click(&mut f, "永久删除…");
+        recycle_click(&mut f, "确认永久删除 · 1 张");
+        recycle_click(&mut f, "完成");
+        assert!(!f.media.path.exists());
+        assert!(f.repo.media_by_id(id as i64).unwrap().is_none());
+        assert!(!f.app.pending_deletion.contains(&id));
+    }
 }
 
 #[test]

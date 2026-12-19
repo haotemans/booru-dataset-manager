@@ -204,7 +204,7 @@ fn verify_deletion_assets(media: &StoredMedia) -> Result<(), IngestError> {
     Ok(())
 }
 
-fn delete_targets(media: &StoredMedia) -> Result<Vec<std::path::PathBuf>, IngestError> {
+pub(crate) fn delete_targets(media: &StoredMedia) -> Result<Vec<std::path::PathBuf>, IngestError> {
     let directory = media.path.parent().ok_or(IngestError::Integrity)?;
     let originals = directory.parent().ok_or(IngestError::Integrity)?;
     if directory.file_name().and_then(|v| v.to_str()) != Some(&media.post.md5)
@@ -1120,10 +1120,26 @@ impl SqliteCatalog {
         survivor: Option<i64>,
         reason: &str,
     ) -> Result<(), IngestError> {
-        for id in ids.iter().copied().chain(survivor) {
-            crate::agent::recycle::require_active(&self.connection, id)?;
+        self.delete_checked_locked(ids, survivor, reason, None)
+    }
+
+    pub(crate) fn delete_checked_locked(
+        &mut self,
+        ids: &BTreeSet<i64>,
+        survivor: Option<i64>,
+        reason: &str,
+        check: Option<&crate::agent::recycle::purge::Check<'_>>,
+    ) -> Result<(), IngestError> {
+        if let Some(check) = check {
+            if survivor.is_some() || ids.len() != 1 || !ids.contains(&check.id) {
+                return Err(IngestError::Integrity);
+            }
+        } else {
+            for id in ids.iter().copied().chain(survivor) {
+                crate::agent::recycle::require_active(&self.connection, id)?;
+            }
+            self.recover_overwrites_locked()?;
         }
-        self.recover_overwrites_locked()?;
         let all = ids
             .iter()
             .map(|id| self.media_by_id(*id)?.ok_or(IngestError::Storage))
@@ -1144,10 +1160,13 @@ impl SqliteCatalog {
         {
             return Err(IngestError::Integrity);
         }
-        let tx = storage(
-            self.connection
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
-        )?;
+        let tx = storage(rusqlite::Transaction::new_unchecked(
+            &self.connection,
+            rusqlite::TransactionBehavior::Immediate,
+        ))?;
+        if let Some(check) = check {
+            check.validate(self, &tx, &all[0], false)?;
+        }
         let mut stages = Vec::new();
         for item in &all {
             let nonce: String =
@@ -1168,10 +1187,13 @@ impl SqliteCatalog {
         // Only process this invocation's explicit scope. Never drain other rows.
         for (item, stage) in all.into_iter().zip(stages) {
             let directory = item.path.parent().ok_or(IngestError::Integrity)?;
-            let tx = storage(
-                self.connection
-                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
-            )?;
+            let tx = storage(rusqlite::Transaction::new_unchecked(
+                &self.connection,
+                rusqlite::TransactionBehavior::Immediate,
+            ))?;
+            if let Some(check) = check {
+                check.validate(self, &tx, &item, true)?;
+            }
             let files = delete_targets(&item)?;
             verify_delete_text(&tx, &item)?;
             if let Some(keep) = survivor {
@@ -1212,6 +1234,12 @@ impl SqliteCatalog {
             // A deferred constraint can still abort COMMIT. Keep the whole
             // directory intact until success and restore it on rollback.
             crate::ingest::publication::promote(directory, &stage)?;
+            if let Some(check) = check {
+                if let Err(error) = check.verify_stage(&stage) {
+                    crate::ingest::publication::promote(&stage, directory)?;
+                    return Err(error);
+                }
+            }
             if let Err(error) = tx.commit() {
                 crate::ingest::publication::promote(&stage, directory)?;
                 return storage(Err(error));
