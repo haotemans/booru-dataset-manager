@@ -5,6 +5,7 @@ use bdm_ports::IngestRepository;
 use std::{
     io::{Read, Write},
     net::TcpListener,
+    sync::mpsc,
 };
 
 fn profile() -> AiProfile {
@@ -95,22 +96,44 @@ fn source_category_lookup_validates_new_visual_tags_without_sending_its_key_to_a
     assert!(!artifact.content.contains("new artist name"));
 }
 
-fn server(responses: Vec<(u16, Value)>) -> (String, std::thread::JoinHandle<Vec<Value>>) {
+struct MockServer {
+    driver: mpsc::Sender<()>,
+    worker: std::thread::JoinHandle<Vec<Value>>,
+}
+
+impl MockServer {
+    fn join(self) -> std::thread::Result<Vec<Value>> {
+        // The workflow ran synchronously. No new request can be made after
+        // the driver is done; missing requests still fail the test.
+        drop(self.driver);
+        self.worker.join()
+    }
+}
+
+fn server(responses: Vec<(u16, Value)>) -> (String, MockServer) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!(
         "http://{}/v1/chat/completions",
         listener.local_addr().unwrap()
     );
-    let thread = std::thread::spawn(move || {
+    let (driver, driver_finished) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let expected = responses.len();
         let mut requests = Vec::new();
         for (status, response) in responses {
-            let deadline = std::time::Instant::now() + Duration::from_secs(15);
             let mut stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(std::time::Instant::now() < deadline, "request not received");
+                        // Preparing a batch (and preparing it again for recovery)
+                        // is not HTTP time. Reqwest bounds the actual request and
+                        // the accepted socket still has its read timeout below.
+                        assert!(
+                            matches!(driver_finished.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                            "workflow stopped after {} of {expected} expected requests",
+                            requests.len()
+                        );
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     Err(e) => panic!("{e}"),
@@ -151,7 +174,27 @@ fn server(responses: Vec<(u16, Value)>) -> (String, std::thread::JoinHandle<Vec<
         }
         requests
     });
-    (endpoint, thread)
+    (endpoint, MockServer { driver, worker })
+}
+
+#[test]
+fn mock_server_rejects_a_missing_request_when_the_driver_finishes() {
+    let (endpoint, worker) = server(vec![(200, json!({})), (200, json!({}))]);
+    let response = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap()
+        .post(endpoint)
+        .body("{}")
+        .send()
+        .unwrap();
+    assert_eq!(response.text().unwrap(), "{}");
+    let failure = worker.join().expect_err("one request is missing");
+    assert_eq!(
+        failure.downcast_ref::<String>().map(String::as_str),
+        Some("workflow stopped after 1 of 2 expected requests")
+    );
 }
 
 fn response(rows: Value) -> Value {
@@ -690,7 +733,14 @@ fn content_filter_is_persisted_as_failure_and_successful_resume_clears_it() {
     let mut job = f.repo.new_workflow("optimize", vec![media.id]).unwrap();
     job.mode = "caption".into();
     run(&mut f.repo, &mut job, &profile, &cancel, |_| {}).unwrap();
-    assert_eq!(worker.join().unwrap().len(), 2);
+    let blocked_requests = worker.join().unwrap_or_else(|failure| {
+        eprintln!(
+            "blocked stage state={} errors={:?}",
+            job.state, job.analysis_errors
+        );
+        std::panic::resume_unwind(failure)
+    });
+    assert_eq!(blocked_requests.len(), 2);
     assert_eq!(job.state, "deferred");
     assert!(job.accepted.is_empty());
     assert_eq!(job.deferred, vec![media.id]);
