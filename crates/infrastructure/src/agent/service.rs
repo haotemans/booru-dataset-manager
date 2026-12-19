@@ -9,6 +9,16 @@ use std::{
     sync::Arc,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopLocalMasterScope {
+    pub catalog: PathBuf,
+    pub project: PathBuf,
+    pub library: PathBuf,
+    pub identity: (u64, u64, std::time::SystemTime),
+    pub collection_id: i64,
+    pub minimum_short_side: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct ServiceImage {
     pub bytes: Arc<[u8]>,
@@ -236,6 +246,95 @@ impl AgentService {
             return Err(changed());
         }
         Ok(repo)
+    }
+
+    /// Check the desktop selection and storage at dialog open and again in
+    /// the worker. This is read-only: preparing the directory is a separate
+    /// explicit action and neither preview nor confirmation creates its root.
+    pub fn verify_desktop_training_master_scope(
+        scope: &DesktopLocalMasterScope,
+    ) -> Result<(), IngestError> {
+        let missing = || {
+            super::contract::feedback(
+                "desktop_master_storage_missing",
+                "Set an existing local library directory before importing a training master.",
+                None,
+            )
+        };
+        if !scope.library.is_absolute() {
+            return Err(missing());
+        }
+        match std::fs::metadata(&scope.library) {
+            Ok(metadata) if metadata.is_dir() => (),
+            Ok(_) => return Err(missing()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(missing()),
+            Err(_) => {
+                return Err(super::contract::feedback(
+                    "desktop_master_storage_unavailable",
+                    "The configured local library directory could not be read.",
+                    None,
+                ))
+            }
+        }
+        if super::CatalogObserver::file_identity(&scope.catalog) != Some(scope.identity) {
+            return Err(super::contract::feedback(
+                "catalog_changed",
+                "The catalog was replaced.",
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    /// A GUI-only receipt path. Use the same local ingest contract as CLI/MCP,
+    /// but bind the operation to the catalog identity captured before preview.
+    /// Preview opens metadata read-only and does not install Agent schemas.
+    pub fn desktop_training_master(
+        scope: &DesktopLocalMasterScope,
+        source: &Path,
+        confirmed_plan: Option<&str>,
+    ) -> Result<Value, IngestError> {
+        let DesktopLocalMasterScope {
+            catalog,
+            project,
+            library,
+            identity,
+            collection_id,
+            minimum_short_side,
+        } = scope;
+        fn changed() -> IngestError {
+            super::contract::feedback("catalog_changed", "The catalog was replaced.", None)
+        }
+        Self::verify_desktop_training_master_scope(scope)?;
+        let service = Self::open_operation(
+            catalog,
+            project,
+            library,
+            true,
+            AgentResources::default(),
+            true,
+        )
+        .map_err(|_| IngestError::Storage)?;
+        if service.recipe_identity != Some(*identity) {
+            return Err(changed());
+        }
+        let mut repo = service.scoped_recipe_connection(confirmed_plan.is_none())?;
+        let path = source.to_str().ok_or(IngestError::InvalidMedia)?;
+        let mut input = json!({
+            "paths": [path],
+            "collection_id": collection_id,
+            "minimum_short_side": minimum_short_side,
+            "training_master_only": true,
+            "reason": "Confirmed in desktop local import",
+            "model": "desktop-human",
+        });
+        if let Some(fingerprint) = confirmed_plan {
+            input["expected_plan_sha256"] = json!(fingerprint);
+        } else {
+            input["dry_run"] = json!(true);
+        }
+        let args = serde_json::from_value(input).map_err(|_| IngestError::InvalidMedia)?;
+        tools::import_local(&mut repo, &service.settings, args).map(|r| r.metadata)
     }
 
     /// Desktop-only entry; MCP callers cannot claim the human turn.

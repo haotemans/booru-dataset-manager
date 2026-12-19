@@ -22,7 +22,7 @@ pub mod storage;
 mod tools;
 mod vision;
 pub use edit_pair::isolated_edit_output;
-pub use service::{AgentService, ServiceReply};
+pub use service::{AgentService, DesktopLocalMasterScope, ServiceReply};
 pub use state::{snapshot, AgentSnapshot, CatalogObserver};
 pub use tools::DeletionReview;
 pub use vision::dispatch::{VisionOutcome, VisionTelemetry};
