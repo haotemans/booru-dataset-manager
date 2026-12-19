@@ -292,7 +292,7 @@ impl AgentServer {
             .await
     }
     #[tool(
-        description = "Plan, submit, inspect or control durable jobs. Each operation has its exact typed input in this schema. Read policy; plan/submit use media_ids, collection_id or a unique exact collection tag, never combined. Resume requested outputs only by default. jobs_tick processes queued work including explicitly authorized screening."
+        description = "Plan, submit, inspect or control durable jobs. Each operation has its exact typed input in this schema. Read policy; Choose media_ids, collection_id or one exact collection tag, never combined. For local bucketing only, choose a whole virtual dataset by exact ID/revision and confirm the inspected plan SHA. Resume requested outputs only by default. jobs_tick can advance only one selected job_id."
     )]
     async fn bdm_job(&self, Parameters(args): Parameters<JobRequest>) -> CallToolResult {
         let request = json!(args);
