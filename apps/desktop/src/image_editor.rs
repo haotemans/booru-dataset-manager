@@ -152,6 +152,12 @@ impl EditorState {
                 || self.active())
     }
 
+    pub(crate) fn close_tools(&mut self) {
+        self.visible = false;
+        self.cropping = false;
+        self.crop.clear_session();
+    }
+
     pub fn discard(&mut self) {
         // A closed session owns its own errors. Do not rely on a later save for
         // another image to clear them, or erase the next editor's diagnostics.
@@ -175,7 +181,7 @@ impl EditorState {
         self.regions.clear();
         self.draft.clear();
         self.media_id = None;
-        self.crop.clear_session();
+        self.close_tools();
     }
     pub fn reset(&mut self, id: usize) {
         if self.media_id == Some(id) {
@@ -347,9 +353,7 @@ impl BdmApp {
         });
         if let Some(ratio) = chosen {
             if active && self.image_editor.crop.ratio == ratio {
-                self.image_editor.crop.selection = None;
-                self.image_editor.visible = false;
-                self.image_editor.cropping = false;
+                self.image_editor.close_tools();
                 self.image_editor.error.clear();
                 crate::diagnostics::event(format!(
                     "crop_ratio_cancelled media={id} ratio={}",
@@ -361,7 +365,7 @@ impl BdmApp {
             self.image_editor.visible = true;
             self.image_editor.cropping = true;
             self.image_editor.crop.ratio = ratio;
-            self.media_review.sidebar = false;
+            ui.ctx().request_repaint();
             let dimensions = self
                 .ingest
                 .stored
@@ -426,9 +430,16 @@ impl BdmApp {
             },
         );
         icon_label(ui, "spark", &automatic_label, "原像素裁剪，只对齐 32；不缩小、不放大，以 PNG 无损保存。档位仅作参考，训练缩放由脚本完成。");
+        if !active {
+            #[cfg(test)]
+            {
+                self.image_editor.crop_save_button = None;
+            }
+            return;
+        }
         let label = match &planned {
-            Some(Ok(plan)) if active => format!("{}×{}", plan.output[0], plan.output[1]),
-            _ => "裁剪".into(),
+            Some(Ok(plan)) => format!("保存 {}×{}", plan.output[0], plan.output[1]),
+            _ => "保存裁剪".into(),
         };
         let real =
             !self.demo && !self.is_capture() && !self.ingest_active() && !self.workflow_active();
@@ -1105,9 +1116,10 @@ impl BdmApp {
             self.image_editor.texture = None;
             self.image_editor.regions.clear();
             self.image_editor.draft.clear();
-            self.image_editor.crop.selection = None;
             if cropping {
-                self.image_editor.visible = false;
+                self.image_editor.close_tools();
+            } else {
+                self.image_editor.crop.clear_session();
             }
             self.media_review.view = crate::media_review::CanvasView::default();
         }
