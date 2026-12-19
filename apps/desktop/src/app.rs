@@ -20,6 +20,7 @@ pub struct BdmApp {
     pub library: Library,
     pub demo: bool,
     pub gallery: bool,
+    pub(crate) browse: crate::gallery::browse::Browse,
     pub(crate) board: Option<crate::agent_board::Board>,
     pub(crate) quality: Option<crate::quality::Center>,
     pub context: Option<usize>,
@@ -128,6 +129,7 @@ impl BdmApp {
             },
             demo,
             gallery: false,
+            browse: Default::default(),
             board: None,
             quality: None,
             context: None,
@@ -192,6 +194,7 @@ impl BdmApp {
         if matches!(self.dialog, Some(Dialog::Add)) {
             self.dialog = None;
         }
+        self.park_browse();
         self.board = None;
         self.quality = None;
         self.dataset_panel = None;
@@ -220,6 +223,7 @@ impl BdmApp {
             Library::default()
         };
         self.navigate(Page::Dashboard);
+        self.browse = Default::default();
         self.log(
             "INFO",
             if self.demo {
@@ -310,10 +314,12 @@ impl BdmApp {
     pub(crate) fn shell(&mut self, ctx: &egui::Context) {
         self.poll_redownload(ctx);
         self.poll_original_preview(ctx);
+        self.ingest.thumbnails.begin_viewport();
         self.shell_content(ctx);
         self.show_notice(ctx);
         self.show_redownload_notice(ctx);
         self.show_original_preview(ctx);
+        self.ingest.thumbnails.end_viewport();
     }
 
     fn workspace_navigation(&mut self, ctx: &egui::Context) {
@@ -368,10 +374,7 @@ impl BdmApp {
                                     .clicked()
                                 && !global_gallery
                             {
-                                // Use the dashboard's existing all-images route. Clicking it
-                                // again must not reset a search, selection or page in progress.
-                                self.navigate(Page::Artist);
-                                self.gallery = true;
+                                self.open_global_gallery(None);
                             }
                         }
                         if nav_button(ui, "spark", "Agent 工作台", self.board.is_some(), expanded)
@@ -425,9 +428,14 @@ impl BdmApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(BG).inner_margin(page_margin))
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
+                let browsing = self.gallery && self.board.is_none() && self.quality.is_none();
+                let restoring = self.browse.restore_scroll;
+                let frame = self
+                    .browse
+                    .begin_scroll(browsing)
                     .id_salt((
                         "page",
+                        self.context,
                         self.prefs.page as u8,
                         self.gallery,
                         self.board.is_some(),
@@ -513,6 +521,14 @@ impl BdmApp {
                             Page::Settings => self.settings_page(ui),
                         }
                     });
+                if browsing
+                    && self.gallery
+                    && self.browse.ready
+                    && self.browse.restore_scroll == restoring
+                {
+                    self.browse.scroll = frame.state.offset.y;
+                    self.browse.restore_scroll = None;
+                }
             });
         self.show_dialog(ctx);
     }
@@ -1451,16 +1467,32 @@ mod tests {
         press(&mut app, egui::Key::Enter);
         assert!(app.gallery && app.context.is_none());
         assert_eq!(app.prefs.page, Page::Artist);
-        app.query = "preserve this search".into();
+        app.query = "mountain".into();
+        app.browse.restore_scroll = Some(230.);
+        app.selected_media.insert(7);
         press(&mut app, egui::Key::Enter);
-        assert_eq!(app.query, "preserve this search");
+        assert_eq!(app.query, "mountain");
 
+        let saved_y = app.browse.scroll;
+        assert!(
+            saved_y > 100.0,
+            "gallery must actually scroll before leaving: {saved_y}"
+        );
         navigation_response(&ctx, "settings").request_focus();
         press(&mut app, egui::Key::Enter);
         assert_eq!(app.prefs.page, Page::Settings);
         assert!(!app.gallery);
         navigation_response(&ctx, "sidebar").request_focus();
         assert_eq!(press(&mut app, egui::Key::Enter), compact);
+        navigation_response(&ctx, "image").request_focus();
+        press(&mut app, egui::Key::Enter);
+        assert_eq!(app.query, "mountain");
+        assert!(app.selected_media.contains(&7));
+        assert!(
+            (app.browse.scroll - saved_y).abs() < 1.0,
+            "{} vs {saved_y}",
+            app.browse.scroll
+        );
     }
 
     #[test]

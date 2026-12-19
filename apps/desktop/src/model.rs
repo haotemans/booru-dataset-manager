@@ -100,6 +100,7 @@ pub struct Preferences {
     pub page: Page,
     pub layout: GalleryLayout,
     pub page_size: usize,
+    pub(crate) gallery_bookmarks: Vec<crate::gallery::browse::Filter>,
     pub root: String,
     pub model_path: String,
     pub danbooru_username: String,
@@ -129,6 +130,7 @@ impl Default for Preferences {
             page: Page::default(),
             layout: GalleryLayout::default(),
             page_size: 50,
+            gallery_bookmarks: Vec::new(),
             root: String::new(),
             model_path: String::new(),
             danbooru_username: String::new(),
@@ -147,6 +149,7 @@ impl Default for Preferences {
 }
 impl Preferences {
     pub fn normalize(&mut self) {
+        crate::gallery::browse::normalize_bookmarks(&mut self.gallery_bookmarks);
         if !self.review_similarity.is_finite() {
             self.review_similarity = 0.95;
         }
