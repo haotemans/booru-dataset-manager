@@ -1089,7 +1089,7 @@ impl BdmApp {
                     ui.close_menu();
                     match self.start_ingest_policy(ui.ctx(),None,true){
                         Ok(())=>self.notify(ui.ctx(),"已启动本次仅母版下载。"),
-                        Err(e)=>self.notify(ui.ctx(),e),
+                        Err(e)=>self.notify(ui.ctx(),&e),
                     }
                 }
             }).response.on_hover_text("本次下载的存储方式");
