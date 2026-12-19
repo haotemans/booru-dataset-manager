@@ -253,15 +253,34 @@ fn write_chart(path: &Path, chart: &Chart, jpeg: bool) {
             .encode_image(chart)
             .unwrap();
     } else {
-        // Preserve exactly the same RGB raster and unfiltered streaming.
-        // General DEFLATE can compress its repeating nonzero patterns;
-        // fdeflate's zero-run-only matcher cannot, so Fast + NoFilter
-        // produces inputs larger than the production encoded-byte cap.
-        write_png_chart(path, chart, png::DeflateCompression::Level(1));
+        // Keep Chart pixels and all dimensions identical. The rectangles
+        // use ordinary fast PNG with the standard Sub predictor (~37 MB),
+        // while the larger square uses LZ77 (~2 MB) to stay under 64 MiB.
+        // Avoid relying on the small, codec-dependent savings margin of an
+        // already compact Level(1) unfiltered source for these rectangles.
+        if chart.0 == chart.1 {
+            write_png_chart(path, chart, png::DeflateCompression::Level(1));
+        } else {
+            write_png_chart_filtered(
+                path,
+                chart,
+                png::DeflateCompression::FdeflateUltraFast,
+                png::Filter::Sub,
+            );
+        }
     }
 }
 
 fn write_png_chart(path: &Path, chart: &Chart, compression: png::DeflateCompression) {
+    write_png_chart_filtered(path, chart, compression, png::Filter::NoFilter);
+}
+
+fn write_png_chart_filtered(
+    path: &Path,
+    chart: &Chart,
+    compression: png::DeflateCompression,
+    filter: png::Filter,
+) {
     use image::GenericImageView;
     use std::io::Write;
     let output = std::io::BufWriter::new(fs::File::create(path).unwrap());
@@ -269,7 +288,7 @@ fn write_png_chart(path: &Path, chart: &Chart, compression: png::DeflateCompress
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_deflate_compression(compression);
-    encoder.set_filter(png::Filter::NoFilter);
+    encoder.set_filter(filter);
     let mut writer = encoder.write_header().unwrap();
     let mut pixels = writer.stream_writer().unwrap();
     let mut row = Vec::with_capacity(chart.0 as usize * 3);
@@ -323,7 +342,7 @@ fn large_png_and_jpeg_masters_preserve_geometry_pixels_and_source_bytes() {
             let media = f
                 .repo
                 .import_local_training_master(&root, &args, dry.items[0].source_sha256.as_deref())
-                .unwrap()
+                .unwrap_or_else(|e| panic!("{w}×{h} {ext}, {len} source bytes: {e:?}"))
                 .media;
             let receipt = media.training_master.as_ref().unwrap();
             let out = master_downscale_projection([w, h]).unwrap();
@@ -395,6 +414,63 @@ fn real_large_png_above_encoded_input_cap_is_not_imported() {
     assert_eq!(fs::metadata(&src).unwrap().len(), size);
     assert!(!root.join("originals").exists());
     assert!(f.repo.list_media().unwrap().is_empty());
+}
+
+#[test]
+fn compact_large_png_with_no_master_savings_stays_available_for_ordinary_import() {
+    let mut f = fixture();
+    let root = f.directory.path().join("library");
+    fs::create_dir(&root).unwrap();
+    let src = f.directory.path().join("same-raster-compact.png");
+    // Keep the exact nonconstant raster from the 10000×3000 matrix. A
+    // compact valid source can be much smaller than a Q92 JPEG of it.
+    write_png_chart(
+        &src,
+        &Chart(10_000, 3_000),
+        png::DeflateCompression::Level(6),
+    );
+    let (sha, len) = file_sha(&src);
+    assert!((1..=(64 << 20)).contains(&len));
+    let preview = f
+        .repo
+        .preview_local_training_masters(&root, std::slice::from_ref(&src), 768)
+        .unwrap();
+    assert_eq!(preview.new_count, 1);
+    assert_eq!(preview.items[0].dimensions, Some([10_000, 3_000]));
+    assert_eq!(
+        preview.items[0].source_sha256.as_deref(),
+        Some(sha.as_str())
+    );
+    let mut args = spec(&src, f.collection);
+    args.minimum_short_side = 768;
+    let failure = f
+        .repo
+        .import_local_training_master(&root, &args, Some(&sha));
+    assert!(
+        matches!(
+            failure,
+            Err(IngestError::Feedback {
+                code: "training_master_no_savings",
+                ..
+            })
+        ),
+        "expected no-savings refusal for compact {len}-byte PNG"
+    );
+    assert!(f.repo.list_media().unwrap().is_empty());
+    assert!(fs::read_dir(root.join("originals"))
+        .unwrap()
+        .next()
+        .is_none());
+    assert_eq!(file_sha(&src), (sha.clone(), len));
+    let ordinary = f
+        .repo
+        .import_local_file_checked(&root, &args, Some(&sha))
+        .unwrap();
+    assert!(ordinary.imported);
+    assert_eq!(ordinary.media.dimensions(), (10_000, 3_000));
+    assert!(ordinary.media.training_master.is_none());
+    assert_eq!(file_sha(&ordinary.media.path), (sha.clone(), len));
+    assert_eq!(file_sha(&src), (sha, len));
 }
 
 #[test]
