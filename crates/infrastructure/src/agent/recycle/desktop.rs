@@ -5,7 +5,79 @@ use serde_json::{json, Value};
 
 const POLICY: &str = "desktop-review-v1";
 
+impl crate::catalog::SqliteCatalog {
+    /// Record a human decision without moving files or authorizing a purge.
+    /// Preserve prior review evidence on the same media revision.
+    pub fn reject_from_desktop(&self, id: i64, expected_sha: &str) -> Result<()> {
+        use super::{feedback, storage, IngestError};
+        use rusqlite::{OptionalExtension, Transaction, TransactionBehavior};
+        let _guard = self.media_lock.lock().map_err(|_| IngestError::Storage)?;
+        let tx = storage(Transaction::new_unchecked(
+            &self.connection,
+            TransactionBehavior::Immediate,
+        ))?;
+        super::require_active(&tx, id)?;
+        super::check_scope(&tx, &[id], false)?;
+        let media = self.media_by_id(id)?.ok_or_else(super::conflict)?;
+        if media.sha256 != expected_sha {
+            return Err(feedback(
+                "stale_image",
+                "图片版本已改变，请刷新后再审核。",
+                None,
+            ));
+        }
+        let prior:Option<(String,String,bool)>=storage(tx.query_row(
+            "SELECT image_sha256,report,survivor_id IS NOT NULL OR survivor_sha256 IS NOT NULL FROM agent_reviews WHERE media_id=?1",
+            [id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional())?;
+        let mut report = human_rejection(id, expected_sha);
+        if let Some((sha, raw, linked)) = prior {
+            if linked {
+                return Err(feedback(
+                    "linked_review",
+                    "请先在相似复核中处理配对关系。",
+                    None,
+                ));
+            }
+            if sha != expected_sha {
+                return Err(feedback(
+                    "stale_image",
+                    "图片已更改，请先复核旧审核记录。",
+                    None,
+                ));
+            }
+            let previous: Value = storage(serde_json::from_str(&raw))?;
+            if human_report(&previous) {
+                if let Some(old) = previous.get("previous_review") {
+                    report["previous_review"] = old.clone();
+                }
+            } else {
+                report["previous_review"] = previous;
+            }
+        }
+        storage(tx.execute("UPDATE media SET keep=0 WHERE id=?1 AND keep<>0", [id]))?;
+        super::super::state::save_review(self, id, expected_sha, "reject", &report, None)?;
+        self.audit("desktop_reject", &id.to_string())?;
+        storage(tx.commit())
+    }
+}
+
 impl AgentService {
+    /// Read only. The plan binds only eligible rows; submitting any other
+    /// scope (including a newly eligible row) fails the normal atomic commit.
+    pub fn preview_desktop_recycle(&self, images: &[(i64, String)]) -> Result<ServiceReply> {
+        run(
+            self,
+            Command::Stage {
+                media_ids: images.iter().map(|i| i.0).collect(),
+                actor: "desktop-human".into(),
+                policy_version: POLICY.into(),
+                expected_plan_sha256: None,
+            },
+            Some(images),
+            true,
+        )
+    }
+
     /// Local gallery-only workflow. Preview the exact displayed IDs and SHA256s,
     /// then confirm the returned plan explicitly. Normal Agent rejects retain
     /// their reports and enter the same guarded transaction as the CLI.
@@ -23,6 +95,7 @@ impl AgentService {
                 expected_plan_sha256,
             },
             Some(images),
+            false,
         )
     }
 }

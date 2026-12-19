@@ -38,6 +38,14 @@ pub(crate) struct AgentSync {
 }
 
 impl AgentSync {
+    pub(crate) fn record_review(&mut self, id: usize, rejected: bool) {
+        if rejected {
+            self.queued.insert(id);
+        } else {
+            self.queued.remove(&id);
+        }
+    }
+
     pub(crate) fn is_agent_rejection(&self, id: usize) -> bool {
         self.queued.contains(&id)
     }

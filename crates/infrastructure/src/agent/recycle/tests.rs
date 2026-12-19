@@ -406,3 +406,84 @@ fn startup_backfill_waits_for_held_media_then_resumes() {
         .artist_scope
         .contains("historical_artist"));
 }
+
+#[test]
+fn desktop_five_rejections_isolate_one_broken_sidecar_and_recheck_before_commit() {
+    let (mut f, _, m) = fixture();
+    let mut media = vec![m];
+    for i in 1..5 {
+        let path = f.directory.path().join(format!("review{i}.png"));
+        image::RgbImage::from_pixel(96, 96, image::Rgb([i * 40, 72, 73]))
+            .save(&path)
+            .unwrap();
+        media.push(
+            f.repo
+                .import_local_file(
+                    &f.directory.path().join("library"),
+                    &LocalImportSpec {
+                        path,
+                        collection_id: f.collection,
+                        minimum_short_side: 96,
+                        flatten_transparency: false,
+                        keep: false,
+                        artist: String::new(),
+                        character: String::new(),
+                        general_tags: "landscape".into(),
+                        rating: "g".into(),
+                    },
+                )
+                .unwrap()
+                .media,
+        );
+    }
+    f.repo.set_media_keep(media[1].id, true).unwrap();
+    f.repo.review_artifact(media[2].id, "tags").unwrap();
+    let scope: Vec<_> = media.iter().map(|m| (m.id, m.sha256.clone())).collect();
+    assert!(f.repo.reject_from_desktop(media[1].id, "stale").is_err());
+    assert!(f.repo.media_by_id(media[1].id).unwrap().unwrap().keep);
+    for (id, sha) in &scope {
+        f.repo.reject_from_desktop(*id, sha).unwrap();
+    }
+    let db = f.directory.path().join("catalog.sqlite3");
+    assert_eq!(snapshot(&db).unwrap().rejected.len(), 5);
+    let reader = service(&f, false);
+    let writer = service(&f, true);
+    let broken = media[3].path.with_extension("txt");
+    fs::remove_file(&broken).unwrap();
+    let preview = reader.preview_desktop_recycle(&scope).unwrap().metadata;
+    assert_eq!(preview["blocked"][0]["media_id"], media[3].id);
+    assert_eq!(preview["blocked"][0]["code"], "sidecar_unavailable");
+    assert_eq!(preview["items"].as_array().unwrap().len(), 4);
+    let eligible: Vec<_> = scope
+        .iter()
+        .filter(|(id, _)| *id != media[3].id)
+        .cloned()
+        .collect();
+    let hash = preview["plan_sha256"].as_str().unwrap().to_owned();
+    assert!(writer
+        .desktop_recycle_review(&scope, Some(hash.clone()))
+        .is_err());
+    f.repo.set_media_keep(media[4].id, true).unwrap();
+    assert!(writer
+        .desktop_recycle_review(&eligible, Some(hash))
+        .is_err());
+    assert!(f.repo.recycled_media_ids().unwrap().is_empty());
+    f.repo
+        .reject_from_desktop(media[4].id, &media[4].sha256)
+        .unwrap();
+    let fresh = reader.preview_desktop_recycle(&scope).unwrap().metadata;
+    writer
+        .desktop_recycle_review(
+            &eligible,
+            Some(fresh["plan_sha256"].as_str().unwrap().to_owned()),
+        )
+        .unwrap();
+    assert_eq!(f.repo.recycled_media_ids().unwrap().len(), 4);
+    assert_eq!(
+        snapshot(&db).unwrap().rejected,
+        BTreeSet::from([media[3].id as usize])
+    );
+    for m in &media {
+        assert!(workflows::matches_working_file(m));
+    }
+}
