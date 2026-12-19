@@ -1,8 +1,11 @@
 //! App-owned, cross-gallery public dictionary. User lookup is always offline.
-use bdm_infrastructure::danbooru::standard::{Dictionary, Progress, FILE};
+use bdm_infrastructure::danbooru::standard::{Dictionary, Progress, Suggestion, FILE};
 use bdm_infrastructure::{agent::CatalogObserver, catalog::SqliteCatalog};
 use eframe::egui;
-use std::{path::PathBuf, time::SystemTime};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant, SystemTime},
+};
 type Identity = (u64, u64, SystemTime);
 struct LocalEdit {
     path: PathBuf,
@@ -54,6 +57,8 @@ pub(super) struct State {
     local: Option<LocalEdit>,
     query: String,
     message: String,
+    suggestions: Vec<Suggestion>,
+    suggest_after: Option<Instant>,
     worker: Option<mpsc::Receiver<(bool, String)>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     extended: bool,
@@ -80,7 +85,40 @@ fn status(p: Progress) -> String {
     }
 }
 impl State {
+    fn schedule_suggestions(&mut self, ctx: &egui::Context) {
+        self.suggestions.clear();
+        self.suggest_after = None;
+        if self.query.trim().chars().nth(1).is_some() {
+            let delay = Duration::from_millis(150);
+            self.suggest_after = Some(Instant::now() + delay);
+            ctx.request_repaint_after(delay);
+        }
+    }
+
+    fn refresh_suggestions(&mut self, root: &Path, now: Instant, ctx: &egui::Context) {
+        let Some(when) = self.suggest_after else {
+            return;
+        };
+        if now < when {
+            ctx.request_repaint_after(when - now);
+            return;
+        }
+        self.suggest_after = None;
+        self.suggestions = Dictionary::open(root, false)
+            .and_then(|d| d.suggestions(&self.query))
+            .unwrap_or_default();
+    }
+
+    fn select_suggestion(&mut self, index: usize, root: &Path, gallery: Option<&Path>) {
+        if let Some(choice) = self.suggestions.get(index) {
+            self.query.clone_from(&choice.spelling);
+            self.lookup(root, gallery);
+        }
+    }
+
     fn lookup(&mut self, root: &Path, gallery: Option<&Path>) {
+        self.suggestions.clear();
+        self.suggest_after = None;
         self.local = None;
         if !root.join(FILE).exists() {
             self.message = "尚未建立标准词库；从 Danbooru 同步完成后即可离线查词。".into();
@@ -187,6 +225,8 @@ impl State {
         if self.shown_gallery != identity {
             self.query.clear();
             self.message.clear();
+            self.suggestions.clear();
+            self.suggest_after = None;
             self.local = None;
             self.shown_gallery = identity;
         }
@@ -218,16 +258,15 @@ impl State {
         }
         ui.label("全图库共享官方元数据；搜索仅在本机进行，不会发送输入的词。");
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.query)
-                        .hint_text("规范名或别名")
-                        .char_limit(256),
-                )
-                .changed()
-            {
+            let input = ui.add(
+                egui::TextEdit::singleline(&mut self.query)
+                    .hint_text("规范名或别名，至少两字建议")
+                    .char_limit(256),
+            );
+            if input.changed() {
                 self.local = None;
                 self.message.clear();
+                self.schedule_suggestions(ui.ctx());
             }
             if ui.button("离线查词").clicked() {
                 self.lookup(root, gallery);
@@ -239,6 +278,33 @@ impl State {
                     .unwrap_or_else(|e| e.to_string());
             }
         });
+        self.refresh_suggestions(root, Instant::now(), ui.ctx());
+        let mut chosen = None;
+        if !self.suggestions.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("官方建议");
+                for (index, term) in self.suggestions.iter().enumerate() {
+                    let mut label = term.spelling.clone();
+                    if term.spelling != term.canonical_name {
+                        label.push_str(" → ");
+                        label.push_str(&term.canonical_name);
+                    }
+                    if term.deprecated {
+                        label.push_str(" · 已弃用");
+                    }
+                    if ui
+                        .add(egui::Button::new(label.as_str()).truncate())
+                        .on_hover_text(label)
+                        .clicked()
+                    {
+                        chosen = Some(index);
+                    }
+                }
+            });
+        }
+        if let Some(index) = chosen {
+            self.select_suggestion(index, root, gallery);
+        }
         ui.add_enabled_ui(self.worker.is_none(), |ui| {
             ui.checkbox(&mut self.extended, "连续分段同步（最多 1024 页 / 256 MiB）")
         });
@@ -287,6 +353,91 @@ impl State {
 mod tests {
     use super::*;
     use bdm_infrastructure::danbooru::standard::FILE;
+
+    #[test]
+    fn desktop_prefix_panel_reads_published_choices_and_click_keeps_gallery_translation_separate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        drop(Dictionary::open(root, true).unwrap());
+        let sql = rusqlite::Connection::open(root.join(FILE)).unwrap();
+        sql.execute_batch("
+            INSERT INTO entries VALUES(0,0,13,'rain_coat',NULL,0,4,NULL,0,'2023-01-01T00:00:00Z');
+            INSERT INTO entries VALUES(0,0,15,'rain_old',NULL,0,4,NULL,1,'2023-01-01T00:00:00Z');
+            INSERT INTO entries VALUES(0,1,19,'rain_jacket','rain_coat',NULL,NULL,'active',NULL,'2023-01-01T00:00:00Z');
+            INSERT INTO entries VALUES(1,0,13,'rain_staged',NULL,0,4,NULL,0,'2023-01-01T00:00:00Z');
+            UPDATE sync SET watermark=1700000000;
+        ").unwrap();
+        drop(sql);
+        let a = root.join("gallery-a.sqlite");
+        let b = root.join("gallery-b.sqlite");
+        for (path, translation) in [(&a, "雨披甲"), (&b, "雨披乙")] {
+            let mut db = SqliteCatalog::open(path).unwrap();
+            db.set_local_tag_display_name(13, None, translation)
+                .unwrap();
+        }
+        let watched = [root.join(FILE), a.clone(), b.clone()];
+        let before = watched.each_ref().map(|path| std::fs::read(path).unwrap());
+        let ctx = egui::Context::default();
+        let mut state = State::default();
+        let frame = |state: &mut State, gallery: &Path| {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| state.show(ui, root, Some(gallery)));
+            });
+        };
+        frame(&mut state, &a); // Initialize the actual panel's gallery binding.
+        state.query = "Rai".into();
+        state.schedule_suggestions(&ctx);
+        let when = state.suggest_after.unwrap();
+        state.refresh_suggestions(root, when - Duration::from_millis(1), &ctx);
+        assert!(state.suggestions.is_empty());
+        assert_eq!(state.suggest_after, Some(when));
+        state.suggest_after = Some(Instant::now());
+        frame(&mut state, &a);
+        assert_eq!(state.query, "Rai");
+        assert!(state.local.is_none());
+        let visible = state
+            .suggestions
+            .iter()
+            .map(|s| (s.spelling.as_str(), s.canonical_name.as_str(), s.deprecated))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            visible,
+            [
+                ("rain_coat", "rain_coat", false),
+                ("rain_jacket", "rain_coat", false),
+                ("rain_old", "rain_old", true),
+            ]
+        );
+        frame(&mut state, &a);
+        assert!(
+            state.suggest_after.is_none(),
+            "idle frames do not reopen the dictionary"
+        );
+        state.select_suggestion(1, root, Some(&a));
+        assert!(state.suggestions.is_empty());
+        assert_eq!(state.query, "rain_jacket");
+        assert!(state.message.contains("rain_coat"));
+        assert!(state.message.contains("来源别名：rain_jacket"));
+        assert_eq!(state.local.as_ref().unwrap().input, "雨披甲");
+        frame(&mut state, &b);
+        assert!(state.local.is_none());
+        state.query = "雨披乙".into();
+        state.schedule_suggestions(&ctx);
+        state.suggest_after = Some(Instant::now());
+        frame(&mut state, &b);
+        assert!(
+            state.suggestions.is_empty(),
+            "private translations never appear in public suggestions"
+        );
+        state.lookup(root, Some(&b));
+        assert!(state
+            .message
+            .contains("当前图库人工译名（非官方）：rain_coat (tag ID 13)"));
+        assert_eq!(
+            watched.each_ref().map(|path| std::fs::read(path).unwrap()),
+            before
+        );
+    }
 
     #[test]
     fn desktop_offline_lookup_edits_just_one_gallery_and_rejects_replacement() {

@@ -8,7 +8,7 @@ use thiserror::Error;
 mod display_names;
 mod lookup;
 pub(crate) use lookup::ExactVisual;
-pub use lookup::{Lookup, Record};
+pub use lookup::{Lookup, Record, Suggestion};
 #[cfg(test)]
 mod tests;
 

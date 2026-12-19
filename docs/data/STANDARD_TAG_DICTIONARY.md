@@ -2,6 +2,8 @@
 
 标签页 → **Danbooru 标准词库**。查询已发布版本只读且离线，查不到保留输入；不会查询未知词的网络拼写，不改图片、训练标签、现有角色审核或画师收藏。程序目录下的 `danbooru-standard-v1.sqlite3` 为独立公共词库，跨图库复用。图库文件中的人工译名按 **Danbooru tag ID** 独立保存（不是画师资料 ID 或本地收藏 ID）。同一译名可指多项；不会合并同名画师或把推导关系认定为角色亲属。同步不读图库，不会发送图片、TagRules、译名、搜索词或凭据。切换安装目录不会自动搬运旧词库；人工译名随图库数据库，不随公共词库。
 
+在标准词库框内输入至少两个字符，可实时看到最多 8 条**官方**前缀建议。精确拼写优先，别名标明规范名，已弃用条目标明状态；只有点选时才替换输入并打开详情。人工译名仍用当前图库的「离线查词」，不混入跨图库建议。建议不会启用联网、写入标签或读取未发布的暂存代。
+
 ## 数据来源与同步语义
 
 - 唯一远端是 `https://danbooru.donmai.us` 的 `tags.json`、`tag_aliases.json`、`tag_implications.json`，仅选所需字段。标签显示站点分类、稳定 ID、规范名、帖数、弃用状态。只使用活动别名及活动推导。上游公开依据：[标签模型](https://github.com/danbooru/danbooru/blob/master/app/models/tag.rb)、[关系模型](https://github.com/danbooru/danbooru/blob/master/app/models/tag_relationship.rb)、[ID 分页](https://github.com/danbooru/danbooru/blob/master/app/logical/pagination_extension.rb)、[标签搜索字段](https://github.com/danbooru/danbooru/blob/master/app/policies/tag_policy.rb)、[关系搜索字段](https://github.com/danbooru/danbooru/blob/master/app/policies/tag_relationship_policy.rb)。不使用镜像、请求者付费导出、爬图、付费云查询或手工 CSV 冒充同步。

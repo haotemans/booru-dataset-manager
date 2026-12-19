@@ -257,3 +257,101 @@ fn stale_request_cannot_write_into_another_round_and_alias_cycles_do_not_resolve
     d.run(16, false, &mut src).unwrap();
     assert!(d.lookup("a").is_err());
 }
+
+#[test]
+fn prefix_only_sees_published_entries_with_bounded_literal_results_and_alias_precedence() {
+    let temp = tempfile::tempdir().unwrap();
+    drop(Dictionary::open(temp.path(), true).unwrap());
+    let sql = Connection::open(temp.path().join(FILE)).unwrap();
+    let ts = "2023-11-14T22:13:20Z";
+    for (id, name, deprecated) in [
+        (1, "rain", false), // Existing tag row shadowed by the exact active alias.
+        (2, "background", false),
+        (3, "rain_blue", false),
+        (4, "rain_ribbon", false),
+        (5, "rain_yore", true),
+        (6, "lit%_only", false),
+        (7, "lita_only", false),
+    ] {
+        sql.execute(
+            "INSERT INTO entries VALUES(0,0,?,?,NULL,0,15,NULL,?,?)",
+            params![id, name, deprecated, ts],
+        )
+        .unwrap();
+    }
+    for (id, spelling, target, status) in [
+        (10, "rain", "background", "active"),
+        (11, "rain_alt", "indirect", "active"),
+        (12, "indirect", "rain_ribbon", "active"),
+        (13, "rain_loop1", "rain_loop2", "active"),
+        (14, "rain_loop2", "rain_loop1", "active"),
+        (15, "rain_missing", "deleted", "active"),
+        (16, "rain_retired", "rain_ribbon", "retired"),
+        (17, "rain_zold", "rain_yore", "active"),
+    ] {
+        sql.execute(
+            "INSERT INTO entries VALUES(0,1,?,?,?,NULL,NULL,?,NULL,?)",
+            params![id, spelling, target, status, ts],
+        )
+        .unwrap();
+    }
+    for i in 0..64 {
+        sql.execute(
+            "INSERT INTO entries VALUES(0,0,?,?,NULL,0,15,NULL,0,?)",
+            params![100 + i, format!("cap_{i:02}"), ts],
+        )
+        .unwrap();
+    }
+    sql.execute(
+        "INSERT INTO entries VALUES(1,0,1,'rain_in_staging',NULL,0,15,NULL,0,?)",
+        [ts],
+    )
+    .unwrap();
+    let reader = Dictionary::open(temp.path(), false).unwrap();
+    assert!(reader.suggestions("RAIN").unwrap().is_empty());
+    sql.execute("UPDATE sync SET watermark=?", [NOW]).unwrap();
+    let result = reader.suggestions(" RAIN ").unwrap();
+    let matches: Vec<_> = result
+        .iter()
+        .map(|r| (r.spelling.as_str(), r.canonical_name.as_str(), r.deprecated))
+        .collect();
+    assert_eq!(
+        matches,
+        [
+            ("rain", "background", false),
+            ("rain_blue", "rain_blue", false),
+            ("rain_ribbon", "rain_ribbon", false),
+            ("rain_alt", "rain_ribbon", false),
+            ("rain_yore", "rain_yore", true),
+            ("rain_zold", "rain_yore", true),
+        ]
+    );
+    assert_eq!(
+        reader
+            .lookup("rain")
+            .unwrap()
+            .record
+            .unwrap()
+            .canonical_name,
+        "background"
+    );
+    assert_eq!(
+        reader.suggestions("lit%_").unwrap()[0].spelling,
+        "lit%_only"
+    );
+    assert_eq!(
+        reader.suggestions("lit%").unwrap().len(),
+        1,
+        "percent is literal"
+    );
+    assert!(reader.suggestions("r").unwrap().is_empty());
+    let capped = reader.suggestions("cap_").unwrap();
+    assert_eq!(capped.len(), 8);
+    assert_eq!(capped.first().unwrap().spelling, "cap_00");
+    assert_eq!(capped.last().unwrap().spelling, "cap_07");
+    assert_eq!(reader.suggestions("cap_").unwrap(), capped);
+    sql.execute("UPDATE sync SET active=1", []).unwrap();
+    let switched = reader.suggestions("rain").unwrap();
+    assert_eq!(switched.len(), 1);
+    assert_eq!(switched[0].spelling, "rain_in_staging");
+}

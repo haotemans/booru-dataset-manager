@@ -21,9 +21,152 @@ pub struct Lookup {
     pub more_implications: bool,
     pub watermark_utc: i64,
 }
+const MAX_SUGGESTIONS: usize = 8;
+const PREFIX_WINDOW: usize = 12;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Suggestion {
+    pub spelling: String,
+    pub canonical_name: String,
+    pub deprecated: bool,
+}
+
+fn normalize(input: &str) -> String {
+    input.trim().to_lowercase().replace(' ', "_")
+}
+
+fn resolve_name(db: &Connection, slot: i64, input: &str) -> Result<(String, Vec<String>)> {
+    let mut key = input.to_owned();
+    let mut seen = BTreeSet::new();
+    let mut aliases = Vec::new();
+    let mut query = db.prepare_cached(
+        "SELECT target FROM entries WHERE slot=? AND stream=1 AND status='active' AND name=?",
+    )?;
+    loop {
+        let next = query
+            .query_row(params![slot, key], |r| r.get::<_, String>(0))
+            .optional()?;
+        let Some(next) = next else { break };
+        if !seen.insert(key.clone()) || seen.len() > 16 {
+            return invalid("来源别名循环或过深，未确认规范名。");
+        }
+        aliases.push(key);
+        key = next;
+    }
+    Ok((key, aliases))
+}
+
+/// Exclusive upper bound in SQLite's BINARY ordering (UTF-8 preserves scalar order).
+/// Carry at the largest scalar; all-largest-scalar prefixes need only a lower bound.
+fn prefix_end(prefix: &str) -> Option<String> {
+    prefix.char_indices().rev().find_map(|(offset, c)| {
+        if c == char::MAX {
+            return None;
+        }
+        let next = if c == '\u{d7ff}' {
+            '\u{e000}'
+        } else {
+            char::from_u32(c as u32 + 1)?
+        };
+        let mut bound = prefix[..offset].to_owned();
+        bound.push(next);
+        Some(bound)
+    })
+}
+
+fn prefix_names(
+    db: &Connection,
+    slot: i64,
+    prefix: &str,
+    end: Option<&str>,
+    aliases: bool,
+) -> Result<Vec<String>> {
+    let (index, stream) = if aliases {
+        ("alias_name", "stream=1 AND status='active'")
+    } else {
+        ("tag_name", "stream=0")
+    };
+    let end_bound = if end.is_some() {
+        "name<?3"
+    } else {
+        "?3 IS NULL"
+    };
+    // Index range + stable order + limit. No LIKE/wildcard expansion, sort of the
+    // source rows, or post-filter that can walk an unbounded frequent prefix.
+    let mut select = db.prepare(&format!(
+        "SELECT name FROM entries INDEXED BY {index} WHERE slot=?1 AND {stream}
+         AND name>=?2 AND {end_bound} ORDER BY name LIMIT {PREFIX_WINDOW}",
+    ))?;
+    let names = select
+        .query_map(params![slot, prefix, end], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(names)
+}
+
+impl Dictionary {
+    /// App-wide public spellings only. Read two small indexed windows and then
+    /// resolve candidates within one published snapshot, never staged entries.
+    pub fn suggestions(&self, input: &str) -> Result<Vec<Suggestion>> {
+        let prefix = normalize(input);
+        if prefix.chars().nth(1).is_none() || !name_ok(&prefix) {
+            return Ok(vec![]);
+        }
+        let tx = self.db.unchecked_transaction()?;
+        let p = progress(&tx)?;
+        if p.published_since_utc == 0 {
+            return Ok(vec![]);
+        }
+        let slot = p.published_slot;
+        let upper = prefix_end(&prefix);
+        let mut names: BTreeSet<String> =
+            prefix_names(&tx, slot, &prefix, upper.as_deref(), false)?
+                .into_iter()
+                .collect();
+        names.extend(prefix_names(&tx, slot, &prefix, upper.as_deref(), true)?);
+        let mut matches = Vec::new();
+        {
+            let mut tag =
+                tx.prepare("SELECT deprecated FROM entries WHERE slot=? AND stream=0 AND name=?")?;
+            for spelling in names {
+                let (canonical_name, _) = match resolve_name(&tx, slot, &spelling) {
+                    Ok(resolved) => resolved,
+                    Err(Error::Invalid(_)) => continue, // Cyclic/overlong source alias.
+                    Err(e) => return Err(e),
+                };
+                if let Some(deprecated) = tag
+                    .query_row(params![slot, canonical_name], |r| r.get(0))
+                    .optional()?
+                {
+                    matches.push(Suggestion {
+                        spelling,
+                        canonical_name,
+                        deprecated,
+                    });
+                }
+            }
+        }
+        tx.commit()?;
+        // Exact first; within the bounded windows prefer current canonical names.
+        let rank = |r: &Suggestion| {
+            (
+                r.spelling != prefix,
+                r.deprecated,
+                r.spelling != r.canonical_name,
+            )
+        };
+        matches.sort_unstable_by(|a, b| {
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| a.spelling.cmp(&b.spelling))
+        });
+        matches.truncate(MAX_SUGGESTIONS);
+        Ok(matches)
+    }
+}
+
 impl Dictionary {
     pub fn lookup(&self, input: &str) -> Result<Lookup> {
-        let input = input.trim().to_lowercase().replace(' ', "_");
+        let input = normalize(input);
         if !name_ok(&input) {
             return invalid("请提供一个完整的标签名。");
         }
@@ -33,18 +176,7 @@ impl Dictionary {
             return invalid("尚无完整、已发布的标准词库。");
         }
         let slot = p.published_slot;
-        let mut key = input.clone();
-        let mut seen = BTreeSet::new();
-        let mut aliases = Vec::new();
-        loop {
-            let next:Option<String>=tx.query_row("SELECT target FROM entries WHERE slot=? AND stream=1 AND status='active' AND name=?",params![slot,key],|r|r.get(0)).optional()?;
-            let Some(next) = next else { break };
-            if !seen.insert(key.clone()) || seen.len() > 16 {
-                return invalid("来源别名循环或过深，未确认规范名。");
-            }
-            aliases.push(key);
-            key = next;
-        }
+        let (key, aliases) = resolve_name(&tx, slot, &input)?;
         let record=tx.query_row("SELECT remote_id,name,category,posts,deprecated,modified FROM entries WHERE slot=? AND stream=0 AND name=?",params![slot,key],|r|Ok(Record{tag_id:r.get(0)?,canonical_name:r.get(1)?,category:r.get(2)?,post_count:r.get(3)?,deprecated:r.get(4)?,updated_at:r.get(5)?})).optional()?;
         let mut implies = Vec::new();
         if record.is_some() {
