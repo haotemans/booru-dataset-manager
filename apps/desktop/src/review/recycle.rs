@@ -447,7 +447,9 @@ impl BdmApp {
     pub(super) fn hold_dialog(&mut self, ui: &mut egui::Ui, return_media: Option<usize>) -> bool {
         if self.poll_recycle(ui.ctx()) {
             // Approved images were only counted. Their proposal ends with this batch.
-            self.pending_deletion.retain(|id| !self.is_approved(*id));
+            let stored = &self.ingest.stored;
+            self.pending_deletion
+                .retain(|id| !stored.get(id).is_some_and(|m| m.keep));
             self.media_review.recycle.applied = true;
             self.dialog = return_media
                 .filter(|id| self.ingest.stored.contains_key(id))
@@ -456,7 +458,9 @@ impl BdmApp {
         }
         if let Some(close) = self.purge_dialog(ui) {
             if close {
-                self.pending_deletion.retain(|id| !self.is_approved(*id));
+                let stored = &self.ingest.stored;
+                self.pending_deletion
+                    .retain(|id| !stored.get(id).is_some_and(|m| m.keep));
             }
             return close;
         }

@@ -242,8 +242,8 @@ fn inspect(
             let mut report = previous.clone();
             // A person's rejection is final for anything they have not approved:
             // pair choices, deferrals and other conclusions all yield to it.
-            let ordinary = !linked
-                && (desktop::human_report(&report) || final_reject(&report, id, &sha));
+            let ordinary =
+                !linked && (desktop::human_report(&report) || final_reject(&report, id, &sha));
             if human && stage && current != "recycled" && !(current == decision && ordinary) {
                 let mut own = desktop::human_rejection(id, &media.sha256);
                 desktop::carry_previous(&mut own, &previous);
