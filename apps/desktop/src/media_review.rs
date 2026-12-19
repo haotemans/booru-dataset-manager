@@ -2239,8 +2239,9 @@ mod tests {
         app.query = "workspace_probe".into();
         app.page_number = 1;
         app.browse.restore_scroll = Some(175.0);
-        app.selected_media = BTreeSet::from([files[15].0, files[18].0]);
-        let picked = app.selected_media.clone();
+        let picked = BTreeSet::from([files[15].0, files[18].0]);
+        app.selected_media.clear();
+        app.selected_media.extend(picked.iter().copied());
         let ctx = egui::Context::default();
         crate::theme::setup(&ctx);
         let shell_frame = |app: &mut BdmApp, input: Option<(egui::Key, bool)>| {
