@@ -1229,6 +1229,12 @@ impl SqliteCatalog {
             if has_agent_work {
                 crate::agent::jobs::remove_media_work(&tx, item.id)?;
             }
+            // Nothing may name a deleted image as the image to keep.
+            storage(tx.execute(
+                "UPDATE agent_reviews SET survivor_id=NULL,survivor_sha256=NULL
+                 WHERE survivor_id=?1 AND decision<>'recycled'",
+                [item.id],
+            ))?;
             storage(tx.execute("DELETE FROM media WHERE id=?1", [item.id]))?;
             storage(tx.execute("DELETE FROM deletion_journal WHERE media_id=?1", [item.id]))?;
             // A deferred constraint can still abort COMMIT. Keep the whole

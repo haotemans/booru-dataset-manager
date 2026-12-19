@@ -17,7 +17,7 @@ impl crate::catalog::SqliteCatalog {
             TransactionBehavior::Immediate,
         ))?;
         super::require_active(&tx, id)?;
-        super::check_scope(&tx, &[id], false)?;
+        super::check_scope(&tx, &[id], false, true)?;
         let media = self.media_by_id(id)?.ok_or_else(super::conflict)?;
         if media.sha256 != expected_sha {
             return Err(feedback(
@@ -26,33 +26,17 @@ impl crate::catalog::SqliteCatalog {
                 None,
             ));
         }
-        let prior:Option<(String,String,bool)>=storage(tx.query_row(
-            "SELECT image_sha256,report,survivor_id IS NOT NULL OR survivor_sha256 IS NOT NULL FROM agent_reviews WHERE media_id=?1",
-            [id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional())?;
+        let prior: Option<String> = storage(
+            tx.query_row(
+                "SELECT report FROM agent_reviews WHERE media_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional(),
+        )?;
         let mut report = human_rejection(id, expected_sha);
-        if let Some((sha, raw, linked)) = prior {
-            if linked {
-                return Err(feedback(
-                    "linked_review",
-                    "请先在相似复核中处理配对关系。",
-                    None,
-                ));
-            }
-            if sha != expected_sha {
-                return Err(feedback(
-                    "stale_image",
-                    "图片已更改，请先复核旧审核记录。",
-                    None,
-                ));
-            }
-            let previous: Value = storage(serde_json::from_str(&raw))?;
-            if human_report(&previous) {
-                if let Some(old) = previous.get("previous_review") {
-                    report["previous_review"] = old.clone();
-                }
-            } else {
-                report["previous_review"] = previous;
-            }
+        if let Some(raw) = prior {
+            carry_previous(&mut report, &storage(serde_json::from_str(&raw))?);
         }
         storage(tx.execute("UPDATE media SET keep=0 WHERE id=?1 AND keep<>0", [id]))?;
         super::super::state::save_review(self, id, expected_sha, "reject", &report, None)?;
@@ -112,6 +96,18 @@ pub(super) fn human_rejection(id: i64, sha: &str) -> Value {
         "reason":"人工审核淘汰",
         "model":null
     })
+}
+
+/// Keep the conclusion a person replaces as evidence, without nesting the
+/// evidence it had already kept.
+pub(super) fn carry_previous(report: &mut Value, previous: &Value) {
+    if human_report(previous) {
+        if let Some(old) = previous.get("previous_review") {
+            report["previous_review"] = old.clone();
+        }
+    } else {
+        report["previous_review"] = previous.clone();
+    }
 }
 
 pub(super) fn human_report(report: &Value) -> bool {
@@ -203,14 +199,11 @@ mod tests {
     }
 
     #[test]
-    fn intervening_agent_review_or_protected_edits_invalidate_human_confirmation() {
+    fn a_new_conclusion_invalidates_the_plan_but_edits_never_refuse_the_owner() {
         let (mut f, _, m) = fixture();
         let writer = service(&f, true);
         let images = [(m.id, m.sha256.clone())];
-        let prepared = writer
-            .desktop_recycle_review(&images, None)
-            .unwrap()
-            .metadata;
+        let prepared = writer.preview_desktop_recycle(&images).unwrap().metadata;
         reject(&writer, &m);
         assert!(writer
             .desktop_recycle_review(
@@ -218,22 +211,23 @@ mod tests {
                 Some(prepared["plan_sha256"].as_str().unwrap().to_string())
             )
             .is_err());
-        let protected = writer
-            .desktop_recycle_review(&images, None)
-            .unwrap()
-            .metadata;
-        assert_eq!(protected["items"][0]["model"], "unit-test");
         f.repo.review_artifact(m.id, "tags").unwrap();
-        assert!(writer
+        // An ordinary final rejection keeps its own report; an edit or an
+        // annotation on the image is no reason to send the person back.
+        let fresh = writer.preview_desktop_recycle(&images).unwrap().metadata;
+        assert_eq!(fresh["blocked"], json!([]));
+        assert_eq!(fresh["items"][0]["model"], "unit-test");
+        let held = writer
             .desktop_recycle_review(
                 &images,
-                Some(protected["plan_sha256"].as_str().unwrap().to_string())
+                Some(fresh["plan_sha256"].as_str().unwrap().to_string()),
             )
-            .is_err());
-        assert!(writer.desktop_recycle_review(&images, None).is_err());
+            .unwrap()
+            .metadata;
+        assert_eq!(held["applied"], true);
         assert_eq!(
             f.repo.agent_review_value(m.id).unwrap().unwrap()["decision"],
-            "reject"
+            "recycled"
         );
     }
 }

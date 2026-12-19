@@ -181,7 +181,7 @@ impl BdmApp {
         }
         let clicked = ui
             .horizontal(|ui| {
-                let clicked = icon_button(ui, "trash", "核对回收清单", false).clicked();
+                let clicked = icon_button(ui, "trash", "移入回收站或永久删除", false).clicked();
                 if ui
                     .link(
                         RichText::new(format!("待回收 {}", self.pending_deletion.len()))

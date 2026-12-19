@@ -55,7 +55,7 @@ impl BdmApp {
                 if self.demo || self.is_capture() {
                     "确认删除示例"
                 } else {
-                    "核对回收清单"
+                    "移入回收站"
                 }
             }
             Dialog::DeleteCollections(scope) => match scope.page {

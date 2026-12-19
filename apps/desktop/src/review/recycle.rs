@@ -1,5 +1,6 @@
-//! Two-step desktop review. File hashing is off the render thread and limited
-//! to one bounded batch. Only the second, explicit confirmation can write.
+//! Desktop review of the deletion queue and of the recycle bin. The dialog
+//! checks its whole list by itself, one bounded batch at a time off the render
+//! thread. Only an explicit click can write, and it repeats the checked plan.
 use crate::{
     app::{BdmApp, Dialog},
     theme::{DANGER, MUTED},
@@ -35,11 +36,41 @@ pub(crate) struct RecyclePanel {
     error: Option<String>,
     selected: Option<crate::gallery::selection::MediaSelection>,
     skip: std::collections::BTreeSet<usize>,
+    /// The list the open dialog shows and checks, in queue order.
+    scope: Vec<(i64, String)>,
+    /// Requests waiting for the worker, oldest first, each with the plan it echoes.
+    todo: std::collections::VecDeque<(Action, Option<String>)>,
+    /// Checked batches. A commit repeats the plan of exactly the images it names.
+    plans: Vec<Completed>,
+    /// The request in flight, to tell its reply a check from a commit.
+    inflight: Option<(Action, Option<String>)>,
+    /// A reply is coming for a list that no longer matches the dialog.
+    stale: bool,
+    /// The list changed; build its checks again.
+    restart: bool,
+    /// A click is being written, batch by batch.
+    committing: bool,
+    /// Images held by a running task are checked again once the tasks end.
+    wait_tasks: bool,
+    tasks_seen: bool,
+    retries: u8,
+    retry_at: Option<std::time::Instant>,
+    /// Images written by the commit in progress, for one message at the end.
+    moved: usize,
+    note: Option<String>,
 }
 
 impl RecyclePanel {
     pub(crate) fn busy(&self) -> bool {
         self.pending.is_some()
+    }
+    /// The open list is still being checked, or about to be checked again.
+    pub(crate) fn checking(&self) -> bool {
+        self.pending.is_some()
+            || !self.todo.is_empty()
+            || self.stale
+            || self.restart
+            || self.retry_at.is_some()
     }
 }
 
@@ -50,12 +81,12 @@ fn run(service: &AgentService, action: Action, plan: Option<String>) -> Result<C
         Action::Hold(items)=> match plan {
             None=>service.preview_desktop_recycle(items),
             Some(hash)=>service.desktop_recycle_review(items,Some(hash)),
-        }.map_err(|e|format!("回收核验失败，请刷新后重新预检。{e}"))?,
+        }.map_err(|e|format!("回收核验失败。{e}"))?,
         Action::RestoreItem(id)=>service.execute("recycle",json!({"action":"restore","actor":"desktop-human","media_ids":[id],"expected_plan_sha256":plan})),
         Action::RestoreBatch(batch)=>service.execute("recycle",json!({"action":"restore","actor":"desktop-human","batch_id":batch,"expected_plan_sha256":plan})),
     };
     if output.is_error {
-        return Err("无法读取或恢复。请核对原件、标注、占用情况和批次，有变化请重新预检。".into());
+        return Err("无法读取或恢复，请稍后重试。".into());
     }
     Ok(Completed {
         action,
@@ -90,6 +121,8 @@ impl BdmApp {
         let project = crate::paths::project_root();
         let ctx = ctx.clone();
         let (send, receive) = mpsc::sync_channel(1);
+        let request = action.clone();
+        let was_plan = plan.clone();
         panel.preview = None;
         panel.error = None;
         let worker = std::thread::Builder::new()
@@ -107,6 +140,7 @@ impl BdmApp {
                 ctx.request_repaint();
             });
         if worker.is_ok() {
+            panel.inflight = Some((request, was_plan));
             panel.pending = Some(receive);
         } else {
             panel.error = Some("无法启动文件校验。".into());
@@ -124,10 +158,43 @@ impl BdmApp {
             Err(TryRecvError::Disconnected) => Err("无法确认结果，请刷新回收站。".into()),
         };
         panel.pending = None;
+        let (action, plan) = panel.inflight.take().unwrap_or((Action::Page(0), None));
+        let commit = plan.is_some() && matches!(action, Action::Hold(_));
+        let check = plan.is_none() && matches!(action, Action::Hold(_));
+        if panel.stale {
+            // The list changed under this request; its result describes nothing
+            // on screen. A batch it wrote is still real, so show the catalog.
+            panel.stale = false;
+            panel.restart = true;
+            if commit {
+                let _ = self.sync_catalog(ctx);
+            }
+            return false;
+        }
         match reply {
             Err(e) => {
                 panel.preview = None;
                 panel.error = Some(e);
+                if commit {
+                    // Something changed under the plan. Show the list as it is now
+                    // and let the person decide again.
+                    panel.committing = false;
+                    panel.plans.clear();
+                    panel.todo.clear();
+                    panel.error = None;
+                    panel.note = Some("清单有更新，已重新检查。".into());
+                    panel.restart = true;
+                } else if check {
+                    panel.plans.clear();
+                    panel.todo.clear();
+                    panel.retries += 1;
+                    if panel.retries <= 3 {
+                        // A busy catalog usually clears on its own.
+                        panel.error = None;
+                        let wait = std::time::Duration::from_secs(2);
+                        panel.retry_at = Some(std::time::Instant::now() + wait);
+                    }
+                }
             }
             Ok(done) if matches!(done.action, Action::Page(_)) => panel.page = done.response,
             Ok(done)
@@ -143,9 +210,31 @@ impl BdmApp {
                     self.media_review.recycle.error = Some(format!("请重新打开图库。{e}"));
                 }
             }
+            Ok(done) if check => {
+                // One checked batch of the open list.
+                if let Some(rows) = done.response["blocked"].as_array() {
+                    panel.wait_tasks |= rows.iter().any(|row| row["code"] == "media_leased");
+                }
+                panel.plans.push(done);
+                if let Some((next, plan)) = panel.todo.pop_front() {
+                    self.start_recycle(ctx, next, plan);
+                }
+            }
             Ok(done) if done.response["applied"] == true => {
                 let held = matches!(done.action, Action::Hold(_));
-                let count = done.response["items"].as_array().map_or(0, Vec::len);
+                if held {
+                    panel.moved += done.response["items"].as_array().map_or(0, Vec::len);
+                    if let Some((next, plan)) = panel.todo.pop_front() {
+                        self.start_recycle(ctx, next, plan);
+                        return false;
+                    }
+                    panel.committing = false;
+                }
+                let count = if held {
+                    panel.moved
+                } else {
+                    done.response["items"].as_array().map_or(0, Vec::len)
+                };
                 let label = if held {
                     "已移入回收站"
                 } else {
@@ -275,40 +364,10 @@ impl BdmApp {
         self.open_deletion_review(None);
         self.media_review.recycle.selected = Some(self.selected_media.clone());
     }
-    fn hold_scope(&self) -> Option<Action> {
-        let items = self
-            .pending_deletion
-            .iter()
-            .filter(|id| {
-                !self.media_review.recycle.skip.contains(id)
-                    && self
-                        .media_review
-                        .recycle
-                        .selected
-                        .as_ref()
-                        .is_none_or(|s| s.contains(id))
-            })
-            .take(64)
-            .map(|id| self.ingest.stored.get(id).map(|m| (m.id, m.sha256.clone())))
-            .collect::<Option<Vec<_>>>()?;
-        (!items.is_empty()).then_some(Action::Hold(items))
-    }
-
-    pub(super) fn hold_dialog(&mut self, ui: &mut egui::Ui, return_media: Option<usize>) -> bool {
-        if self.poll_recycle(ui.ctx()) {
-            self.media_review.recycle.applied = true;
-            // Keep other proposals in the review queue, even in a batch >64.
-            self.dialog = return_media
-                .filter(|id| self.ingest.stored.contains_key(id))
-                .map(Dialog::Media);
-            return true;
-        }
-        if let Some(close) = self.purge_dialog(ui) {
-            return close;
-        }
-        ui.label("移入回收站可恢复。永久删除会清除磁盘文件。");
-        let busy = self.media_review.recycle.busy();
-        let ids = self
+    /// The queue entries the open dialog may act on: not skipped and inside
+    /// the gallery selection it was opened from.
+    fn hold_scope(&self) -> Vec<usize> {
+        let queue = self
             .pending_deletion
             .iter()
             .filter(|id| {
@@ -321,161 +380,250 @@ impl BdmApp {
                         .is_none_or(|s| s.contains(id))
             })
             .copied()
-            .take(64)
             .collect::<Vec<_>>();
-        if let Err(error) = self.cache_rows(&ids) {
+        queue
+    }
+
+    /// Approval is the one conclusion a batch never touches.
+    fn is_approved(&self, id: usize) -> bool {
+        self.ingest.stored.get(&id).is_some_and(|m| m.keep)
+    }
+
+    /// Check the whole list in bounded batches, oldest first.
+    fn check_hold(&mut self, ctx: &egui::Context) {
+        let scope = self.media_review.recycle.scope.clone();
+        let mut todo = std::collections::VecDeque::new();
+        for chunk in scope.chunks(64) {
+            todo.push_back((Action::Hold(chunk.to_vec()), None));
+        }
+        let first = todo.pop_front();
+        let panel = &mut self.media_review.recycle;
+        panel.plans.clear();
+        panel.stale = false;
+        panel.restart = false;
+        panel.committing = false;
+        panel.wait_tasks = false;
+        panel.tasks_seen = false;
+        panel.todo = todo;
+        if let Some((action, plan)) = first {
+            self.start_recycle(ctx, action, plan);
+        }
+    }
+
+    /// Move every checked image. Each batch repeats the plan the person saw.
+    fn commit_hold(&mut self, ctx: &egui::Context) {
+        let panel = &mut self.media_review.recycle;
+        let mut todo = std::collections::VecDeque::new();
+        for plan in panel.plans.drain(..) {
+            let items = plan.response["items"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let mut ready = Vec::new();
+            for item in items {
+                if let (Some(id), Some(sha)) =
+                    (item["media_id"].as_i64(), item["image_sha256"].as_str())
+                {
+                    ready.push((id, sha.to_owned()));
+                }
+            }
+            if ready.is_empty() {
+                continue;
+            }
+            if let Some(hash) = plan.response["plan_sha256"].as_str() {
+                todo.push_back((Action::Hold(ready), Some(hash.to_owned())));
+            }
+        }
+        panel.plans.clear();
+        panel.note = None;
+        let first = todo.pop_front();
+        panel.todo = todo;
+        if let Some((action, plan)) = first {
+            panel.committing = true;
+            self.start_recycle(ctx, action, plan);
+        }
+    }
+
+    pub(super) fn hold_dialog(&mut self, ui: &mut egui::Ui, return_media: Option<usize>) -> bool {
+        if self.poll_recycle(ui.ctx()) {
+            // Approved images were only counted. Their proposal ends with this batch.
+            self.pending_deletion.retain(|id| !self.is_approved(*id));
+            self.media_review.recycle.applied = true;
+            self.dialog = return_media
+                .filter(|id| self.ingest.stored.contains_key(id))
+                .map(Dialog::Media);
+            return true;
+        }
+        if let Some(close) = self.purge_dialog(ui) {
+            if close {
+                self.pending_deletion.retain(|id| !self.is_approved(*id));
+            }
+            return close;
+        }
+        let queue = self.hold_scope();
+        if let Err(error) = self.cache_rows(&queue) {
             self.media_review.recycle.error = Some(error);
         }
-        let current = self.hold_scope();
-        if self
-            .media_review
-            .recycle
-            .preview
-            .as_ref()
-            .is_some_and(|p| Some(&p.action) != current.as_ref())
-        {
-            self.media_review.recycle.preview = None;
-            self.media_review.recycle.error = Some("清单已变化，请重新预检。".into());
+        let approved = queue.iter().filter(|id| self.is_approved(**id)).count();
+        let images: Vec<(i64, String)> = queue
+            .iter()
+            .filter(|id| !self.is_approved(**id))
+            .filter_map(|id| self.ingest.stored.get(id).map(|m| (m.id, m.sha256.clone())))
+            .collect();
+        let tasks = self.ingest_active() || self.workflow_active() || self.image_editor.active();
+        let restart = {
+            let panel = &mut self.media_review.recycle;
+            panel.tasks_seen |= tasks;
+            if panel.retry_at.is_some_and(|at| std::time::Instant::now() >= at) {
+                panel.retry_at = None;
+                panel.restart = true;
+            }
+            if panel.wait_tasks && panel.tasks_seen && !tasks && !panel.busy() {
+                panel.restart = true;
+            }
+            if images != panel.scope {
+                // A commit in progress keeps its remaining batches; the list
+                // only shrinks by what that commit has already written.
+                if !panel.committing {
+                    panel.plans.clear();
+                    panel.todo.clear();
+                    panel.retry_at = None;
+                    panel.retries = 0;
+                    panel.restart = true;
+                }
+                panel.scope = images.clone();
+            }
+            if panel.restart {
+                panel.stale = panel.busy();
+            }
+            panel.restart && !panel.busy()
+        };
+        if restart {
+            self.check_hold(ui.ctx());
         }
-        ui.label(
-            RichText::new(format!(
-                "本批 {} 张  /  待核对 {} 张 · 每批最多 64 张",
-                ids.len(),
-                self.media_review
-                    .recycle
-                    .selected
-                    .as_ref()
-                    .map_or(self.pending_deletion.len(), |s| s.len())
-            ))
-            .color(MUTED),
-        );
-        // Associate results by stable ID, never by position after filtering.
+        if approved > 0 {
+            ui.label(
+                RichText::new(format!("另有 {approved} 张已通过，未改动。")).color(MUTED),
+            );
+        }
         let panel = &self.media_review.recycle;
-        let mut ready = Vec::new();
+        // Associate results by stable ID, never by position after filtering.
+        let mut ready = 0;
+        let mut checked = 0;
         let mut problems = std::collections::BTreeMap::new();
-        if let Some(done) = &panel.preview {
-            if let Some(rows) = done.response["items"].as_array() {
-                for item in rows {
-                    if let (Some(id), Some(sha)) =
-                        (item["media_id"].as_i64(), item["image_sha256"].as_str())
+        for plan in &panel.plans {
+            if let Action::Hold(batch) = &plan.action {
+                checked += batch.len();
+            }
+            if let Some(rows) = plan.response["items"].as_array() {
+                ready += rows.len();
+            }
+            if let Some(rows) = plan.response["blocked"].as_array() {
+                for row in rows {
+                    if let (Some(id), Some(message)) =
+                        (row["media_id"].as_u64(), row["message"].as_str())
                     {
-                        ready.push((id, sha.to_owned()));
+                        problems.insert(id as usize, message.to_owned());
                     }
                 }
             }
-            if let Some(rows) = done.response["blocked"].as_array() {
-                for item in rows {
-                    if let Some(id) = item["media_id"].as_u64() {
-                        problems.insert(
-                            id as usize,
-                            format!(
-                                "{} [{}]",
-                                item["message"].as_str().unwrap_or("请核对图片"),
-                                item["code"].as_str().unwrap_or("unknown")
-                            ),
-                        );
-                    }
-                }
-            }
-            ui.label(format!(
-                "可回收 {} 张，跳过 {} 张。未通过项保留原状。",
-                ready.len(),
-                problems.len()
-            ));
         }
+        if !problems.is_empty() {
+            ui.colored_label(DANGER, format!("{} 张暂不能移入。", problems.len()));
+        }
+        let committing = panel.committing;
+        let checking = !committing && panel.checking();
+        let purging = matches!(panel.inflight, Some((Action::Purge(..), _)));
+        let skipped = !panel.skip.is_empty();
+        let count = images.len();
         egui::ScrollArea::vertical()
             .max_height(270.0)
-            .show(ui, |ui| {
-                for id in &ids {
+            .show_rows(ui, 48.0, images.len(), |ui, range| {
+                for (id, _) in &images[range] {
+                    let id = *id as usize;
                     ui.push_id(id, |ui| {
                         ui.horizontal(|ui| {
                             let (rect, _) =
                                 ui.allocate_exact_size(vec2(66.0, 48.0), Sense::hover());
-                            self.paint_media(ui, rect, *id);
+                            self.paint_media(ui, rect, id);
                             ui.vertical(|ui| {
                                 ui.set_max_width(288.0);
-                                ui.add(egui::Label::new(self.media_name(*id)).truncate());
-                                if let Some(problem) = problems.get(id) {
+                                ui.add(egui::Label::new(self.media_name(id)).truncate());
+                                if let Some(problem) = problems.get(&id) {
                                     ui.colored_label(DANGER, problem);
-                                } else if self.media_review.recycle.preview.is_some() {
-                                    ui.colored_label(MUTED, "可回收");
                                 }
                             });
                             if ui
-                                .add_enabled_ui(!busy, |ui| {
+                                .add_enabled_ui(!committing, |ui| {
                                     icon_button(ui, "close", "跳过此项，不改审核结论", false)
                                 })
                                 .inner
                                 .clicked()
                             {
-                                self.media_review.recycle.skip.insert(*id);
-                                self.media_review.recycle.preview = None;
+                                self.media_review.recycle.skip.insert(id);
                             }
-                        })
+                        });
                     });
                 }
             });
         if let Some(error) = &self.media_review.recycle.error {
             ui.colored_label(DANGER, error);
         }
+        if let Some(note) = &self.media_review.recycle.note {
+            ui.label(RichText::new(note).color(MUTED));
+        }
+        let mut cancel = false;
+        let mut reselect = false;
         ui.horizontal(|ui| {
-            if ui.add_enabled(!busy, egui::Button::new("取消")).clicked() {
-                self.cancel_deletion(return_media);
-                return true;
+            let leave = ui.add_enabled(!committing, egui::Button::new("取消"));
+            cancel = leave.clicked();
+            if skipped {
+                let again = ui.add_enabled(!committing, egui::Button::new("重选"));
+                reselect = again.clicked();
             }
-            if busy {
-                ui.label("正在核验原件与标注…");
-                return false;
-            }
-            if ui.button("重选本批").clicked() {
-                self.media_review.recycle.skip.clear();
-                self.media_review.recycle.preview = None;
-                self.media_review.recycle.error = None;
-                return false;
-            }
-            let plan = self
-                .media_review
-                .recycle
-                .preview
-                .as_ref()
-                .and_then(|p| p.response["plan_sha256"].as_str())
-                .filter(|_| !ready.is_empty())
-                .map(str::to_string);
-            let blocked =
-                self.ingest_active() || self.workflow_active() || self.image_editor.active();
-            let label = if plan.is_some() {
-                format!("确认移入回收站 · {} 张", ready.len())
+            let settle = !committing && !checking;
+            let main = if committing {
+                "正在移入…".to_owned()
+            } else if purging {
+                "正在核验文件…".to_owned()
+            } else if checking {
+                format!("正在检查 {checked}/{count}")
+            } else if ready == 0 {
+                "没有可移入的图片".to_owned()
             } else {
-                "预检本批".to_string()
+                format!("移入回收站 · {ready} 张")
             };
-            if ui
-                .add_enabled(!blocked && current.is_some(), egui::Button::new(label))
-                .on_disabled_hover_text("请等待任务结束，并选择需要审核的图片。")
-                .clicked()
-            {
-                if let Some(action) = current.clone() {
-                    let action = if plan.is_some() {
-                        Action::Hold(ready)
-                    } else {
-                        action
-                    };
-                    self.start_recycle(ui.ctx(), action, plan);
+            let mut moved = false;
+            let mut purge = false;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut button =
+                    ui.add_enabled(settle && ready > 0 && !tasks, egui::Button::new(main));
+                if settle && tasks {
+                    button = button.on_disabled_hover_text("任务进行中，结束后会自动重新检查。");
                 }
+                moved = button.clicked();
+                purge = ui
+                    .add_enabled(
+                        settle && !tasks && count > 0,
+                        egui::Button::new(RichText::new("永久删除…").color(DANGER)),
+                    )
+                    .clicked();
+            });
+            if moved {
+                self.commit_hold(ui.ctx());
             }
-            if ui
-                .add_enabled(
-                    !blocked && current.is_some() && !self.media_review.recycle.busy(),
-                    egui::Button::new(RichText::new("永久删除…").color(DANGER)),
-                )
-                .clicked()
-            {
-                if let Some(Action::Hold(images)) = current {
-                    self.start_recycle(ui.ctx(), Action::Purge(images, false), None);
-                }
+            if purge {
+                self.start_recycle(ui.ctx(), Action::Purge(images.clone(), false), None);
             }
-            false
-        })
-        .inner
+        });
+        if cancel {
+            self.cancel_deletion(return_media);
+            return true;
+        }
+        if reselect {
+            self.media_review.recycle.skip.clear();
+        }
+        false
     }
 
     pub(crate) fn open_recycle(&mut self, ctx: &egui::Context) {

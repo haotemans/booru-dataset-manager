@@ -126,9 +126,9 @@ fn summary(id: i64, report: &Value) -> Value {
     json!({"media_id":id,"image_sha256":report["expected_sha256"],"decision":report["decision"],"reason":report["reason"],"model":report["model"],"recycle":report["recycle"]})
 }
 
-fn validate_ids(ids: &[i64]) -> Result<()> {
+fn validate_ids(ids: &[i64], max: usize) -> Result<()> {
     if ids.is_empty()
-        || ids.len() > MAX
+        || ids.len() > max
         || ids.iter().any(|&id| id <= 0)
         || ids.iter().collect::<BTreeSet<_>>().len() != ids.len()
     {
@@ -136,9 +136,10 @@ fn validate_ids(ids: &[i64]) -> Result<()> {
     }
     Ok(())
 }
-/// Keep the common case to a bounded set query.
-fn check_scope(db: &Connection, ids: &[i64], stage: bool) -> Result<()> {
-    validate_ids(ids)?;
+/// Keep the common case to a bounded set query. A person's own scope settles
+/// its pair relations when it commits instead of being sent back for review.
+fn check_scope(db: &Connection, ids: &[i64], stage: bool, human: bool) -> Result<()> {
+    validate_ids(ids, MAX)?;
     let ids = storage(serde_json::to_string(ids))?;
     let active:bool=storage(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_work WHERE media_id IN (SELECT value FROM json_each(?1))
@@ -152,26 +153,41 @@ fn check_scope(db: &Connection, ids: &[i64], stage: bool) -> Result<()> {
         ));
     }
     if stage {
-        let linked:bool=storage(db.query_row(
-            "WITH scope AS (SELECT value FROM json_each(?1))
+        if !human {
+            let linked:bool=storage(db.query_row(
+                "WITH scope AS (SELECT value FROM json_each(?1))
              SELECT EXISTS(SELECT 1 FROM duplicate_candidates WHERE first_id IN scope OR second_id IN scope)
              OR EXISTS(SELECT 1 FROM agent_reviews WHERE survivor_id IN scope)",
-            [&ids],|r|r.get(0)))?;
-        if linked {
-            return Err(feedback(
-                "invalid_transition",
-                "存在相似图或保留图关联，请先复核配对。",
-                None,
-            ));
+                [&ids],|r|r.get(0)))?;
+            if linked {
+                return Err(feedback(
+                    "invalid_transition",
+                    "存在相似图或保留图关联，请先复核配对。",
+                    None,
+                ));
+            }
         }
         let datasets:bool=storage(db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='virtual_dataset_members')",[],|r|r.get(0)))?;
         if datasets && storage(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM virtual_dataset_members WHERE media_id IN (SELECT value FROM json_each(?1)))",
-            [&ids], |r|r.get::<_,bool>(0)))? {
-            return Err(feedback("invalid_transition","仍在虚拟数据集中，请先核对成员关系。",None));
+            [&ids], |r|r.get::<_,bool>(0))? {
+            return Err(feedback("invalid_transition","已加入数据集，请先移出数据集。",None));
         }
     }
     Ok(())
+}
+
+/// An ordinary final rejection that needs no person to vouch for it.
+fn final_reject(report: &Value, id: i64, sha: &str) -> bool {
+    report["media_id"] == id
+        && report["stage"] == "final"
+        && report["decision"] == "reject"
+        && report["proposed_decision"] == "reject"
+        && report["expected_sha256"] == sha
+        && report["crop_candidate"] == false
+        && report["model"].is_string()
+        && report["human_override"].is_null()
+        && report["reason"].is_string()
 }
 
 fn inspect(
@@ -182,16 +198,34 @@ fn inspect(
     desktop_sha: Option<&str>,
 ) -> Result<(Value, String)> {
     let db = &repo.connection;
+    let human = desktop_sha.is_some();
     let decision = if stage { "reject" } else { "recycled" };
     let media = repo.media_by_id(id)?.ok_or_else(conflict)?;
-    if desktop_sha.is_some_and(|s| s != media.sha256)
-        || storage(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM deletion_journal WHERE media_id=?1)",
-            [id],
-            |r| r.get::<_, bool>(0),
-        ))?
-    {
-        return Err(conflict());
+    if desktop_sha.is_some_and(|s| s != media.sha256) {
+        return Err(if human {
+            feedback("stale_image", "图片版本已改变，请刷新后重试。", None)
+        } else {
+            conflict()
+        });
+    }
+    if storage(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM deletion_journal WHERE media_id=?1)",
+        [id],
+        |r| r.get::<_, bool>(0),
+    ))? {
+        return Err(if human {
+            feedback(
+                "recovery_required",
+                "图片有中断的删除记录，请先处理挂起。",
+                None,
+            )
+        } else {
+            conflict()
+        });
+    }
+    // A batch never touches what its owner approved.
+    if human && media.keep {
+        return Err(feedback("approved", "已通过，未改动。", None));
     }
     let record: Option<(String, String, String, bool)> = storage(
         db.query_row(
@@ -203,9 +237,18 @@ fn inspect(
         .optional(),
     )?;
     let (sha, report) = match record {
-        Some((sha, raw, current, false)) => {
-            let mut report: Value = storage(serde_json::from_str(&raw))?;
-            if current != decision {
+        Some((sha, raw, current, linked)) => {
+            let previous: Value = storage(serde_json::from_str(&raw))?;
+            let mut report = previous.clone();
+            // A person's rejection is final for anything they have not approved:
+            // pair choices, deferrals and other conclusions all yield to it.
+            let ordinary = !linked
+                && (desktop::human_report(&report) || final_reject(&report, id, &sha));
+            if human && stage && current != "recycled" && !(current == decision && ordinary) {
+                let mut own = desktop::human_rejection(id, &media.sha256);
+                desktop::carry_previous(&mut own, &previous);
+                (media.sha256.clone(), own)
+            } else if current != decision || linked {
                 // The human may reconsider their own earlier restoration. Never
                 // relabel an Agent defer, special-use or identity conflict.
                 if !stage
@@ -216,22 +259,17 @@ fn inspect(
                     return Err(conflict());
                 }
                 report["decision"] = json!("reject");
+                (sha, report)
+            } else {
+                (sha, report)
             }
-            (sha, report)
         }
-        None if stage && desktop_sha.is_some() => (
+        None if stage && human => (
             media.sha256.clone(),
             desktop::human_rejection(id, &media.sha256),
         ),
         _ => return Err(conflict()),
     };
-    if media.keep && desktop_sha.is_some() {
-        return Err(feedback(
-            "invalid_transition",
-            "已通过，若要改判请打开图片按 S。",
-            None,
-        ));
-    }
     if media.keep
         || report["media_id"] != id
         || report["stage"] != "final"
@@ -250,9 +288,9 @@ fn inspect(
     {
         return Err(conflict());
     }
-    // A deliberate local rejection may quarantine its own edited image.
-    // Never relax the external/automatic flow, and still verify the bytes below.
-    if stage && !(desktop_sha.is_some() && desktop::human_report(&report)) && (media.edit.is_some() || !media.character_override.is_empty() || storage(db.query_row(
+    // A person decides by looking at the image, so an edit or an annotation is
+    // never a reason to refuse them. The external flow still protects them.
+    if stage && !human && (media.edit.is_some() || !media.character_override.is_empty() || storage(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM text_artifacts WHERE media_id=?1 AND is_current=1
             AND (reviewed=1 OR provenance!='local-normalization-v1'))
          OR EXISTS(SELECT 1 FROM media_quality WHERE media_id=?1 AND coalesce(provenance,'{}')!='{}')",
@@ -399,7 +437,8 @@ fn run(
             .collect(),
     };
     let partial = explain && !write && stage && desktop.is_some();
-    let scope = check_scope(&tx, &ids, stage);
+    let human = desktop.is_some();
+    let scope = check_scope(&tx, &ids, stage, human);
     let individual = partial
         && matches!(
             &scope,
@@ -418,7 +457,7 @@ fn run(
         let desktop_sha = desktop.map(|items| items[index].1.as_str());
         let item = (|| {
             if individual {
-                check_scope(&tx, &[*id], stage)?;
+                check_scope(&tx, &[*id], stage, human)?;
             }
             inspect(
                 &repo,
@@ -476,6 +515,21 @@ fn run(
             ))?);
         }
         let restore_sql = guard::before(&tx, stage)?;
+        if stage && human {
+            // A person's rejection settles its relations. Nothing may point at
+            // a held image, and no pair of theirs waits for a decision.
+            for (id, _) in &rows {
+                storage(tx.execute(
+                    "DELETE FROM duplicate_candidates WHERE first_id=?1 OR second_id=?1",
+                    [id],
+                ))?;
+                storage(tx.execute(
+                    "UPDATE agent_reviews SET survivor_id=NULL,survivor_sha256=NULL
+                     WHERE survivor_id=?1 AND decision<>'recycled'",
+                    [id],
+                ))?;
+            }
+        }
         let now = jobs::now();
         for (id, report) in &mut rows {
             if stage {
