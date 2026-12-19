@@ -1,3 +1,17 @@
+mod deletion_receipt;
+pub use deletion_receipt::{PhysicalDeletionReceipt, VolumeObservation};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeletionCheckPhase {
+    /// No new journal row exists yet.
+    BeforeIntent,
+    /// The exact row created by this invocation exists; no media has been moved or deleted.
+    BeforeCommit,
+}
+
+type DeletionVerifier<'a> =
+    dyn Fn(&SqliteCatalog, &StoredMedia, DeletionCheckPhase) -> Result<(), IngestError> + 'a;
+
 mod private_visual;
 use crate::{catalog::SqliteCatalog, ingest::storage};
 use bdm_domain::{
@@ -1120,10 +1134,85 @@ impl SqliteCatalog {
         survivor: Option<i64>,
         reason: &str,
     ) -> Result<(), IngestError> {
+        self.delete_media_locked_measured(ids, survivor, reason)
+            .map(drop)
+    }
+
+    /// Native callers must already hold the existing media lock and trusted approval.
+    /// Only a completely successful call returns a receipt. An error must never
+    /// be interpreted as zero removals, authorization to retry, or permission to
+    /// sweep unknown recovery directories.
+    pub(crate) fn delete_media_locked_measured(
+        &mut self,
+        ids: &BTreeSet<i64>,
+        survivor: Option<i64>,
+        reason: &str,
+    ) -> Result<PhysicalDeletionReceipt, IngestError> {
+        self.delete_media_locked_measured_impl(ids, survivor, reason, None)
+    }
+
+    /// Reserved for trusted native delegation: one frozen item, no survivor
+    /// rewrite. The verifier reads on this connection inside an IMMEDIATE
+    /// transaction, twice. It must not issue a nested transaction or write or
+    /// perform external actions. The caller must hold the cross-process media lock.
+    pub(crate) fn delete_media_locked_measured_checked(
+        &mut self,
+        ids: &BTreeSet<i64>,
+        survivor: Option<i64>,
+        reason: &str,
+        verify: impl Fn(&SqliteCatalog, &StoredMedia, DeletionCheckPhase) -> Result<(), IngestError>,
+    ) -> Result<PhysicalDeletionReceipt, IngestError> {
+        crate::agent::AgentService::require_rejected_cleanup()?;
+        if ids.len() != 1 || survivor.is_some() {
+            return Err(IngestError::Integrity);
+        }
+        self.delete_media_locked_measured_impl(ids, survivor, reason, Some(&verify))
+    }
+
+    fn delete_media_locked_measured_impl(
+        &mut self,
+        ids: &BTreeSet<i64>,
+        survivor: Option<i64>,
+        reason: &str,
+        verify: Option<&DeletionVerifier<'_>>,
+    ) -> Result<PhysicalDeletionReceipt, IngestError> {
+        use rusqlite::{Transaction, TransactionBehavior::Immediate};
+        fn no_unrelated_intents(
+            db: &rusqlite::Connection,
+            own: Option<i64>,
+        ) -> Result<(), IngestError> {
+            // Overwrite journal is intentionally lazy; abstain from creating it
+            // as part of checking a fresh catalog or running a fixed scope.
+            let has_overwrites: bool = storage(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='overwrite_journal')",
+                [],
+                |row| row.get(0),
+            ))?;
+            let overwrite_pending = has_overwrites
+                && storage(db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM overwrite_journal)",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                ))?;
+            let delete_pending: bool = storage(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM deletion_journal WHERE ?1 IS NULL OR media_id<>?1)",
+                [own],
+                |row| row.get(0),
+            ))?;
+            if overwrite_pending || delete_pending {
+                return Err(IngestError::Integrity);
+            }
+            Ok(())
+        }
         for id in ids.iter().copied().chain(survivor) {
             crate::agent::recycle::require_active(&self.connection, id)?;
         }
-        self.recover_overwrites_locked()?;
+        if verify.is_some() {
+            // Do not let a scoped delegated operation replay other edits.
+            no_unrelated_intents(&self.connection, None)?;
+        } else {
+            self.recover_overwrites_locked()?;
+        }
         let all = ids
             .iter()
             .map(|id| self.media_by_id(*id)?.ok_or(IngestError::Storage))
@@ -1134,9 +1223,13 @@ impl SqliteCatalog {
         if ids.is_empty() || survivor.is_some_and(|id| ids.contains(&id)) {
             return Err(IngestError::Storage);
         }
+        let mut accounting = deletion_receipt::Recorder::new();
         for item in &all {
             delete_targets(item)?;
             verify_delete_text(&self.connection, item)?;
+            if let Some(originals) = item.path.parent().and_then(Path::parent) {
+                accounting.watch(originals);
+            }
         }
         if retained
             .as_ref()
@@ -1144,34 +1237,49 @@ impl SqliteCatalog {
         {
             return Err(IngestError::Integrity);
         }
-        let tx = storage(
-            self.connection
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
-        )?;
+        let tx = storage(Transaction::new_unchecked(&self.connection, Immediate))?;
         let mut stages = Vec::new();
         for item in &all {
+            if let Some(check) = verify {
+                no_unrelated_intents(&tx, None)?;
+                crate::agent::recycle::require_active(&tx, item.id)?;
+                check(self, item, DeletionCheckPhase::BeforeIntent)?;
+            }
             let nonce: String =
                 storage(tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0)))?;
-            stages.push(deletion_stage(item, &nonce)?);
+            let stage = deletion_stage(item, &nonce)?;
+            let record = storage(serde_json::to_string(&InterruptedDeletion::StagedV2(
+                item.clone(),
+                nonce,
+            )))?;
             storage(tx.execute(
                 "INSERT INTO deletion_journal VALUES(?1,?2)",
-                params![
-                    item.id,
-                    storage(serde_json::to_string(&InterruptedDeletion::StagedV2(
-                        item.clone(),
-                        nonce
-                    )))?
-                ],
+                params![item.id, record],
             ))?;
+            stages.push((stage, record));
         }
         storage(tx.commit())?;
         // Only process this invocation's explicit scope. Never drain other rows.
-        for (item, stage) in all.into_iter().zip(stages) {
+        for (item, (stage, expected_record)) in all.into_iter().zip(stages) {
             let directory = item.path.parent().ok_or(IngestError::Integrity)?;
-            let tx = storage(
-                self.connection
-                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
-            )?;
+            let tx = storage(Transaction::new_unchecked(&self.connection, Immediate))?;
+            if let Some(check) = verify {
+                no_unrelated_intents(&tx, Some(item.id))?;
+                let row: Option<String> = storage(
+                    tx.query_row(
+                        "SELECT metadata FROM deletion_journal WHERE media_id=?1",
+                        [item.id],
+                        |row| row.get(0),
+                    )
+                    .optional(),
+                )?;
+                if row.as_deref() != Some(expected_record.as_str()) {
+                    return Err(IngestError::Integrity);
+                }
+                // This is the last safe point before flags, rows or files are changed.
+                // Keep the matching intent held if a guard now refuses; don't replay.
+                check(self, &item, DeletionCheckPhase::BeforeCommit)?;
+            }
             let files = delete_targets(&item)?;
             verify_delete_text(&tx, &item)?;
             if let Some(keep) = survivor {
@@ -1189,16 +1297,29 @@ impl SqliteCatalog {
                     params![item.id, keep],
                 ))?;
             }
-            storage(tx.execute(
-                "INSERT INTO audit_log(action,metadata) VALUES('delete',?1)",
-                [format!(
-                        "removed={} retained={} reason={reason}",
-                        item.path.display(),
-                        retained.as_ref()
-                            .map(|m| m.path.display().to_string())
-                            .unwrap_or_else(|| "none".into())
-                    )],
-            ))?;
+            if verify.is_some() {
+                // This event becomes visible only with the catalog transaction.
+                // It cannot attest to the separate physical cleanup below.
+                storage(tx.execute(
+                    "INSERT INTO audit_log(action,metadata) VALUES('cleanup_catalog_commit',?1)",
+                    [serde_json::json!({
+                        "media_id":item.id,
+                        "image_sha256":item.sha256,
+                        "physical_cleanup":"pending_unlink",
+                    }).to_string()],
+                ))?;
+            } else {
+                storage(tx.execute(
+                    "INSERT INTO audit_log(action,metadata) VALUES('delete',?1)",
+                    [format!(
+                            "removed={} retained={} reason={reason}",
+                            item.path.display(),
+                            retained.as_ref()
+                                .map(|m| m.path.display().to_string())
+                                .unwrap_or_else(|| "none".into())
+                        )],
+                ))?;
+            }
             let has_agent_work: bool = storage(tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='agent_work')",
                 [],
@@ -1217,13 +1338,19 @@ impl SqliteCatalog {
                 return storage(Err(error));
             }
             for file in files {
-                storage(fs::remove_file(
-                    stage.join(file.file_name().ok_or(IngestError::Integrity)?),
-                ))?;
+                let staged = stage.join(file.file_name().ok_or(IngestError::Integrity)?);
+                let observed_len = staged
+                    .symlink_metadata()
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|m| m.len());
+                storage(fs::remove_file(staged))?;
+                accounting.unlinked(observed_len);
             }
             storage(fs::remove_dir(stage))?;
+            accounting.completed_media();
         }
-        Ok(())
+        Ok(accounting.finish())
     }
     /// Opening a library must not delete files. Freeze pre-V2 intents for review;
     /// retain the original metadata and leave backup/relocation interlocks in force.

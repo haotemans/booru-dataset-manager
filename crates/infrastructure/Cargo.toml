@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+[features]
+# Experimental deletion verification against isolated synthetic fixtures only.
+synthetic-cleanup-tests = []
+
 [dependencies]
 bdm-domain = { path = "../domain" }
 bdm-ports = { path = "../ports" }
@@ -27,6 +31,7 @@ tempfile = "3"
 rmcp = { version = "=3.10.0", default-features = false, features = ["server", "transport-io", "macros"] }
 tokio = { version = "1", features = ["rt", "io-std"] }
 fs2 = "0.4"
+getrandom = "0.3"
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }

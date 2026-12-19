@@ -615,6 +615,21 @@ pub enum Pipeline {
     },
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovedCleanupAction {
+    Status,
+    Advance,
+}
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovedCleanupArgs {
+    pub action: ApprovedCleanupAction,
+    /// Exact one-time-delivered local approval capability. Not a numeric job ID.
+    #[schemars(length(min = 64, max = 64))]
+    pub capability: String,
+}
+
 pub const SCHEMA_OPERATIONS: &[&str] = &[
     "pipeline",
     "quality_scan",
@@ -638,6 +653,7 @@ pub const SCHEMA_OPERATIONS: &[&str] = &[
     "edit_pair",
     "gallery_recipe",
     "recycle",
+    "approved_cleanup",
     "delete_rejected",
     "delete_media",
     "overwrite_media",
@@ -705,6 +721,7 @@ pub fn operation_schema(operation: &str) -> Option<serde_json::Value> {
         "edit_pair" => schema!(super::edit_pair::Command),
         "gallery_recipe" => schema!(super::gallery_recipe::Request),
         "recycle" => schema!(super::recycle::Command),
+        "approved_cleanup" => schema!(ApprovedCleanupArgs),
         "delete_rejected" => schema!(DeleteRejectedArgs),
         "delete_media" => schema!(DeleteMediaArgs),
         "overwrite_media" => schema!(OverwriteMediaArgs),

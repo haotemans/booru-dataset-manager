@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod cleanup;
 mod gallery_handoff;
 mod recipe;
 pub(crate) mod subscriptions;
@@ -33,6 +34,7 @@ pub(crate) struct Board {
     subscriptions: Option<subscriptions::Panel>,
     recipe: Option<recipe::Panel>,
     gallery_handoff: Option<gallery_handoff::Panel>,
+    cleanup: Option<cleanup::Panel>,
     pinned: Option<i64>,
     pending: Option<Receiver<BoardRead>>,
     last: Option<Instant>,
@@ -452,6 +454,15 @@ impl BdmApp {
             self.board = Some(board);
             return;
         }
+        if let Some(panel) = &mut board.cleanup {
+            if !live || panel.show(self, ui) {
+                board.cleanup = None;
+                board.reset();
+                ui.ctx().request_repaint();
+            }
+            self.board = Some(board);
+            return;
+        }
         if let Some(panel) = &mut board.recipe {
             if !live || panel.show(self, ui) {
                 board.recipe = None;
@@ -503,6 +514,17 @@ impl BdmApp {
                         board.control_error = Some(message.into());
                         refresh = true;
                     }
+                }
+            }
+            if live
+                && !crate::paths::viewing_received_catalog()
+                && ui
+                    .add_enabled(board.manual.is_none(), egui::Button::new("清理授权"))
+                    .clicked()
+            {
+                match cleanup::Panel::open(self, ui.ctx()) {
+                    Ok(panel) => board.cleanup = Some(panel),
+                    Err(message) => board.control_error = Some(message.into()),
                 }
             }
             if live

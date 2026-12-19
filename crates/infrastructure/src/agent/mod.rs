@@ -1,6 +1,7 @@
 //! Local stdio MCP adapter. The client supplies the vision/reasoning model.
 mod admission;
 mod changes;
+mod cleanup_gate;
 mod collection_scope;
 mod composite;
 pub mod contract;
@@ -24,7 +25,7 @@ mod vision;
 pub use edit_pair::isolated_edit_output;
 pub use service::{AgentService, ServiceReply};
 pub use state::{snapshot, AgentSnapshot, CatalogObserver};
-pub use tools::DeletionReview;
+pub use tools::{CleanupReview, DeletionReview};
 pub use vision::dispatch::{VisionOutcome, VisionTelemetry};
 #[cfg(test)]
 mod tests;
@@ -226,6 +227,7 @@ fn operation_tool(operation: &str) -> &'static str {
         "edit_pair" => "bdm_edit_pair",
         "gallery_recipe" => "bdm_gallery_recipe",
         "recycle" => "bdm_recycle",
+        "approved_cleanup" => "bdm_approved_cleanup",
         "delete_rejected" => "bdm_delete_rejected",
         "delete_media" => "bdm_delete_media",
         "overwrite_media" => "bdm_overwrite_media",
@@ -622,6 +624,17 @@ impl AgentServer {
     )]
     async fn bdm_recycle(&self, Parameters(args): Parameters<recycle::Command>) -> CallToolResult {
         self.execute_operation("recycle".into(), json!(args)).await
+    }
+
+    #[tool(
+        description = "Read or advance one exact local permanent-cleanup grant already approved in the desktop by the user. Requires the issued opaque capability; advance also requires ordinary write access. Does not grant authority or accept targets."
+    )]
+    async fn bdm_approved_cleanup(
+        &self,
+        Parameters(args): Parameters<ApprovedCleanupArgs>,
+    ) -> CallToolResult {
+        self.execute_operation("approved_cleanup".into(), json!(args))
+            .await
     }
 
     #[tool(

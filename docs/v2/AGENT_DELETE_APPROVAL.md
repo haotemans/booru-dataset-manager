@@ -33,3 +33,31 @@ cargo test --offline --locked -p bdm-agent --test delete_gate
 ```
 
 除了验证 CLI 与 stdio MCP 均拒绝自批，还应验证可写会话下真实合成文件保持不变、拒绝审计上限、先后发生的标签修改、来源增加、集合移除、取消拒绝、租约占用、过期与跨会话失效。原有直接删除、重复项保留和已完成任务后的删除成功用例必须先经历未授权拒绝，再经受信任宿主显式复核，最后检查数据库和文件状态。
+
+## V6.1 独立授权：只清理已经最终拒绝的固定清单
+
+**实验功能，普通构建默认关闭。** GUI 不能预检签发或批准清理，「本机执行下一项」也不例外；CLI/MCP 的 `advance` 返回 `cleanup_disabled`，即使有旧授权、有效能力及普通写权限。该门在可信入口和 scoped 删除内核生效，不能靠环境变量、CLI 参数或变更路径打开。只读状态和原生撤销仍可用；旧的人工清理与回收站不受影响。
+
+上面的旧工具仍拒绝自行审批。Agent 工作台另有「清理授权」：从同一真实图库明确选择 1–64 个 Agent 最终拒绝项，先核对图片和将涉及的托管文件，再由本地用户单独确认。确认只保存有绝对期限的授权，不执行删除。GUI 默认授权 15 分钟，底层上限一小时。可通过工作台撤销或查看最近授权，重启不会重新挑选图片或重置期限。
+
+自主推进只接受本地审批发出的 256 位随机能力，不接受目标列表、清理配方、路径或新的审批。能力值只在签发时返回，持久化只保留摘要；无需把密钥放到命令行或日志。CLI 走 `bdm approved_cleanup … --input -`；MCP 走 `bdm_approved_cleanup`。输入为 `{"action":"status|advance","capability":"<本地签发值>"}`，其中 action 选其一。advance 需要常规写权限且一次只处理一个成员；旧 delete_media / delete_rejected 的布尔确认仍不能进行任何删除。现有普通 MCP 宿主启动行为不变；新的 cleanup 操作与专用 CLI 启动均用不自动回放旧写入的元数据连接。
+
+清单拒绝已回收、已保留、未最终拒绝、共享来源/托管硬链接、受保护训练集、重复关系、编辑/人工文字及未完成任务。本地导入必须是现有无来源行标记；来源站导入须恰有一个主来源，多个集合一律保护。清理本地导入的托管副本不触及原导入文件。每个 64 MiB 图像和短侧车的哈希读取在文件句柄上有界，整个预检最多读取 512 MiB 的指定文件。原图与受控文件的身份和版本都在删除日志的两次事务边界重新核对。不扫描图库来追加候补，不代替原有回收站，不运行模型/联网。兼容普通 BDM 客户端的本机竞争保护，不是针对同一 OS 用户故意改写 SQLite 或并发替换整个文件系统命名空间的沙箱。
+
+只有实际完成经授权的全部 unlink 才记录完成，报告真实文件项数、可观测逻辑字节和单独的卷级空闲/配额变化，不把卷变化当作该任务必然腾出的空间。目录数据库提交的审计只标记等待 unlink；经过核验的物理回执单独记录，失败或中断不会留下旧式已删除记录。这个验证不能证明两个独立 SQLite 目录没有同时引用同一文件树。这是发布和启用的安全阻断；在拥有关系、残余恢复与 Windows 等平台验收完成前，不得对真实图库启用这一功能，无论是手动推进还是无人值守。崩溃、部分 unlink 或未能保存回执时，该成员记为待复核，剩余成员不启动；即使 DB 媒体行已经消失，也不自行扫尾或推断空间。撤销后仍保留这些历史审计。此增量不提供自动清理已失联的 staging 残余或对其进行无人值守恢复；需要独立的精确残余登记和验证。
+
+### 默认关闭与隔离正例的验证分别执行
+
+普通构建验证新路径拒绝及旧外部工具仍拒绝：
+
+```sh
+cargo test --offline --locked -p bdm-infrastructure --lib deletion
+cargo test --offline --locked -p bdm-agent --test approved_cleanup_cli --test delete_gate
+```
+
+只有在不挂载或访问真实图库的隔离合成环境才可显式启用 `synthetic-cleanup-tests`。它需要 debug assertions，普通 release 配置不可编译此 feature；它不是沙箱，带 feature 的二进制可能删除任何符合规则且已获授权的可访问目录，不得分发、供日常使用或带到真实图库。下面单独运行正例，默认运行忽略的两个传输正例不计通过；真实 unlink 故障回归须以非 root 的 Unix 用户执行。
+
+```sh
+cargo test --offline --locked -p bdm-infrastructure --features synthetic-cleanup-tests --lib deletion
+cargo test --offline --locked -p bdm-agent --features bdm-infrastructure/synthetic-cleanup-tests --test approved_cleanup_cli -- --ignored
+```

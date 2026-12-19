@@ -1621,8 +1621,8 @@ mod duplicates;
 pub(super) use duplicates::{pair, scan};
 
 mod deletion;
-pub use deletion::DeletionReview;
-pub(super) use deletion::{delete_media, delete_rejected};
+pub(super) use deletion::{approved_cleanup, delete_media, delete_rejected};
+pub use deletion::{CleanupReview, DeletionReview};
 
 pub(super) fn overwrite_media(
     repo: &mut SqliteCatalog,

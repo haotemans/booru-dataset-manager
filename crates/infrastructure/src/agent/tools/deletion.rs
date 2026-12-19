@@ -15,6 +15,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod cleanup;
+pub(in crate::agent) use cleanup::dispatch as approved_cleanup;
+pub use cleanup::CleanupReview;
+
 const APPROVAL_TTL: Duration = Duration::from_secs(300);
 const DENIED: &str =
     "Permanent deletion requires a local human review. Neither confirm nor write access is approval.";
