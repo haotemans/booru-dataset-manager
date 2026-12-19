@@ -10,11 +10,11 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     env:
-      BDM_CANDIDATE: 3fe88ef326784146d29f8da9966bb870e7598978
+      BDM_CANDIDATE: 240293a08809947a2b295ddfeb931ee431c95ab1
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 3fe88ef326784146d29f8da9966bb870e7598978
+          ref: 240293a08809947a2b295ddfeb931ee431c95ab1
           persist-credentials: false
       - name: Identify two distinct hosted-runner temporary volumes (no allocation or mapping)
         id: probe
@@ -61,4 +61,4 @@ jobs:
           $rc=$LASTEXITCODE
           $output | ForEach-Object { Write-Host "$_" }
           if ($rc -ne 0 -or !($output -match ('test ' + [regex]::Escape($case) + ' \.\.\. ok'))) { throw 'BLOCKED or failed: the exact named test must actually pass, not just select zero tests' }
-          "PASS: synthetic pair, two distinct logical volume IDs (also asserted from Win32 file handles), exact managed bytes, source-volume recovery file IDs, committed Caption after reopen. Not physical two-disk or Explorer acceptance." >> $env:GITHUB_STEP_SUMMARY
+          "PASS: synthetic pair, two distinct logical volume IDs (also asserted from Win32 file handles), exact managed bytes, source-volume image recovery ID and untouched source TXT identity and bytes, committed Caption after reopen. Not physical two-disk or Explorer acceptance." >> $env:GITHUB_STEP_SUMMARY
