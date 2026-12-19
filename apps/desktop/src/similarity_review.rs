@@ -20,6 +20,7 @@ impl Original {
     fn load(&mut self, ctx: &egui::Context, path: PathBuf) {
         let (sender, receiver) = mpsc::channel();
         let repaint = ctx.clone();
+        let limit = crate::textures::side_limit(ctx);
         std::thread::spawn(move || {
             let decoded = (|| {
                 let mut reader =
@@ -29,8 +30,8 @@ impl Original {
                 reader.limits(limits);
                 let decoded = reader
                     .decode()
-                    .map_err(|_| "无法解码原图".to_owned())?
-                    .to_rgba8();
+                    .map_err(|_| "无法解码原图".to_owned())?;
+                let decoded = crate::textures::fit_side(decoded, limit).to_rgba8();
                 Ok(egui::ColorImage::from_rgba_unmultiplied(
                     [decoded.width() as usize, decoded.height() as usize],
                     decoded.as_raw(),
@@ -47,7 +48,8 @@ impl Original {
         if let Some(receiver) = &self.pending {
             match receiver.try_recv() {
                 Ok(Ok(image)) => {
-                    self.texture = Some(ctx.load_texture(
+                    self.texture = Some(crate::textures::load(
+                        ctx,
                         format!("comparison-original-{id}"),
                         image,
                         egui::TextureOptions::LINEAR,

@@ -293,7 +293,8 @@ impl BdmApp {
             Ok(pixels) => {
                 let size = [pixels.width() as usize, pixels.height() as usize];
                 let color = egui::ColorImage::from_rgba_unmultiplied(size, pixels.as_raw());
-                State::Ready(ctx.load_texture(
+                State::Ready(crate::textures::load(
+                    ctx,
                     "transient-source-original",
                     color,
                     egui::TextureOptions::LINEAR,

@@ -929,7 +929,8 @@ impl BdmApp {
                     self.image_editor.show_preview = true;
                     match pixels {
                         Ok(pixels) => {
-                            self.image_editor.texture = Some(ctx.load_texture(
+                            self.image_editor.texture = Some(crate::textures::load(
+                                ctx,
                                 "inpainting-preview",
                                 pixels,
                                 egui::TextureOptions::LINEAR,

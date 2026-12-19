@@ -29,6 +29,7 @@ mod shared_catalog;
 mod similarity_review;
 mod sources;
 mod tags;
+mod textures;
 mod theme;
 mod thumbnails;
 mod widgets;
