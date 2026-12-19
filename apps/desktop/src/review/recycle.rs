@@ -17,6 +17,7 @@ use std::{
 enum Action {
     Page(i64),
     Hold(Vec<(i64, String)>),
+    Purge(Vec<(i64, String)>, bool),
     RestoreItem(i64),
     RestoreBatch(String),
 }
@@ -32,6 +33,7 @@ pub(crate) struct RecyclePanel {
     preview: Option<Completed>,
     page: Value,
     error: Option<String>,
+    selected: Option<crate::gallery::selection::MediaSelection>,
     skip: std::collections::BTreeSet<usize>,
 }
 
@@ -43,6 +45,7 @@ impl RecyclePanel {
 
 fn run(service: &AgentService, action: Action, plan: Option<String>) -> Result<Completed, String> {
     let output=match &action {
+        Action::Purge(items, bin)=>service.desktop_purge(items,*bin,plan.as_deref()).map_err(|e|format!("永久删除核验失败。{e}"))?,
         Action::Page(n) => service.execute("recycle",json!({"action":"list","after_id":n,"limit":24})),
         Action::Hold(items)=> match plan {
             None=>service.preview_desktop_recycle(items),
@@ -63,6 +66,10 @@ fn run(service: &AgentService, action: Action, plan: Option<String>) -> Result<C
 impl BdmApp {
     fn start_recycle(&mut self, ctx: &egui::Context, action: Action, plan: Option<String>) {
         if self.demo || self.is_capture() || self.media_review.recycle.busy() {
+            return;
+        }
+        if matches!(action, Action::Purge(..)) && crate::paths::viewing_received_catalog() {
+            self.media_review.recycle.error = Some("接收的图库为只读。".into());
             return;
         }
         if let Err(e) = self.check_catalog_identity() {
@@ -123,6 +130,19 @@ impl BdmApp {
                 panel.error = Some(e);
             }
             Ok(done) if matches!(done.action, Action::Page(_)) => panel.page = done.response,
+            Ok(done)
+                if matches!(done.action, Action::Purge(..)) && done.response["applied"] == true =>
+            {
+                let count = done.response["items"].as_array().map_or(0, Vec::len);
+                let skipped = done.response["blocked"].as_array().map_or(0, Vec::len);
+                let message = format!("已永久删除 {count} 张，执行时未完成 {skipped} 张。");
+                panel.preview = Some(done);
+                self.log("INFO", &message);
+                self.notify(ctx, &message);
+                if let Err(e) = self.sync_catalog(ctx) {
+                    self.media_review.recycle.error = Some(format!("请重新打开图库。{e}"));
+                }
+            }
             Ok(done) if done.response["applied"] == true => {
                 let held = matches!(done.action, Action::Hold(_));
                 let count = done.response["items"].as_array().map_or(0, Vec::len);
@@ -148,11 +168,126 @@ impl BdmApp {
         false
     }
 
+    fn purge_dialog(&mut self, ui: &mut egui::Ui) -> Option<bool> {
+        let done = self.media_review.recycle.preview.as_ref()?;
+        let Action::Purge(scope, bin) = &done.action else {
+            return None;
+        };
+        let bin = *bin;
+        let applied = done.response["applied"] == true;
+        let items = done.response["items"].as_array()?;
+        let blocked = done.response["blocked"].as_array()?;
+        let bytes: u64 = items
+            .iter()
+            .filter_map(|row| row["files"].as_object())
+            .flat_map(|files| files.values())
+            .filter_map(|entry| entry[0].as_u64())
+            .sum();
+        ui.set_max_width(490.0);
+        if applied {
+            ui.label(format!(
+                "永久删除完成 {} 张 · 未完成或跳过 {} 张",
+                items.len(),
+                scope.len() - items.len()
+            ));
+        } else {
+            ui.colored_label(DANGER,"永久删除不可撤销。受管图片、保留原图、预览和标注文件将从磁盘删除，所有集合都会失去这些图片。若其他图库共用此目录，请先取消并核对。");
+            ui.label(format!(
+                "将删除 {} 张 · 跳过 {} 张",
+                items.len(),
+                blocked.len()
+            ));
+        }
+        ui.label(format!(
+            "文件大小合计 {:.2} MiB，实际释放以磁盘为准。",
+            bytes as f64 / 1048576.0
+        ));
+        egui::ScrollArea::vertical()
+            .max_height(270.0)
+            .show(ui, |ui| {
+                for row in blocked {
+                    ui.colored_label(
+                        DANGER,
+                        format!(
+                            "#{} · {}",
+                            row["media_id"],
+                            row["message"].as_str().unwrap_or_default()
+                        ),
+                    );
+                }
+                for row in items {
+                    let id = row["media_id"].as_u64().unwrap_or_default() as usize;
+                    let name = if bin || applied {
+                        format!("#{id}")
+                    } else {
+                        self.media_name(id)
+                    };
+                    ui.label(format!(
+                        "{name} · {} 个集合{}",
+                        row["collections"],
+                        if row["keep"] == true {
+                            " · 已通过"
+                        } else {
+                            ""
+                        }
+                    ));
+                    ui.label(row["path"].as_str().unwrap_or_default());
+                    if let Some(files) = row["files"].as_object() {
+                        ui.small(files.keys().cloned().collect::<Vec<_>>().join("、"));
+                    }
+                    ui.separator();
+                }
+            });
+        if let Some(reason) = &self.media_review.recycle.error {
+            ui.colored_label(DANGER, reason);
+        }
+        if applied {
+            if ui.button("完成").clicked() {
+                self.media_review.recycle.applied = true;
+                self.media_review.recycle.preview = None;
+                if bin {
+                    self.start_recycle(ui.ctx(), Action::Page(0), None);
+                    return Some(false);
+                }
+                return Some(true);
+            }
+        } else if ui.button("取消永久删除").clicked() {
+            self.media_review.recycle.preview = None;
+        } else if !items.is_empty()
+            && ui
+                .add_enabled(
+                    !self.ingest_active() && !self.workflow_active() && !self.image_editor.active(),
+                    egui::Button::new(
+                        RichText::new(format!("确认永久删除 · {} 张", items.len())).color(DANGER),
+                    ),
+                )
+                .clicked()
+        {
+            let action = done.action.clone();
+            if let Some(tokens) = done.response["plan_sha256"].as_str() {
+                self.start_recycle(ui.ctx(), action, Some(tokens.to_owned()));
+            }
+        }
+        Some(false)
+    }
+
+    pub(crate) fn review_gallery_selection(&mut self) {
+        self.open_deletion_review(None);
+        self.media_review.recycle.selected = Some(self.selected_media.clone());
+    }
     fn hold_scope(&self) -> Option<Action> {
         let items = self
             .pending_deletion
             .iter()
-            .filter(|id| !self.media_review.recycle.skip.contains(id))
+            .filter(|id| {
+                !self.media_review.recycle.skip.contains(id)
+                    && self
+                        .media_review
+                        .recycle
+                        .selected
+                        .as_ref()
+                        .is_none_or(|s| s.contains(id))
+            })
             .take(64)
             .map(|id| self.ingest.stored.get(id).map(|m| (m.id, m.sha256.clone())))
             .collect::<Option<Vec<_>>>()?;
@@ -168,12 +303,23 @@ impl BdmApp {
                 .map(Dialog::Media);
             return true;
         }
-        ui.label("保留原件、来源和标注。可从总览的回收站恢复为待定。");
+        if let Some(close) = self.purge_dialog(ui) {
+            return close;
+        }
+        ui.label("移入回收站可恢复。永久删除会清除磁盘文件。");
         let busy = self.media_review.recycle.busy();
         let ids = self
             .pending_deletion
             .iter()
-            .filter(|id| !self.media_review.recycle.skip.contains(id))
+            .filter(|id| {
+                !self.media_review.recycle.skip.contains(id)
+                    && self
+                        .media_review
+                        .recycle
+                        .selected
+                        .as_ref()
+                        .is_none_or(|s| s.contains(id))
+            })
             .copied()
             .take(64)
             .collect::<Vec<_>>();
@@ -195,7 +341,11 @@ impl BdmApp {
             RichText::new(format!(
                 "本批 {} 张  /  待核对 {} 张 · 每批最多 64 张",
                 ids.len(),
-                self.pending_deletion.len()
+                self.media_review
+                    .recycle
+                    .selected
+                    .as_ref()
+                    .map_or(self.pending_deletion.len(), |s| s.len())
             ))
             .color(MUTED),
         );
@@ -278,7 +428,9 @@ impl BdmApp {
                 return false;
             }
             if ui.button("重选本批").clicked() {
-                self.media_review.recycle = Default::default();
+                self.media_review.recycle.skip.clear();
+                self.media_review.recycle.preview = None;
+                self.media_review.recycle.error = None;
                 return false;
             }
             let plan = self
@@ -301,13 +453,24 @@ impl BdmApp {
                 .on_disabled_hover_text("请等待任务结束，并选择需要审核的图片。")
                 .clicked()
             {
-                if let Some(action) = current {
+                if let Some(action) = current.clone() {
                     let action = if plan.is_some() {
                         Action::Hold(ready)
                     } else {
                         action
                     };
                     self.start_recycle(ui.ctx(), action, plan);
+                }
+            }
+            if ui
+                .add_enabled(
+                    !blocked && current.is_some() && !self.media_review.recycle.busy(),
+                    egui::Button::new(RichText::new("永久删除…").color(DANGER)),
+                )
+                .clicked()
+            {
+                if let Some(Action::Hold(images)) = current {
+                    self.start_recycle(ui.ctx(), Action::Purge(images, false), None);
                 }
             }
             false
@@ -326,6 +489,9 @@ impl BdmApp {
 
     pub(crate) fn recycle_dialog(&mut self, ui: &mut egui::Ui) -> bool {
         self.poll_recycle(ui.ctx());
+        if let Some(close) = self.purge_dialog(ui) {
+            return close;
+        }
         let panel = &mut self.media_review.recycle;
         if let Some(error) = &panel.error {
             ui.colored_label(DANGER, error);
@@ -390,6 +556,17 @@ impl BdmApp {
                                 {
                                     next = Some((Action::RestoreItem(id), None));
                                 }
+                                if ui
+                                    .button(RichText::new("永久删除…").color(DANGER))
+                                    .clicked()
+                                {
+                                    if let Some(sha) = item["image_sha256"].as_str() {
+                                        next = Some((
+                                            Action::Purge(vec![(id, sha.to_owned())], true),
+                                            None,
+                                        ));
+                                    }
+                                }
                                 if ui.button("恢复整批").on_hover_text(batch).clicked() {
                                     next = Some((Action::RestoreBatch(batch.to_string()), None));
                                 }
@@ -409,6 +586,22 @@ impl BdmApp {
                     && ui.button("刷新 / 首页").clicked()
                 {
                     next = Some((Action::Page(0), None));
+                }
+                if !items.is_empty()
+                    && ui
+                        .button(RichText::new("永久删除本页…").color(DANGER))
+                        .clicked()
+                {
+                    let scope = items
+                        .iter()
+                        .filter_map(|item| {
+                            Some((
+                                item["media_id"].as_i64()?,
+                                item["image_sha256"].as_str()?.to_owned(),
+                            ))
+                        })
+                        .collect();
+                    next = Some((Action::Purge(scope, true), None));
                 }
                 if let Some(id) = panel.page["next_after_id"].as_i64() {
                     if ui.button("下一页").clicked() {

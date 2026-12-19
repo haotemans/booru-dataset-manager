@@ -2,6 +2,7 @@
 //! An ordinary final reject is still just a review proposal until explicitly staged.
 mod desktop;
 mod guard;
+pub(crate) mod purge;
 use super::{contract::feedback, jobs, AgentService, ServiceReply};
 use crate::{catalog::SqliteCatalog, ingest::storage, workflows};
 use bdm_ports::IngestError;

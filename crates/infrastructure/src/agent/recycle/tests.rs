@@ -487,3 +487,62 @@ fn desktop_five_rejections_isolate_one_broken_sidecar_and_recheck_before_commit(
         assert!(workflows::matches_working_file(m));
     }
 }
+
+#[test]
+fn desktop_purge_binds_to_files_and_review_and_requires_write_access() {
+    let (mut f, _, m) = fixture();
+    let reader = service(&f, false);
+    let writer = service(&f, true);
+    let scope = [(m.id, m.sha256.clone())];
+    f.repo.reject_from_desktop(m.id, &m.sha256).unwrap();
+    let preview = reader.desktop_purge(&scope, false, None).unwrap().metadata;
+    assert_eq!(preview["items"].as_array().unwrap().len(), 1, "{preview}");
+    let plan = preview["plan_sha256"].as_str();
+    assert!(reader.desktop_purge(&scope, false, plan).is_err());
+    f.repo.set_media_keep(m.id, true).unwrap();
+    let stale = writer.desktop_purge(&scope, false, plan).unwrap().metadata;
+    assert_eq!(stale["blocked"][0]["media_id"], m.id);
+    assert!(m.path.exists());
+    let fresh = reader.desktop_purge(&scope, false, None).unwrap().metadata;
+    let extra = m.path.with_file_name("unrelated.txt");
+    fs::write(&extra, "unrelated").unwrap();
+    let blocked = writer
+        .desktop_purge(&scope, false, fresh["plan_sha256"].as_str())
+        .unwrap()
+        .metadata;
+    assert_eq!(blocked["blocked"][0]["media_id"], m.id);
+    assert!(m.path.exists() && extra.exists());
+    fs::remove_file(extra).unwrap();
+    let ok = writer
+        .desktop_purge(&scope, false, fresh["plan_sha256"].as_str())
+        .unwrap()
+        .metadata;
+    assert_eq!(ok["items"][0]["media_id"], m.id, "{ok}");
+    assert!(!m.path.parent().unwrap().exists());
+    assert!(f.repo.media_by_id(m.id).unwrap().is_none());
+}
+#[test]
+fn desktop_purge_from_bin_skips_stale_item_and_removes_only_confirmed_files() {
+    let (f, _, m) = fixture();
+    let writer = service(&f, true);
+    reject(&writer, &m);
+    ok(&writer, "recycle", preview(&writer, stage(&[m.id])));
+    let scope = [(m.id, m.sha256.clone()), (m.id + 999, m.sha256.clone())];
+    let preview = writer.desktop_purge(&scope, true, None).unwrap().metadata;
+    assert_eq!(preview["items"][0]["media_id"], m.id, "{preview}");
+    assert_eq!(preview["blocked"][0]["media_id"], m.id + 999);
+    assert!(m.path.exists());
+    assert!(f
+        .repo
+        .recycled_media_ids()
+        .unwrap()
+        .contains(&(m.id as usize)));
+    let result = writer
+        .desktop_purge(&scope, true, preview["plan_sha256"].as_str())
+        .unwrap()
+        .metadata;
+    assert_eq!(result["items"][0]["media_id"], m.id, "{result}");
+    assert!(!m.path.exists() && !m.path.with_extension("txt").exists());
+    assert!(f.repo.recycled_media_ids().unwrap().is_empty());
+    assert!(f.repo.held_deletion_ids().unwrap().is_empty());
+}

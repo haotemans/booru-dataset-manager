@@ -599,7 +599,8 @@ impl BdmApp {
                     self.selected_media.clear();
                 }
                 self.gallery_caption_handoff_button(ui);
-                if icon_button(ui, "trash", "移入回收站：先核对清单", false).clicked() {
+                if icon_button(ui, "trash", "移入回收站或永久删除所选图片", false).clicked()
+                {
                     if self.ingest.pages.is_some() {
                         self.pending_deletion
                             .extend(self.selected_media.iter().copied());
@@ -608,7 +609,7 @@ impl BdmApp {
                             self.reject_media(id);
                         }
                     }
-                    self.open_deletion_review(None);
+                    self.review_gallery_selection();
                 }
             }
             self.deletion_queue_button(ui, None);
