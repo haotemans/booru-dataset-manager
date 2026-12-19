@@ -188,6 +188,29 @@ impl SqliteCatalog {
         minimum_short_side: u32,
         flatten: bool,
     ) -> Result<LocalImportPreview, IngestError> {
+        self.preview_local_files_impl(root, paths, minimum_short_side, flatten, false)
+    }
+
+    /// Opt-in, source-preserving training master preview. Shares the bounded
+    /// pixel decoder with commit; actual encoded byte savings are checked at
+    /// publication. This does not authorize a move or a delete.
+    pub fn preview_local_training_masters(
+        &self,
+        root: &Path,
+        paths: &[PathBuf],
+        minimum_short_side: u32,
+    ) -> Result<LocalImportPreview, IngestError> {
+        self.preview_local_files_impl(root, paths, minimum_short_side, false, true)
+    }
+
+    fn preview_local_files_impl(
+        &self,
+        root: &Path,
+        paths: &[PathBuf],
+        minimum_short_side: u32,
+        flatten: bool,
+        training: bool,
+    ) -> Result<LocalImportPreview, IngestError> {
         if !(1..=64).contains(&paths.len()) || !valid_minimum_short_side(minimum_short_side) {
             return Err(IngestError::InvalidMedia);
         }
@@ -202,7 +225,7 @@ impl SqliteCatalog {
         };
         let mut unique = BTreeSet::new();
         for path in paths {
-            if !path.is_absolute() || !path.is_file() {
+            if !path.is_absolute() || !path.is_file() || (training && !present_local_input(path)?) {
                 return Err(IngestError::InvalidMedia);
             }
             let path = storage(fs::canonicalize(path))?;
@@ -237,6 +260,7 @@ impl SqliteCatalog {
                 media_id: None,
                 duplicate_of_index: None,
             };
+            let _source_slot = training.then(training_master::source_slot).transpose()?;
             let source = read_capped_bytes(&item.path).and_then(|bytes| {
                 if let Ok(
                     format @ (image::ImageFormat::Png
@@ -244,7 +268,30 @@ impl SqliteCatalog {
                     | image::ImageFormat::WebP),
                 ) = image::guess_format(&bytes)
                 {
-                    let dims = import_dimensions(&bytes, format)?;
+                    let dims = if training {
+                        training_master::source_dimensions(&bytes, format)?
+                    } else {
+                        import_dimensions(&bytes, format)?
+                    };
+                    let wh = [dims.0, dims.1];
+                    if training && bdm_domain::training::master_downscale_projection(wh).is_some() {
+                        // A matching ordinary archived original may still be
+                        // reused, but an unsupported input cannot be transcoded.
+                        let eligible = match training_master::validate_pixels(
+                            &bytes,
+                            wh,
+                            minimum_short_side,
+                            format,
+                        ) {
+                            Ok(eligible) => eligible,
+                            Err(IngestError::InvalidMedia) => false,
+                            Err(e) => return Err(e),
+                        };
+                        if dims.0.min(dims.1) < minimum_short_side {
+                            return Err(IngestError::InvalidMedia);
+                        }
+                        return Ok((bytes, wh, eligible));
+                    }
                     let reduced = if format == image::ImageFormat::Jpeg {
                         large_jpeg::import_preview(&bytes, dims, minimum_short_side)?
                     } else if format == image::ImageFormat::WebP {
@@ -253,16 +300,16 @@ impl SqliteCatalog {
                         large_png::import_preview(&bytes, dims, minimum_short_side, flatten)?
                     };
                     if reduced.is_some() {
-                        return Ok((bytes, [dims.0, dims.1]));
+                        return Ok((bytes, wh, true));
                     }
                 }
                 let (_, image) = decode_static_image(&bytes, None, minimum_short_side)?;
-                Ok((bytes, [image.width(), image.height()]))
+                Ok((bytes, [image.width(), image.height()], true))
             });
             match source {
                 Err(IngestError::InvalidMedia) => plan.blocked_count += 1,
                 Err(e) => return Err(e),
-                Ok((bytes, dimensions)) => {
+                Ok((bytes, dimensions, eligible)) => {
                     let sha = format!("{:x}", Sha256::digest(&bytes));
                     let md5 = format!("{:x}", Md5::digest(&bytes));
                     item.source_sha256 = Some(sha.clone());
@@ -277,7 +324,22 @@ impl SqliteCatalog {
                     )?;
                     if let Some(id) = existing {
                         let media = self.media_by_id(id)?.ok_or(IngestError::Integrity)?;
-                        if verify_reuse(self, root, &media, &bytes, &sha, &md5).is_ok() {
+                        let master = training
+                            && eligible
+                            && training_master::matches_training_master(
+                                &media,
+                                &storage(std::path::absolute(root))?,
+                                &sha,
+                                &md5,
+                                dimensions,
+                                bytes.len(),
+                            )
+                            && !storage(self.connection.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM deletion_journal WHERE media_id=?1)",
+                                [id],
+                                |row| row.get::<_, bool>(0),
+                            ))?;
+                        if master || verify_reuse(self, root, &media, &bytes, &sha, &md5).is_ok() {
                             item.status = LocalDisposition::ManagedDuplicate;
                             item.media_id = Some(id);
                             plan.duplicate_count += 1;
@@ -285,6 +347,8 @@ impl SqliteCatalog {
                             item.status = LocalDisposition::UnverifiedOriginal;
                             plan.blocked_count += 1;
                         }
+                    } else if !eligible {
+                        plan.blocked_count += 1;
                     } else if let Some(&i) = seen.get(&md5) {
                         if plan.items[i].source_sha256.as_ref() != Some(&sha)
                             || same_bytes(&plan.items[i].path, &bytes).is_err()

@@ -1856,18 +1856,23 @@ pub(super) fn import_local(
         collection_scope::import_target(repo, args.collection_id, args.collection.as_deref())?;
 
     let checked = if planning {
-        let mut plan = repo.preview_local_files_with_policy(
-            &settings.library_root,
-            &validated_paths,
-            minimum_short_side,
-            flatten_transparency,
-        )?;
-        if args.training_master_only {
-            repo.check_training_plan(&mut plan, &settings.library_root, minimum_short_side)?;
-        }
+        let plan = if args.training_master_only {
+            repo.preview_local_training_masters(
+                &settings.library_root,
+                &validated_paths,
+                minimum_short_side,
+            )?
+        } else {
+            repo.preview_local_files_with_policy(
+                &settings.library_root,
+                &validated_paths,
+                minimum_short_side,
+                flatten_transparency,
+            )?
+        };
         let payload = storage(serde_json::to_vec(&(
             if args.training_master_only {
-                "local-import-training-jpeg92-v1"
+                "local-import-training-jpeg92-bounded-v2"
             } else {
                 "local-import-v1"
             },

@@ -1070,6 +1070,7 @@ impl SqliteCatalog {
         if !matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp") || !spec.path.is_file() {
             return Err(IngestError::InvalidMedia);
         }
+        let _source_slot = training.then(training_master::source_slot).transpose()?;
         let bytes = read_capped_bytes(&spec.path)?;
         if expected_source_sha256
             .is_some_and(|expected| expected != format!("{:x}", Sha256::digest(&bytes)))
@@ -1083,7 +1084,11 @@ impl SqliteCatalog {
             image::ImageFormat::WebP => "webp",
             _ => return Err(IngestError::InvalidMedia),
         };
-        let (image_width, image_height) = import_dimensions(&bytes, format)?;
+        let (image_width, image_height) = if training {
+            training_master::source_dimensions(&bytes, format)?
+        } else {
+            import_dimensions(&bytes, format)?
+        };
         let artist = canonical_tag_list(&spec.artist);
         let character = canonical_tag_list(&spec.character);
         let general = canonical_tag_list(&spec.general_tags);
@@ -1169,6 +1174,7 @@ impl SqliteCatalog {
         if !publication::present(&original, false)? {
             return Err(IngestError::Integrity);
         }
+        let _source_slot = training.then(training_master::source_slot).transpose()?;
         let bytes = read_capped_bytes(&original)?;
         if post.file_size != 0 && bytes.len() as u64 != post.file_size {
             return Err(IngestError::InvalidMedia);
