@@ -304,7 +304,84 @@ fn gallery_recipe_all_kept_has_no_visible_page_dependency() {
     click(&mut f, &ctx, "全部已保留");
     click(&mut f, &ctx, "预检配方");
     assert!(std::fs::read_dir(&dest).unwrap().next().is_none());
-    click(&mut f, &ctx, "确认分批导出并冻结");
+    // Take a bounded, best-effort snapshot while the fixture is still alive.
+    // This is diagnostic only: keep the existing wait/receipt assertions and
+    // rethrow the original failure. Never print paths, filenames or contents.
+    let export = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        click(&mut f, &ctx, "确认分批导出并冻结");
+    }));
+    if let Err(failure) = export {
+        if !failure
+            .downcast_ref::<String>()
+            .is_some_and(|message| message.starts_with("dataset worker stalled;"))
+        {
+            std::panic::resume_unwind(failure);
+        }
+        fn file_count(dir: &std::path::Path, prefix: &str, extension: &str) -> usize {
+            std::fs::read_dir(dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .take(32)
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| {
+                    entry.file_type().is_ok_and(|kind| kind.is_file())
+                        && entry.file_name().to_string_lossy().starts_with(prefix)
+                        && entry.path().extension().is_some_and(|ext| ext == extension)
+                })
+                .count()
+        }
+
+        fn part_milestones(part: &std::path::Path, kind: &'static str) {
+            let images = part.join("images");
+            let receipts = images.join(".bdm-manifests");
+            let snapshot = part.join("snapshot");
+            eprintln!(
+                "recipe part milestones: kind={kind} images={} texts={} image_receipts={} index={} index_receipt={} snapshot_objects_started={} snapshot_manifests={} recipe_receipts={} part_receipt={}",
+                file_count(&images, "media_", "png"),
+                file_count(&images, "media_", "txt"),
+                file_count(&receipts, "media_", "json"),
+                images.join("annotations.jsonl").is_file(),
+                receipts.join("annotations-index.json").is_file(),
+                snapshot.join("blobs").is_dir(),
+                file_count(&snapshot.join("snapshots"), "", "jsonl"),
+                file_count(&snapshot, "recipe-", "json"),
+                part.join("part.json").is_file(),
+            );
+        }
+
+        let staged: Vec<_> = std::fs::read_dir(&dest)
+            .ok()
+            .into_iter()
+            .flatten()
+            .take(32)
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    && entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".bdm-part-")
+            })
+            .take(4)
+            .collect();
+        let promoted = dest.join("part-000000");
+        eprintln!(
+            "recipe export milestones: plan={} export_lock={} staged_count={} promoted={} final_manifest={}",
+            dest.join("plan.json").is_file(),
+            dest.join(".bdm-export-lock").is_file(),
+            staged.len(),
+            promoted.is_dir(),
+            dest.join("manifest.json").is_file(),
+        );
+        for part in staged {
+            part_milestones(&part.path(), "staged");
+        }
+        if promoted.is_dir() {
+            part_milestones(&promoted, "promoted");
+        }
+        std::panic::resume_unwind(failure);
+    }
     let manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dest.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["summary"]["planned"], f.ids.len());
@@ -577,6 +654,14 @@ fn local_intake_budget_contention_preserves_input_and_allows_explicit_retry() {
     );
     click(&mut f, &ctx, "读取同名 .txt 作为本集 Caption");
     click(&mut f, &ctx, "预检");
+    f.app
+        .dataset_panel
+        .as_mut()
+        .unwrap()
+        .intake
+        .as_mut()
+        .unwrap()
+        .trace_confirmation("locked-ledger");
     click(&mut f, &ctx, "确认导入并保留源文件");
     let labels = frame(&mut f, &ctx, vec![]);
     assert!(labels.iter().any(|(s, _)| s == BUSY_NOTICE), "{labels:?}");
@@ -588,6 +673,14 @@ fn local_intake_budget_contention_preserves_input_and_allows_explicit_retry() {
     frame(&mut f, &ctx, vec![]);
     assert_eq!(members(&f, set), (1, vec![])); // releasing the lock is not approval
     click(&mut f, &ctx, "预检");
+    f.app
+        .dataset_panel
+        .as_mut()
+        .unwrap()
+        .intake
+        .as_mut()
+        .unwrap()
+        .trace_confirmation("explicit-retry");
     click(&mut f, &ctx, "确认导入并保留源文件");
     assert_intake_receipt(&mut f, &ctx);
     assert_eq!(members(&f, set).1.len(), 1);

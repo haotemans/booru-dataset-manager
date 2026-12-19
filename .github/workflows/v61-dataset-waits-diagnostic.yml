@@ -1,0 +1,46 @@
+name: V6.1 Windows dataset waits diagnostic
+on:
+  push:
+    branches: ['qa/bdm-v6.1-windows-dataset-waits']
+    paths: ['.github/workflows/v61-dataset-waits-diagnostic.yml']
+permissions:
+  contents: read
+jobs:
+  desktop-dataset-waits:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: Record exact checkout and compile once
+        shell: pwsh
+        run: |
+          $actual = (git rev-parse HEAD).Trim()
+          if ($actual -ne $env:GITHUB_SHA) { throw "unexpected checkout" }
+          git log -1 --format='%H %T %P'
+          rustc -Vv
+          cargo test --locked -p bdm-desktop --bin bdm-desktop --no-run
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Execute scoped gallery dataset group in three predeclared trials
+        shell: pwsh
+        run: |
+          $env:RUST_BACKTRACE = '1'
+          $group = 'gallery::datasets::tests::'
+          $failed = $false
+          foreach ($round in 1..3) {
+            Write-Host "Trial $round of 3 (not release acceptance)"
+            $log = Join-Path $env:RUNNER_TEMP "dataset-waits-$round.log"
+            cargo test --locked -p bdm-desktop --bin bdm-desktop $group -- --nocapture 2>&1 | Tee-Object -FilePath $log
+            $exitCode = $LASTEXITCODE
+            foreach ($case in 'gallery_recipe_all_kept_has_no_visible_page_dependency','local_intake_budget_contention_preserves_input_and_allows_explicit_retry') {
+              if (-not (Select-String -Path $log -Pattern "test gallery::datasets::tests::${case} \.\.\. (ok|FAILED)" -Quiet)) {
+                Write-Host "Missing verified test result: $case"
+                $failed = $true
+              }
+            }
+            if ($exitCode -ne 0) { $failed = $true }
+          }
+          if ($failed) { throw 'One or more scoped diagnostic trials failed; inspect every trial log.' }

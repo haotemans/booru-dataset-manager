@@ -58,6 +58,25 @@ enum Reply {
     Moved(MoveReceipt),
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct IntakeTrace {
+    label: &'static str,
+    started: std::time::Instant,
+}
+
+#[cfg(test)]
+fn trace_stage(trace: Option<IntakeTrace>, stage: &'static str) {
+    if let Some(trace) = trace {
+        eprintln!(
+            "dataset_intake attempt={} stage={} elapsed_ms={}",
+            trace.label,
+            stage,
+            trace.started.elapsed().as_millis()
+        );
+    }
+}
+
 pub(super) struct Editor {
     target: (i64, i64),
     identity: Option<CatalogIdentity>,
@@ -67,6 +86,8 @@ pub(super) struct Editor {
     #[cfg(target_os = "linux")]
     moving: bool,
     worker: Option<Receiver<Result<Reply, &'static str>>>,
+    #[cfg(test)]
+    trace: Option<IntakeTrace>,
     preview: Option<Plan>,
     #[cfg(target_os = "linux")]
     moved: Option<MoveReceipt>,
@@ -124,6 +145,8 @@ impl Editor {
             #[cfg(target_os = "linux")]
             moved: None,
             worker: None,
+            #[cfg(test)]
+            trace: None,
             preview: None,
             added: None,
             error: None,
@@ -134,6 +157,15 @@ impl Editor {
     }
     pub(super) fn busy(&self) -> bool {
         self.worker.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn trace_confirmation(&mut self, label: &'static str) {
+        self.trace = Some(IntakeTrace {
+            label,
+            started: std::time::Instant::now(),
+        });
+        trace_stage(self.trace, "armed");
     }
 
     fn start(&mut self, app: &mut BdmApp, scope: &Scope, ctx: &egui::Context) {
@@ -164,46 +196,73 @@ impl Editor {
         let repaint = ctx.clone();
         self.error = None;
         let (tx, rx) = mpsc::channel();
+        #[cfg(test)]
+        let trace = self.trace;
+        #[cfg(test)]
+        trace_stage(trace, "spawn_requested");
         if std::thread::Builder::new()
             .name("dataset-intake".into())
             .spawn(move || {
-                let result =
-                    connect_bound(&scope.catalog, identity, plan.is_none()).and_then(|mut db| {
-                        match plan {
-                            #[cfg(target_os = "linux")]
-                            None if moving => db
-                                .preview_dataset_move(
-                                    &scope.library,
-                                    target,
-                                    &path,
-                                    with_txt,
-                                    minimum,
-                                )
-                                .map(|p| Reply::Preview(Plan::Move(p)))
-                                .map_err(message),
-                            None => db
-                                .preview_dataset_image(
-                                    &scope.library,
-                                    target,
-                                    &path,
-                                    with_txt,
-                                    minimum,
-                                    flatten,
-                                )
-                                .map(|p| Reply::Preview(Plan::Copy(p)))
-                                .map_err(message),
-                            #[cfg(target_os = "linux")]
-                            Some(Plan::Move(plan)) => db
-                                .move_dataset_image(plan)
-                                .map(Reply::Moved)
-                                .map_err(message),
-                            Some(Plan::Copy(plan)) => db
-                                .import_dataset_image(plan)
-                                .map(Reply::Added)
-                                .map_err(message),
-                        }
-                    });
-                let _ = tx.send(result);
+                #[cfg(test)]
+                trace_stage(trace, "catalog_connect");
+                let connected = connect_bound(&scope.catalog, identity, plan.is_none());
+                #[cfg(test)]
+                trace_stage(
+                    trace,
+                    if connected.is_ok() {
+                        "catalog_ready"
+                    } else {
+                        "catalog_refused"
+                    },
+                );
+                let result = connected.and_then(|mut db| match plan {
+                    #[cfg(target_os = "linux")]
+                    None if moving => db
+                        .preview_dataset_move(&scope.library, target, &path, with_txt, minimum)
+                        .map(|p| Reply::Preview(Plan::Move(p)))
+                        .map_err(message),
+                    None => db
+                        .preview_dataset_image(
+                            &scope.library,
+                            target,
+                            &path,
+                            with_txt,
+                            minimum,
+                            flatten,
+                        )
+                        .map(|p| Reply::Preview(Plan::Copy(p)))
+                        .map_err(message),
+                    #[cfg(target_os = "linux")]
+                    Some(Plan::Move(plan)) => db
+                        .move_dataset_image(plan)
+                        .map(Reply::Moved)
+                        .map_err(message),
+                    Some(Plan::Copy(plan)) => {
+                        #[cfg(test)]
+                        trace_stage(trace, "import_copy");
+                        let result = db.import_dataset_image(plan);
+                        #[cfg(test)]
+                        trace_stage(
+                            trace,
+                            match &result {
+                                Ok(_) => "import_committed",
+                                Err(IngestError::DatabaseBusy) => "import_database_busy",
+                                Err(_) => "import_refused",
+                            },
+                        );
+                        result.map(Reply::Added).map_err(message)
+                    }
+                });
+                let _sent = tx.send(result);
+                #[cfg(test)]
+                trace_stage(
+                    trace,
+                    if _sent.is_ok() {
+                        "result_sent"
+                    } else {
+                        "receiver_dropped"
+                    },
+                );
                 repaint.request_repaint();
             })
             .is_ok()
@@ -211,6 +270,8 @@ impl Editor {
             self.worker = Some(rx);
             ctx.request_repaint();
         } else {
+            #[cfg(test)]
+            trace_stage(self.trace.take(), "spawn_failed");
             self.error = Some("后台任务未能启动。");
         }
     }
@@ -265,6 +326,8 @@ impl Editor {
                     return false;
                 }
                 Err(TryRecvError::Disconnected) => {
+                    #[cfg(test)]
+                    trace_stage(self.trace.take(), "ui_disconnected");
                     self.error =
                         Some("任务中断，请核对训练集、原路径和 .bdm-intake-* 恢复目录后再试。")
                 }
@@ -274,6 +337,8 @@ impl Editor {
                 #[cfg(target_os = "linux")]
                 Ok(Ok(Reply::Moved(receipt))) => self.moved = Some(receipt),
             }
+            #[cfg(test)]
+            trace_stage(self.trace.take(), "ui_received");
             self.worker = None;
         }
         #[cfg(target_os = "linux")]
