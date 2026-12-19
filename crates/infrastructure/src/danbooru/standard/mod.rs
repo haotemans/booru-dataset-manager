@@ -7,6 +7,7 @@ use std::{io::Read, path::Path, time::Duration};
 use thiserror::Error;
 mod display_names;
 mod lookup;
+pub(crate) use lookup::ExactVisual;
 pub use lookup::{Lookup, Record};
 #[cfg(test)]
 mod tests;
@@ -128,12 +129,27 @@ impl Dictionary {
         steps: usize,
         full: bool,
         stop: &std::sync::atomic::AtomicBool,
-        mut progress_cb: impl FnMut(Progress),
+        progress_cb: impl FnMut(Progress),
     ) -> Result<Progress> {
         if !(1..=1024).contains(&steps) {
             return invalid("单次同步限 1–1024 步。");
         }
-        let mut source = Official(DanbooruProvider::new(None)?);
+        self.sync_session_with_feed(
+            steps,
+            full,
+            stop,
+            &mut Official(DanbooruProvider::new(None)?),
+            progress_cb,
+        )
+    }
+    fn sync_session_with_feed(
+        &mut self,
+        steps: usize,
+        full: bool,
+        stop: &std::sync::atomic::AtomicBool,
+        source: &mut impl Feed,
+        mut progress_cb: impl FnMut(Progress),
+    ) -> Result<Progress> {
         let mut p = self.progress()?;
         for i in 0..steps {
             if stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -141,8 +157,12 @@ impl Dictionary {
             }
             if i > 0 {
                 source.pause();
+                // The user may press Pause while pacing, with no page in flight.
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
             }
-            p = self.run(1, full, &mut source)?;
+            p = self.run(1, full, source)?;
             progress_cb(p);
             if p.stream == 3 {
                 break;

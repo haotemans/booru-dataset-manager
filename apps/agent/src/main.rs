@@ -23,6 +23,7 @@ Read-only remote: remote-read --host bdm-ALIAS --input FILE|- [--output ABS_JPEG
   See docs/integrations/REMOTE_READ.md for server roots, offline piping and cursor recovery.
 Read-only: changes (one page), watch (JSONL stream); same --input {\"after\":0,\"limit\":64}.
 Catalog health: catalog_health scans SQLite metadata on request (no image reads).
+Read-only: validate_visual_tags checks supplied terms against local evidence and the published dictionary.
 Offline dataset partition (no database required): bdm dataset-split --input FILE|-
 Danbooru standard dictionary: bdm standard-tags status|lookup|sync|abandon --root ABS_APP_DIR [--name TAG | --pages 1..32] [--full] [--allow-writes]
 Offline training recipe (no database required): bdm dataset-recipe --recipe FILE --manifest FILE
@@ -195,7 +196,10 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     };
     // Read-only diagnostics never create auxiliary tables or make recovery writes, even
     // when the caller passes a shared set of write-enabled CLI flags.
-    let diagnostic = matches!(operation.as_str(), "changes" | "watch" | "catalog_health");
+    let diagnostic = matches!(
+        operation.as_str(),
+        "changes" | "watch" | "catalog_health" | "validate_visual_tags"
+    );
     let service = if recipe_input
         .as_ref()
         .is_some_and(|i| i.get("dataset").is_some())

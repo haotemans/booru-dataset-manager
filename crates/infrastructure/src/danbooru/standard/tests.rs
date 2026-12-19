@@ -41,6 +41,57 @@ impl Feed for Mock {
     }
 }
 #[test]
+fn stopping_during_pacing_never_requests_or_commits_a_second_page() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct PauseDuringWait<'a> {
+        inner: Mock,
+        stop: &'a AtomicBool,
+    }
+    impl Feed for PauseDuringWait<'_> {
+        fn page(&mut self, stream: usize, before: i64, since: i64) -> Result<(i64, Vec<u8>)> {
+            self.inner.page(stream, before, since)
+        }
+        fn pause(&self) {
+            // Deterministically set the same signal as the GUI during pacing,
+            // rather than depending on real sleep or network timing.
+            self.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let t = tempfile::tempdir().unwrap();
+    let mut d = Dictionary::open(t.path(), true).unwrap();
+    let stop = AtomicBool::new(false);
+    let mut feed = PauseDuringWait {
+        inner: Mock::default(),
+        stop: &stop,
+    };
+    let mut events = Vec::new();
+    let stopped = d
+        .sync_session_with_feed(8, false, &stop, &mut feed, |p| events.push(p))
+        .unwrap();
+    assert!(
+        stop.load(Ordering::Relaxed),
+        "the test exercised the pacing wait"
+    );
+    assert_eq!(feed.inner.calls, [(0, FIRST, 0)]);
+    assert_eq!(events, [stopped]);
+    assert_eq!(
+        (stopped.stream, stopped.before_id, stopped.staged_rows),
+        (0, 7, 2)
+    );
+    assert!(
+        d.lookup("artist").is_err(),
+        "a partial run is not published"
+    );
+    drop(d);
+    let mut reopened = Dictionary::open(t.path(), true).unwrap();
+    assert_eq!(reopened.progress().unwrap(), stopped);
+    reopened.run(16, false, &mut feed.inner).unwrap();
+    assert_eq!(feed.inner.calls[1], (0, 7, 0));
+    assert_eq!(reopened.lookup("alias").unwrap().record.unwrap().tag_id, 8);
+}
+#[test]
 fn interrupted_first_run_is_invisible_reopens_and_publishes_all_three() {
     let t = tempfile::tempdir().unwrap();
     let mut feed = Mock::default();

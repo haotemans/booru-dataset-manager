@@ -333,6 +333,13 @@ impl AgentService {
             let _: EmptyArgs = args!(EmptyArgs);
             return super::health::run(&self.connection(true)?);
         }
+        if operation == "validate_visual_tags" {
+            return tools::validate_visual_tags(
+                &self.connection(true)?,
+                &self.settings,
+                args!(ValidateVisualTagsArgs),
+            );
+        }
         let read_only = (operation == "pipeline"
             && matches!(input["action"].as_str(), Some("preview_recipe" | "status")))
             || (operation == "character_repair" && input["apply"] != true)

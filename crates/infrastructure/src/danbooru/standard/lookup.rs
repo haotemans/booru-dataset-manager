@@ -71,3 +71,68 @@ impl Dictionary {
         Ok(self.db.query_row("SELECT e.name FROM entries e JOIN sync s ON e.slot=s.active WHERE s.watermark>0 AND e.stream=0 AND e.remote_id=?",[id],|r|r.get(0)).optional()?)
     }
 }
+
+/// Narrow public evidence for visual-tag preflight, not a tag rewrite.
+pub(crate) enum ExactVisual {
+    Canonical(i64),
+    AliasHistory,
+    Deprecated,
+    NotGeneral,
+    Missing,
+}
+
+impl Dictionary {
+    /// One bounded, consistent read of the currently published generation.
+    /// A spelling with any retained alias history is not exact evidence, even if
+    /// an identically named tag row survives or the alias was retired/deleted.
+    pub(crate) fn exact_visual_tags(
+        &self,
+        keys: &[&str],
+    ) -> Result<Option<(i64, Vec<ExactVisual>)>> {
+        if !(1..=64).contains(&keys.len()) || keys.iter().any(|key| !name_ok(key)) {
+            return invalid("预检仅支持 1–64 个完整标签名。");
+        }
+        let tx = self.db.unchecked_transaction()?;
+        let p = progress(&tx)?;
+        if p.published_since_utc == 0 {
+            return Ok(None);
+        }
+        let terms = {
+            let mut alias = tx.prepare(
+                "SELECT EXISTS(SELECT 1 FROM entries WHERE slot=? AND stream=1 AND name=?)",
+            )?;
+            let mut tag = tx.prepare(
+                "SELECT remote_id, category, deprecated FROM entries WHERE slot=? AND stream=0 AND name=?",
+            )?;
+            let mut terms = Vec::with_capacity(keys.len());
+            for key in keys {
+                let binds = params![p.published_slot, key];
+                let term = if alias.query_row(binds, |r| r.get::<_, bool>(0))? {
+                    ExactVisual::AliasHistory
+                } else {
+                    match tag
+                        .query_row(binds, |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, u8>(1)?,
+                                r.get::<_, bool>(2)?,
+                            ))
+                        })
+                        .optional()?
+                    {
+                        Some((_, _, true)) => ExactVisual::Deprecated,
+                        Some((id, 0, false)) if (1..FIRST).contains(&id) => {
+                            ExactVisual::Canonical(id)
+                        }
+                        Some(_) => ExactVisual::NotGeneral,
+                        None => ExactVisual::Missing,
+                    }
+                };
+                terms.push(term);
+            }
+            terms
+        };
+        tx.commit()?;
+        Ok(Some((p.published_since_utc, terms)))
+    }
+}
