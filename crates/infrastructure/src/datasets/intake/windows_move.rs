@@ -364,9 +364,25 @@ impl SqliteCatalog {
         storage(journal.sync_all())?;
         // Never use remove_file, MoveFileEx(copy_allowed), or rename by path as
         // a fallback. A partial pair remains entirely on the source disk.
-        let moved = bdm_windows_fs::handoff_to_slot(&image, directory, false).and_then(|()| {
+        let moved_image = bdm_windows_fs::handoff_to_slot(&image, directory, false);
+        #[cfg(test)]
+        if let Err(error) = &moved_image {
+            eprintln!(
+                "windows intake: image handoff; OS code {:?}",
+                error.raw_os_error()
+            );
+        }
+        let moved = moved_image.and_then(|()| {
             if let Some((file, _)) = &txt {
-                bdm_windows_fs::handoff_to_slot(file, directory, true)?;
+                let moved_caption = bdm_windows_fs::handoff_to_slot(file, directory, true);
+                #[cfg(test)]
+                if let Err(error) = &moved_caption {
+                    eprintln!(
+                        "windows intake: caption handoff; OS code {:?}",
+                        error.raw_os_error()
+                    );
+                }
+                moved_caption?;
             }
             Ok(())
         });
@@ -390,7 +406,19 @@ impl SqliteCatalog {
             }
             Ok(())
         };
-        let state = if moved.is_ok() && verified_slots().is_ok() {
+        let verified = moved.is_ok() && {
+            let check = verified_slots();
+            #[cfg(test)]
+            if check.is_err() {
+                eprintln!(
+                    "windows intake: post-handoff slot verification; image={}, caption={}",
+                    recovery_dir.join("source-image").is_file(),
+                    recovery_dir.join("source-caption").is_file()
+                );
+            }
+            check.is_ok()
+        };
+        let state = if verified {
             MoveState::Quarantined
         } else {
             MoveState::RecoveryRequired
@@ -572,11 +600,12 @@ mod tests {
         assert!(f.repo.move_dataset_image(p).is_err());
         assert!(saved.is_file() && source.is_file());
         assert!(f.repo.list_media().unwrap().is_empty());
-        assert!(!fs::read_dir(source.parent().unwrap()).unwrap().any(|e| e
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with(".bdm-intake-")));
+        assert!(!fs::read_dir(source.parent().unwrap()).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".bdm-intake-")
+        }));
     }
 
     #[test]
@@ -597,9 +626,10 @@ mod tests {
             b"unrelated layered source that shares this caption",
         )
         .unwrap();
-        assert!(f
-            .repo
-            .preview_dataset_move(&root, (id, 1), &source, true, 1)
-            .is_err());
+        assert!(
+            f.repo
+                .preview_dataset_move(&root, (id, 1), &source, true, 1)
+                .is_err()
+        );
     }
 }
