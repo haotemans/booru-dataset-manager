@@ -582,7 +582,8 @@ mod tests {
         let dir = dirs.last().unwrap();
         let (file, _stamp) = input(&source, true).unwrap();
         fs::write(holding.join("source-image"), "occupant").unwrap();
-        assert!(bdm_windows_fs::handoff_to_slot(&file, dir, false).is_err());
+        let error = bdm_windows_fs::handoff_to_slot(&file, dir, false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error:?}");
         assert!(source.is_file());
         assert_eq!(fs::read(holding.join("source-image")).unwrap(), b"occupant");
     }
