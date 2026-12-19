@@ -1106,7 +1106,12 @@ fn a_list_wider_than_one_batch_moves_with_one_click() {
     let ids: Vec<i64> = (0..70)
         .map(|index| import_sibling(&mut f, 200 + index, (index % 256) as u8).id)
         .collect();
-    f.tick();
+    loop {
+        f.tick();
+        if !f.app.agent_sync.backlog {
+            break;
+        }
+    }
     for id in &ids {
         f.app.reject_media(*id as usize);
     }

@@ -659,9 +659,9 @@ fn a_persons_rejection_settles_pairs_and_yields_only_to_approval() {
     );
     assert_eq!(relations(&f), (0, 0));
     // What the person replaced stays as evidence of their decision.
-    let report = f.repo.agent_review_value(twin.id).unwrap().unwrap();
-    assert_eq!(report["previous_review"]["model"], "unit-test");
-    assert_eq!(report["review_origin"], "desktop-review-v1");
+    let saved = f.repo.agent_review_value(twin.id).unwrap().unwrap();
+    assert_eq!(saved["report"]["previous_review"]["model"], "unit-test");
+    assert_eq!(saved["report"]["review_origin"], "desktop-review-v1");
     assert!(m.path.is_file() && twin.path.is_file());
 }
 

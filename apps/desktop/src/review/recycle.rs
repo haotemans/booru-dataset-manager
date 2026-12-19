@@ -167,7 +167,7 @@ impl BdmApp {
             panel.stale = false;
             panel.restart = true;
             if commit {
-                let _ = self.sync_catalog(ctx);
+                let _ = self.sync_catalog_all(ctx);
             }
             return false;
         }
@@ -206,7 +206,7 @@ impl BdmApp {
                 panel.preview = Some(done);
                 self.log("INFO", &message);
                 self.notify(ctx, &message);
-                if let Err(e) = self.sync_catalog(ctx) {
+                if let Err(e) = self.sync_catalog_all(ctx) {
                     self.media_review.recycle.error = Some(format!("请重新打开图库。{e}"));
                 }
             }
@@ -244,7 +244,7 @@ impl BdmApp {
                 self.log("INFO", &message);
                 self.notify(ctx, &message);
                 // Never consume an event cursor before the projection commits.
-                if let Err(e) = self.sync_catalog(ctx) {
+                if let Err(e) = self.sync_catalog_all(ctx) {
                     self.notify(ctx, &format!("{message} 同步失败：{e}"));
                 }
                 if !held && self.catalog.error.is_none() {
