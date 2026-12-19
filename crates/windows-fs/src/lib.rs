@@ -157,27 +157,6 @@ fn check_ntfs_name(name: &[u16]) -> io::Result<()> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn volume_label_is_exact_not_a_prefix_or_family() {
-        for (filesystem, expected) in [
-            ("NTFS", true),
-            ("NTFSx", false),
-            ("FAT32", false),
-            ("exFAT", false),
-            ("ReFS", false),
-            ("", false),
-        ] {
-            let name: Vec<u16> = filesystem.encode_utf16().chain([0, 0]).collect();
-            assert_eq!(check_ntfs_name(&name).is_ok(), expected, "{filesystem}");
-        }
-        assert!(check_ntfs_name(&[78, 84, 70, 83]).is_err());
-    }
-}
-
 /// Move one already-open file into one already-open recovery directory. No
 /// replace, no pathname-based fallback, no delete, no cross-volume copy.
 /// Only fixed internal slot names; callers cannot supply a path or DOS device.
@@ -298,5 +277,26 @@ pub fn handoff_image_to_slot(file: &fs::File, directory: &fs::File) -> io::Resul
         Ok(())
     } else {
         Err(os_status(status))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_label_is_exact_not_a_prefix_or_family() {
+        for (filesystem, expected) in [
+            ("NTFS", true),
+            ("NTFSx", false),
+            ("FAT32", false),
+            ("exFAT", false),
+            ("ReFS", false),
+            ("", false),
+        ] {
+            let name: Vec<u16> = filesystem.encode_utf16().chain([0, 0]).collect();
+            assert_eq!(check_ntfs_name(&name).is_ok(), expected, "{filesystem}");
+        }
+        assert!(check_ntfs_name(&[78, 84, 70, 83]).is_err());
     }
 }
