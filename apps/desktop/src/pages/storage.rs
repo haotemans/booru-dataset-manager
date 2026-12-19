@@ -1,4 +1,4 @@
-use crate::theme::{card, AMBER, MUTED};
+use crate::theme::{AMBER, MUTED};
 use bdm_infrastructure::{
     agent::storage::{measure, Report},
     volume_budget::RECOVERY_FLOOR,
@@ -52,37 +52,38 @@ impl Panel {
                 Err(TryRecvError::Empty) => {}
             }
         }
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            egui::CollapsingHeader::new("磁盘与预览缓存").show(ui, |ui| {
-                ui.label("手动统计文件长度和图库元数据，不逐图查文件，不会清理或修改任何图片。");
-                if self.pending.is_some() {
-                    ui.colored_label(MUTED, "正在后台统计…");
-                } else if ui.button("检查空间").clicked() {
-                    let db = catalog.to_owned();
-                    let root = library.to_owned();
-                    self.scope = Some((db.clone(), root.clone()));
-                    self.report = None;
-                    let (tx, rx) = mpsc::sync_channel(1);
-                    let ctx = ui.ctx().clone();
-                    self.failed = std::thread::Builder::new()
-                        .spawn(move || {
-                            let _ = tx.send(measure(&crate::paths::project_root(), &root, &db));
-                            ctx.request_repaint();
-                        })
-                        .is_err();
-                    if !self.failed {
-                        self.pending = Some(rx);
-                    }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("磁盘与预览缓存").size(14.0).strong())
+                .on_hover_text(
+                    "手动统计文件长度和图库元数据，不逐图查文件，不会清理或修改任何图片。",
+                );
+            if self.pending.is_some() {
+                ui.colored_label(MUTED, "正在后台统计…");
+            } else if ui.button("检查空间").clicked() {
+                let db = catalog.to_owned();
+                let root = library.to_owned();
+                self.scope = Some((db.clone(), root.clone()));
+                self.report = None;
+                let (tx, rx) = mpsc::sync_channel(1);
+                let ctx = ui.ctx().clone();
+                self.failed = std::thread::Builder::new()
+                    .spawn(move || {
+                        let _ = tx.send(measure(&crate::paths::project_root(), &root, &db));
+                        ctx.request_repaint();
+                    })
+                    .is_err();
+                if !self.failed {
+                    self.pending = Some(rx);
                 }
-                if self.failed {
-                    ui.colored_label(AMBER, "后台检查未完成。");
-                }
-                if let Some(report) = &self.report {
-                    show(ui, report);
-                }
-            });
+            }
         });
+        if self.failed {
+            ui.colored_label(AMBER, "后台检查未完成。");
+        }
+        if let Some(report) = &self.report {
+            ui.add_space(6.0);
+            show(ui, report);
+        }
     }
 }
 
@@ -117,9 +118,8 @@ fn show(ui: &mut Ui, report: &Report) {
             bytes(Some(s.bytes)),
             s.held,
             bytes(Some(s.held_bytes))
-        ));
-        ui.colored_label(
-            MUTED,
+        ))
+        .on_hover_text(
             "来源大小取自元数据，未核对裁剪、共享文件和缺失文件，不代表当前占用或可释放空间。",
         );
     } else {

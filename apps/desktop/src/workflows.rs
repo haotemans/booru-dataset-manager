@@ -564,6 +564,26 @@ mod tests {
             for _ in 0..3 {
                 frame(&mut app, 1, Vec::new());
             }
+            let nav_pos = frame(&mut app, 1, Vec::new())
+                .into_iter()
+                .find(|(text, _)| text == "编辑与文本")
+                .map(|(_, pos)| pos + egui::vec2(24.0, 8.0))
+                .expect("editing category should be visible in settings navigation");
+            for pressed in [true, false] {
+                frame(
+                    &mut app,
+                    1,
+                    vec![
+                        egui::Event::PointerMoved(nav_pos),
+                        egui::Event::PointerButton {
+                            pos: nav_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
             let scroll_step = size.y * 0.5;
             let scroll_steps = (height.get() / scroll_step).ceil() as usize;
             let pos = (0..=scroll_steps)
@@ -576,7 +596,7 @@ mod tests {
                         })
                         .map(|(_, pos)| pos + egui::vec2(30.0, 8.0))
                 })
-                .expect("character relationship settings should be reachable by scrolling");
+                .expect("character relationship settings should be reachable in editing section");
             for pressed in [true, false] {
                 frame(
                     &mut app,

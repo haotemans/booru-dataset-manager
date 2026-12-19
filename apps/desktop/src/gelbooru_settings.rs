@@ -180,45 +180,156 @@ impl BdmApp {
             self.gelbooru.verification = Some(result);
         }
     }
-    pub fn gelbooru_settings_card(&mut self, ui: &mut egui::Ui) {
-        card().show(ui,|ui| {
-            ui.set_width(ui.available_width());setting_header(ui,"download","图片来源");ui.add_space(12.0);
-            let before=self.prefs.download_source;
-            egui::ComboBox::from_id_salt("download_source").width(300.0).selected_text(before.label()).show_ui(ui,|ui| {
-                for mode in [DownloadSource::Automatic,DownloadSource::Danbooru,DownloadSource::Safebooru,DownloadSource::Gelbooru] {
-                    ui.selectable_value(&mut self.prefs.download_source,mode,mode.label());
-                }
-            }).response.on_hover_text("设置影响新任务；续传沿用任务已保存的来源与进度。");
-            if before!=self.prefs.download_source {self.invalidate_danbooru_verification();}
-            if self.prefs.download_source==DownloadSource::Safebooru {ui.label(RichText::new("仅 General · 共用 Danbooru 账号与收藏").size(12.0).color(MUTED));}
-            if self.prefs.download_source==DownloadSource::Automatic {icon_label(ui,"reset","故障自动切换","自动模式在连接或服务异常经有限重试后切换备用源；认证失败、网站验证、限流不自动切换。设置只影响新任务，续传沿用已保存的来源与进度。");}
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {ui.label(RichText::new("Gelbooru").strong());ui.hyperlink_to("获取凭据 ↗","https://gelbooru.com/index.php?page=account&s=options");});
-            ui.columns(2,|columns| {
-                columns[0].label("User ID（数字账号 ID）");
-                let width=columns[0].available_width();columns[0].add_sized([width,36.0],egui::TextEdit::singleline(&mut self.gelbooru.user_id).hint_text("例如 123456").margin(vec2(10.0,9.0)));
-                columns[1].label("API Key");
-                let width=columns[1].available_width();columns[1].add_sized([width,36.0],egui::TextEdit::singleline(&mut self.gelbooru.api_key).password(true).hint_text("已保存时可留空保留").margin(vec2(10.0,9.0)));
-            });
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                if primary(ui,"保存 Gelbooru 配置").clicked() {if let Err(error)=self.save_gelbooru_settings(){self.gelbooru.error=Some(error)}else{self.notify(ui.ctx(),"Gelbooru 配置已安全保存");}}
-                let saved=self.gelbooru.saved_user_id.as_deref()==Some(self.gelbooru.user_id.trim())&&self.gelbooru.api_key.is_empty();
-                if ui.add_enabled(saved&&self.gelbooru.pending.is_none()&&!self.demo&&!self.is_capture(),egui::Button::new("验证 API 连接")).clicked() {
-                    if let Err(error)=self.start_gelbooru_verification(ui.ctx()){self.gelbooru.error=Some(error)}
-                }
-                if self.gelbooru.saved_user_id.is_some()&&icon_button(ui,"trash","移除 Gelbooru 凭据",false).clicked() {
-                    if let Err(error)=self.clear_gelbooru_settings(){self.gelbooru.error=Some(error)}
-                }
-                if self.gelbooru.pending.is_some(){ui.spinner();ui.label("验证中…");}
-                else if saved {
-                    ui.label(match self.gelbooru.verification {Some(Ok(()))=>"API 连接可用",Some(Err(_))=>"API 验证失败",None=>"已保存 · 未验证"});
-                }
-            });
-            if let Some(error)=&self.gelbooru.error {ui.add(egui::Label::new(RichText::new(error).color(AMBER)).wrap());}
-            if let Some(Err(error))=&self.gelbooru.verification {ui.add(egui::Label::new(RichText::new(format!("Gelbooru：{error}")).color(AMBER)).wrap());}
-            icon_label(ui,"lock","凭据本地保存","凭据独立存入 Windows 凭据管理器；保存不联网，也不会复用 Danbooru 或 AI API 密钥。");
+    pub fn gelbooru_source_selector(&mut self, ui: &mut egui::Ui) {
+        let before = self.prefs.download_source;
+        let hover = match before {
+            DownloadSource::Automatic => {
+                "自动模式在连接或服务异常经有限重试后切换备用源；认证失败、网站验证、限流不自动切换。设置只影响新任务，续传沿用已保存的来源与进度。"
+            }
+            DownloadSource::Safebooru => {
+                "仅 General 分级，共用 Danbooru 账号与收藏。设置只影响新任务，续传沿用已保存的来源与进度。"
+            }
+            DownloadSource::Danbooru | DownloadSource::Gelbooru => {
+                "设置影响新任务；续传沿用任务已保存的来源与进度。"
+            }
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("图片来源").size(14.0).strong())
+                .on_hover_text(hover);
+            egui::ComboBox::from_id_salt("download_source")
+                .width(260.0)
+                .selected_text(before.label())
+                .show_ui(ui, |ui| {
+                    for mode in [
+                        DownloadSource::Automatic,
+                        DownloadSource::Danbooru,
+                        DownloadSource::Safebooru,
+                        DownloadSource::Gelbooru,
+                    ] {
+                        ui.selectable_value(&mut self.prefs.download_source, mode, mode.label());
+                    }
+                })
+                .response
+                .on_hover_text(hover);
         });
+        if before != self.prefs.download_source {
+            self.invalidate_danbooru_verification();
+        }
+    }
+
+    pub fn gelbooru_settings_card(&mut self, ui: &mut egui::Ui) {
+        let saved = self.gelbooru.saved_user_id.as_deref() == Some(self.gelbooru.user_id.trim())
+            && self.gelbooru.api_key.is_empty();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Gelbooru").size(14.0).strong())
+                .on_hover_text(
+                    "凭据独立存入 Windows 凭据管理器；保存不联网，也不会复用 Danbooru 或 AI API 密钥。",
+                );
+            badge(
+                ui,
+                if saved {
+                    match self.gelbooru.verification {
+                        Some(Ok(())) => "认证通过",
+                        Some(Err(_)) => "验证失败",
+                        None if self.gelbooru.pending.is_some() => "正在验证",
+                        None => "已保存 · 未验证",
+                    }
+                } else if self.gelbooru.saved_user_id.is_some()
+                    || !self.gelbooru.api_key.is_empty()
+                    || !self.gelbooru.user_id.trim().is_empty()
+                {
+                    "未保存"
+                } else {
+                    "未配置"
+                },
+                if saved
+                    && self
+                        .gelbooru
+                        .verification
+                        .as_ref()
+                        .is_some_and(Result::is_err)
+                {
+                    AMBER
+                } else if saved {
+                    ACCENT
+                } else {
+                    MUTED
+                },
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.hyperlink_to(
+                    "获取凭据 ↗",
+                    "https://gelbooru.com/index.php?page=account&s=options",
+                );
+            });
+        });
+        ui.add_space(10.0);
+        ui.columns(2, |columns| {
+            let user_width = columns[0].available_width();
+            let key_width = columns[1].available_width();
+            columns[0].label("User ID").on_hover_text("数字账号 ID");
+            columns[0].add_sized(
+                [user_width, 36.0],
+                egui::TextEdit::singleline(&mut self.gelbooru.user_id)
+                    .hint_text("数字账号 ID，例如 123456")
+                    .margin(vec2(10.0, 9.0)),
+            );
+            columns[1].label("API Key");
+            columns[1].add_sized(
+                [key_width, 36.0],
+                egui::TextEdit::singleline(&mut self.gelbooru.api_key)
+                    .password(true)
+                    .hint_text("已保存时可留空保留")
+                    .margin(vec2(10.0, 9.0)),
+            );
+        });
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            if primary(ui, "保存")
+                .on_hover_text(
+                    "凭据独立存入 Windows 凭据管理器；保存不联网，也不会复用 Danbooru 或 AI API 密钥。",
+                )
+                .clicked()
+            {
+                if let Err(error) = self.save_gelbooru_settings() {
+                    self.gelbooru.error = Some(error);
+                } else {
+                    self.notify(ui.ctx(), "Gelbooru 配置已安全保存");
+                }
+            }
+            if ui
+                .add_enabled(
+                    saved
+                        && self.gelbooru.pending.is_none()
+                        && !self.demo
+                        && !self.is_capture(),
+                    egui::Button::new("验证连接"),
+                )
+                .clicked()
+            {
+                if let Err(error) = self.start_gelbooru_verification(ui.ctx()) {
+                    self.gelbooru.error = Some(error);
+                }
+            }
+            if self.gelbooru.saved_user_id.is_some()
+                && ui.button(RichText::new("移除凭据").color(DANGER)).clicked()
+            {
+                if let Err(error) = self.clear_gelbooru_settings() {
+                    self.gelbooru.error = Some(error);
+                }
+            }
+            if self.gelbooru.pending.is_some() {
+                ui.spinner();
+            }
+        });
+        if let Some(error) = &self.gelbooru.error {
+            ui.add(egui::Label::new(RichText::new(error).color(AMBER)).wrap());
+        }
+        if let Some(Err(error)) = &self.gelbooru.verification {
+            ui.add(
+                egui::Label::new(RichText::new(format!("Gelbooru：{error}")).color(AMBER)).wrap(),
+            );
+        }
     }
 }
 

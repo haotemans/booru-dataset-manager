@@ -420,7 +420,7 @@ impl BdmApp {
                     )
                 ) && tool_button(ui, "settings", "打开 Gelbooru 来源设置", false).clicked()
                 {
-                    self.navigate(Page::Settings);
+                    self.open_settings_section(crate::pages::SettingsSection::Sources);
                     return true;
                 }
                 ui.hyperlink_to("在浏览器中检查 Gelbooru", "https://gelbooru.com/");

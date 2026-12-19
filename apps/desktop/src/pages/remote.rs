@@ -1,7 +1,7 @@
 //! Explicit, read-only remote gallery. No persistent credentials, local catalog
 //! access or automatic network traffic. One background operation at a time.
 use crate::{
-    theme::{card, AMBER, MUTED},
+    theme::{AMBER, MUTED},
     widgets::primary,
 };
 use bdm_infrastructure::remote::{Header, Query, Reply, Request, Summary, BAD};
@@ -213,30 +213,32 @@ impl Panel {
 
     pub(crate) fn card(&mut self, ui: &mut Ui) {
         self.poll(ui.ctx());
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            egui::CollapsingHeader::new("远程图库 · 只读").show(ui, |ui| {
-                let busy = self.pending.is_some();
-                if busy {
-                    ui.colored_label(MUTED, "正在通过 SSH 读取…");
-                }
-                if let Some(error) = self.error {
-                    ui.colored_label(AMBER, error);
-                }
-                ui.add_enabled_ui(!busy, |ui| self.controls(ui));
-            });
-        });
+        ui.label(egui::RichText::new("远程图库 · 只读").size(14.0).strong())
+            .on_hover_text(
+                "仅连接已配置主机密钥和 bdm-read-v1 子系统的可信 SSH 别名。不保存凭据，不写入远端。",
+            );
+        ui.add_space(8.0);
+        let busy = self.pending.is_some();
+        if busy {
+            ui.colored_label(MUTED, "正在通过 SSH 读取…");
+        }
+        if let Some(error) = self.error {
+            ui.colored_label(AMBER, error);
+        }
+        ui.add_enabled_ui(!busy, |ui| self.controls(ui));
     }
 
     fn controls(&mut self, ui: &mut Ui) {
         let Some(page) = &self.page else {
-            ui.label("仅连接已配置主机密钥和 bdm-read-v1 子系统的可信 SSH 别名。不保存凭据，不写入远端。");
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.alias)
                         .char_limit(64)
-                        .hint_text("bdm-lab")
-                        .desired_width(180.0),
+                        .hint_text("SSH 别名（如 bdm-lab）")
+                        .desired_width(220.0),
+                )
+                .on_hover_text(
+                    "仅连接已配置主机密钥和 bdm-read-v1 子系统的可信 SSH 别名。不保存凭据，不写入远端。",
                 );
                 if primary(ui, "连接并浏览").clicked() {
                     self.start(

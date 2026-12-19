@@ -1,5 +1,8 @@
 use crate::{
-    app::BdmApp, paths, shared_catalog::SharedCatalog, theme::card, widgets::setting_header,
+    app::BdmApp,
+    paths,
+    shared_catalog::SharedCatalog,
+    theme::{card, DANGER},
 };
 use bdm_config::{ModelScopeConfig, ModelScopeSite};
 use bdm_infrastructure::{
@@ -381,118 +384,123 @@ impl BdmApp {
         let available = !self.demo && !self.is_capture();
         let mut saved = false;
         let mut cleared = false;
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            setting_header(ui, "lock", "魔搭仓库");
-            ui.label("魔搭作为长期存放的目标。上传和同步请到「备份与同步」。");
-            ui.add_space(8.0);
-            let settings = &mut self.modelscope;
-            let fields_enabled = available
-                && settings.batch.pending.is_none()
-                && settings.pending.is_none()
-                && !settings.shared.busy()
-                && !settings.confirming_upload;
-            let blocker = settings.connection_blocker();
-            ui.horizontal_wrapped(|ui| {
-                let (status, color) = if settings.saved_dataset.is_empty() {
-                    ("未配置", crate::theme::AMBER)
-                } else if blocker.is_none() {
-                    ("令牌已保存", crate::theme::ACCENT)
-                } else {
-                    ("配置待完成", crate::theme::AMBER)
-                };
-                crate::widgets::badge(ui, status, color);
-                if !settings.saved_dataset.is_empty() {
-                    ui.label(format!(
-                        "{} · {}",
-                        settings.saved_site.endpoint(),
-                        settings.saved_dataset
-                    ));
-                }
-                if ui
-                    .add_enabled(
-                        !settings.confirming_upload,
-                        egui::Button::new(if settings.config_open {
-                            "收起连接配置"
-                        } else {
-                            "连接配置"
-                        }),
-                    )
-                    .clicked()
-                {
-                    settings.config_open = !settings.config_open;
-                }
-            });
-            if let Some(reason) = blocker {
-                ui.label(RichText::new(reason).color(crate::theme::MUTED));
+        let settings = &mut self.modelscope;
+        let fields_enabled = available
+            && settings.batch.pending.is_none()
+            && settings.pending.is_none()
+            && !settings.shared.busy()
+            && !settings.confirming_upload;
+        let blocker = settings.connection_blocker();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("魔搭仓库").size(14.0).strong())
+                .on_hover_text("魔搭作为长期存放的目标；上传和同步请到「备份与同步」。");
+            let (status, color) = if settings.saved_dataset.is_empty() {
+                ("未配置", crate::theme::AMBER)
+            } else if blocker.is_none() {
+                ("令牌已保存", crate::theme::ACCENT)
+            } else {
+                ("配置待完成", crate::theme::AMBER)
+            };
+            crate::widgets::badge(ui, status, color);
+            if !settings.saved_dataset.is_empty() {
+                ui.label(format!(
+                    "{} · {}",
+                    settings.saved_site.endpoint(),
+                    settings.saved_dataset
+                ));
             }
-            if settings.config_open {
-                ui.separator();
-                ui.label(RichText::new("连接配置").strong());
-                let field_width = ui.available_width().min(360.0);
-                ui.label("魔搭站点");
-                ui.add_enabled_ui(fields_enabled, |ui| {
-                    egui::ComboBox::from_id_salt("modelscope-site")
-                        .selected_text(settings.site.endpoint())
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut settings.site,
-                                ModelScopeSite::China,
-                                "中国站 · modelscope.cn",
-                            );
-                            ui.selectable_value(
-                                &mut settings.site,
-                                ModelScopeSite::International,
-                                "国际站 · modelscope.ai",
-                            );
-                        });
-                });
-                ui.label("私有数据集 ID");
-                ui.add_enabled(
-                    fields_enabled,
-                    egui::TextEdit::singleline(&mut settings.dataset)
-                        .hint_text("用户名/数据集名")
-                        .desired_width(field_width),
-                );
-                ui.label("Access Token");
-                ui.label(RichText::new("上传需写权限，下载可用读权限。令牌仅存本机。").small());
-                let has_token = settings.token_saved && settings.target_matches_saved();
-                ui.add_enabled(
-                    fields_enabled,
-                    egui::TextEdit::singleline(&mut settings.token)
-                        .password(true)
-                        .hint_text(if has_token {
-                            "已保存，留空保留"
-                        } else {
-                            "输入令牌"
-                        })
-                        .desired_width(field_width),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(fields_enabled, egui::Button::new("保存魔搭设置"))
-                        .clicked()
-                    {
-                        match settings.save(&paths::project_root()) {
-                            Ok(()) => saved = true,
-                            Err(error) => settings.config_error = Some(error),
-                        }
-                    }
-                    if ui
-                        .add_enabled(fields_enabled && has_token, egui::Button::new("移除令牌"))
-                        .clicked()
-                    {
-                        match settings.clear_token() {
-                            Ok(()) => cleared = true,
-                            Err(error) => settings.config_error = Some(error),
-                        }
-                    }
-                });
-            }
-            if let Some(error) = &settings.config_error {
-                ui.label(RichText::new(error).color(crate::theme::DANGER));
+            if ui
+                .add_enabled(
+                    !settings.confirming_upload,
+                    egui::Button::new(if settings.config_open {
+                        "收起连接配置"
+                    } else {
+                        "连接配置"
+                    }),
+                )
+                .clicked()
+            {
+                settings.config_open = !settings.config_open;
             }
         });
+        if let Some(reason) = blocker {
+            ui.label(RichText::new(reason).color(crate::theme::MUTED));
+        }
+        if settings.config_open {
+            ui.add_space(8.0);
+            let field_width = ui.available_width().min(420.0);
+            ui.label("魔搭站点");
+            ui.add_enabled_ui(fields_enabled, |ui| {
+                egui::ComboBox::from_id_salt("modelscope-site")
+                    .selected_text(settings.site.endpoint())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut settings.site,
+                            ModelScopeSite::China,
+                            "中国站 · modelscope.cn",
+                        );
+                        ui.selectable_value(
+                            &mut settings.site,
+                            ModelScopeSite::International,
+                            "国际站 · modelscope.ai",
+                        );
+                    });
+            });
+            ui.add_space(6.0);
+            ui.label("私有数据集 ID");
+            ui.add_enabled(
+                fields_enabled,
+                egui::TextEdit::singleline(&mut settings.dataset)
+                    .hint_text("用户名/数据集名")
+                    .desired_width(field_width),
+            );
+            ui.add_space(6.0);
+            let token_hint = "上传需写权限，下载可用读权限。令牌仅存本机。";
+            ui.label("Access Token").on_hover_text(token_hint);
+            let has_token = settings.token_saved && settings.target_matches_saved();
+            ui.add_enabled(
+                fields_enabled,
+                egui::TextEdit::singleline(&mut settings.token)
+                    .password(true)
+                    .hint_text(if has_token {
+                        "已保存，留空保留"
+                    } else {
+                        "输入令牌"
+                    })
+                    .desired_width(field_width),
+            )
+            .on_hover_text(token_hint);
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled_ui(fields_enabled, |ui| crate::widgets::primary(ui, "保存"))
+                    .inner
+                    .on_hover_text(token_hint)
+                    .clicked()
+                {
+                    match settings.save(&paths::project_root()) {
+                        Ok(()) => saved = true,
+                        Err(error) => settings.config_error = Some(error),
+                    }
+                }
+                if has_token
+                    && ui
+                        .add_enabled(
+                            fields_enabled,
+                            egui::Button::new(RichText::new("移除令牌").color(DANGER)),
+                        )
+                        .clicked()
+                {
+                    match settings.clear_token() {
+                        Ok(()) => cleared = true,
+                        Err(error) => settings.config_error = Some(error),
+                    }
+                }
+            });
+        }
+        if let Some(error) = &settings.config_error {
+            ui.label(RichText::new(error).color(DANGER));
+        }
         if saved {
             self.notify(ui.ctx(), "魔搭设置已保存。");
         } else if cleared {
@@ -778,7 +786,7 @@ impl BdmApp {
         ui.add_enabled_ui(shared_enabled, |ui| self.modelscope.shared.show_inline(ui));
         if open_settings {
             self.modelscope.config_open = true;
-            self.navigate(crate::model::Page::Settings);
+            self.open_settings_section(crate::pages::SettingsSection::Sources);
         }
     }
 }
