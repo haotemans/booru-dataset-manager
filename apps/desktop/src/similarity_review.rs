@@ -28,9 +28,7 @@ impl Original {
                 let mut limits = image::Limits::default();
                 limits.max_alloc = Some(256 * 1024 * 1024);
                 reader.limits(limits);
-                let decoded = reader
-                    .decode()
-                    .map_err(|_| "无法解码原图".to_owned())?;
+                let decoded = reader.decode().map_err(|_| "无法解码原图".to_owned())?;
                 let decoded = crate::textures::fit_side(decoded, limit).to_rgba8();
                 Ok(egui::ColorImage::from_rgba_unmultiplied(
                     [decoded.width() as usize, decoded.height() as usize],

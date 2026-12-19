@@ -125,7 +125,9 @@ fn shrink(source: &egui::ColorImage, limit: usize) -> egui::ColorImage {
             }
             let count = count.max(1);
             let [red, green, blue, alpha] = sum.map(|value| (value / count) as u8);
-            pixels.push(egui::Color32::from_rgba_unmultiplied(red, green, blue, alpha));
+            pixels.push(egui::Color32::from_rgba_unmultiplied(
+                red, green, blue, alpha,
+            ));
         }
     }
     egui::ColorImage { size, pixels }
@@ -142,7 +144,9 @@ pub(crate) fn painted_textures(shapes: &[egui::epaint::ClippedShape]) -> Vec<egu
         }
     }
     let mut textures = Vec::new();
-    shapes.iter().for_each(|clipped| visit(&clipped.shape, &mut textures));
+    for clipped in shapes {
+        visit(&clipped.shape, &mut textures);
+    }
     textures
 }
 
@@ -169,13 +173,19 @@ mod tests {
     fn paint(texture: egui::TextureId, ctx: &egui::Context) {
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
         let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
-        ctx.debug_painter().image(texture, rect, uv, egui::Color32::WHITE);
+        ctx.debug_painter()
+            .image(texture, rect, uv, egui::Color32::WHITE);
     }
 
     #[test]
     fn a_dropped_texture_outlives_the_frame_that_painted_it() {
         let ctx = egui::Context::default();
-        let shown = load(&ctx, "kept", egui::ColorImage::example(), Default::default());
+        let shown = load(
+            &ctx,
+            "kept",
+            egui::ColorImage::example(),
+            Default::default(),
+        );
         let mut owner = Some(shown);
         let id = owner.as_ref().unwrap().id();
 
@@ -202,7 +212,12 @@ mod tests {
     #[test]
     fn a_texture_stays_until_its_owner_drops_it() {
         let ctx = egui::Context::default();
-        let shown = load(&ctx, "held", egui::ColorImage::example(), Default::default());
+        let shown = load(
+            &ctx,
+            "held",
+            egui::ColorImage::example(),
+            Default::default(),
+        );
         let id = shown.id();
         release_unused(&ctx);
         assert!(ctx.tex_manager().read().meta(id).is_some());
