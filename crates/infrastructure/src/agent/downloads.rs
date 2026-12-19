@@ -12,7 +12,7 @@ use bdm_domain::{
     sources::{DownloadSource, SourceProvider},
 };
 use bdm_ports::{CollectionRepository, IngestError, IngestRepository, SourceCredentialStore};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{named_params, params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -330,6 +330,26 @@ pub(super) fn tick(service: &AgentService, repo: &mut SqliteCatalog) -> Result<V
     tick_for(service, repo, 0)
 }
 
+const EXPIRED_DOWNLOAD_SCOPE: &str = "state IN ('running','pausing') AND expires<:at";
+const DOWNLOAD_TICK_CANDIDATE: &str = "SELECT a.id,i.metadata
+    FROM agent_downloads a JOIN ingest_jobs i ON a.id=i.id
+    WHERE a.state='queued' AND (:target=0 OR a.id=:target)
+    AND NOT EXISTS(SELECT 1 FROM agent_downloads active WHERE active.state IN ('running','pausing'))
+    ORDER BY a.id LIMIT 1";
+
+pub(super) fn daemon_work_due(db: &Connection, at: i64) -> Result<bool, IngestError> {
+    // An expired worker must still be paused even when there is no queued
+    // download. Claim availability is rechecked after that recovery in tick_for.
+    storage(db.query_row(
+        &format!(
+            "SELECT EXISTS({DOWNLOAD_TICK_CANDIDATE}) OR
+                  EXISTS(SELECT 1 FROM agent_downloads WHERE {EXPIRED_DOWNLOAD_SCOPE})"
+        ),
+        named_params! {":target":0, ":at":at},
+        |row| row.get(0),
+    ))
+}
+
 pub(super) fn tick_for(
     service: &AgentService,
     repo: &mut SqliteCatalog,
@@ -339,9 +359,19 @@ pub(super) fn tick_for(
         repo.connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
     )?;
-    storage(tx.execute("UPDATE ingest_jobs SET metadata=json_set(metadata,'$.state','paused','$.error','Local worker stopped; resume continues the saved cursor') WHERE id IN (SELECT id FROM agent_downloads WHERE state IN ('running','pausing') AND expires<?1)",[now()]))?;
-    storage(tx.execute("UPDATE agent_downloads SET state='paused' WHERE state IN ('running','pausing') AND expires<?1",[now()]))?;
-    let row:Option<(i64,String)>=storage(tx.query_row("SELECT a.id,i.metadata FROM agent_downloads a JOIN ingest_jobs i ON a.id=i.id WHERE a.state='queued' AND (?1=0 OR a.id=?1) AND NOT EXISTS(SELECT 1 FROM agent_downloads active WHERE active.state IN ('running','pausing')) ORDER BY a.id LIMIT 1",[target],|r|Ok((r.get(0)?,r.get(1)?))).optional())?;
+    storage(tx.execute(&format!("UPDATE ingest_jobs SET metadata=json_set(metadata,'$.state','paused','$.error','Local worker stopped; resume continues the saved cursor') WHERE id IN (SELECT id FROM agent_downloads WHERE {EXPIRED_DOWNLOAD_SCOPE})"),named_params! {":at":now()}))?;
+    storage(tx.execute(
+        &format!("UPDATE agent_downloads SET state='paused' WHERE {EXPIRED_DOWNLOAD_SCOPE}"),
+        named_params! {":at":now()},
+    ))?;
+    let row: Option<(i64, String)> = storage(
+        tx.query_row(
+            DOWNLOAD_TICK_CANDIDATE,
+            named_params! {":target":target},
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional(),
+    )?;
     let Some((id, raw)) = row else {
         storage(tx.commit())?;
         return Ok(json!({"processed":0}));
