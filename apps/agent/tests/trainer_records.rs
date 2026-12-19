@@ -109,8 +109,13 @@ fn scoped_cli_trainer_reads_two_sets_and_japanese_ocr_without_touching_global_te
         let bundle: Value = serde_json::from_slice(&r.stdout).unwrap();
         assert_eq!(records(&manifest).stdout, r.stdout);
         let wrong = records(&"0".repeat(64));
-        assert!(!wrong.status.success());
+        assert_eq!(wrong.status.code(), Some(2));
         assert!(wrong.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&wrong.stderr).contains("metadata digest mismatch"),
+            "{}",
+            String::from_utf8_lossy(&wrong.stderr)
+        );
         let mut entries = vec![];
         for row in bundle["samples"].as_array().unwrap() {
             assert_eq!(row["caption"], caption);

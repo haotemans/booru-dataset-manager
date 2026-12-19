@@ -70,8 +70,15 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         return Ok(true);
     }
     if operation == "trainer-records" {
-        trainer_records::run(args)?;
-        return Ok(true);
+        // Stdout is the verified training stream. Other CLI commands keep
+        // their established JSON error envelope below.
+        return Ok(match trainer_records::run(args) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("trainer-records: {error}");
+                false
+            }
+        });
     }
     if operation == "dataset-recipe" {
         dataset_recipe::run(args)?;
