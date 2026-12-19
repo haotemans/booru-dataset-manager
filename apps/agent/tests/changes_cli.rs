@@ -1,5 +1,8 @@
 //! Real clients, temporary catalog and a queued-only download. Never run a
 //! daemon, fetch an image, or require credentials.
+#[path = "changes_cli/member_caption_handoff.rs"]
+mod member_caption_handoff;
+
 use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader, Write},
