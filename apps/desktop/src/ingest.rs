@@ -1061,7 +1061,7 @@ impl BdmApp {
     }
 
     pub fn download_controls(&mut self, ui: &mut egui::Ui) {
-        self.local_master_control(ui);
+        self.show_local_master(ui);
         if self.demo || self.is_capture() {
             return;
         }
@@ -1088,6 +1088,8 @@ impl BdmApp {
         ui.add_enabled_ui(enabled, |ui| {
             ui.menu_button("▾", |ui| {
                 ui.set_max_width(260.0);
+                self.local_master_menu(ui);
+                ui.separator();
                 ui.label("仅本次：超大图等比缩小为 JPEG 训练母版。图库不保存完整原件，来源失效后不能找回丢失细节。");
                 if ui.button("确认仅存母版并下载").clicked() {
                     ui.close_menu();

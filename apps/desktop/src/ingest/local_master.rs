@@ -173,7 +173,7 @@ impl BdmApp {
         })
     }
 
-    pub(super) fn local_master_control(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn local_master_menu(&mut self, ui: &mut egui::Ui) {
         let scope = self.local_master_scope();
         if ui
             .add_enabled(scope.is_some(), egui::Button::new("导入训练母版"))
@@ -196,9 +196,16 @@ impl BdmApp {
                     scope: scope.clone(),
                     ..Dialog::default()
                 };
+                ui.close_menu();
             }
         }
+    }
 
+    pub(super) fn show_local_master(&mut self, ui: &mut egui::Ui) {
+        if !self.ingest.local_master.open && self.ingest.local_master.pending.is_none() {
+            return;
+        }
+        let scope = self.local_master_scope();
         let dialog = &mut self.ingest.local_master;
         let saved = dialog.receive();
         if dialog.open {
