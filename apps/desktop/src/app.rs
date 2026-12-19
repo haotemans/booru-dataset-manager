@@ -604,6 +604,7 @@ impl BdmApp {
                 .into_iter()
                 .enumerate()
                 .map(|(index, tag)| bdm_domain::ingest::IngestJob {
+                    training_master_only: false,
                     pixiv_max_works: None,
                     provider: bdm_domain::sources::SourceProvider::Danbooru,
                     source_mode: bdm_domain::sources::DownloadSource::Automatic,

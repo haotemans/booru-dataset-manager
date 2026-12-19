@@ -163,6 +163,16 @@ pub(super) fn dispatch(
         } else {
             json!([scope, side, source])
         };
+        let training_master_only = input["training_master_only"].as_bool().unwrap_or(false);
+        if training_master_only && (pipeline || pixiv || mode == DownloadSource::Automatic) {
+            return Err(fail("Select one explicit Booru source for training-master-only intake; remote originals may expire."));
+        }
+        // Never change previous request IDs' fingerprints when the option is absent.
+        let parameters = if training_master_only {
+            json!(["jpeg-master-92-v1", parameters])
+        } else {
+            parameters
+        };
         let fingerprint = format!("{:x}", Sha256::digest(parameters.to_string().as_bytes()));
         if let Some(reply) = replay(&repo.connection, request, &fingerprint)? {
             return Ok(reply);
@@ -217,6 +227,7 @@ pub(super) fn dispatch(
             return Ok(reply);
         }
         let mut job = IngestJob {
+            training_master_only,
             pixiv_max_works,
             id: 0,
             collection_id: collection,

@@ -258,20 +258,16 @@ fn change_feed_upgrade_snapshots_v7_wal_once_and_preserves_linked_rows() {
          UPDATE collections SET tag='saved-in-wal' WHERE id=43;",
         )
         .unwrap();
-    let legacy = SqliteCatalog::connect_existing(&path, true).unwrap();
+    // A v7 fast-open client cannot skip the v8 migration.
     assert!(matches!(
-        legacy.changes_since(0, 1),
-        Err(bdm_ports::IngestError::Feedback {
-            code: "catalog_events_unavailable",
-            ..
-        })
+        SqliteCatalog::connect_existing(&path, true),
+        Err(CatalogError::Schema)
     ));
-    let backup = path.with_extension("pre-events-v1.sqlite3");
+    let backup = path.with_extension("pre-v7.sqlite3");
     assert!(!backup.exists());
-    drop(legacy);
     for _ in 0..2 {
         let db = SqliteCatalog::open(&path).unwrap();
-        assert_eq!(version(&db.connection), Ok(7));
+        assert_eq!(version(&db.connection), Ok(8));
         assert_eq!(db.list().unwrap()[0].name, "saved-in-wal");
         let linked: String = db
             .connection
@@ -287,7 +283,7 @@ fn change_feed_upgrade_snapshots_v7_wal_once_and_preserves_linked_rows() {
     }
     let copy = Connection::open_with_flags(backup, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     assert_eq!(version(&copy), Ok(7));
-    verify(&copy, &PLAN).unwrap();
+    verify(&copy, &PLAN[..7]).unwrap();
     assert!(!super::super::changes::installed(&copy).unwrap());
     let tag: String = copy
         .query_row("SELECT tag FROM collections WHERE id=43", [], |r| r.get(0))
@@ -297,7 +293,7 @@ fn change_feed_upgrade_snapshots_v7_wal_once_and_preserves_linked_rows() {
         fs::read_dir(dir.path())
             .unwrap()
             .filter_map(Result::ok)
-            .filter(|x| x.file_name().to_string_lossy().contains("pre-events-v1"))
+            .filter(|x| x.file_name().to_string_lossy().contains("pre-v7"))
             .count(),
         1
     );
@@ -308,12 +304,12 @@ fn unavailable_feed_backup_slot_aborts_before_installation() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("catalog.sqlite3");
     drop(fixture(&path, 7));
-    let first = path.with_extension("pre-events-v1.sqlite3");
+    let first = path.with_extension("pre-v7.sqlite3");
     let before = digest(&path).unwrap();
     // Exhaust the fallback slot without guessing SQLite backup file bytes.
     let tx_db = Connection::open(&path).unwrap();
     let tx = tx_db.unchecked_transaction().unwrap();
-    snapshot(&tx, &PLAN, "test-rollback").unwrap();
+    snapshot(&tx, &PLAN[..7], "test-rollback").unwrap();
     let sha = digest(&path.with_extension("test-rollback.sqlite3")).unwrap();
     drop(tx);
     drop(tx_db);

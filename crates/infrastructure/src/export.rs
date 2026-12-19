@@ -117,7 +117,7 @@ pub fn run(
             let requested_text_sha256 = (!content.trim().is_empty())
                 .then(|| format!("{:x}", Sha256::digest(content.as_bytes())));
             if matches!(job.export_layout.as_str(), "flat" | "multi-resolution") {
-                let manifest = serde_json::json!({
+                let mut manifest = serde_json::json!({
                     "schema":"bdm-export-v1",
                     "media_id":id,
                     "image":image_name,
@@ -133,6 +133,9 @@ pub fn run(
                     "requested_annotation_sha256":annotation_sha256,
                     "layout":"flat"
                 });
+                if let Some(receipt) = &media.training_master {
+                    manifest["training_master"] = serde_json::json!(receipt);
+                }
                 if job.export_layout == "multi-resolution" {
                     let original = crate::ingest::read_capped_bytes(&media.path)?;
                     if format!("{:x}", Sha256::digest(&original)) != media.sha256 {

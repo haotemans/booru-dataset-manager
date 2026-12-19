@@ -8,7 +8,7 @@ mod migration;
 mod page;
 pub mod projection;
 pub use changes::{CatalogChange, CatalogChanges};
-use migration::SCHEMA_VERSION;
+pub(crate) use migration::SCHEMA_VERSION;
 
 pub struct SqliteCatalog {
     pub(crate) connection: Connection,

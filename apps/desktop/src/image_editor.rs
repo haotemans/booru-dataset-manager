@@ -212,6 +212,9 @@ impl BdmApp {
             return Err("示例图片没有本地原图文件。".into());
         }
         let stored = self.ingest.stored.get(&id).ok_or("找不到当前图片记录。")?;
+        if stored.training_master.is_some() {
+            return Err("此图库只保存训练母版；未存放完整来源原图，不会用母版代替原图。".into());
+        }
         let downloaded = stored
             .path
             .parent()

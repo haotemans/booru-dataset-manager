@@ -2001,6 +2001,13 @@ impl SqliteCatalog {
             crate::agent::recycle::require_active(&self.connection, id)?;
             self.recover_overwrites_locked()?;
             let media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
+            if media.training_master.is_some() {
+                return Err(IngestError::Feedback {
+                    code: "master_no_overwrite",
+                    message: "训练母版不能被重下载覆盖；远程原图仅可单独核验查看。",
+                    next: None,
+                });
+            }
             if expected_working_sha256.is_some_and(|digest| digest != media.sha256) {
                 return Err(IngestError::StorageDetails(
                     "图片在打开确认框后已变化。请重新查看后再决定是否替换。".into(),

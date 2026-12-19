@@ -138,6 +138,7 @@ pub(super) fn successor(
     };
     let parent = prior.id;
     let mut job = IngestJob {
+        training_master_only: false,
         id: 0,
         state: if start { "running" } else { "queued" }.into(),
         before_id: None,
