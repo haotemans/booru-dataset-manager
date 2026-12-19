@@ -1,17 +1,17 @@
 use super::*;
 use crate::catalog::SqliteCatalog;
 use serde_json::{json, Value};
-const NOW: i64 = 1_700_000_000;
+pub(super) const NOW: i64 = 1_700_000_000;
 fn tag(id: i64, name: &str, category: u8) -> Value {
     json!({"id":id,"name":name,"category":category,"post_count":105,"is_deprecated":false,"updated_at":"2023-11-14T22:13:20Z"})
 }
 fn edge(id: i64, from: &str, to: &str, status: &str) -> Value {
     json!({"id":id,"antecedent_name":from,"consequent_name":to,"status":status,"updated_at":"2023-11-14T22:13:20Z"})
 }
-struct Mock {
-    data: [Vec<Value>; 3],
-    block: bool,
-    calls: Vec<(usize, i64, i64)>,
+pub(super) struct Mock {
+    pub(super) data: [Vec<Value>; 3],
+    pub(super) block: bool,
+    pub(super) calls: Vec<(usize, i64, i64)>,
 }
 impl Default for Mock {
     fn default() -> Self {

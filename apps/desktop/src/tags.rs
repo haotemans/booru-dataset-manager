@@ -203,6 +203,14 @@ fn tag_pagination(ui: &mut egui::Ui, total: usize, size: usize, page: &mut usize
 }
 
 impl BdmApp {
+    pub(crate) fn poll_standard_dictionary(&mut self, ctx: &egui::Context) {
+        if !self.demo && !self.is_capture() && !crate::paths::viewing_received_catalog() {
+            self.tags
+                .standard
+                .poll_auto_sync(&crate::paths::project_root(), ctx);
+        }
+    }
+
     pub fn tags_page(&mut self, ui: &mut egui::Ui) {
         if self.ingest.pages.is_some() {
             ui.label("标签频次仅统计已加载的图片窗口。");
