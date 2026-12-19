@@ -90,6 +90,8 @@ struct Parked {
 #[derive(Default)]
 pub(crate) struct Browse {
     parked: Vec<Parked>,
+    // Explicit dashboard/tag searches are temporary; never replace a parked ordinary view.
+    transient: bool,
     // Each anchor belongs to one exact rendered page in this catalog.
     range: Option<RangePage>,
     pub(crate) scroll: f32,
@@ -106,6 +108,13 @@ struct RangePage {
 }
 
 impl Browse {
+    pub(crate) fn start_transient(&mut self) {
+        self.transient = true;
+        self.clear_range();
+        self.scroll = 0.0;
+        self.restore_scroll = Some(0.0);
+    }
+
     pub(crate) fn begin_scroll(&mut self, browsing: bool) -> egui::ScrollArea {
         self.ready = false;
         let area = egui::ScrollArea::vertical();
@@ -152,8 +161,7 @@ impl BdmApp {
         self.gallery = true;
         if let Some(state) = preset {
             self.review_filter = state;
-            self.browse.scroll = 0.0;
-            self.browse.restore_scroll = Some(0.0);
+            self.browse.start_transient();
         } else {
             self.resume_browse();
         }
@@ -161,7 +169,9 @@ impl BdmApp {
 
     pub(crate) fn park_browse(&mut self) {
         self.browse.clear_range();
-        if !self.gallery {
+        let transient = std::mem::take(&mut self.browse.transient);
+        if !self.gallery || transient {
+            self.browse.restore_scroll = None;
             return;
         }
         let scope = (self.prefs.page, self.context);
@@ -180,6 +190,7 @@ impl BdmApp {
         self.browse.restore_scroll = None;
     }
     pub(crate) fn resume_browse(&mut self) {
+        self.browse.transient = false;
         let scope = (self.prefs.page, self.context);
         self.browse.scroll = 0.0;
         self.browse.restore_scroll = Some(0.0);
@@ -414,5 +425,48 @@ mod tests {
             app.park_browse();
         }
         assert_eq!(app.browse.parked.len(), MAX_PARKED);
+    }
+}
+
+#[cfg(test)]
+mod independent_scope_probe {
+    use super::*;
+    #[test]
+    fn normal_dashboard_scope_survives_one_preset_excursion() {
+        let mut app = BdmApp::from_preferences(Default::default(), true, None);
+        app.open_global_gallery(None); // dashboard "图片"/"查看全部图片"
+        app.query = "mountain".into();
+        app.source_filter = 1;
+        app.page_number = 2;
+        app.selected_media.insert(7);
+        app.browse.restore_scroll = Some(253.0);
+        app.navigate(Page::Dashboard);
+        app.open_global_gallery(Some(2)); // dashboard "待审核"
+        assert_eq!(app.review_filter, 2);
+        assert!(app.query.is_empty());
+        assert!(app.selected_media.is_empty());
+        assert_eq!(app.browse.restore_scroll, Some(0.0));
+        app.navigate(Page::Dashboard);
+        app.open_global_gallery(None); // ordinary entry again
+        eprintln!(
+            "result preset={} query={:?} source={} page={} selection_present={} scroll={:?}",
+            app.review_filter,
+            app.query,
+            app.source_filter,
+            app.page_number,
+            app.selected_media.contains(&7),
+            app.browse.restore_scroll
+        );
+        assert_eq!(
+            (
+                app.review_filter,
+                app.query.as_str(),
+                app.source_filter,
+                app.page_number,
+                app.selected_media.contains(&7),
+                app.browse.restore_scroll
+            ),
+            (0, "mountain", 1, 2, true, Some(253.0))
+        );
     }
 }
