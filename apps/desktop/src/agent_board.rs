@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod gallery_handoff;
 mod recipe;
 pub(crate) mod subscriptions;
 
@@ -31,6 +32,7 @@ pub(crate) struct Board {
     data_catalog: Option<recipe::CatalogBinding>,
     subscriptions: Option<subscriptions::Panel>,
     recipe: Option<recipe::Panel>,
+    gallery_handoff: Option<gallery_handoff::Panel>,
     pinned: Option<i64>,
     pending: Option<Receiver<BoardRead>>,
     last: Option<Instant>,
@@ -436,6 +438,20 @@ impl BdmApp {
             return;
         };
         let live = !self.demo && !self.is_capture();
+        if let Some(panel) = &mut board.gallery_handoff {
+            match panel.show(self, ui) {
+                gallery_handoff::Outcome::Stay => {}
+                gallery_handoff::Outcome::Cancel => return,
+                gallery_handoff::Outcome::Submitted(job) => {
+                    board.gallery_handoff = None;
+                    board.pinned = Some(-job);
+                    board.reset();
+                    ui.ctx().request_repaint();
+                }
+            }
+            self.board = Some(board);
+            return;
+        }
         if let Some(panel) = &mut board.recipe {
             if !live || panel.show(self, ui) {
                 board.recipe = None;

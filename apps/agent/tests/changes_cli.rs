@@ -131,6 +131,88 @@ impl Drop for Client {
 }
 
 #[test]
+fn selected_gallery_caption_job_survives_stdio_mcp_and_cli_restart() {
+    use bdm_infrastructure::agent::{jobs::desktop_caption::Proposal, CatalogObserver};
+    let temp = fixture();
+    let root = temp.path();
+    let png = root.join("one.jpg");
+    image::RgbImage::from_pixel(800, 800, image::Rgb([4, 50, 123]))
+        .save(&png)
+        .unwrap();
+    let media=call(root,"import_local",json!({"paths":[png],"collection":"selected","minimum_short_side":1,"reason":"offline","model":"test"}),true,0)["items"][0]["id"].as_i64().unwrap();
+    let db = root.join("catalog.sqlite3");
+    let prepared =
+        Proposal::inspect(&db, CatalogObserver::file_identity(&db).unwrap(), &[media]).unwrap();
+    let job = prepared.confirm().unwrap();
+    let status = call(root, "job_status", json!({"job_id":job}), false, 0);
+    let mut mcp = Client::mcp(root);
+    mcp.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bdm_job","arguments":{"operation":"job_status","input":{"job_id":job}}}}));
+    let wire = mcp.read();
+    assert_eq!(wire["id"], 2);
+    assert_ne!(wire["result"]["isError"], true);
+    let observed: Value =
+        serde_json::from_str(wire["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(observed, status);
+    assert_eq!(status["items"][0]["stage"], "local");
+    assert_eq!(status["items"][0]["media_id"], media);
+    assert_eq!(status["plan"]["outputs"], json!(["caption"]));
+    assert_eq!(status["plan"]["overwrite"], false);
+    assert_eq!(prepared.confirm().unwrap(), job);
+    drop(mcp);
+    // Explicit test operator, not the GUI: now allow a local synthetic worker
+    // to pick up the exact job. It may not broaden Caption to Tag edits.
+    assert_eq!(
+        call(root, "jobs_tick", json!({}), true, 0)["stage"],
+        "annotation"
+    );
+    let mut command = command(root, "mcp-serve");
+    command.arg("--allow-writes");
+    let mut worker = Client::connect(command);
+    let mut invoke = |id: usize, name: &str, arguments: Value, failed: bool| {
+        worker.send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}}));
+        let response = worker.read();
+        assert_eq!(response["id"], id);
+        let result = &response["result"];
+        assert_eq!(result["isError"] == true, failed, "{response}");
+        if name == "bdm_work_next" {
+            assert_eq!(result["content"][1]["type"], "image");
+        }
+        serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let peek = invoke(
+        2,
+        "bdm_work_next",
+        json!({"job_id":job,"owner":"local-fixture","request_id":"claim-from-gui"}),
+        false,
+    );
+    let work = &peek["work"];
+    let item = &peek["claim"]["items"][0];
+    assert_eq!(item["job_id"], job);
+    assert_eq!(item["media_id"], media);
+    assert_eq!(item["work_id"], status["items"][0]["work_id"]);
+    assert_eq!(work["work_id"], item["work_id"]);
+    assert_eq!(work["expected_sha256"], status["items"][0]["sha256"]);
+    let mut write = work.clone();
+    write["request_id"] = json!("outside-approved-outputs");
+    write["payload"] = json!({"tags":["blue"],"model":"fixture","reason":"scope negative"});
+    assert_eq!(
+        invoke(3, "bdm_work_annotate", write.clone(), true)["code"],
+        "output_not_requested"
+    );
+    write["request_id"] = json!("approved-caption");
+    write["payload"] = json!({"caption":"A blue square with flat color.","model":"fixture","reason":"local synthetic image"});
+    let saved = invoke(4, "bdm_work_annotate", write, false);
+    assert_eq!(saved["next_stage"], "completed");
+    assert_eq!(saved["checkpoint"]["stage"], "annotation");
+    drop(worker);
+    assert_eq!(
+        call(root, "job_status", json!({"job_id":job}), false, 0)["items"][0]["result"]
+            ["checkpoint"],
+        saved["checkpoint"]
+    );
+}
+
+#[test]
 fn watch_and_mcp_replay_only_committed_pages_and_resume_across_clients() {
     let dir = fixture();
     let root = dir.path();

@@ -42,6 +42,12 @@ impl AgentSync {
         self.queued.contains(&id)
     }
 
+    /// Identity that actually populated the on-screen selection; never infer
+    /// it from a fresh stat after the catalog might have been exchanged.
+    pub(crate) fn projection_file(&self, path: &Path) -> Option<(u64, u64, std::time::SystemTime)> {
+        self.bound_to(path).then_some(self.file).flatten()
+    }
+
     fn bound_to(&self, path: &Path) -> bool {
         self.cursor.as_ref().is_some_and(|(p, _)| p == path)
     }

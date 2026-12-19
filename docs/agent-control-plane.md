@@ -312,6 +312,21 @@ A screening tick handles up to 64 local decisions or cache hits, yielding after 
 3. 每次缓存未命中、且在预算内，重新核对范围；许可供所有服务克隆合计使用一次，失败也不自动重放。来源按稳定键排序，并在进程内绑定完整来源元数据的 SHA-256 修订摘要，不向调用端返回原始元数据。即使来源 ID 不变，元数据刷新后也须重新复核。无有效许可时，在读密钥、占用预算、创建上传意图和发出请求之前拒绝；本地筛选、缓存命中仍可用。旧批准不能推广到云备份、训练、再分发、其他图源、图片或其他服务。
 4. 这里不替代完整 L4 策略、来源授权证明、桌面其他独立外发路径或历史魔搭备份复核。未作真实收费请求。来源专项验证：`cargo test --locked -p bdm-infrastructure --lib -- agent::source_use ingest::source_identity`；其他验证：`cargo test --locked -p bdm-infrastructure --lib agent::`、`cargo test --locked -p bdm-agent --test cli`。使用临时库与合成图，不连接生产图库。
 
+## Explicit gallery Caption handoff
+
+In the ordinary local image gallery, select **1–32 explicit images**, choose
+**委托补 Caption**, review the count and scope, then **确认创建本地任务**. Opening
+the preview or returning to the gallery creates no job. Confirmation creates
+the existing `annotate` job with *only* Caption and `overwrite:false`, and
+pins that job in the Agent workbench. It does not run a worker, call a model,
+send images, export or start a download. An already connected worker can pick
+up the job normally. Use `job_status` or typed MCP `bdm_job` to inspect it.
+A changed catalog, selection, image or annotation requires a new inspection;
+reconfirming the identical plan returns the same job. A pending image
+replacement is never replayed as a side effect. This command is not enabled
+in received galleries or the virtual dataset panel: dataset-scoped text is
+not authorized as global gallery text.
+
 ## Desktop / Agent curation handoff
 
 A running curation job has one active turn: `agent` by default or `human`. The workbench controls “我来继续” and “交给 Agent” use the same job state as `bdm_job` with `operation: job_control` and `action: handoff_human` / `handoff_agent`. Use a handoff only when the user authorizes that transfer. In-flight writes block a transfer; a completed transfer invalidates old idle leases and previews but keeps the same batch, image revisions, saved work, and upload budget. `job_status.handoff` identifies the current turn. An Agent must not claim or create a duplicate job while the human has the turn.

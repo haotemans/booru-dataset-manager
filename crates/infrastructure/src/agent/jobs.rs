@@ -23,6 +23,7 @@ use std::{
 #[cfg(test)]
 mod assessment_contention_tests;
 mod crop_pair;
+pub mod desktop_caption;
 
 pub(crate) const SCHEMA:&str="
 CREATE TABLE IF NOT EXISTS agent_jobs(id INTEGER PRIMARY KEY REFERENCES workflow_jobs(id),request_id TEXT UNIQUE NOT NULL,fingerprint TEXT NOT NULL,plan TEXT NOT NULL,options TEXT NOT NULL,state TEXT NOT NULL);
@@ -311,6 +312,14 @@ pub fn plan(repo: &SqliteCatalog, input: &Value) -> Result<Value, IngestError> {
 }
 
 fn submit(repo: &mut SqliteCatalog, input: Value) -> Result<ServiceReply, IngestError> {
+    submit_existing(repo, input, false)
+}
+
+fn submit_existing(
+    repo: &mut SqliteCatalog,
+    input: Value,
+    initialize_board: bool,
+) -> Result<ServiceReply, IngestError> {
     let request = text(&input, "request_id")?;
     let mut intent = input.clone();
     intent.as_object_mut().unwrap().remove("request_id");
@@ -345,10 +354,12 @@ fn submit(repo: &mut SqliteCatalog, input: Value) -> Result<ServiceReply, Ingest
     }
     let mut options = plan.clone();
     options.as_object_mut().unwrap().remove("items");
-    let tx = storage(
-        repo.connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
-    )?;
+    // Keep the reviewed desktop snapshot and resulting job under the same
+    // reserved writer. The existing CLI/MCP path keeps its transaction mode.
+    let tx = storage(rusqlite::Transaction::new_unchecked(
+        &repo.connection,
+        rusqlite::TransactionBehavior::Immediate,
+    ))?;
     if let Some((id, previous)) = storage(
         tx.query_row(
             "SELECT id,fingerprint FROM agent_jobs WHERE request_id=?1",
@@ -370,6 +381,19 @@ fn submit(repo: &mut SqliteCatalog, input: Value) -> Result<ServiceReply, Ingest
             "plan_changed",
             "Collection changed during submission; inspect a new job_plan",
         ));
+    }
+    if initialize_board {
+        if input["expected_plan_sha256"].as_str()
+            != Some(digest(&self::plan(repo, &input)?).as_str())
+        {
+            return Err(error(
+                "plan_changed",
+                "The inspected selection changed before confirmation.",
+            ));
+        }
+        // A freshly initialized local gallery may not have opened an Agent host
+        // yet. Install only the existing board query schema with the actual job.
+        storage(tx.execute_batch(super::pipeline::SCHEMA))?;
     }
     storage(tx.execute(
         "INSERT INTO workflow_jobs(kind,metadata) VALUES('agent-curation','{}')",
