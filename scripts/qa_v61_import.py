@@ -174,9 +174,25 @@ def run(binary):
             print(json.dumps(dict(completed_inputs=start + len(batch), originals=len(stored))),
                   file=sys.stderr, flush=True)
 
-        originals = [p for p in (lib / 'originals').glob('*/original.*') if p.is_file()]
-        require(len(originals) == len(stored) and {sha(p.read_bytes()) for p in originals} == stored,
-                'managed originals differ from independently calculated hashes')
+        # Each directory has three original.* TXT sidecars as well as a preview.
+        # Bind exactly one byte-identical image to its own recorded source folder,
+        # rather than treating every file named original.* as a source image.
+        expected = {}
+        for row in rows:
+            if row.dims is not None:
+                key = hashlib.md5(row.path.read_bytes(), usedforsecurity=False).hexdigest()
+                expected[key] = ('original' + row.path.suffix, row.digest)
+        entries = list((lib / 'originals').iterdir())
+        require(len(entries) == len(expected) == len(stored)
+                and {p.name for p in entries} == expected.keys(), 'managed directory mismatch')
+        for folder in entries:
+            image_name, digest = expected[folder.name]
+            require({p.name for p in folder.iterdir()} ==
+                    {image_name, 'original.txt', 'original.raw_tags.txt', 'original.tags.txt', 'preview.png'},
+                    'unexpected managed image, preview or sidecar layout')
+            image = folder / image_name
+            require(image.is_file() and image.stat().st_nlink == 1 and sha(image.read_bytes()) == digest,
+                    'stored image differs from its own generated source')
         require(read('SELECT count(*) FROM media') == [(len(stored),)] and
                 read('SELECT count(*) FROM import_journal') == [(0,)], 'catalog count or journal mismatch')
         require(read('PRAGMA quick_check') == [('ok',)] and not read('PRAGMA foreign_key_check'), 'invalid catalog')

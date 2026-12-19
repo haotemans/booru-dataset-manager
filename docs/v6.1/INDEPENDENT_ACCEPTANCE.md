@@ -69,3 +69,16 @@ python -B scripts/qa_v61_windows_zip.py "BDM.zip" --sha256 <Actions-ZIP-SHA256> 
 | 20 | 错库/未来 schema/介质只读 | 拒绝误修，原数据库逐字节不变，有可操作提示。 |
 
 最终发行必须使用新的冻结 SHA 重做以上针对该功能适用的条目；历史用例、普通 CI、两小时后台压测与实体机手工验收分别记账。
+
+### 保留首个全量红灯（测试计数错误，不覆盖原记录）
+
+在 `d922d18151d157e7401cbf3439f766fd8a40426f` 的千样本用例中，较低争用下完成 20/20 批（139.478 秒）；末三批的 `completed_inputs/originals` 为 900/794、950/838、1000/882。随后在 `managed originals differ from independently calculated hashes` 失败，测试终态是 **ERROR，不是 PASS**。这是另一轮，不能和更早的 150 秒 timeout 合并。
+
+用相同真实 CLI 在新空目录单独导入 6 张图片（横长、竖长、透明、JPEG、WebP、普通 PNG），检查实际发布文件：6 张可按源字节 SHA256 验证的 `original.png/jpg/webp`，每个目录 3 个不同用途的 `original.raw_tags.txt / original.tags.txt / original.txt` 侧车和 1 个 `preview.png`。旧 glob `*/original.*` 把 18 个 TXT 也计入，实际得到 24 个条目而不是 6。`preview.png` 是派生预览，不是第二份原图（也不在旧 glob 内）。
+
+修正后的 oracle 对每一份有效源内容计算规范文件夹（产品的 MD5 目录键）；**不以 MD5 证明内容相同**，逐目录核对上传原格式、独立 SHA-256、唯一链接、精确 5 个必需文件，拒绝多余或缺失文件。另外验证 1000 份源文件和 TXT、数据库和 journal。没有改产品，没有放宽逐次 CLI 超时。复现 6 张及 1000 张须分别运行；6 张不能代签千图结果：
+
+```sh
+BDM_TEST_BIN=/absolute/path/to/trusted/bdm python -B -m unittest discover -s tests -p 'test_v61_import_inventory_runtime.py' -v
+BDM_TEST_BIN=/absolute/path/to/trusted/bdm python -B -m unittest discover -s tests -p 'test_v61_import_matrix_runtime.py' -v
+```
