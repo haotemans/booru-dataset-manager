@@ -253,6 +253,10 @@ macro_rules! job_plan_args {
             #[serde(default, deserialize_with="super::params::supplied", skip_serializing_if="Option::is_none")]
             #[schemars(with="i64",range(min=1))]
             pub collection_id: Option<i64>,
+            /// Bucket only: all members of this exact virtual dataset revision.
+            #[serde(default, deserialize_with="super::params::supplied", skip_serializing_if="Option::is_none")]
+            #[schemars(with="crate::datasets::freeze::Scope")]
+            pub(crate) dataset: Option<crate::datasets::freeze::Scope>,
             #[serde(skip_serializing_if="Option::is_none")]
             pub outputs: Option<Vec<OutputKind>>,
             #[serde(default)]
@@ -314,6 +318,20 @@ pub struct JobControlArgs {
 #[derive(Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EmptyArgs {}
+
+#[derive(Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JobTickArgs {
+    /// If set, advance one local item of only this exact job.
+    #[serde(
+        default,
+        deserialize_with = "super::params::supplied",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "i64", range(min = 1))]
+    pub job_id: Option<i64>,
+}
+
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(tag = "operation", content = "input", deny_unknown_fields)]
 #[schemars(extend("type" = "object"))]
@@ -330,7 +348,7 @@ pub enum JobRequest {
     Control(JobControlArgs),
     /// Advance queued work, including explicitly authorized pipeline screening.
     #[serde(rename = "jobs_tick")]
-    Tick(EmptyArgs),
+    Tick(JobTickArgs),
 }
 
 #[derive(Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
@@ -667,7 +685,8 @@ pub fn operation_schema(operation: &str) -> Option<serde_json::Value> {
         };
     }
     match operation {
-        "policy" | "status" | "jobs_tick" | "catalog_health" => schema!(EmptyArgs),
+        "policy" | "status" | "catalog_health" => schema!(EmptyArgs),
+        "jobs_tick" => schema!(JobTickArgs),
         "doctor" => schema!(DoctorArgs),
         "quality_scan" => schema!(QualityScan),
         "aesthetic_scan" => schema!(AestheticScan),
