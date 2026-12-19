@@ -610,6 +610,17 @@ impl Prepared {
                     sample["member_text_revisions"] = serde_json::json!({
                         "tags":member.tags.revision, "caption":member.caption.revision,
                     });
+                    // Do not infer a language from glyphs or claim that an inherited
+                    // global caption, concatenated tags or OCR are a member original.
+                    let mask = a.caption_hashes;
+                    if mask.tags.is_none()
+                        && mask.long_caption.is_none()
+                        && mask.bbox.is_none()
+                        && mask.short_caption.is_some()
+                        && member.caption.content.as_ref().is_some_and(|text| !text.trim().is_empty())
+                    {
+                        sample["dataset_caption"] = serde_json::Value::Bool(true);
+                    }
                 }
                 sample
             })

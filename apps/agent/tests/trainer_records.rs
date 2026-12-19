@@ -92,6 +92,7 @@ fn scoped_cli_trainer_reads_two_sets_and_japanese_ocr_without_touching_global_te
         }
     }
     let annotation_before = serde_json::to_value(repo.list_annotation_details().unwrap()).unwrap();
+    let mut freezes = vec![];
     for (name, caption, source_language, translation) in [
         ("A", "集合甲：一幅画。", "zh", "Set A: a painting."),
         ("B", "Set B: clouds in the sky.", "en", "集合乙：云。"),
@@ -121,6 +122,7 @@ fn scoped_cli_trainer_reads_two_sets_and_japanese_ocr_without_touching_global_te
         req["action"] = json!("export");
         call("gallery_recipe", req);
         let manifest = sha(fs::read(output.join("manifest.json")).unwrap());
+        freezes.push((output.clone(), manifest.clone()));
         let cli = env!("CARGO_BIN_EXE_bdm");
         let records = |digest: &str| {
             Command::new(cli)
@@ -153,6 +155,8 @@ fn scoped_cli_trainer_reads_two_sets_and_japanese_ocr_without_touching_global_te
         let mut entries = vec![];
         for row in bundle["samples"].as_array().unwrap() {
             assert_eq!(row["caption"], caption);
+            assert_eq!(row["dataset_caption"], true);
+            assert!(row["cohort_id"].as_i64().unwrap() > 0);
             assert_eq!(row["regions"][0]["kind"], "ocr");
             assert_eq!(row["regions"][0]["text"], "空の店");
             assert_eq!(row["regions"][1]["text"], "A rectangle near the middle.");
@@ -241,6 +245,127 @@ fn scoped_cli_trainer_reads_two_sets_and_japanese_ocr_without_touching_global_te
             assert_eq!(r.stdout, replay.stdout);
             println!("{name} {}", log);
         }
+    }
+    if let Some(python) = std::env::var_os("BDM_CPU_TRAINER_PYTHON") {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/bdm_train_cpu.py");
+        let pair = || {
+            let mut cmd = Command::new(&python);
+            cmd.arg(&script)
+                .arg("--bdm")
+                .arg(env!("CARGO_BIN_EXE_bdm"))
+                .arg("--package")
+                .arg(&freezes[0].0)
+                .arg("--manifest-sha256")
+                .arg(&freezes[0].1)
+                .arg("--counterpart-package")
+                .arg(&freezes[1].0)
+                .arg("--counterpart-manifest-sha256")
+                .arg(&freezes[1].1)
+                .args([
+                    "--source-language",
+                    "zh",
+                    "--seed",
+                    "42",
+                    "--resolution",
+                    "1024",
+                    "--zh-bps",
+                    "5000",
+                    "--batch-size",
+                    "1",
+                ]);
+            cmd
+        };
+        let json = |mut cmd: Command| -> Value {
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
+        let mut full = pair();
+        full.args(["--epochs", "2", "--steps", "4", "--workers", "0"]);
+        let full = json(full);
+        assert_eq!(full["counterpart_manifest_sha256"], freezes[1].1);
+        assert_eq!(full["steps"].as_array().unwrap().len(), 4);
+        assert_eq!(full["steps"][0]["samples"][0]["epoch"], 0);
+        assert_eq!(full["steps"][2]["samples"][0]["epoch"], 1);
+        for step in full["steps"].as_array().unwrap() {
+            let sample = &step["samples"][0];
+            assert_eq!(sample["regions"][0]["text_sha256"], sha("空の店"));
+            assert_eq!(
+                sample["caption_sha256"],
+                if sample["language"] == "zh" {
+                    sha("集合甲：一幅画。")
+                } else {
+                    sha("Set B: clouds in the sky.")
+                }
+            );
+        }
+        let mut resume = pair();
+        resume.args([
+            "--batch-offset",
+            "1",
+            "--epochs",
+            "2",
+            "--steps",
+            "3",
+            "--workers",
+            "2",
+            "--resume-plan-sha256",
+            full["sampler_plan_sha256"].as_str().unwrap(),
+        ]);
+        let resumed = json(resume);
+        for i in 0..3 {
+            assert_eq!(
+                resumed["steps"][i]["samples"],
+                full["steps"][i + 1]["samples"]
+            );
+        }
+        assert_eq!(resumed["next_cursor"], full["next_cursor"]);
+        let rejected = pair()
+            .args(["--format", "anima-sd-scripts"])
+            .output()
+            .unwrap();
+        assert!(!rejected.status.success() && rejected.stdout.is_empty());
+        let mut anima = pair();
+        anima.args(["--format", "anima-sd-scripts", "--allow-global-only"]);
+        let output = json(anima);
+        let rows = output.as_object().unwrap();
+        assert_eq!(rows.len(), 2);
+        for (path, row) in rows {
+            assert!(Path::new(path).is_file());
+            assert!(Path::new(path).starts_with(freezes[0].0.canonicalize().unwrap()));
+            assert_eq!(row["image_size"], json!([803, 801]));
+            assert!(["集合甲：一幅画。", "Set B: clouds in the sky."]
+                .contains(&row["caption"].as_str().unwrap()));
+        }
+        // An independent native-loader check can be run with the optional
+        // pinned checkout. It runs the upstream dataset loader, not the tokenizer or model.
+        if let Some(pinned) = std::env::var_os("BDM_SD_SCRIPTS_FINETUNING_PY") {
+            let meta = root.join("anima.json");
+            fs::write(&meta, serde_json::to_vec(&output).unwrap()).unwrap();
+            let mut probe = Command::new(&python);
+            probe
+                .arg(
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../scripts/check_pinned_anima_metadata.py"),
+                )
+                .arg(pinned)
+                .arg(meta);
+            if let Some(extra) = std::env::var_os("BDM_SD_SCRIPTS_PYTHONPATH") {
+                probe.env("PYTHONPATH", extra);
+            }
+            let proof = probe.output().unwrap();
+            assert!(
+                proof.status.success(),
+                "{}",
+                String::from_utf8_lossy(&proof.stderr)
+            );
+            print!("{}", String::from_utf8_lossy(&proof.stdout));
+        }
+        println!("Actual paired catalog freezes: two epochs, deterministic suffix with 2 spawned workers, raw OCR retained and Anima metadata emitted.");
     }
     for (p, bytes) in unchanged {
         assert_eq!(fs::read(p).unwrap(), bytes);
