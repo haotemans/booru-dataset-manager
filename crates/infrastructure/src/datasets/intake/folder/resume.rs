@@ -148,13 +148,14 @@ pub(super) fn vault(library: &Path, catalog: FileId, create: bool) -> Result<Pat
 
 fn make_private(path: &Path, owner: &Path, create: bool) -> Result<()> {
     if create {
-        let mut dir = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let created = {
             use std::os::unix::fs::DirBuilderExt;
-            dir.mode(0o700);
-        }
-        match dir.create(path) {
+            fs::DirBuilder::new().mode(0o700).create(path)
+        };
+        #[cfg(not(unix))]
+        let created = fs::DirBuilder::new().create(path);
+        match created {
             Ok(()) => (),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
             Err(e) => return storage(Err(e)),
