@@ -1840,11 +1840,11 @@ impl BdmApp {
                 let (kind, title) = if job.kind.starts_with("dedup") {
                     ("layers", "去重")
                 } else if job.kind == "export" {
-                    ("download", "导出")
+                    ("export", "导出")
                 } else if job.kind == "agent-curation" {
                     ("spark", "Agent 数据处理")
                 } else {
-                    ("spark", "文本优化")
+                    ("wand", "文本优化")
                 };
                 let subtitle = if job.kind == "optimize" {
                     match job.mode.as_str() {
