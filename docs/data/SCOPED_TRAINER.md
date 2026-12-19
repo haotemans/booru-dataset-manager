@@ -26,3 +26,36 @@ stdout 输出训练日志（loss、模型参数前后摘要、语言、区域文
 - [#141](https://github.com/haotemans/booru-dataset-manager/pull/141) 优化已有相同标注索引的重复导出，不是训练器，本次没有合入或依赖该优化。
 - [#147](https://github.com/haotemans/booru-dataset-manager/pull/147) 的成员编辑器在现行的折叠导航上重新接线，测试按真实导航控件标识操作，不假设第六个 Tab 恒为 Agent。旧 [Windows job 154944424927](https://github.com/haotemans/booru-dataset-manager/actions/runs/50238277703/job/154944424927) 可见：两个同版本写者有一位成功，但另一位返回 tool_failed 而非 dataset_conflict。那次没有 error_kind 或耗时，不能推断当时是否锁超时。保留严格断言，补上错误类型和耗时诊断，另用真实 SQLite 排他锁确认 busy 不伪装成修订冲突。Linux 通过不能取代 Windows 复验。
 - [#151](https://github.com/haotemans/booru-dataset-manager/pull/151) 的 Linux 文件发布及 sd-scripts AST 抽取试验不作为本轮训练证据。trainer-records 复用冻结数据校验而不发布外部文件；Python 直接读取该命令的 JSON。测试要求真实 Diffusers 训练步骤、训练后参数摘要变化；不下载任何第三方样本或模型权重。
+
+## 不手填语言 JSON：配对两个明确冻结的集合
+
+同一图库的相同成员建两个临时训练集，在各自的 **本集成员 Caption** 写入经过用户确认的中文、英文描述。分别用相同配方冻结到不同目录：相同 seed、分区比例和全选短 Caption（`short_caption: 10000`），两边均须为本集独立 Caption；不得把继承文字、Tag、OCR 或自动翻译冒充另一语言。必须用支持 `dataset_caption` 标记的新版本重新冻结，旧包仍可用原先的 `--languages` 模式。只配对同一图库的两个数据集；两份包均是用户明确指定的信任输入，程序无法仅凭本地整数 ID 证明同库。
+
+    python scripts/bdm_train_cpu.py --bdm ABS_BDM --package ABS_ZH --manifest-sha256 ZH_SHA --source-language zh --counterpart-package ABS_EN --counterpart-manifest-sha256 EN_SHA --seed 42 --zh-bps 5000 --epochs 2 --steps 4 --workers 2
+
+这里两份实际 Caption 都来自受校验的 BDM 冻结包，读取图像只走主包。两边 train 成员必须完全一致；逐条校验 ID、图像 SHA、尺寸、cohort、区域和分桶。OCR 原文照旧保留，只对全局 Caption 抽语言，机器不猜测语言；同一个数据集里面独立编辑两种语言仍待后续 UI/存储支持。当前双冻会多占一个导出目录，不隐藏磁盘成本；完成后人工审查再清理，不自动删除任何导出。
+
+每个 epoch 根据 seed、epoch、成员 ID 与图 SHA 重新抽签、在同形状桶内排序，然后确定性排列批次。多进程只解码各自票据，0/1/2 个 worker 不改变采样。末尾记录 `next_cursor` 和 `sampler_plan_sha256`；要从该位置继续采样，带同样配置和 `--epoch E --batch-offset B --resume-plan-sha256 SHA`。输入或配方不同拒绝继续。**只恢复样本游标**，CPU 参考训练器仍重新初始化权重和优化器，不是参数/优化器断点续训。
+
+## 对接真实 sd-scripts Anima
+
+使用同一双冻命令，把 `--epochs 2` 改成默认的一轮、附 `--format anima-sd-scripts --epoch 0`；将 stdout 保存为一个**新建**的 `captions.json`（不要覆盖既有包里的文件）。有 OCR/BBox 时默认拒绝，只有主动增加 `--allow-global-only` 才输出全局文字；区域依然保留在冻结包，未送进原生 Anima。适配器为每张图复验、解码，输出绝对路径→caption/image_size 的 JSON 映射。为避免上游默认只读第一行，拒绝多行、意外前后空白或候选分隔符。stderr 输出两个包、配方、语言策略、epoch 与 stdout 元数据的 SHA-256 收据。移动文件后须重新生成元数据。
+
+在 [sd-scripts 固定 Anima 指南及训练接口](https://github.com/kohya-ss/sd-scripts/blob/88ff6b5391e89822d0463df8769591273d0d28b1/docs/anima_train_network.md) 中使用 `--dataset_config ABS_TOML`：
+
+```toml
+[[datasets]]
+resolution = [1024, 1024]
+batch_size = 1
+enable_bucket = true
+bucket_no_upscale = true
+bucket_reso_steps = 32
+  [[datasets.subsets]]
+  metadata_file = '/absolute/new/captions.json'
+  num_repeats = 1
+  shuffle_caption = false
+  enable_multiline_caption = false
+  enable_wildcard = false
+```
+
+在具有固定上游依赖的独立环境中，`python scripts/check_pinned_anima_metadata.py ABS_SD_SCRIPTS/library/finetuning_dataset.py ABS_CAPTIONS_JSON` 核查真实 Blueprints、FineTuningDataset、字面 Caption、解码及桶裁切。不是 tokenizer 前向或实际 Anima 训练。每次导出固定一个 epoch 的语言；原生 Anima 自己负责批次顺序和分桶，不声称使用 BDM CPU 的裁切/恢复语义。更换 epoch 的 JSON 后不得复用上轮文本编码缓存；首次验证不要启用文本/latent 磁盘缓存。要在实际 GPU 上训练，仍须用户自备经授权的 Anima、文本编码、VAE 权重和完整运行环境，本流程不获取这些权重。

@@ -90,6 +90,8 @@ struct Sample {
     #[serde(deserialize_with = "Option::deserialize")]
     annotation_sha256: Option<ContentHash>,
     text: String,
+    #[serde(default)]
+    dataset_caption: bool,
     member_text_revisions: MemberRevisions,
 }
 
@@ -110,6 +112,8 @@ struct MemberRevisions {
 #[derive(Serialize)]
 pub struct Record {
     pub id: i64,
+    pub cohort_id: i64,
+    pub dataset_caption: bool,
     pub image: String,
     pub image_sha256: ContentHash,
     pub image_size: [u32; 2],
@@ -509,6 +513,8 @@ pub fn verify(
                     // Bound resident/output bytes, conservatively allowing JSON escaping.
                     let row = Record {
                         id: assignment.asset_id,
+                        cohort_id: assignment.cohort_id,
+                        dataset_caption: sample.dataset_caption,
                         image: path,
                         image_sha256: assignment.image_sha256,
                         image_size: dims,
