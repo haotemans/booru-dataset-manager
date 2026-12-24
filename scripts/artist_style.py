@@ -102,10 +102,9 @@ def read_export(root, artists, preflight):
     return groups, skipped, receipt["sha256"]
 
 
-def cluster(rows, vectors, threshold, minimum):
-    """Complete linkage bounds the distance between every pair, including chain endpoints."""
+def hierarchy(rows, vectors):
     import numpy as np
-    from scipy.cluster.hierarchy import fcluster, linkage
+    from scipy.cluster.hierarchy import linkage
     from scipy.spatial.distance import pdist
 
     data = np.array(vectors, dtype=np.float64)
@@ -115,10 +114,17 @@ def cluster(rows, vectors, threshold, minimum):
     if np.any(norms < 1e-12) or not np.isfinite(norms).all():
         raise ValueError("Invalid feature norm")
     data /= norms
-    labels = [1]
-    if len(rows) > 1:
-        tree = linkage(pdist(data, "cosine"), method="complete")
-        labels = fcluster(tree, 1 - threshold, criterion="distance")
+    tree = linkage(pdist(data, "cosine"), method="complete") if len(rows) > 1 else None
+    return data, tree
+
+
+def cluster(rows, vectors, threshold, minimum):
+    """Complete linkage bounds the distance between every pair, including chain endpoints."""
+    import numpy as np
+    from scipy.cluster.hierarchy import fcluster
+
+    data, tree = hierarchy(rows, vectors)
+    labels = [1] if tree is None else fcluster(tree, 1 - threshold, criterion="distance")
     members = defaultdict(list)
     for i, label in enumerate(labels):
         members[label].append(i)
@@ -174,20 +180,22 @@ class Kaloscope:
                              config_sha256=digest(model_dir / "config.json"),
                              loader_sha256=digest(source / "model_loading.py"))
 
-    def extract(self, root, rows):
+    def vector(self, image):
         import torch
+        with torch.inference_mode():
+            batch = self.bundle["transform"](image).unsqueeze(0)
+            feature = self.bundle["model"](batch, return_features=True)
+            return feature[0].float().cpu().numpy()
+
+    def extract(self, root, rows):
         from PIL import Image
 
-        model = self.bundle["model"]
         vectors = []
-        with torch.inference_mode():
-            for row in rows:
-                with Image.open(root / row["image"]) as image:
-                    if getattr(image, "is_animated", False):
-                        raise ValueError("Animated input is unsupported")
-                    batch = self.bundle["transform"](image).unsqueeze(0)
-                feature = model(batch, return_features=True)
-                vectors.append(feature[0].float().cpu().numpy())
+        for row in rows:
+            with Image.open(root / row["image"]) as image:
+                if getattr(image, "is_animated", False):
+                    raise ValueError("Animated input is unsupported")
+                vectors.append(self.vector(image))
         return vectors
 
 
@@ -276,8 +284,14 @@ def run(args, loader=Kaloscope):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     home = Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local/share")) / "BDM/artist-style"
-    parser.add_argument("--export", type=Path, required=True, help="Flat BDM tags export directory")
-    parser.add_argument("--artists", type=Path, required=True, help="Verified artist allowlist JSON")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--export", type=Path, help="Flat BDM tags export directory")
+    source.add_argument("--catalog", type=Path, help="Read-only gallery analysis using catalog.sqlite3")
+    parser.add_argument("--artists", type=Path, help="Verified artist allowlist JSON for --export")
+    parser.add_argument("--library-root", type=Path, help="Current gallery media root")
+    parser.add_argument("--artist", help="One exact Danbooru artist tag for --catalog")
+    parser.add_argument("--lookup-years", action="store_true", help="Look up missing dates on Danbooru by artist")
+    parser.add_argument("--progress", action="store_true", help="Report gallery progress on stderr")
     parser.add_argument("--preflight", type=Path, help="Optional preflight report for older exports")
     parser.add_argument("--kaloscope", type=Path, default=home / "kaloscope", help="Trusted local Kaloscope code")
     parser.add_argument("--model-dir", type=Path, default=home / "model", help="Trusted checkpoint and config.json")
@@ -289,8 +303,28 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.min_similarity <= 1 or args.min_samples < 2:
         parser.error("Expected similarity in [0,1] and min-samples >= 2")
+    if args.catalog and (not args.artist or not args.library_root or args.artists or args.write_training):
+        parser.error("--catalog requires --artist and --library-root and only supports analysis")
+    if args.export and (not args.artists or args.artist or args.library_root or args.lookup_years):
+        parser.error("--export requires --artists and does not accept gallery options")
+    if args.lookup_years and args.preflight:
+        parser.error("Choose one source of missing years")
     try:
-        print(json.dumps(run(args)))
+        if args.catalog:
+            if __package__:
+                from . import artist_style_gallery
+            else:
+                import artist_style_gallery
+
+            def progress(message):
+                if args.progress:
+                    print(message, file=sys.stderr, flush=True)
+
+            with redirect_stdout(sys.stderr):
+                result = artist_style_gallery.run(args, progress)
+        else:
+            result = run(args)
+        print(json.dumps(result))
     except (OSError, ValueError, KeyError, TypeError, ImportError, RuntimeError) as exc:
         parser.error(str(exc))
 

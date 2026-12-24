@@ -5,6 +5,7 @@ mod agent_board;
 mod agent_sync;
 mod api_profiles;
 mod app;
+mod artist_style;
 mod catalog;
 mod collections;
 #[cfg(test)]

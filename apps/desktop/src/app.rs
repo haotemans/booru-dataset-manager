@@ -29,6 +29,7 @@ pub struct BdmApp {
     pub collection_delete_mode: bool,
     pub(crate) selected_media: crate::gallery::selection::MediaSelection,
     pub(crate) dataset_panel: Option<crate::gallery::datasets::Panel>,
+    pub(crate) artist_style: crate::artist_style::Panel,
     pub pending_deletion: BTreeSet<usize>,
     pub review_order: Vec<usize>,
     pub media_review: crate::media_review::ReviewState,
@@ -139,6 +140,7 @@ impl BdmApp {
             collection_delete_mode: false,
             selected_media: Default::default(),
             dataset_panel: None,
+            artist_style: Default::default(),
             pending_deletion: BTreeSet::new(),
             review_order: Vec::new(),
             media_review: crate::media_review::ReviewState::default(),
@@ -734,9 +736,9 @@ impl BdmApp {
             }
         }
         if self.capture_step
-            >= if modelscope_upload {
+            >= if modelscope_upload || collections {
                 3
-            } else if collections || board || download_queries {
+            } else if board || download_queries {
                 2
             } else if task_status || source_settings || training_crop {
                 1
@@ -826,7 +828,7 @@ impl BdmApp {
                         dir.join(format!(
                             "{}.png",
                             if collections {
-                                ["artists", "characters"][self.capture_step]
+                                ["artists", "characters", "artist-style"][self.capture_step]
                             } else if board {
                                 if self.capture_step == 0 {
                                     "agent-board"
@@ -903,6 +905,11 @@ impl BdmApp {
                 if collections {
                     if self.capture_step == 1 {
                         self.navigate(Page::Character);
+                    } else if self.capture_step == 2 {
+                        self.navigate(Page::Artist);
+                        self.gallery = true;
+                        self.context = Some(self.library.artists[0].id);
+                        self.artist_style.visible = true;
                     }
                     continue;
                 }

@@ -499,10 +499,12 @@ impl BdmApp {
                 .map(|c| c.tag.clone())
                 .unwrap_or_else(|| "全部图片".into());
             ui.colored_label(MUTED, tag);
+            self.style_button(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.action_buttons(ui);
             });
         });
+        self.style_panel(ui);
         ui.add_space(10.0);
         egui::Frame::none().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {

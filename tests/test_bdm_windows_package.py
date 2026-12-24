@@ -62,9 +62,10 @@ class PackageTests(unittest.TestCase):
         self.verify()
         self.assertFalse((self.copy / ".env").exists())
         self.assertEqual(json.loads((self.copy / "BUILD.json").read_bytes()), self.build)
-        self.assertEqual(len((self.copy / "SHA256SUMS").read_text().splitlines()), 16)
+        self.assertEqual(len((self.copy / "SHA256SUMS").read_text().splitlines()), 18)
         self.assertEqual((self.copy / "WEBP-NOTICE.txt").read_text(), "Fixture license notice")
         for name in ("artist_dataset_preflight.py", "artist_style.py",
+                     "artist_style_gallery.py", "artist_timeline.html",
                      "bdm_visual_eval.py", "bdm_visual_trial.py",
                      "bdm_vision_host.py", "bdm_edit_review.py"):
             self.assertTrue((self.copy / "scripts" / name).is_file())

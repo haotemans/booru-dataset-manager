@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>BDM · 画风聚类</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#203049;--muted:#63728b;--paper:#f4f6fa;--blue:#285eb0;--line:#dce3ee}
+body{margin:0;background:var(--paper);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:1344px;margin:auto;padding:28px 4vw 60px}
+header,.row,.tools,.metric,.info{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+header,.row,.tools{justify-content:space-between}
+header{color:var(--muted);font-size:13px}
+b{color:var(--blue)}
+header b{font-size:16px;letter-spacing:1px;margin-right:12px}
+h1{font-size:30px;line-height:1.25;margin:14px 0 8px;overflow-wrap:anywhere}
+h1 span{font-size:20px;margin-left:16px;font-weight:500;color:var(--muted)}
+p{margin:6px 0;color:var(--muted)}
+.metric{gap:24px;color:var(--muted)}
+.metric strong{color:var(--ink);font-size:23px;padding-right:4px}
+.tools{padding:12px 18px;background:white;border:1px solid var(--line);border-radius:12px;margin:18px 0}
+label{display:flex;align-items:center;gap:10px}
+input{accent-color:var(--blue)}
+input[type=range]{width:clamp(130px,21vw,290px);cursor:pointer}
+input[type=number],button{font:inherit;border-radius:7px;color:var(--ink);background:white;border:1px solid var(--line);padding:5px 10px}
+input[type=number]{width:72px}
+button{cursor:pointer}
+button:hover,button[aria-pressed=true]{background:#eaf2ff;border-color:#abc5ed;color:var(--blue)}
+#list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+article{padding:17px 18px;background:white;border:1px solid var(--line);border-radius:13px;min-width:0}
+article.expanded{grid-column:1/-1}
+h2{display:flex;align-items:center;gap:10px;font-size:16px;margin:0;flex-wrap:wrap}
+h2 small{font:600 13px "Segoe UI",sans-serif;color:var(--blue);background:#eaf2ff;border-radius:6px;padding:3px 8px}
+h2 i{font-style:normal;color:var(--muted);font-weight:400;font-size:13px}
+.photos{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px;margin:14px 0 5px}
+.expanded .photos{grid-template-columns:repeat(auto-fill,minmax(150px,1fr))}
+figure{margin:0;min-width:0}
+figure button{display:block;border:none;padding:0;background:#f0f2f6;width:100%;overflow:hidden}
+img{width:100%;display:block;object-fit:contain;aspect-ratio:4/5}
+figcaption{font-size:12px;color:var(--muted);margin-top:4px;text-align:center;font-variant-numeric:tabular-nums}
+.years{display:flex;gap:4px;margin:12px 0 0}
+.years span{flex:1;min-width:0;text-align:center;border-radius:5px;background:#f7f8fb;font-size:12px;color:#667792;padding:2px 0}
+.years strong{display:block;font-size:13px;color:var(--ink)}
+.years .empty{color:#a0acc0}
+.years .empty strong{color:#abb6c5;font-weight:400}
+summary{cursor:pointer;color:var(--blue)}
+details{margin:10px 0}
+dialog{width:min(92vw,820px);background:#132039;color:white;border:none;padding:14px;border-radius:12px}
+dialog::backdrop{background:#111c33cc}
+dialog img{height:70vh;max-height:720px;aspect-ratio:auto;margin-bottom:14px}
+dialog button{background:transparent;color:white;border-color:#8291a9}
+#pending{margin-top:12px}
+#pending .photos{grid-template-columns:repeat(auto-fill,minmax(145px,1fr))}
+footer{margin-top:22px;font-size:13px}
+@media(max-width:820px){#list{grid-template-columns:1fr}h1{font-size:25px}.tools,.row{gap:10px}article{padding:12px}.years span{font-size:11px}main{padding:18px 3vw}}
+</style>
+<main>
+<header><div><b>BDM</b>画师数据集　/　画风聚类</div><div id="model"></div></header>
+<div class="row"><h1 id="artist"></h1><div class="metric" id="counts"></div></div>
+<p id="years"></p>
+<div class="tools">
+<label>最低相似度 <input id="cut" type="range" min="0" max="1" step="0.01"><b id="value"></b></label>
+<label>最少张数 <input id="size" type="number" min="2" max="9999"></label>
+<div class="info"><button id="reset">恢复分析参数</button><button id="all" aria-pressed="false">展开全部作品</button></div>
+</div>
+<section id="list"></section>
+<details id="pending"><summary></summary><div class="photos"></div></details>
+<footer><p id="note"></p><p>分组只依据视觉特征。年份格显示各上传年张数，颜色越深表示该组中该年作品越多。标签采用组内最常见的上传年，并列时取较晚年份。角色、题材、构图也会影响分组。</p>
+<p>切换阈值仅更新当前预览。默认显示每组最接近组中心的三张作品。点击图片查看大图，左右方向键切换。</p></footer>
+</main>
+<dialog id="viewer"><img alt="作品预览"><div class="row"><button id="prev">上一张</button><span></span><button id="next">下一张</button><button id="close">关闭</button></div></dialog>
+<script id="payload" type="application/json">__BDM_DATA__</script>
+<script>
+const $ = id => document.getElementById(id);
+const data=JSON.parse($('payload').textContent);
+const rows=data.artists[data.artist].flatMap(g=>g.members).sort((a,b)=>a.post_id-b.post_id);
+const years=[...new Set(rows.map(r=>r.danbooru_upload_year))].sort();
+const stats=ids=>ids.reduce((out,id)=>{
+  const year=rows[id].danbooru_upload_year;
+  out[year]=(out[year]||0)+1; return out;
+},{});
+const byYear=stats(rows.map((r,i)=>i));
+$('artist').textContent='@'+data.artist;
+$('artist').insertAdjacentHTML('beforeend','<span>画风时间轴</span>');
+$('model').textContent='Kaloscope  /  '+data.model.model_type+'  ·  本地分析';
+$('years').textContent='上传年份　'+years.map(y=>y+' 年 '+byYear[y]+' 张').join('　·　');
+$('note').textContent='本地保留的单画师 General 作品中，'+rows.length+' 张参与分析，'+data.skipped.length+' 张未纳入。上传年份不代表创作年份。';
+const branches=data.branches, n=rows.length;
+const children=id=>branches[id-n];
+function members(id){
+  const ids=[], pending=[id];
+  while(pending.length){
+    const node=pending.pop();
+    if(node<n) ids.push(node);
+    else { const [l,r]=children(node);pending.push(l,r); }
+  }
+  return ids.sort((a,b)=>a-b);
+}
+function partition(threshold,minimum){
+  const queue=[n+branches.length-1], groups=[], pending=[];
+  while(queue.length){
+    const id=queue.pop();
+    if(id>=n && children(id)[2]>1-threshold){
+      queue.push(children(id)[0],children(id)[1]);continue;
+    }
+    const ids=members(id);
+    if(ids.length<minimum){pending.push(...ids);continue;}
+    const counts=stats(ids);
+    const year=Object.keys(counts).sort((a,b)=>counts[b]-counts[a]||b-a)[0];
+    groups.push({ids,counts,year,top:children(id)[3]});
+  }
+  groups.sort((a,b)=>a.year-b.year || a.ids[0]-b.ids[0]);
+  return {groups,pending:pending.sort((a,b)=>a-b)};
+}
+let current=[],position=0,expanded=false;
+const viewer=$('viewer');
+function show(offset){
+  position=(position+offset+current.length)%current.length;
+  const r=rows[current[position]];
+  viewer.querySelector('img').src='examples/'+r.image;
+  viewer.querySelector('span').textContent=(position+1)+' / '+current.length+'　上传于 '+r.danbooru_upload_year+'　#'+r.media_id;
+  if(!viewer.open)viewer.showModal();
+}
+$('prev').onclick=()=>show(-1);$('next').onclick=()=>show(1);$('close').onclick=()=>viewer.close();
+viewer.onkeydown=e=>{if(e.key==='ArrowLeft')show(-1);if(e.key==='ArrowRight')show(1);};
+function photos(box,ids,sequence){
+  box.replaceChildren();
+  for(const i of ids){
+    const r=rows[i], item=document.createElement('figure');
+    item.innerHTML='<button><img loading="lazy" alt="作品 #'+r.media_id+'" src="examples/'+r.image+'"></button><figcaption>'+r.danbooru_upload_year+'　#'+r.media_id+'</figcaption>';
+    item.querySelector('button').onclick=()=>{current=sequence;position=sequence.indexOf(i);show(0);};
+    box.append(item);
+  }
+}
+function render(){
+  const t=Number($('cut').value),m=Math.max(2,Math.floor(Number($('size').value)));
+  const {groups,pending}=partition(t,m);
+  $('value').textContent=t.toFixed(2);
+  $('counts').innerHTML='<span><strong>'+n+'</strong> 张作品</span><span><strong>'+groups.length+'</strong> 个画风组</span><span><strong>'+pending.length+'</strong> 张待复核</span>';
+  $('list').replaceChildren();
+  const totals={},index={};
+  for(const g of groups)totals[g.year]=(totals[g.year]||0)+1;
+  for(const [i,g] of groups.entries()){
+    const y=g.year;index[y]=(index[y]||0)+1;
+    const suffix=totals[y]>1?' · style'+y+'_'+index[y]:'';
+    const card=document.createElement('article');
+    card.innerHTML='<div class="row"><h2><small>'+String(i+1).padStart(2,'0')+'</small>year'+y+suffix+'<i>'+g.ids.length+' 张</i></h2><button></button></div><div class="years"></div><div class="photos"></div>';
+    for(const year of years){
+      const bar=document.createElement('span'),num=g.counts[year]||0;
+      bar.innerHTML=year+'<strong>'+(num||'–')+'</strong>';
+      if(num)bar.style.background='rgba(79,143,218,'+(.10+.36*num/Math.max(...Object.values(g.counts)))+')';
+      else bar.className='empty';
+      card.querySelector('.years').append(bar);
+    }
+    const toggle=card.querySelector('button');
+    function draw(open){
+      card.classList.toggle('expanded',open);toggle.textContent=open?'看代表作':'看全组';
+      photos(card.querySelector('.photos'),open?g.ids:g.top,g.ids);
+    }
+    toggle.onclick=()=>draw(!card.classList.contains('expanded'));draw(expanded);
+    $('list').append(card);
+  }
+  $('pending').hidden=!pending.length;
+  $('pending').open=groups.length===0||expanded;
+  $('pending').querySelector('summary').textContent='不足 '+m+' 张的组 · '+pending.length+' 张待复核';
+  photos($('pending').querySelector('.photos'),pending,pending);
+}
+function expand(value){
+  expanded=value;$('all').textContent=value?'只看代表作':'展开全部作品';
+  $('all').setAttribute('aria-pressed',String(value));render();
+}
+function reset(){
+  $('cut').value=data.policy.min_similarity;
+  $('size').value=data.policy.min_samples;expand(false);
+}
+$('reset').onclick=reset;$('all').onclick=()=>expand(!expanded);
+$('cut').oninput=render;$('size').onchange=()=>{if(!$('size').checkValidity()||!$('size').value)$('size').value=3;render();};
+reset();
+</script>
+</html>

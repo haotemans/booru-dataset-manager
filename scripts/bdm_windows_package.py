@@ -25,6 +25,8 @@ SCRIPTS = (
     "scripts/pixel_art_publish.py",
     "scripts/artist_dataset_preflight.py",
     "scripts/artist_style.py",
+    "scripts/artist_style_gallery.py",
+    "scripts/artist_timeline.html",
     "scripts/portable_batch.py",
     "scripts/bdm_visual_eval.py",
     "scripts/bdm_visual_trial.py",

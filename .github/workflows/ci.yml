@@ -67,6 +67,7 @@ jobs:
           xvfb-run -a -s "-screen 0 1600x1100x24" timeout 60s target/debug/bdm-desktop --capture "$RUNNER_TEMP/collections" --capture-collections
           test -s "$RUNNER_TEMP/collections/capture.complete"
           test -s "$RUNNER_TEMP/collections/artists.png"
+          test -s "$RUNNER_TEMP/collections/artist-style.png"
           # Run the desktop renderer with synthetic jobs, never a user catalog.
           for mode in normal compact; do
             extra=()

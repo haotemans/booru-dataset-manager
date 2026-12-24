@@ -6,6 +6,8 @@ on:
       - .github/workflows/artist-dataset-preflight.yml
       - scripts/artist_dataset_preflight.py
       - scripts/artist_style.py
+      - scripts/artist_style_gallery.py
+      - scripts/artist_timeline.html
       - tests/test_artist_dataset_preflight.py
       - tests/test_artist_style.py
       - datasets/artists/pilot_artists.json

@@ -2,6 +2,33 @@
 
 ## 画风聚类
 
+### 在画师图库直接预览
+
+进入 **画师 → 单个 Danbooru 画师 → 画风聚类**，设置最低余弦相似度和最少张数，
+点击 **开始分析**。范围为该画师所有本地保留、单画师署名的 General 作品，
+不受当前分页或搜索框影响。查询合集和角色页没有此入口。使用下方的 Kaloscope
+环境，桌面程序和同一版本的 `bdm.exe`、`scripts` 需要放在一起。
+
+默认只读本地数据。旧图库缺上传日期时可勾选 **联网补查上传年份**，按画师标签
+向 Danbooru 查询最近至多 2000 条 General 元数据，在本机匹配帖子 ID。
+程序不会上传图片、写回日期或改动图库。未匹配作品不参与分组。
+
+完成后点 **打开交互报告**，也可在程序数据目录下的
+`artist-style/<时间戳>/timeline.html` 打开。请保留旁边的 `examples` 和
+`styles.json`。报告包含本地作品缩略图和编号，仅在本机使用。
+拖动阈值可直接重新分组，点 **看全组** 展开全部作品，点缩略图后用方向键切换。
+界面初值为 0.40 和 3 张，供初步浏览。报告中的调整仅影响预览。
+上传较多的年份可能成为多组的共同标签，请核对具体作品，尤其是只有少数作品的年份。
+
+等价的只读图库分析命令如下。旧图库可按需追加 `--lookup-years` 或
+`--preflight D:\exports\years.json`。
+
+```powershell
+.\bdm.exe artist-style --catalog D:\BDM\data\catalog.sqlite3 --library-root D:\BDM\data\library --artist rella --min-similarity 0.40 --min-samples 3 --output D:\exports\rella-review --allow-writes
+```
+
+### 生成训练标签
+
 在 BDM 选择**平铺导出**和**标签**，将待分析的多年作品放在同一次导出中。保留
 `annotations.jsonl`、`.bdm-manifests` 和图文对。画师白名单沿用预检的
 `{"verified_artist_tags":["rella","ask_(askzy)"]}` 格式，使用原始 Danbooru 标签。
@@ -10,14 +37,14 @@
 
 ### 本地运行
 
-以下 PowerShell 示例在解压的 Windows 包目录执行。相似度 0.80 仅作命令示例，
+以下 PowerShell 示例在解压的 Windows 包目录执行。相似度 0.40 仅作命令示例，
 请先对照代表作调整。阈值越高，组内越相似，也越容易把连续画风分成小组。
 
 ```powershell
 $options = @(
   '--export', 'D:\exports\artist-tags',
   '--artists', 'D:\lists\artists.json',
-  '--min-similarity', '0.80', '--min-samples', '3', '--allow-writes'
+  '--min-similarity', '0.40', '--min-samples', '3', '--allow-writes'
 )
 .\bdm.exe artist-style @options --output D:\exports\style-review
 Start-Process D:\exports\style-review\timeline.html
