@@ -50,6 +50,7 @@ mod tests {
                 flatten_transparency: true,
                 edit: None,
                 post: SourcePost {
+                    created_at: None,
                     provider: bdm_domain::sources::SourceProvider::Danbooru,
                     id: 100,
                     md5: String::new(),

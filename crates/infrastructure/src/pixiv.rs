@@ -355,6 +355,7 @@ impl PixivProvider {
                 let original = page.urls.original.ok_or(CatalogError::InvalidResponse)?;
                 let (_, ext, _) = original_url(&original, page_id)?;
                 Ok(SourcePost {
+                    created_at: None,
                     provider: SourceProvider::Pixiv,
                     id: page_id,
                     md5: String::new(),

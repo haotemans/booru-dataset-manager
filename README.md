@@ -4,6 +4,8 @@
 
 The optional headless `bdm.exe` provides JSON CLI commands and stdio MCP using the same local operations as the desktop. Durable Agent jobs, download queues, inspection leases, bucket planning and failure recovery boundaries are documented in [Agent control plane v3](docs/agent-control-plane.md).
 
+画师数据集支持从 BDM 的平铺标签导出生成 [画风时间轴和分时期训练标签](docs/ARTIST_DATASET_SYNC.md#画风聚类)。使用 `bdm.exe artist-style --help` 查看参数。聚类在本机运行，原图库和导出文件保持不变。
+
 Image sources are selectable in System Settings → 图片来源: Danbooru, Safebooru (`safebooru.donmai.us`, General-only with shared Danbooru IDs/account), and Gelbooru. The existing Automatic mode remains Danbooru → Gelbooru. See [provider integration and live verification limits](docs/integrations/SOURCE_PROVIDERS.md).
 
 A Windows desktop application for managing booru-sourced image datasets, visual identity, metadata sidecars, dataset export, and versioned ModelScope backups.

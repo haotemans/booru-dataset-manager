@@ -19,6 +19,9 @@ pub fn default_flatten_transparency() -> bool {
 pub struct SourcePost {
     #[serde(default)]
     pub provider: crate::sources::SourceProvider,
+    /// Provider upload timestamp, never inferred from the local download date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
     pub id: i64,
     #[serde(default, deserialize_with = "nullable_string")]
     pub md5: String,

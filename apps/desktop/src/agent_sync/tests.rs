@@ -51,6 +51,7 @@ fn fixture() -> Fixture {
         .unwrap();
     let provider = Provider(bytes.into_inner());
     let post = SourcePost {
+        created_at: None,
         provider: SourceProvider::Danbooru,
         id: 99,
         md5: format!("{:x}", Md5::digest(&provider.0)),
@@ -1038,6 +1039,7 @@ fn import_sibling(f: &mut Fixture, post_id: i64, shade: u8) -> StoredMedia {
         .unwrap();
     let provider = Provider(bytes.into_inner());
     let post = SourcePost {
+        created_at: None,
         provider: SourceProvider::Danbooru,
         id: post_id,
         md5: format!("{:x}", Md5::digest(&provider.0)),

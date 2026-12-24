@@ -23,6 +23,8 @@ SCRIPTS = (
     "scripts/modelscope_catalog.py",
     "scripts/modelscope_mcp.py",
     "scripts/pixel_art_publish.py",
+    "scripts/artist_dataset_preflight.py",
+    "scripts/artist_style.py",
     "scripts/portable_batch.py",
     "scripts/bdm_visual_eval.py",
     "scripts/bdm_visual_trial.py",

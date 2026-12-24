@@ -1351,6 +1351,7 @@ pub(crate) mod tests {
         let bytes = bytes.into_inner();
         use md5::Digest;
         let post = bdm_domain::ingest::SourcePost {
+            created_at: None,
             provider: bdm_domain::sources::SourceProvider::Danbooru,
             id: 10,
             md5: format!("{:x}", md5::Md5::digest(&bytes)),

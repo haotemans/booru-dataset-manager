@@ -3452,6 +3452,7 @@ mod tests {
 
     fn sample_with_source() -> BdmApp {
         let post = bdm_domain::ingest::SourcePost {
+            created_at: None,
             provider: bdm_domain::sources::SourceProvider::Danbooru,
             id: 3,
             md5: String::new(),

@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Cluster a local BDM tag export by artist and propose training-era tags."""
+import argparse
+from collections import Counter, defaultdict
+from contextlib import redirect_stdout
+import hashlib
+import html
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+
+if __package__:
+    from .artist_dataset_preflight import evaluate
+else:
+    from artist_dataset_preflight import evaluate
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def verified_file(root, relative, expected):
+    path = root / relative
+    if path.resolve(strict=True) != path or not path.is_file() or digest(path) != expected:
+        raise ValueError(f"Unverified BDM export file: {relative}")
+    return path
+
+
+def read_export(root, artists, preflight):
+    receipt = read_json(root / ".bdm-manifests/annotations-index.json")
+    if receipt["schema"] != "bdm-annotation-index-receipt-v1" or receipt.get("pending_sha256"):
+        raise ValueError("Expected a completed BDM annotations index")
+    index = verified_file(root, "annotations.jsonl", receipt["sha256"])
+    groups = defaultdict(list)
+    skipped = []
+    seen = set()
+    with index.open(encoding="utf-8") as stream:
+        for line in stream:
+            row = json.loads(line)
+            if row["schema"] != "bdm-annotations-v1":
+                raise ValueError("Unknown BDM annotations format")
+            post = row["source"]
+            artist = post.get("tag_string_artist", "")
+            post_id = post["id"]
+            media_id = row["media_id"]
+            if post.get("provider") != "danbooru" or type(post_id) is not int or post_id <= 0:
+                reason = "not_danbooru"
+            elif artist not in artists:
+                reason = "unlisted_or_multiple_artists"
+            elif row["exported_text_kind"] != "tags":
+                reason = "requires_tag_export"
+            else:
+                year = preflight.get(artist, {}).get("candidate_years", {}).get(str(post_id))
+                recovered = not post.get("created_at") and type(year) is int
+                reason, candidate = evaluate(post, fallback_upload_year=year)
+                if reason == "candidate" and year is not None and year != candidate["danbooru_upload_year"]:
+                    raise ValueError(f"Conflicting upload years for post {post_id}")
+            if reason != "candidate":
+                skipped.append({"media_id": media_id, "reason": reason})
+                continue
+            name = row["image"]
+            if (type(media_id) is not int or media_id <= 0
+                    or not re.fullmatch(rf"media_{media_id}\.(?:jpg|jpeg|png|webp)", name)):
+                raise ValueError("Use a flat, single-resolution BDM tag export")
+            if post_id in seen:
+                raise ValueError(f"Duplicate Danbooru post {post_id}")
+            seen.add(post_id)
+            verified_file(root, name, row["image_sha256"])
+            text = verified_file(root, Path(name).with_suffix(".txt"), row["exported_text_sha256"])
+            tags = [tag.strip() for tag in text.read_text(encoding="utf-8-sig").split(",") if tag.strip()]
+            identity = "@" + artist.replace("_", " ")
+            characters = {"@" + name.replace("_", " ") for name in post.get("tag_string_character", "").split()}
+            ordinary = []
+            for tag in tags:
+                if tag.replace("_", " ") in characters:
+                    ordinary.append(tag)
+                elif tag.replace("_", " ") == identity[1:]:
+                    continue
+                elif tag.startswith(("@", "artist:")):
+                    existing = tag.removeprefix("@artist ").removeprefix("artist:").removeprefix("@")
+                    if existing.strip().replace("_", " ") != identity[1:]:
+                        raise ValueError(f"Artist conflict in {text.name}")
+                elif not re.fullmatch(r"(?:year\d{4}|style\d{4}_\d+)", tag, re.I):
+                    ordinary.append(tag)
+            groups[artist].append({
+                "media_id": media_id, "post_id": post_id, "image": name,
+                "image_sha256": row["image_sha256"], "tags_sha256": row["exported_text_sha256"],
+                "danbooru_upload_year": candidate["danbooru_upload_year"],
+                "year_source": "preflight" if recovered else "source.created_at",
+                "base_tags": [identity, *ordinary],
+            })
+    for rows in groups.values():
+        rows.sort(key=lambda row: row["post_id"])
+    return groups, skipped, receipt["sha256"]
+
+
+def cluster(rows, vectors, threshold, minimum):
+    """Complete linkage bounds the distance between every pair, including chain endpoints."""
+    import numpy as np
+    from scipy.cluster.hierarchy import fcluster, linkage
+    from scipy.spatial.distance import pdist
+
+    data = np.array(vectors, dtype=np.float64)
+    if data.ndim != 2 or len(data) != len(rows) or not len(rows) or not np.isfinite(data).all():
+        raise ValueError("Expected one finite feature vector per image")
+    norms = np.linalg.norm(data, axis=1, keepdims=True)
+    if np.any(norms < 1e-12) or not np.isfinite(norms).all():
+        raise ValueError("Invalid feature norm")
+    data /= norms
+    labels = [1]
+    if len(rows) > 1:
+        tree = linkage(pdist(data, "cosine"), method="complete")
+        labels = fcluster(tree, 1 - threshold, criterion="distance")
+    members = defaultdict(list)
+    for i, label in enumerate(labels):
+        members[label].append(i)
+    result = []
+    for indices in members.values():
+        subset = data[indices]
+        # Mean cosine to all members ranks actual images by centrality.
+        scores = subset @ subset.mean(axis=0)
+        ranked = [indices[i] for i in np.argsort(-scores, kind="stable")]
+        years = Counter(rows[i]["danbooru_upload_year"] for i in indices)
+        # A lone late return to an old style should not rename a well-supported era.
+        year = max(years, key=lambda y: (years[y], y))
+        result.append({
+            "style_year": year if len(indices) >= minimum else None,
+            "upload_years": dict(sorted(years.items())),
+            "representatives": [rows[i]["image"] for i in ranked[:3]],
+            "members": [rows[i].copy() for i in indices],
+        })
+    result.sort(key=lambda g: (g["style_year"] or 9999, g["members"][0]["post_id"]))
+    counts = Counter(group["style_year"] for group in result)
+    ordinal = Counter()
+    for group in result:
+        year = group["style_year"]
+        tokens = []
+        if year:
+            tokens.append(f"year{year}")
+            if counts[year] > 1:
+                ordinal[year] += 1
+                tokens.append(f"style{year}_{ordinal[year]}")
+        group["style_tags"] = tokens
+        group["status"] = "proposed" if year else "insufficient_samples"
+        for row in group["members"]:
+            artist_tag, *tags = row.pop("base_tags")
+            row["training_tags"] = ", ".join([artist_tag, *tokens, *tags]) if year else None
+    return result
+
+
+class Kaloscope:
+    """Use the local upstream model loader and its configured image transform."""
+    def __init__(self, source, model_dir):
+        import torch
+
+        source = source.resolve(strict=True)
+        if not (source / "model_loading.py").is_file():
+            raise ValueError("--kaloscope must point to a trusted Kaloscope checkout")
+        sys.path.insert(0, str(source))
+        from model_loading import load_model_bundle
+
+        torch.set_num_threads(min(torch.get_num_threads(), 4))
+        self.bundle = load_model_bundle(model_dir=model_dir, device="cpu")
+        self.metadata = {key: self.bundle[key] for key in ("model_type", "feature_source", "input_size", "device")}
+        self.metadata.update(checkpoint_sha256=digest(Path(self.bundle["checkpoint"])),
+                             config_sha256=digest(model_dir / "config.json"),
+                             loader_sha256=digest(source / "model_loading.py"))
+
+    def extract(self, root, rows):
+        import torch
+        from PIL import Image
+
+        model = self.bundle["model"]
+        vectors = []
+        with torch.inference_mode():
+            for row in rows:
+                with Image.open(root / row["image"]) as image:
+                    if getattr(image, "is_animated", False):
+                        raise ValueError("Animated input is unsupported")
+                    batch = self.bundle["transform"](image).unsqueeze(0)
+                feature = model(batch, return_features=True)
+                vectors.append(feature[0].float().cpu().numpy())
+        return vectors
+
+
+def publish(root, output, report, training):
+    from PIL import Image
+    import shutil
+
+    page = ['<!doctype html><html lang="zh"><meta charset="utf-8"><title>画风时间轴</title>',
+            '<style>body{margin:3em auto;max-width:960px;padding:0 1em;font:16px/1.6 system-ui;'
+            'background:#faf9f5;color:#263d42}article{border-top:1px solid #becbc7;padding:1em 0}'
+            'img{height:180px;max-width:100%;object-fit:contain}figure{display:inline-block;margin:0 1em 0 0}'
+            'summary{cursor:pointer}h2{color:#157061}</style><h1>画风时间轴</h1>',
+            '<p>年份为组内最常见上传年份，同票取较晚年份。请检查代表作的笔触与上色。'
+            '样本不足的组不进入训练。</p>']
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as work:
+        stage = Path(work) / "result"
+        thumbs = stage / "examples"
+        thumbs.mkdir(parents=True)
+        if training:
+            (stage / "train").mkdir()
+        for artist, groups in report["artists"].items():
+            page.append(f"<h2>@{html.escape(artist)}</h2>")
+            for group in groups:
+                label = ", ".join(group["style_tags"]) or "待复核"
+                years = " · ".join(f"{y} 年 {n} 张" for y, n in group["upload_years"].items())
+                page.append(f'<article><strong>{label}</strong>　{years}<p>')
+                for name in group["representatives"]:
+                    with Image.open(root / name) as image:
+                        image.thumbnail((320, 240))
+                        image.convert("RGB").save(thumbs / (name + ".jpg"))
+                    page.append(f'<figure><img alt="{name}" src="examples/{name}.jpg">'
+                                f'<figcaption>{name}</figcaption></figure>')
+                page.append(f'</p><details><summary>全部 {len(group["members"])} 张</summary>')
+                for row in group["members"]:
+                    name = row["image"]
+                    page.append(f'<div>{name} · 上传于 {row["danbooru_upload_year"]}</div>')
+                    if training and row["training_tags"]:
+                        target = stage / "train" / name
+                        shutil.copyfile(root / name, target)
+                        if digest(target) != row["image_sha256"]:
+                            raise ValueError(f"Image changed during export: {name}")
+                        target.with_suffix(".txt").write_text(row["training_tags"], encoding="utf-8")
+                page.append("</details></article>")
+        page.append("</html>")
+        (stage / "timeline.html").write_text("\n".join(page), encoding="utf-8")
+        (stage / "styles.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        if output.exists():
+            raise FileExistsError(output)
+        stage.rename(output)
+
+
+def run(args, loader=Kaloscope):
+    root = args.export.resolve(strict=True)
+    output = args.output.resolve()
+    if output.exists() or output.is_relative_to(root):
+        raise ValueError("Choose a new output directory outside the BDM export")
+    artists = read_json(args.artists)["verified_artist_tags"]
+    if (not isinstance(artists, list) or not artists
+            or not all(isinstance(tag, str) and re.fullmatch(r"[^\s,]+", tag) for tag in artists)
+            or len(set(artists)) != len(artists)):
+        raise ValueError("Expected unique verified artist tags")
+    preflight = read_json(args.preflight)["artists"] if args.preflight else {}
+    groups, skipped, fingerprint = read_export(root, set(artists), preflight)
+    if not groups:
+        raise ValueError(f"No eligible images. Check allowlist, tag export and dates: "
+                         f"{dict(Counter(item['reason'] for item in skipped))}")
+    with redirect_stdout(sys.stderr):
+        model = loader(args.kaloscope, args.model_dir)
+        result = {}
+        for artist, rows in sorted(groups.items()):
+            vectors = model.extract(root, rows)
+            result[artist] = cluster(rows, vectors, args.min_similarity, args.min_samples)
+    report = {
+        "schema": "bdm-artist-style-v1", "index_sha256": fingerprint, "model": model.metadata,
+        "policy": {"algorithm": "complete-cosine", "min_similarity": args.min_similarity,
+                   "min_samples": args.min_samples, "style_year": "upload_mode_latest_tie"},
+        "artists": result, "skipped": skipped, "training_export": args.write_training,
+    }
+    publish(root, output, report, args.write_training)
+    accepted = sum(len(g["members"]) for stages in result.values() for g in stages if g["style_year"])
+    return {"artists": len(result), "proposed": accepted, "skipped": len(skipped),
+            "review": sum(map(len, groups.values())) - accepted, "output": str(output)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    home = Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local/share")) / "BDM/artist-style"
+    parser.add_argument("--export", type=Path, required=True, help="Flat BDM tags export directory")
+    parser.add_argument("--artists", type=Path, required=True, help="Verified artist allowlist JSON")
+    parser.add_argument("--preflight", type=Path, help="Optional preflight report for older exports")
+    parser.add_argument("--kaloscope", type=Path, default=home / "kaloscope", help="Trusted local Kaloscope code")
+    parser.add_argument("--model-dir", type=Path, default=home / "model", help="Trusted checkpoint and config.json")
+    parser.add_argument("--min-similarity", type=float, required=True, help="Minimum pairwise cosine (0..1)")
+    parser.add_argument("--min-samples", type=int, default=3)
+    parser.add_argument("--output", type=Path, required=True, help="New report directory")
+    parser.add_argument("--write-training", action="store_true", help="Also create train/ image + TXT pairs")
+    parser.add_argument("--allow-writes", action="store_true", required=True)
+    args = parser.parse_args()
+    if not 0 <= args.min_similarity <= 1 or args.min_samples < 2:
+        parser.error("Expected similarity in [0,1] and min-samples >= 2")
+    try:
+        print(json.dumps(run(args)))
+    except (OSError, ValueError, KeyError, TypeError, ImportError, RuntimeError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

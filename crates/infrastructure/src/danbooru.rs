@@ -79,7 +79,7 @@ impl DanbooruProvider {
         };
         self.request("posts.json").query(&[
             ("tags",query.as_str()),("page",page.as_str()),("limit","100"),
-            ("only","id,md5,file_url,file_ext,file_size,image_width,image_height,tag_string,tag_string_artist,tag_string_character,tag_string_general,tag_string_copyright,tag_string_meta,rating,is_deleted"),
+            ("only","id,created_at,md5,file_url,file_ext,file_size,image_width,image_height,tag_string,tag_string_artist,tag_string_character,tag_string_general,tag_string_copyright,tag_string_meta,rating,is_deleted"),
         ])
     }
 
@@ -561,6 +561,17 @@ mod tests {
     }
 
     #[test]
+    fn upload_time_survives_serialization_and_is_optional_for_old_media() {
+        let mut post = general_post();
+        let legacy = decode_posts(&serde_json::to_vec(&[&post]).unwrap(), true).unwrap();
+        assert!(legacy[0].created_at.is_none());
+        post["created_at"] = "2025-12-31T23:59:59Z".into();
+        let posts = decode_posts(&serde_json::to_vec(&[&post]).unwrap(), true).unwrap();
+        let saved = serde_json::to_value(&posts[0]).unwrap();
+        assert_eq!(saved["created_at"], post["created_at"]);
+    }
+
+    #[test]
     fn safebooru_uses_only_the_fixed_safe_origin_and_keeps_credentials_out_of_urls() {
         use bdm_domain::sources::DownloadSource;
         for value in ["Safebooru", "SafeDanbooru", "safebooru", "safedanbooru"] {
@@ -603,6 +614,7 @@ mod tests {
             Some("scenery official_art rating:g")
         );
         assert_eq!(query.get("page").map(|s| s.as_ref()), Some("b500"));
+        assert!(query["only"].split(',').any(|key| key == "created_at"));
         let ordinary = DanbooruProvider::new(None)
             .unwrap()
             .post_request("scenery", None)

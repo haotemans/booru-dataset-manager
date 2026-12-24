@@ -26,6 +26,7 @@ Read-only: changes (one page), watch (JSONL stream); same --input {\"after\":0,\
 Catalog health: catalog_health scans SQLite metadata on request (no image reads).
 Read-only: validate_visual_tags checks supplied terms against local evidence and the published dictionary.
 Offline dataset partition (no database required): bdm dataset-split --input FILE|-
+Local artist style timeline and derived training tags: bdm artist-style --help
 Danbooru standard dictionary: bdm standard-tags status|lookup|sync|abandon --root ABS_APP_DIR [--name TAG | --pages 1..32] [--full] [--allow-writes]
 Offline training recipe (no database required): bdm dataset-recipe --recipe FILE --manifest FILE
 Verified training input: bdm trainer-records --frozen-export ABS_DIR --manifest-sha256 SHA --partition train|validation --resolution 768|1024|1536|2048
@@ -58,6 +59,20 @@ Examples: bdm job_plan ... --input plan.json
           bdm job_submit ... --input plan.json --allow-writes
           bdm daemon-serve ... --allow-writes";
 
+fn artist_python() -> std::process::Command {
+    #[cfg(windows)]
+    if let (None, Some(local)) = (
+        std::env::var_os("BDM_ANALYSIS_PYTHON"),
+        std::env::var_os("LOCALAPPDATA"),
+    ) {
+        let runtime = PathBuf::from(local).join("BDM/artist-style/runtime/Scripts/python.exe");
+        if runtime.is_file() {
+            return std::process::Command::new(runtime);
+        }
+    }
+    bdm_infrastructure::visual::python_command()
+}
+
 fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let Some(operation) = args.next() else {
@@ -71,6 +86,19 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     if matches!(operation.as_str(), "remote-read" | "remote-read-serve") {
         remote::run(&operation, args)?;
         return Ok(true);
+    }
+    if operation == "artist-style" {
+        let exe = std::env::current_exe()?;
+        let root = exe.parent().ok_or("Missing BDM directory")?;
+        let script = root.join("scripts/artist_style.py");
+        #[cfg(debug_assertions)]
+        let script = if script.is_file() {
+            script
+        } else {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/artist_style.py")
+        };
+        let status = artist_python().arg("-B").arg(script).args(args).status()?;
+        return Ok(status.success());
     }
     if operation == "trainer-records" {
         // Stdout is the verified training stream. Other CLI commands keep

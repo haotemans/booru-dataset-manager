@@ -397,6 +397,7 @@ fn decode_posts(value: &Value) -> Result<Vec<SourcePost>, CatalogError> {
                 .unwrap_or("")
                 .to_owned();
             Ok(SourcePost {
+                created_at: None,
                 provider: SourceProvider::Gelbooru,
                 id,
                 md5,

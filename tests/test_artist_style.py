@@ -1,0 +1,164 @@
+"""Synthetic BDM tag exports only. No network, catalog, torch or checkpoint required."""
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+
+from scripts import artist_style as style
+from scripts.artist_dataset_preflight import run as preflight
+
+
+def sample(index, year):
+    return {"post_id": index, "image": f"media_{index}.png", "danbooru_upload_year": year,
+            "base_tags": ["@test", "blue sky"]}
+
+
+class ClusterTests(unittest.TestCase):
+    def test_late_return_does_not_relabel_old_style(self):
+        rows = [sample(i, y) for i, y in enumerate([2020, 2021, 2021, 2026, 2025, 2026, 2022])]
+        groups = style.cluster(rows, [[1, 0]] * 4 + [[0, 1], [0, 2], [-1, 0]], 0.9, 2)
+        self.assertEqual([g["style_year"] for g in groups], [2021, 2026, None])
+        self.assertEqual(groups[0]["members"][3]["training_tags"], "@test, year2021, blue sky")
+        self.assertEqual(groups[0]["members"][3]["danbooru_upload_year"], 2026)
+        self.assertIsNone(groups[2]["members"][0]["training_tags"])
+
+    def test_same_year_distinct_tags_and_stable_order(self):
+        rows = [sample(i, 2026) for i in range(4)]
+        groups = style.cluster(rows, [[1, 0], [0, 1], [1, 0], [0, 1]], 0.8, 2)
+        self.assertEqual([g["style_tags"] for g in groups],
+                         [["year2026", "style2026_1"], ["year2026", "style2026_2"]])
+
+    def test_chain_cannot_merge_endpoints_and_singleton_is_pending(self):
+        rows = [sample(i, 2025) for i in range(3)]
+        result = style.cluster(rows, [[1, 0], [1, 1], [0, 1]], 0.65, 2)
+        self.assertEqual([len(g["members"]) for g in result], [2, 1])
+        single = style.cluster(rows[:1], [[1, 0]], 0.65, 2)
+        self.assertIsNone(single[0]["style_year"])
+
+    def test_invalid_features_fail_closed(self):
+        for features in ([[0, 0]], [[float("nan"), 2]], [[float("inf")]], [], [[1], [1]]):
+            with self.assertRaises(ValueError):
+                style.cluster([sample(1, 2026)], features, 0.8, 2)
+
+
+def fixture(root, index, artist, year):
+    image = root / f"media_{index}.png"
+    Image.new("RGB", (768, 768), (index, 100, 200)).save(image)
+    text = image.with_suffix(".txt")
+    text.write_text(f"@artist {artist}, year2020, @alice, blue sky", encoding="utf-8")
+    post = {"provider": "danbooru", "id": index + 100, "file_ext": "png", "image_width": 768,
+            "image_height": 768, "rating": "g", "is_deleted": False, "tag_string_artist": artist,
+            "tag_string_character": "alice"}
+    if year:
+        post["created_at"] = f"{year}-06-01T00:00:00Z"
+    return {"schema": "bdm-annotations-v1", "media_id": index, "image": image.name, "source": post,
+            "image_sha256": style.digest(image), "exported_text_kind": "tags",
+            "exported_text_sha256": style.digest(text)}
+
+
+def write_index(root, rows):
+    index = root / "annotations.jsonl"
+    index.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    metadata = root / ".bdm-manifests"
+    metadata.mkdir(exist_ok=True)
+    (metadata / "annotations-index.json").write_text(json.dumps({
+        "schema": "bdm-annotation-index-receipt-v1", "sha256": style.digest(index)
+    }), encoding="utf-8")
+
+
+class SyntheticModel:
+    metadata = {"model_type": "test"}
+
+    def __init__(self, source, model_dir):
+        pass
+
+    def extract(self, root, rows):
+        return [[1, 0] for _ in rows]
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        self.root = base / "export"
+        self.root.mkdir()
+        self.args = SimpleNamespace(export=self.root, output=base / "result", artists=base / "artists.json",
+                                    preflight=None, min_similarity=0.8, min_samples=2, write_training=False,
+                                    kaloscope=None, model_dir=None)
+        self.args.artists.write_text('{"verified_artist_tags":["test_one","two"]}', encoding="utf-8")
+        self.rows = [fixture(self.root, i, a, y) for i, (a, y) in enumerate([
+            ("test_one", 2025), ("test_one", 2026), ("two", 2026), ("test_one two", 2025),
+            ("other", 2026), ("test_one", None), ("test_one", 2019), ("test_one", 2025),
+        ], 1)]
+        self.rows[-1]["exported_text_kind"] = "caption"
+        write_index(self.root, self.rows[::-1])
+
+    def test_artist_isolation_filtering_and_opt_in_export(self):
+        before = {p: style.digest(p) for p in self.root.rglob("*") if p.is_file()}
+        result = style.run(self.args, SyntheticModel)
+        out = self.args.output
+        self.assertEqual((result["proposed"], result["review"], result["skipped"]), (2, 1, 5))
+        self.assertFalse((out / "train").exists())
+        self.assertIn("year2026", (out / "timeline.html").read_text(encoding="utf-8"))
+        self.assertTrue((out / "examples/media_1.png.jpg").is_file())
+        with self.assertRaises(ValueError):
+            style.run(self.args, SyntheticModel)
+        self.args.output = out.parent / "with-training"
+        self.args.write_training = True
+        style.run(self.args, SyntheticModel)
+        train = self.args.output / "train"
+        self.assertEqual(len(list(train.iterdir())), 4)
+        self.assertEqual((train / "media_1.txt").read_text(encoding="utf-8"),
+                         "@test one, year2026, @alice, blue sky")
+        self.assertEqual(style.digest(train / "media_1.png"), self.rows[0]["image_sha256"])
+        self.assertEqual(before, {p: style.digest(p) for p in self.root.rglob("*") if p.is_file()})
+
+    def test_preflight_join_includes_candidates_beyond_preview(self):
+        import io
+        posts = [dict(self.rows[0]["source"], id=i) for i in range(11)] + [
+            dict(self.rows[0]["source"], id=106)]
+        with patch("scripts.artist_dataset_preflight.urlopen", return_value=io.StringIO(json.dumps(posts))):
+            report = preflight(["test_one"])
+        self.assertEqual(len(report["artists"]["test_one"]["preview"]), 10)
+        self.args.preflight = self.root.parent / "preflight.json"
+        self.args.preflight.write_text(json.dumps(report), encoding="utf-8")
+        self.assertEqual(style.run(self.args, SyntheticModel)["proposed"], 3)
+        stage = style.read_json(self.args.output / "styles.json")["artists"]["test_one"][0]
+        self.assertEqual(stage["members"][-1]["year_source"], "preflight")
+        self.assertEqual(stage["style_year"], 2025)
+
+    def test_tampering_and_path_escape_rejected_before_model_load(self):
+        for name in ("annotations.jsonl", "media_1.txt", "media_2.png"):
+            path = self.root / name
+            previous = path.read_bytes()
+            path.write_bytes(previous + b" ")
+            with self.assertRaisesRegex(ValueError, "Unverified"):
+                style.run(self.args, None)
+            path.write_bytes(previous)
+        self.rows[0]["image"] = "../media_1.png"
+        write_index(self.root, self.rows)
+        with self.assertRaisesRegex(ValueError, "flat"):
+            style.run(self.args, None)
+        self.assertFalse(self.args.output.exists())
+
+    def test_wrong_provider_restricted_and_old_uploads_are_skipped(self):
+        self.rows[0]["source"]["provider"] = "gelbooru"
+        self.rows[1]["source"]["rating"] = "e"
+        write_index(self.root, self.rows)
+        groups, skipped, _ = style.read_export(self.root, {"test_one"}, {})
+        self.assertFalse(groups)
+        self.assertEqual(len(skipped), len(self.rows))
+
+    def test_output_must_be_disjoint(self):
+        self.args.output = self.root / "result"
+        with self.assertRaisesRegex(ValueError, "outside"):
+            style.run(self.args, None)
+
+
+if __name__ == "__main__":
+    unittest.main()

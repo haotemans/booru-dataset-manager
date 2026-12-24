@@ -238,6 +238,7 @@ pub(crate) fn fixture() -> Fixture {
         .unwrap();
     let bytes = bytes.into_inner();
     let post = SourcePost {
+        created_at: None,
         provider: bdm_domain::sources::SourceProvider::Danbooru,
         id: 100,
         md5: format!("{:x}", Md5::digest(&bytes)),

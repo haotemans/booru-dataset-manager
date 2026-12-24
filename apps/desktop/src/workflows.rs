@@ -131,6 +131,7 @@ mod tests {
             .unwrap();
             let bytes = bytes.into_inner();
             let post = bdm_domain::ingest::SourcePost {
+                created_at: None,
                 provider: bdm_domain::sources::SourceProvider::Danbooru,
                 id: 10,
                 md5: format!("{:x}", Md5::digest(&bytes)),

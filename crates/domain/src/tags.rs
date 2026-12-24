@@ -1321,6 +1321,7 @@ mod tests {
             training_master: None,
             id: 1,
             post: SourcePost {
+                created_at: None,
                 provider: SourceProvider::Danbooru,
                 id: 1,
                 md5: "abc".into(),

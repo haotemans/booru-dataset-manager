@@ -1,8 +1,11 @@
 """Offline tests for read-only artist dataset preflight."""
 import importlib.util
+import io
+import json
 import sys
 import types
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 path = Path(__file__).resolve().parents[1] / "scripts/artist_dataset_preflight.py"
@@ -22,6 +25,16 @@ def post(**kwargs):
 
 
 class Tests(unittest.TestCase):
+    def test_history_uses_before_cursor_and_honors_limit(self):
+        pages = [io.StringIO(json.dumps([post(id=i) for i in range(201, 1, -1)])),
+                 io.StringIO(json.dumps([post(id=1, created_at="2021-01-01T00:00:00Z")]))]
+        with patch.object(mod, "urlopen", side_effect=pages) as fetch:
+            report = mod.run(["rella"], max_posts=201, pause=0)["artists"]["rella"]
+        self.assertIn("page=b2", fetch.call_args.args[0].full_url)
+        self.assertIn("limit=1", fetch.call_args.args[0].full_url)
+        self.assertEqual(report["scanned"], 201)
+        self.assertEqual(report["candidate_years"]["1"], 2021)
+
     def test_1536_preserved(self):
         status, info = mod.evaluate(post())
         self.assertEqual(status, "candidate")

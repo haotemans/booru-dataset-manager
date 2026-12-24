@@ -1089,6 +1089,7 @@ impl SqliteCatalog {
         let general = canonical_tag_list(&spec.general_tags);
         let all_tags = canonical_tag_list(&format!("{artist} {character} {general}"));
         let post = SourcePost {
+            created_at: None,
             provider: bdm_domain::sources::SourceProvider::Danbooru,
             id: 0,
             md5: format!("{:x}", Md5::digest(&bytes)),

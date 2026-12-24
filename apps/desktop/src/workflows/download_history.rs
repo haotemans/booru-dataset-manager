@@ -223,6 +223,7 @@ mod tests {
                     return Ok(vec![]);
                 }
                 Ok(vec![SourcePost {
+                    created_at: None,
                     provider: SourceProvider::Danbooru,
                     id: 21,
                     md5: String::new(),

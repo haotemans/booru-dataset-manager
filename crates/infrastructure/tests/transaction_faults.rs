@@ -161,6 +161,7 @@ fn download(dir: &Path, provider: &SimulatedDownload) -> bool {
     let mut db = connect(dir);
     let collection = db.list().unwrap()[0].id;
     let post = SourcePost {
+        created_at: None,
         provider: SourceProvider::Danbooru,
         id: 52,
         md5: format!("{:x}", Md5::digest(&provider.bytes)),

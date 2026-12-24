@@ -14,7 +14,7 @@ RATIOS = (0.5, 9/16, 2/3, 3/4, 4/5, 1.0, 5/4, 4/3, 3/2, 16/9, 2.0)
 STATIC = {"jpg", "jpeg", "png", "webp"}
 
 
-def evaluate(post):
+def evaluate(post, *, fallback_upload_year=None):
     w, h = int(post.get("image_width") or 0), int(post.get("image_height") or 0)
     item = {"id": post.get("id"), "size": [w, h], "artist": post.get("tag_string_artist") or ""}
     if post.get("rating") != "g" or post.get("is_deleted"):
@@ -23,10 +23,13 @@ def evaluate(post):
         return "unsupported_format", item
     if min(w, h) < 576 or w * h < 550_000:
         return "small_resolution", item
-    try:
-        year = datetime.fromisoformat(str(post["created_at"]).replace("Z", "+00:00")).year
-    except (KeyError, ValueError, TypeError):
-        return "unknown_upload_date", item
+    if not post.get("created_at") and type(fallback_upload_year) is int:
+        year = fallback_upload_year
+    else:
+        try:
+            year = datetime.fromisoformat(str(post["created_at"]).replace("Z", "+00:00")).year
+        except (KeyError, ValueError, TypeError):
+            return "unknown_upload_date", item
     if year < 2020 or year > 2026:
         return "outside_upload_date_window", item
     ratio = w / h
@@ -61,11 +64,35 @@ def inspect_dataset(dataset_id, token):
             "files_preview": paths[:15]}
 
 
+def post_pages(artist, maximum, pause):
+    before = None
+    remaining = maximum
+    while remaining:
+        limit = min(remaining, 200)
+        query = {"tags": artist + " rating:g", "limit": limit}
+        if before is not None:
+            time.sleep(pause)
+            query["page"] = f"b{before}"
+        req = Request("https://danbooru.donmai.us/posts.json?" + urlencode(query),
+                      headers={"User-Agent": "BooruDatasetManager-ArtistPreflight/0.1"})
+        with urlopen(req, timeout=30) as response:
+            page = json.load(response)
+        if not isinstance(page, list) or len(page) > limit:
+            raise ValueError("Unexpected Danbooru API response")
+        if before is not None and any(post["id"] >= before for post in page):
+            raise ValueError("Danbooru cursor did not advance")
+        yield from page
+        if len(page) < limit:
+            break
+        remaining -= len(page)
+        before = min(post["id"] for post in page)
+
+
 def run(artists, max_posts=20, pause=1.1):
     if len(set(artists)) != len(artists) or not artists:
         raise ValueError("Artist pilot list must be unique and non-empty")
-    if not 1 <= max_posts <= 200:
-        raise ValueError("max-posts must be 1..200")
+    if max_posts < 1:
+        raise ValueError("max-posts must be positive")
     result = {
         "mode": "read_only", "artist_count": len(artists), "artists": {},
         "notes": [
@@ -77,20 +104,20 @@ def run(artists, max_posts=20, pause=1.1):
     for index, artist in enumerate(artists):
         if index:
             time.sleep(pause)
-        q = urlencode({"tags": artist + " rating:g", "limit": max_posts})
-        req = Request("https://danbooru.donmai.us/posts.json?" + q,
-                      headers={"User-Agent": "BooruDatasetManager-ArtistPreflight/0.1"})
-        with urlopen(req, timeout=30) as response:
-            posts = json.load(response)
-        if not isinstance(posts, list):
-            raise ValueError("Unexpected Danbooru API response")
-        stats, previews = {}, []
-        for post in posts:
+        stats, previews, years = {}, [], {}
+        for post in post_pages(artist, max_posts, pause):
             label, item = evaluate(post)
             stats[label] = stats.get(label, 0) + 1
             if label == "candidate":
-                previews.append(item)
-        result["artists"][artist] = {"scanned": len(posts), "counts": stats, "preview": previews[:10]}
+                if len(previews) < 10:
+                    previews.append(item)
+                if item["artist"] == artist:
+                    years[str(item["id"])] = item["danbooru_upload_year"]
+        result["artists"][artist] = {
+            "scanned": sum(stats.values()), "counts": stats, "preview": previews,
+            # Keep the complete join keys even when the diagnostics preview is truncated.
+            "candidate_years": years,
+        }
     return result
 
 

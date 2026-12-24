@@ -1,4 +1,74 @@
-# Artist data: read-only ModelScope preflight
+# Artist datasets
+
+## 画风聚类
+
+在 BDM 选择**平铺导出**和**标签**，将待分析的多年作品放在同一次导出中。保留
+`annotations.jsonl`、`.bdm-manifests` 和图文对。画师白名单沿用预检的
+`{"verified_artist_tags":["rella","ask_(askzy)"]}` 格式，使用原始 Danbooru 标签。
+仓库的 `datasets/artists/pilot_artists.json` 仅供试用。Windows 包自带脚本，
+需要另备白名单、Python 环境、Kaloscope 代码和模型。
+
+### 本地运行
+
+以下 PowerShell 示例在解压的 Windows 包目录执行。相似度 0.80 仅作命令示例，
+请先对照代表作调整。阈值越高，组内越相似，也越容易把连续画风分成小组。
+
+```powershell
+$options = @(
+  '--export', 'D:\exports\artist-tags',
+  '--artists', 'D:\lists\artists.json',
+  '--min-similarity', '0.80', '--min-samples', '3', '--allow-writes'
+)
+.\bdm.exe artist-style @options --output D:\exports\style-review
+Start-Process D:\exports\style-review\timeline.html
+# 检查代表作和年份分布后，用选定的参数在另一个新目录生成训练副本。
+.\bdm.exe artist-style @options --output D:\exports\style-final --write-training
+```
+
+- `timeline.html` 按画师和阶段展示最多三张代表作、逐年数量和组内文件名。
+  `styles.json` 记录每图上传年及来源、帖子 ID、图文摘要、建议标签、跳过原因、
+  模型摘要和参数。传入 `--write-training` 才会在 `train/` 写入图片副本和同名 TXT。
+  每次运行都重新提取特征和分组。输出必须是导出目录之外的新目录。
+- 只处理单一白名单画师、General、符合预检尺寸和格式要求的 2020–2026 年上传作品。
+  跳过 Caption、多人署名和日期不明的项目。索引、图片或标签校验失败时终止。
+  聚类过程不联网，不改 SQLite、原始文本、审核结果或分辨率桶。
+- 从每张图片提取模型配置指定的特征。每位画师独立进行余弦距离完全链接层次聚类，
+  避免仅靠一张过渡图把两种画风串起来。代表作按组内平均余弦相似度排序。
+  每位画师的距离计算占用随作品数平方增长，建议先用小样本调参。
+- 聚类后以组内最常见上传年命名，并列取较晚年份。例如两张 2021 年和一张
+  2026 年上传的相似作品都得到 `year2021`。同年多组额外使用 `style2026_1`、
+  `style2026_2` 等标签，按最小帖子 ID 排序，数据集改变时编号可能变化。
+  训练副本中统一使用 `@画师, yearYYYY, …`，替换已有的阶段标签。默认不足三张
+  的组仅列入复核。上传年和阶段标签都不能证明原作创作年。角色、构图或题材也
+  可能影响相似度，模型不会自动确认风格或判断作品质量。
+
+### 旧数据补年份
+
+新下载的 Danbooru / Safebooru 作品保留 `source.created_at`。旧导出缺失时，
+可用以下独立的联网预检按白名单分页查询元数据，每位画师最多取指定条数，
+然后为上面的聚类命令追加 `--preflight D:\exports\years.json`。
+只按相同画师和 Danbooru 帖子 ID 匹配。未覆盖的旧作品仍会跳过。
+
+```powershell
+python scripts/artist_dataset_preflight.py --artists D:\lists\artists.json --max-posts 2000 --output D:\exports\years.json
+```
+
+### 运行环境
+
+Windows 默认从 `%LOCALAPPDATA%\BDM\artist-style` 读取以下三个目录。
+可用 `BDM_ANALYSIS_PYTHON`、`--kaloscope`、`--model-dir` 分别覆盖。
+源代码环境也可直接用对应 Python 运行 `scripts/artist_style.py`。
+
+1. `runtime\Scripts\python.exe` 为独立 Python 3.12 环境。下述 DINOv3 配置需要
+   CPU 版 torch、torchvision、safetensors、Pillow、NumPy 和 SciPy。
+2. `kaloscope\` 使用 [Kaloscope 源码](https://github.com/Chenkin-x/comfyui-kaloscope/tree/1f1f12d4103fd10c6f890ecf197a0e280d1979d5)，包含 `model_loading.py`。
+3. `model\` 使用 [Kaloscope 3.0 Preview v1](https://huggingface.co/heathcliff01/Kaloscope3.0-preview/tree/5e4bfa229619b7c459ec126283827373df9de564/v1-artist-classifier)
+   的 `config.json` 和 `model.safetensors`，通过 `projector` 提取特征。
+   权重 SHA-256 为 `3e6a971eecc8983047a6e27af8b954368b9ec4fd8bd493f958875210845ef0a1`。
+   仅使用可信源码和模型。上游加载器可执行自定义预处理，部分非 safetensors
+   权重使用 Python 反序列化。其他架构可能需要额外依赖和不同硬件，需单独验证。
+
+## Read-only ModelScope preflight
 
 This is a separate workflow from the existing Pixel Art pipeline. It currently
 **does not download, caption, crop, or upload any media**.
@@ -34,7 +104,7 @@ Verify the repo type, path, visibility and file listing before proceeding.
 A pull request only runs offline unit tests. The explicit manual workflow is
 the only path that contacts ModelScope and Danbooru.
 
-## Agreed future production contract (not yet implemented)
+## Wider production contract (partially implemented)
 
 - Use the reviewed artist allowlist, rather than all found Artist Tags.
 - Select artwork from 2020–2026, prioritizing recent works. Danbooru
@@ -68,7 +138,7 @@ the only path that contacts ModelScope and Danbooru.
 ## Local offline checks
 
 ```sh
-python -m unittest discover -s tests -p test_artist_dataset_preflight.py -v
+python -m unittest discover -s tests -p "test_artist*.py" -v
 ```
 
 The separate preflight script requires internet access and credentials for
