@@ -12,6 +12,7 @@ use std::{
 
 #[derive(serde::Deserialize)]
 struct Summary {
+    threshold: f32,
     images: usize,
     groups: usize,
     review: usize,
@@ -29,7 +30,7 @@ struct Request {
     artist: String,
     catalog: PathBuf,
     library: PathBuf,
-    threshold: f32,
+    threshold: Option<f32>,
     minimum: u32,
     lookup: bool,
 }
@@ -56,8 +57,6 @@ impl Request {
             .arg("--library-root")
             .arg(self.library)
             .arg(format!("--artist={}", self.artist))
-            .arg("--min-similarity")
-            .arg(self.threshold.to_string())
             .arg("--min-samples")
             .arg(self.minimum.to_string())
             .arg("--output")
@@ -67,6 +66,9 @@ impl Request {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(threshold) = self.threshold {
+            cmd.arg("--min-similarity").arg(threshold.to_string());
+        }
         if self.lookup {
             cmd.arg("--lookup-years");
         }
@@ -96,6 +98,7 @@ impl Request {
 pub(crate) struct Panel {
     pub(crate) visible: bool,
     artist: String,
+    automatic: bool,
     threshold: f32,
     minimum: u32,
     lookup: bool,
@@ -109,6 +112,7 @@ impl Default for Panel {
         Self {
             visible: false,
             artist: String::new(),
+            automatic: true,
             threshold: 0.4,
             minimum: 3,
             lookup: false,
@@ -150,7 +154,7 @@ impl Panel {
             artist: self.artist.clone(),
             catalog,
             library,
-            threshold: self.threshold,
+            threshold: (!self.automatic).then_some(self.threshold),
             minimum: self.minimum,
             lookup: self.lookup,
         };
@@ -214,10 +218,13 @@ impl BdmApp {
             });
             ui.add_enabled_ui(!busy, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("最低相似度");
-                    let slider = egui::Slider::new(&mut panel.threshold, 0.0..=1.0);
-                    let slider = slider.step_by(0.01).fixed_decimals(2);
-                    ui.add(slider.trailing_fill(true));
+                    ui.checkbox(&mut panel.automatic, "按画师自动选阈值");
+                    if !panel.automatic {
+                        ui.label("最低相似度");
+                        let slider = egui::Slider::new(&mut panel.threshold, 0.0..=1.0);
+                        let slider = slider.step_by(0.01).fixed_decimals(2);
+                        ui.add(slider.trailing_fill(true));
+                    }
                     ui.label("最少张数");
                     ui.add(egui::DragValue::new(&mut panel.minimum).range(2..=999));
                     ui.checkbox(&mut panel.lookup, "联网补查上传年份")
@@ -237,6 +244,7 @@ impl BdmApp {
                         ui.label("请打开本地图库后分析");
                     }
                     if let Some(r) = &panel.result {
+                        ui.label(format!("阈值 {:.2}", r.threshold));
                         let (n, g, pending, skip) = (r.images, r.groups, r.review, r.skipped);
                         ui.label(format!("{n} 张 · {g} 组 · 待复核 {pending} · 跳过 {skip}"));
                         let file = r.output.join("timeline.html");

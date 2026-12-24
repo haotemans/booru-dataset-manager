@@ -62,8 +62,9 @@ footer{margin-top:22px;font-size:13px}
 <div class="row"><h1 id="artist"></h1><div class="metric" id="counts"></div></div>
 <p id="years"></p>
 <p id="adjustment"></p>
+<p id="selection"></p>
 <div class="tools">
-<label>最低相似度 <input id="cut" type="range" min="0" max="1" step="0.01"><b id="value"></b></label>
+<label>最低相似度 <input id="cut" type="range" min="0" max="1" step="any"><b id="value"></b></label>
 <label>最少张数 <input id="size" type="number" min="2" max="9999"></label>
 <div class="info"><button id="reset">恢复分析参数</button><button id="all" aria-pressed="false">展开全部作品</button></div>
 </div>
@@ -85,12 +86,17 @@ const stats=ids=>ids.reduce((out,id)=>{
   out[year]=(out[year]||0)+1; return out;
 },{});
 const byYear=stats(rows.map((r,i)=>i));
-$('rule').textContent='色块显示组内张数，蓝框为建议年份。分数为组内该年张数 ÷（该年入选总张数 + '+data.policy.year_smoothing+'）。优先在至少有两张的年份中选最高分，同分看组内张数，再取较晚年份。各年都只有一张时取最新年份，建议复核。';
+$('rule').textContent='蓝框为建议年份。每个阈值先按组内该年张数 ÷（该年入选总张数 + '+data.policy.year_smoothing+'）选年，优先考虑至少有两张的年份。再按相邻分组与当前组的成员重合度加权投票。年份一致度包含成员变化和待复核作品的影响，不能当作准确率。';
 $('artist').textContent='@'+data.artist;
 $('artist').insertAdjacentHTML('beforeend','<span>画风时间轴</span>');
 $('model').textContent='Kaloscope  /  '+data.model.model_type+'  ·  本地分析';
 $('years').textContent='上传年份　'+years.map(y=>y+' 年 '+byYear[y]+' 张').join('　·　');
 const settings=data.adjustments[data.artist];
+const chosen=settings.selection;
+const modes={auto:'画师自动阈值',manual:'手动指定阈值',fallback:'缺少可比较的多组分法，沿用阈值'};
+const pct=v=>(100*v).toFixed(0)+'%';
+$('selection').textContent=modes[chosen.mode]+' '+chosen.threshold+
+  (chosen.mode==='auto'?'　·　邻近分组稳定度 '+pct(chosen.stability)+'　·　入组率 '+pct(chosen.coverage):'');
 const adjustment=c=>(100*c.strength).toFixed(1)+'%（'+c.support+' 张可比）';
 $('adjustment').textContent='自适应校正　角色与系列 '+adjustment(settings.identity)+'　·　题材 '+adjustment(settings.subject)+'　｜　局部纹理 '+Math.round(100*settings.patches)+'%　·　明暗与色彩过渡 '+Math.round(100*settings.surface)+'%';
 const skipped={};
@@ -112,7 +118,7 @@ function members(id){
   }
   return ids.sort((a,b)=>a-b);
 }
-function partition(threshold,minimum){
+function rawCut(threshold,minimum){
   const queue=[n+branches.length-1], groups=[], pending=[];
   while(queue.length){
     const id=queue.pop();
@@ -123,10 +129,48 @@ function partition(threshold,minimum){
     if(ids.length<minimum){pending.push(...ids);continue;}
     const counts=stats(ids);
     const year=children(id)[4];
-    groups.push({ids,counts,year,top:children(id)[3]});
+    groups.push({ids,counts,base:year,top:children(id)[3]});
+  }
+  return {groups,pending:pending.sort((a,b)=>a-b)};
+}
+function partition(threshold,minimum){
+  const {groups,pending}=rawCut(threshold,minimum);
+  const cuts=data.policy.vote_offsets.map(d=>d===0?threshold:Number((threshold+d).toFixed(10)))
+    .filter(t=>t>=0 && t<=1);
+  const windows=cuts.map(t=>{
+    const index=[];
+    for(const group of (t===threshold?groups:rawCut(t,minimum).groups)){
+      for(const i of group.ids)index[i]=group;
+    }
+    return index;
+  });
+  for(const g of groups){
+    const votes={};
+    let total=0;
+    for(const index of windows){
+      const matches=new Map();
+      for(const i of g.ids){
+        const other=index[i];
+        if(other)matches.set(other,(matches.get(other)||0)+1);
+      }
+      for(const [other,count] of matches){
+        const weight=count*count/(g.ids.length+other.ids.length-count);
+        votes[other.base]=(votes[other.base]||0)+weight;
+        total+=weight;
+      }
+    }
+    const years=Object.keys(g.counts).map(Number);
+    const supported=years.filter(y=>g.counts[y]>=2);
+    const score=y=>g.counts[y]/(byYear[y]+data.policy.year_smoothing);
+    const weight=y=>Math.round((votes[y]||0)*1e8);
+    g.year=(supported.length?supported:years).sort((a,b)=>weight(b)-weight(a)||
+      Number(b===g.base)-Number(a===g.base)||score(b)-score(a)||g.counts[b]-g.counts[a]||b-a)[0];
+    const scale=windows.length*g.ids.length;
+    g.membership=total/scale;
+    g.agreement=votes[g.year]/scale;
   }
   groups.sort((a,b)=>a.year-b.year || a.ids[0]-b.ids[0]);
-  return {groups,pending:pending.sort((a,b)=>a-b)};
+  return {groups,pending,cuts};
 }
 let current=[],position=0,expanded=false;
 const viewer=$('viewer');
@@ -150,8 +194,9 @@ function photos(box,ids,sequence){
 }
 function render(){
   const t=Number($('cut').value),m=Math.max(2,Math.floor(Number($('size').value)));
-  const {groups,pending}=partition(t,m);
-  $('value').textContent=t.toFixed(2);
+  const {groups,pending,cuts}=partition(t,m);
+  $('value').textContent=t===Number(t.toFixed(2))?t.toFixed(2):String(t);
+  $('note').title='投票阈值 '+cuts.join('、');
   $('counts').innerHTML='<span><strong>'+n+'</strong> 张作品</span><span><strong>'+groups.length+'</strong> 个画风组</span><span><strong>'+pending.length+'</strong> 张待复核</span>';
   $('list').replaceChildren();
   const totals={},index={};
@@ -164,6 +209,11 @@ function render(){
     const support=document.createElement('p');
     support.className='support';
     support.textContent=y+' 年入选 '+byYear[y]+' 张，本组覆盖 '+g.counts[y]+' 张'+(g.counts[y]===1?' · 仅单张支持，建议复核':'');
+    const evidence=document.createElement('div');
+    evidence.textContent='成员稳定度 '+pct(g.membership)+'　·　年份一致度 '+pct(g.agreement)+
+      (g.base!==y?'　·　单阈值建议 '+g.base:'')+(g.agreement<0.6?'　·　建议复核':'');
+    evidence.title='投票阈值 '+cuts.join('、');
+    support.append(evidence);
     card.querySelector('.years').after(support);
     for(const year of years){
       const bar=document.createElement('span'),num=g.counts[year]||0;
@@ -198,7 +248,8 @@ function reset(){
   $('size').value=data.policy.min_samples;expand(false);
 }
 $('reset').onclick=reset;$('all').onclick=()=>expand(!expanded);
-$('cut').oninput=render;$('size').onchange=()=>{if(!$('size').checkValidity()||!$('size').value)$('size').value=3;render();};
+$('cut').oninput=()=>{$('cut').value=Number($('cut').value).toFixed(2);render();};
+$('size').onchange=()=>{if(!$('size').checkValidity()||!$('size').value)$('size').value=3;render();};
 reset();
 </script>
 </html>

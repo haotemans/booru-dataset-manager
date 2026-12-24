@@ -131,13 +131,13 @@ def branch_data(rows, data, tree):
 def report_data(artist, rows, skipped, vectors, metadata, threshold, minimum):
     details = {}
     data, tree = style.hierarchy(rows, vectors, details)
-    stages = style.cut_tree(rows, data, tree, threshold, minimum)
+    stages = style.cut_tree(rows, data, tree, threshold, minimum, details)
     for group in stages:
         # The gallery does not read reviewed training texts or issue training exports.
         for member in group["members"]:
             del member["training_tags"]
     return dict(schema="bdm-artist-gallery-v1", artist=artist, model=metadata,
-                policy=style.policy(threshold, minimum),
+                policy=style.policy(details["selection"]["threshold"], minimum),
                 adjustments={artist: details},
                 artists={artist: stages}, skipped=skipped, branches=branch_data(rows, data, tree))
 
@@ -151,7 +151,7 @@ def write_report(stage, report):
 
 
 def run(args, progress, loader=style.Kaloscope):
-    if not 0 <= args.min_similarity <= 1 or args.min_samples < 2:
+    if (args.min_similarity is not None and not 0 <= args.min_similarity <= 1) or args.min_samples < 2:
         raise ValueError("相似度应为 0–1，最小组大小至少为 2")
     output = args.output.resolve()
     if output.exists() or output.is_relative_to(local_path(args.library_root)):
@@ -177,6 +177,7 @@ def run(args, progress, loader=style.Kaloscope):
             raise FileExistsError(output)
         stage.rename(output)
     groups = report["artists"][args.artist]
-    return {"images": len(rows), "groups": sum(bool(g["style_year"]) for g in groups),
+    return {"images": len(rows), "threshold": report["policy"]["min_similarity"],
+            "groups": sum(bool(g["style_year"]) for g in groups),
             "review": sum(len(g["members"]) for g in groups if not g["style_year"]),
             "skipped": len(skipped), "output": str(output)}

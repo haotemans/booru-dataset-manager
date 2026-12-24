@@ -18,6 +18,63 @@ def sample(index, year):
 
 
 class ClusterTests(unittest.TestCase):
+    def test_artist_specific_threshold_is_visual_and_preserves_manual_override(self):
+        import numpy as np
+        rows = [sample(i, 2022 + i % 3) for i in range(9)]
+
+        def choose(similarity):
+            # Three groups merge just below the specified cosine.
+            vectors = np.repeat(np.eye(3), 3, axis=0)
+            vectors = np.column_stack([vectors * (1 - similarity)**.5, np.full(9, similarity**.5)])
+            data, tree = style.hierarchy(rows, vectors)
+            details = {}
+            groups = style.cut_tree(rows, data, tree, None, 3, details)
+            self.assertEqual(sorted(len(g["members"]) for g in groups), [3, 3, 3])
+            choice = details["selection"]
+            self.assertEqual(choice["mode"], "auto")
+            self.assertEqual(choice["stability"], 1)
+            self.assertEqual(choice["coverage"], 1)
+            self.assertEqual(len(choice["vote_thresholds"]), 5)
+            self.assertEqual(len(style.cut_tree(rows, data, tree, .1, 3)), 1)
+            return choice["threshold"]
+
+        low = choose(.20)
+        high = choose(.70)
+        self.assertGreater(high, low)
+        for row in rows:
+            row["danbooru_upload_year"] = 2026
+        self.assertEqual(choose(.70), high)
+        self.assertEqual(style.select_threshold(None, 3)["mode"], "fallback")
+        _, tree = style.hierarchy(rows, [[1, 0]] * 9)
+        self.assertEqual(style.select_threshold(tree, 3)["threshold"], .4)
+
+    def test_stable_year_vote_follows_overlapping_branches_and_training_tags(self):
+        import numpy as np
+        rows = [sample(i, 2020 if i < 2 else 2025) for i in range(11)]
+        tree = np.array([
+            [0, 1, .1, 2], [2, 3, .1, 2], [4, 5, .1, 2], [6, 7, .1, 2],
+            [8, 9, .1, 2], [10, 15, .2, 3], [12, 13, .3, 4],
+            [11, 17, .595, 6], [14, 18, .61, 8], [16, 19, .9, 11],
+        ])
+        groups = style.cut_tree(rows, np.eye(11), tree, .4, 3)
+        group = next(g for g in groups if len(g["members"]) == 6)
+        self.assertEqual(group["stability"]["base_year"], 2020)
+        self.assertEqual(group["style_year"], 2025)
+        self.assertIn("year2025", group["members"][0]["training_tags"])
+        self.assertLess(group["stability"]["agreement"], group["stability"]["membership"])
+        self.assertEqual(sum(len(g["members"]) for g in groups), 11)
+
+    def test_neighbours_cannot_import_an_absent_or_singleton_year(self):
+        group = frozenset(range(4))
+        parent = frozenset(range(5))
+        current = (style.group_index([group], 2), {group: 2024})
+        for year in (2025, 2026):
+            neighbour = (style.group_index([parent], 2), {parent: year})
+            winner, info = style.vote_year(group, {2024: 3, 2025: 1}, {2024: 5, 2025: 1, 2026: 6},
+                                           [current] + [neighbour]*4)
+            self.assertEqual(winner, 2024)
+            self.assertEqual(info["agreement"], .2)
+
     def test_coverage_uses_full_artist_even_for_pending_groups(self):
         rows = [sample(i, y) for i, y in enumerate([2021]*3 + [2024]*8 + [2026])]
         # Five pairs from the busy year remain below the minimum size.

@@ -72,7 +72,8 @@ class GalleryTests(unittest.TestCase):
         report = json.loads((output / "styles.json").read_bytes())
         self.assertEqual(len(report["branches"]), 3)
         self.assertEqual(sorted(b[4] for b in report["branches"][:2]), [2021, 2026])
-        self.assertEqual(report["policy"]["style_year"], "smoothed_year_coverage")
+        self.assertEqual(report["policy"]["style_year"], "stable_coverage_vote")
+        self.assertEqual(report["adjustments"]["test"]["selection"]["mode"], "manual")
         self.assertEqual(report["policy"]["content_adjustment"], "adaptive_artist_ridge")
         self.assertGreater(report["adjustments"]["test"]["identity"]["strength"], 0)
         self.assertEqual(report["adjustments"]["test"]["subject"]["strength"], 0)
@@ -84,6 +85,24 @@ class GalleryTests(unittest.TestCase):
         self.assertNotIn(self.args.library_root.name + "/", html)
         with self.assertRaises(ValueError):
             gallery.run(self.args, messages.append, MockEncoder)
+
+    def test_gallery_auto_threshold_and_boundary_votes(self):
+        self.args.min_similarity = None
+        self.args.preflight = self.args.catalog.with_suffix(".json")
+        self.args.preflight.write_text('{"artists":{"test":{"candidate_years":{"101":2026}}}}')
+        summary = gallery.run(self.args, lambda _: None, MockEncoder)
+        report = json.loads((self.args.output / "styles.json").read_bytes())
+        choice = report["adjustments"]["test"]["selection"]
+        self.assertEqual(choice["mode"], "auto")
+        self.assertEqual(choice["threshold"], summary["threshold"])
+        self.assertEqual(summary["threshold"], report["policy"]["min_similarity"])
+        self.assertEqual(report["artists"]["test"][0]["stability"]["agreement"], 1)
+        rows = [dict(post_id=i, image=str(i), base_tags=["@test"], danbooru_upload_year=2024)
+                for i in range(4)]
+        for threshold in (0, 1):
+            result = gallery.report_data("test", rows, [], [[1, 0]]*4, {}, threshold, 2)
+            self.assertEqual(len(result["adjustments"]["test"]["selection"]["vote_thresholds"]), 3)
+            self.assertEqual(result["artists"]["test"][0]["stability"]["membership"], 1)
 
     def test_lookup_only_queries_artist_on_opt_in(self):
         report = {"artists": {"test": {"candidate_years": {"101": 2026}}}}

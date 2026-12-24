@@ -19,6 +19,7 @@ else:
 
 
 YEAR_SMOOTHING = 4
+VOTE_OFFSETS = (-0.04, -0.02, 0, 0.02, 0.04)
 MAX_STRENGTH = 0.65
 PATCH_WEIGHT = 0.18
 SURFACE_WEIGHT = 0.06
@@ -291,7 +292,8 @@ def surface_stats(image):
 
 def policy(threshold, minimum):
     return dict(algorithm="complete-cosine", min_similarity=threshold, min_samples=minimum,
-                style_year="smoothed_year_coverage", year_smoothing=YEAR_SMOOTHING,
+                style_year="stable_coverage_vote", year_smoothing=YEAR_SMOOTHING,
+                vote_offsets=VOTE_OFFSETS,
                 content_adjustment="adaptive_artist_ridge", max_strength=MAX_STRENGTH, ridge=RIDGE)
 
 
@@ -320,31 +322,119 @@ def hierarchy(rows, vectors, details=None):
     return data, tree
 
 
+def partition(tree, threshold):
+    """Map leaf indices to groups, retaining small groups for review."""
+    from scipy.cluster.hierarchy import fcluster
+
+    labels = [1] if tree is None else fcluster(tree, 1 - threshold, criterion="distance")
+    groups = defaultdict(list)
+    for i, label in enumerate(labels):
+        groups[label].append(i)
+    return [frozenset(ids) for ids in groups.values()]
+
+
+def group_index(groups, minimum):
+    return {i: group for group in groups if len(group) >= minimum for i in group}
+
+
+def overlaps(group, index):
+    # Each shared member contributes its groups' Jaccard similarity. Missing members
+    # contribute zero, so neither a split nor a merge gets full credit.
+    counts = Counter(index[i] for i in group if i in index)
+    for other, shared in counts.items():
+        yield other, shared * shared / (len(group) + len(other) - shared)
+
+
+def select_threshold(tree, minimum, requested=None):
+    if requested is not None:
+        return dict(mode="manual", threshold=requested)
+    fallback = dict(mode="fallback", threshold=0.40)
+    if tree is None or len(tree) + 1 < 2 * minimum:
+        return fallback
+    n = len(tree) + 1
+    best = None
+    window = {}
+    for j in range(101):
+        groups = [g for g in partition(tree, j / 100) if len(g) >= minimum]
+        window[j] = groups, group_index(groups, minimum)
+        window.pop(j - 5, None)
+        if j < 4:
+            continue
+        center = j - 2
+        groups, current = window[center]
+        if len(groups) < 2:
+            continue
+        count = len(current)
+        stability = sum(weight for t, (_, index) in window.items() if t != center
+                        for group in groups for _, weight in overlaps(group, index)) / (4 * count)
+        # Favour stable groups, but discount a dominant group and cuts next to a
+        # sharp drop in coverage. Never consult dates or character identities here.
+        diversity = 1 - sum((len(group) / count)**2 for group in groups)
+        floor = min(len(index) for _, index in window.values())
+        score = (count + floor) / (2 * n) * (0.75 * stability + 0.25 * diversity)
+        key = (round(score, 10), -abs(center - 40), center)
+        if best is None or key > best[0]:
+            best = key, dict(mode="auto", threshold=center / 100, score=round(score, 6),
+                             stability=round(stability, 6), coverage=count / n, min_coverage=floor / n)
+    return best[1] if best else fallback
+
+
+def vote_year(group, counts, totals, windows):
+    # Restrict the vote to years actually represented in this group. A neighbouring
+    # parent cannot lend a year supported only by a different branch.
+    base = style_year(counts, totals)
+    votes = Counter()
+    for index, years in windows:
+        for other, weight in overlaps(group, index):
+            votes[years[other]] += weight
+    eligible = [y for y in counts if counts[y] >= 2] or list(counts)
+    year = max(eligible, key=lambda y: (round(votes[y], 8), y == base,
+                                        counts[y] / (totals[y] + YEAR_SMOOTHING), counts[y], y))
+    scale = len(group) * len(windows)
+    return year, dict(base_year=base, membership=round(sum(votes.values()) / scale, 6),
+                      agreement=round(votes[year] / scale, 6))
+
+
 def cluster(rows, vectors, threshold, minimum):
     return cut_tree(rows, *hierarchy(rows, vectors), threshold, minimum)
 
 
-def cut_tree(rows, data, tree, threshold, minimum):
-    """Complete linkage bounds the distance between every pair, including chain endpoints."""
+def cut_tree(rows, data, tree, threshold, minimum, details=None):
+    """Complete linkage bounds distances within each group. Label using neighbouring cuts."""
     import numpy as np
-    from scipy.cluster.hierarchy import fcluster
 
+    selection = select_threshold(tree, minimum, threshold)
+    threshold = selection["threshold"]
     totals = year_totals(rows)
-    labels = [1] if tree is None else fcluster(tree, 1 - threshold, criterion="distance")
-    members = defaultdict(list)
-    for i, label in enumerate(labels):
-        members[label].append(i)
+    central = partition(tree, threshold)
+    windows = []
+    cuts = []
+    for offset in VOTE_OFFSETS:
+        cut = round(threshold + offset, 10) if offset else threshold
+        if not 0 <= cut <= 1:
+            continue
+        groups = central if not offset else partition(tree, cut)
+        index = group_index(groups, minimum)
+        years = {g: style_year(year_totals(rows[i] for i in g), totals)
+                 for g in groups if len(g) >= minimum}
+        windows.append((index, years))
+        cuts.append(cut)
+    if details is not None:
+        details["selection"] = dict(selection, vote_thresholds=cuts)
     result = []
-    for indices in members.values():
+    for group in central:
+        indices = sorted(group)
         subset = data[indices]
-        # Mean cosine to all members ranks actual images by centrality.
         scores = subset @ subset.mean(axis=0)
         ranked = [indices[i] for i in np.argsort(-scores, kind="stable")]
-        years = Counter(rows[i]["danbooru_upload_year"] for i in indices)
-        year = style_year(years, totals)
+        years = year_totals(rows[i] for i in indices)
+        year = stability = None
+        if len(indices) >= minimum:
+            year, stability = vote_year(group, years, totals, windows)
         result.append({
-            "style_year": year if len(indices) >= minimum else None,
-            "year_support": {"in_group": years[year], "in_artist": totals[year]} if len(indices) >= minimum else None,
+            "style_year": year,
+            "stability": stability,
+            "year_support": {"in_group": years[year], "in_artist": totals[year]} if year else None,
             "upload_years": dict(sorted(years.items())),
             "representatives": [rows[i]["image"] for i in ranked[:3]],
             "members": [rows[i].copy() for i in indices],
@@ -442,7 +532,7 @@ def publish(root, output, report, training):
             'background:#faf9f5;color:#263d42}article{border-top:1px solid #becbc7;padding:1em 0}'
             'img{height:180px;max-width:100%;object-fit:contain}figure{display:inline-block;margin:0 1em 0 0}'
             'summary{cursor:pointer}h2{color:#157061}</style><h1>画风时间轴</h1>',
-            '<p>按上传年覆盖率选标签，对少样本年份做平滑。只有单张支持时请特别核对。'
+            '<p>按多个阈值下的分组重合度和上传年覆盖率选标签。一致度低或仅单张支持时请特别核对。'
             '样本不足的组不进入训练。</p>']
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as work:
@@ -454,6 +544,9 @@ def publish(root, output, report, training):
         for artist, groups in report["artists"].items():
             page.append(f"<h2>@{html.escape(artist)}</h2>")
             settings = report["adjustments"][artist]
+            selection = settings["selection"]
+            page.append(f'<p>相似度阈值 {selection["threshold"]}　'
+                        f'参与年份投票的阈值 {"、".join(map(str, selection["vote_thresholds"]))}</p>')
             page.append(f'<p>角色和系列校正 {settings["identity"]["strength"]:.1%}　'
                         f'题材校正 {settings["subject"]["strength"]:.1%}　'
                         f'局部特征权重 {settings["patches"] + settings["surface"]:.0%}</p>')
@@ -464,7 +557,8 @@ def publish(root, output, report, training):
                 support = group["year_support"]
                 if support:
                     page.append(f'本组含 {group["style_year"]} 年的 {support["in_group"]} / '
-                                f'{support["in_artist"]} 张入选作品。</p><p>')
+                                f'{support["in_artist"]} 张入选作品。'
+                                f'跨阈值年份一致度 {group["stability"]["agreement"]:.0%}</p><p>')
                 for name in group["representatives"]:
                     with Image.open(root / name) as image:
                         image.thumbnail((320, 240))
@@ -512,7 +606,8 @@ def run(args, loader=Kaloscope):
             vectors = model.extract(root, rows)
             adjustments[artist] = {}
             data, tree = hierarchy(rows, vectors, adjustments[artist])
-            result[artist] = cut_tree(rows, data, tree, args.min_similarity, args.min_samples)
+            result[artist] = cut_tree(rows, data, tree, args.min_similarity, args.min_samples,
+                                      adjustments[artist])
     report = {
         "schema": "bdm-artist-style-v1", "index_sha256": fingerprint, "model": model.metadata,
         "policy": policy(args.min_similarity, args.min_samples),
@@ -539,13 +634,14 @@ def main():
     parser.add_argument("--preflight", type=Path, help="Optional preflight report for older exports")
     parser.add_argument("--kaloscope", type=Path, default=home / "kaloscope", help="Trusted local Kaloscope code")
     parser.add_argument("--model-dir", type=Path, default=home / "model", help="Trusted checkpoint and config.json")
-    parser.add_argument("--min-similarity", type=float, required=True, help="Minimum pairwise cosine (0..1)")
+    parser.add_argument("--min-similarity", type=float,
+                        help="Override per-artist automatic selection with a fixed minimum cosine (0..1)")
     parser.add_argument("--min-samples", type=int, default=3)
     parser.add_argument("--output", type=Path, required=True, help="New report directory")
     parser.add_argument("--write-training", action="store_true", help="Also create train/ image + TXT pairs")
     parser.add_argument("--allow-writes", action="store_true", required=True)
     args = parser.parse_args()
-    if not 0 <= args.min_similarity <= 1 or args.min_samples < 2:
+    if (args.min_similarity is not None and not 0 <= args.min_similarity <= 1) or args.min_samples < 2:
         parser.error("Expected similarity in [0,1] and min-samples >= 2")
     if args.catalog and (not args.artist or not args.library_root or args.artists or args.write_training):
         parser.error("--catalog requires --artist and --library-root and only supports analysis")
