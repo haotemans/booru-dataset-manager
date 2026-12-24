@@ -16,6 +16,7 @@ struct Summary {
     groups: usize,
     review: usize,
     skipped: usize,
+    #[serde(skip)]
     output: PathBuf,
 }
 
@@ -80,11 +81,14 @@ impl Request {
         if !result.status.success() {
             return Err(format!("分析失败，请检查运行环境和图库。{last}"));
         }
-        let summary: Summary =
+        let mut summary: Summary =
             serde_json::from_slice(&result.stdout).map_err(|_| "无法读取聚类结果")?;
-        if summary.output != output || !output.join("timeline.html").is_file() {
+        // Python resolves path casing and verbatim prefixes differently on Windows.
+        // Only open the new file in the directory we chose ourselves.
+        if !output.join("timeline.html").is_file() {
             return Err("报告目录无效".into());
         }
+        summary.output = output;
         Ok(summary)
     }
 }
@@ -212,7 +216,8 @@ impl BdmApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("最低相似度");
                     let slider = egui::Slider::new(&mut panel.threshold, 0.0..=1.0);
-                    ui.add(slider.step_by(0.01).fixed_decimals(2));
+                    let slider = slider.step_by(0.01).fixed_decimals(2);
+                    ui.add(slider.trailing_fill(true));
                     ui.label("最少张数");
                     ui.add(egui::DragValue::new(&mut panel.minimum).range(2..=999));
                     ui.checkbox(&mut panel.lookup, "联网补查上传年份")
@@ -224,11 +229,11 @@ impl BdmApp {
                     ui.spinner();
                     ui.label(&panel.status);
                 } else {
-                    if let Some(path) = catalog {
-                        if primary(ui, "开始分析").clicked() {
-                            panel.start(path, library);
-                        }
-                    } else {
+                    let enabled = catalog.is_some();
+                    let start = ui.add_enabled_ui(enabled, |ui| primary(ui, "开始分析"));
+                    if let Some(path) = catalog.filter(|_| start.inner.clicked()) {
+                        panel.start(path, library);
+                    } else if !enabled {
                         ui.label("请打开本地图库后分析");
                     }
                     if let Some(r) = &panel.result {

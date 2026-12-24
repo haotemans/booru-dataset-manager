@@ -25,6 +25,11 @@ def local_path(path):
     return Path(value).resolve(strict=True)
 
 
+def upload_years(report, artist):
+    info = report["artists"][artist]
+    return {**info.get("outside_window_years", {}), **info["candidate_years"]}
+
+
 def candidates(catalog, library, artist, years, lookup):
     if not re.fullmatch(r"[^\s,:]+", artist) or artist.startswith(("-", "~")):
         raise ValueError("请选择单个 Danbooru 画师")
@@ -44,7 +49,7 @@ def candidates(catalog, library, artist, years, lookup):
     if not sources:
         raise ValueError("该画师没有保留的单画师 Danbooru General 作品")
     if lookup and any(not m["post"].get("created_at") for _, m in sources):
-        years = preflight.run([artist], max_posts=2000)["artists"][artist]["candidate_years"]
+        years = upload_years(preflight.run([artist], max_posts=2000), artist)
     rows, paths, skipped = [], {}, []
     seen = set()
     for mid, media in sources:
@@ -54,7 +59,8 @@ def candidates(catalog, library, artist, years, lookup):
         if reason == "candidate" and post["id"] in seen:
             reason = "duplicate_post"
         if reason != "candidate":
-            skipped.append({"media_id": mid, "reason": reason})
+            skipped.append({"media_id": mid, "reason": reason,
+                            "danbooru_upload_year": info.get("danbooru_upload_year")})
             continue
         if fallback is not None and fallback != info["danbooru_upload_year"]:
             raise ValueError(f"作品 #{mid} 的上传年份不一致")
@@ -148,7 +154,7 @@ def run(args, progress, loader=style.Kaloscope):
         raise ValueError("请为报告选择图库之外的新目录")
     years = {}
     if args.preflight:
-        years = style.read_json(args.preflight)["artists"][args.artist]["candidate_years"]
+        years = upload_years(style.read_json(args.preflight), args.artist)
     progress("正在核对上传年份" if args.lookup_years else "读取本地图库")
     rows, paths, skipped = candidates(args.catalog, args.library_root, args.artist, years, args.lookup_years)
     progress(f"加载 Kaloscope · {len(rows)} 张")

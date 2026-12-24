@@ -85,7 +85,14 @@ $('artist').textContent='@'+data.artist;
 $('artist').insertAdjacentHTML('beforeend','<span>画风时间轴</span>');
 $('model').textContent='Kaloscope  /  '+data.model.model_type+'  ·  本地分析';
 $('years').textContent='上传年份　'+years.map(y=>y+' 年 '+byYear[y]+' 张').join('　·　');
-$('note').textContent='本地保留的单画师 General 作品中，'+rows.length+' 张参与分析，'+data.skipped.length+' 张未纳入。上传年份不代表创作年份。';
+const skipped={};
+for(const s of data.skipped){
+  const label=s.reason==='outside_upload_date_window'?s.danbooru_upload_year+' 年超出范围':
+    s.reason==='unknown_upload_date'?'无上传日期':s.reason==='duplicate_post'?'重复帖子':'其他筛选条件';
+  skipped[label]=(skipped[label]||0)+1;
+}
+const reasons=Object.entries(skipped).map(([key,count])=>key+' '+count+' 张').join('，');
+$('note').textContent='本地保留的单画师 General 作品中，'+rows.length+' 张参与分析。'+(reasons?reasons+'。':'')+'上传年份不代表创作年份。';
 const branches=data.branches, n=rows.length;
 const children=id=>branches[id-n];
 function members(id){

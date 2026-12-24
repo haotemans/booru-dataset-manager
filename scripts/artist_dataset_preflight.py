@@ -30,6 +30,7 @@ def evaluate(post, *, fallback_upload_year=None):
             year = datetime.fromisoformat(str(post["created_at"]).replace("Z", "+00:00")).year
         except (KeyError, ValueError, TypeError):
             return "unknown_upload_date", item
+    item.update(danbooru_upload_year=year, year_confidence="upload_date_only")
     if year < 2020 or year > 2026:
         return "outside_upload_date_window", item
     ratio = w / h
@@ -37,7 +38,6 @@ def evaluate(post, *, fallback_upload_year=None):
     sw = max(32, int(w * scale) // 32 * 32)
     sh = max(32, int(h * scale) // 32 * 32)
     item.update({
-        "danbooru_upload_year": year, "year_confidence": "upload_date_only",
         "planned_stored_size": [sw, sh],
         "candidate_ratio": min(RATIOS, key=lambda r: abs(math.log(ratio / r))),
         "crop_area_percent": round(100 * (1 - sw * sh / (w * scale * h * scale)), 3),
@@ -104,10 +104,12 @@ def run(artists, max_posts=20, pause=1.1):
     for index, artist in enumerate(artists):
         if index:
             time.sleep(pause)
-        stats, previews, years = {}, [], {}
+        stats, previews, years, outside = {}, [], {}, {}
         for post in post_pages(artist, max_posts, pause):
             label, item = evaluate(post)
             stats[label] = stats.get(label, 0) + 1
+            if label == "outside_upload_date_window" and item["artist"] == artist:
+                outside[str(item["id"])] = item["danbooru_upload_year"]
             if label == "candidate":
                 if len(previews) < 10:
                     previews.append(item)
@@ -116,7 +118,7 @@ def run(artists, max_posts=20, pause=1.1):
         result["artists"][artist] = {
             "scanned": sum(stats.values()), "counts": stats, "preview": previews,
             # Keep the complete join keys even when the diagnostics preview is truncated.
-            "candidate_years": years,
+            "candidate_years": years, "outside_window_years": outside,
         }
     return result
 

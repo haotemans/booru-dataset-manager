@@ -88,6 +88,15 @@ class GalleryTests(unittest.TestCase):
             self.assertEqual(len(rows), 4)
             lookup.assert_called_once_with(["test"], max_posts=2000)
 
+    def test_known_legacy_year_outside_window_is_preserved_as_a_skip(self):
+        years = gallery.upload_years({"artists": {"test": {
+            "candidate_years": {}, "outside_window_years": {"101": 2019}
+        }}}, "test")
+        args = self.args
+        _, _, skipped = gallery.candidates(args.catalog, args.library_root, "test", years, False)
+        self.assertIn({"media_id": 1, "reason": "outside_upload_date_window",
+                       "danbooru_upload_year": 2019}, skipped)
+
     def test_tamper_or_path_escape_leaves_no_report(self):
         with self.assertRaisesRegex(ValueError, "目录内"):
             gallery.candidates(self.args.catalog, self.args.library_root / "2.png", "test", {}, False)

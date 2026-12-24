@@ -60,6 +60,13 @@ class Tests(unittest.TestCase):
         self.assertEqual(mod.evaluate(post(created_at=None))[0], "unknown_upload_date")
         self.assertEqual(mod.evaluate(post())[1]["year_confidence"], "upload_date_only")
 
+    def test_known_out_of_range_year_is_not_missing_or_eligible(self):
+        reply = io.StringIO(json.dumps([post(created_at="2019-01-12T00:00:00Z")]))
+        with patch.object(mod, "urlopen", return_value=reply):
+            result = mod.run(["rella"])["artists"]["rella"]
+        self.assertEqual(result["outside_window_years"], {"123": 2019})
+        self.assertEqual(result["candidate_years"], {})
+
     def test_public_dataset_not_accepted(self):
         class FakeApi:
             def __init__(self, token):
