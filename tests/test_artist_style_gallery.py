@@ -49,6 +49,8 @@ class GalleryTests(unittest.TestCase):
                     post["rating"] = "s"
                 elif i == 8:
                     post["created_at"] = "2017-08-01"
+                if i <= 2:
+                    post["tag_string_character"] = "private_character"
                 record = dict(post=post, path=str(image), sha256=gallery.style.digest(image))
                 db.execute("insert into media values(?,?,?)", (i, i != 9, json.dumps(record)))
             db.commit()
@@ -69,10 +71,13 @@ class GalleryTests(unittest.TestCase):
         self.assertFalse((output / "train").exists())
         report = json.loads((output / "styles.json").read_bytes())
         self.assertEqual(len(report["branches"]), 3)
+        self.assertEqual(sorted(b[4] for b in report["branches"][:2]), [2021, 2026])
+        self.assertEqual(report["policy"]["style_year"], "smoothed_year_coverage")
         self.assertEqual(report["artists"]["test"][-1]["style_tags"], ["year2026"])
         html = (output / "timeline.html").read_text(encoding="utf-8")
         self.assertNotIn("__BDM_DATA__", html)
         self.assertNotIn("training_tags", html)
+        self.assertNotIn("private_character", html)
         self.assertNotIn(self.args.library_root.name + "/", html)
         with self.assertRaises(ValueError):
             gallery.run(self.args, messages.append, MockEncoder)

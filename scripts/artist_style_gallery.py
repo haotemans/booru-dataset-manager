@@ -73,6 +73,7 @@ def candidates(catalog, library, artist, years, lookup):
         rows.append(dict(media_id=mid, post_id=post["id"], image=name, image_sha256=media["sha256"],
                          danbooru_upload_year=info["danbooru_upload_year"],
                          year_source="source.created_at" if post.get("created_at") else "preflight",
+                         content_cues=style.content_cues(post),
                          base_tags=["@" + artist.replace("_", " ")]))
     if not rows:
         raise ValueError("无符合要求的作品。旧图库可勾选联网补查上传年份。")
@@ -106,12 +107,13 @@ def save_preview(image, target):
     image.convert("RGB").save(target, quality=88)
 
 
-def branch_data(data, tree):
-    """Store just the hierarchy and representative IDs, never the feature vectors."""
+def branch_data(rows, data, tree):
+    """Precompute labels for every slider cut without exposing vectors or source tags."""
     import numpy as np
 
     if tree is None:
         return []
+    totals = style.year_totals(rows)
     members = {i: [i] for i in range(len(data))}
     branches = []
     for a, b, distance, _ in tree:
@@ -121,21 +123,21 @@ def branch_data(data, tree):
         scores = subset @ subset.mean(axis=0)
         top = [ids[i] for i in np.argsort(-scores, kind="stable")[:3]]
         members[len(data) + len(branches)] = ids
-        branches.append([left, right, float(distance), top])
+        counts = style.year_totals(rows[i] for i in ids)
+        branches.append([left, right, float(distance), top, style.style_year(counts, totals)])
     return branches
 
 
 def report_data(artist, rows, skipped, vectors, metadata, threshold, minimum):
     data, tree = style.hierarchy(rows, vectors)
-    stages = style.cluster(rows, vectors, threshold, minimum)
+    stages = style.cut_tree(rows, data, tree, threshold, minimum)
     for group in stages:
         # The gallery does not read reviewed training texts or issue training exports.
         for member in group["members"]:
             del member["training_tags"]
     return dict(schema="bdm-artist-gallery-v1", artist=artist, model=metadata,
-                policy=dict(algorithm="complete-cosine", min_similarity=threshold, min_samples=minimum,
-                            style_year="upload_mode_latest_tie"),
-                artists={artist: stages}, skipped=skipped, branches=branch_data(data, tree))
+                policy=style.policy(threshold, minimum),
+                artists={artist: stages}, skipped=skipped, branches=branch_data(rows, data, tree))
 
 
 def write_report(stage, report):

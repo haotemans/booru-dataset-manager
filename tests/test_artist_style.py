@@ -18,6 +18,62 @@ def sample(index, year):
 
 
 class ClusterTests(unittest.TestCase):
+    def test_coverage_uses_full_artist_even_for_pending_groups(self):
+        rows = [sample(i, y) for i, y in enumerate([2021]*3 + [2024]*8 + [2026])]
+        # Five pairs from the busy year remain below the minimum size.
+        import numpy as np
+        data = [np.eye(6)[0]] * len(rows)
+        for i in range(1, 6):
+            rows.extend(sample(12 + 2*i + j, 2024) for j in range(2))
+            data.extend([np.eye(6)[i]] * 2)
+        groups = style.cluster(rows, data, .8, 3)
+        self.assertEqual(groups[0]["style_tags"], ["year2021"])
+        self.assertEqual(groups[0]["year_support"], {"in_group": 3, "in_artist": 3})
+        self.assertEqual(groups[0]["members"][-1]["training_tags"], "@test, year2021, blue sky")
+        self.assertTrue(all(g["year_support"] is None for g in groups[1:]))
+
+    def test_year_smoothing_and_ties(self):
+        choose = style.style_year
+        self.assertEqual(choose({2021: 2, 2022: 6}, {2021: 2, 2022: 10}), 2022)
+        self.assertEqual(choose({2021: 2, 2022: 1}, {2021: 100, 2022: 1}), 2021)
+        self.assertEqual(choose({2021: 4, 2022: 2}, {2021: 12, 2022: 4}), 2021)
+        self.assertEqual(choose({2021: 2, 2022: 2}, {2021: 4, 2022: 4}), 2022)
+
+    def test_content_adjustment_is_partial_and_independent_of_years(self):
+        import numpy as np
+        rows = [sample(i, 2020+i) for i in range(4)]
+        # Axes correspond to artist, style, and a character shared across styles.
+        vectors = [[2, 1, 1], [2, -1, 1], [2, 1, -1], [2, -1, -1]]
+        plain, _ = style.hierarchy(rows, vectors)
+        for r in rows[:2]:
+            r["content_cues"] = style.content_cues({"tag_string_character": "hero"})
+        adjusted, _ = style.hierarchy(rows, vectors)
+        self.assertLess(adjusted[0] @ adjusted[1], plain[0] @ plain[1])
+        self.assertGreater(adjusted[0] @ adjusted[2], plain[0] @ plain[2])
+        self.assertGreater(adjusted[0, 2], 0)
+        for r in rows[:2]:
+            r["danbooru_upload_year"] = 2026
+            r["content_cues"] = style.content_cues({"tag_string_character": "hero",
+                                                   "tag_string_copyright": "series",
+                                                   "tag_string_general": "weapon"})
+        np.testing.assert_allclose(style.hierarchy(rows, vectors)[0], adjusted)
+        groups = style.cluster(rows, vectors, .4, 2)
+        self.assertNotIn("content_cues", json.dumps(groups))
+
+    def test_subject_cues_exclude_style_tags_and_ignore_unusable_evidence(self):
+        import numpy as np
+        cues = style.content_cues({"tag_string_general": "sky watercolor_(medium) backlighting",
+                                   "tag_string_copyright": "original"})
+        self.assertEqual(cues, (set(), {"sky"}))
+        rows = [sample(i, 2020) for i in range(4)]
+        for i, r in enumerate(rows):
+            r["content_cues"] = ({"same", str(i)}, set())
+        np.testing.assert_allclose(style.hierarchy(rows, np.eye(4))[0], np.eye(4))
+        for r in rows[:2]:
+            r["content_cues"] = cues
+        self.assertFalse(np.allclose(style.hierarchy(rows, np.eye(4))[0], np.eye(4)))
+        np.testing.assert_allclose(style.hierarchy(rows, [[1, 0]]*4)[0], [[1, 0]]*4)
+
     def test_late_return_does_not_relabel_old_style(self):
         rows = [sample(i, y) for i, y in enumerate([2020, 2021, 2021, 2026, 2025, 2026, 2022])]
         groups = style.cluster(rows, [[1, 0]] * 4 + [[0, 1], [0, 2], [-1, 0]], 0.9, 2)

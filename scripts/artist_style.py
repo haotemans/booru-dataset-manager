@@ -18,6 +18,39 @@ else:
     from artist_dataset_preflight import evaluate
 
 
+YEAR_SMOOTHING = 4
+CONTENT_STRENGTH = 0.35
+RIDGE = 4.0
+# Limit general tags to subject matter. Keep colour, lighting and medium in the embedding.
+SUBJECTS = frozenset("""
+solo 1girl 1boy 2girls 2boys multiple_girls multiple_boys no_humans group
+outdoors indoors scenery sky cloud tree forest flower grass mountain field beach ocean water
+rain snow river lake underwater city street building ruins window room bed classroom
+animal bird cat dog horse butterfly fish wings tail horns weapon sword gun staff armor
+dress uniform school_uniform kimono swimsuit hat umbrella glasses book food instrument
+portrait upper_body full_body cowboy_shot close-up standing sitting lying walking flying
+""".split())
+
+
+def content_cues(post):
+    characters = set((post.get("tag_string_character") or "").split())
+    series = set((post.get("tag_string_copyright") or "").split()) - {"original"}
+    subjects = SUBJECTS.intersection((post.get("tag_string_general") or "").split())
+    return characters | series, subjects
+
+
+def year_totals(rows):
+    return Counter(row["danbooru_upload_year"] for row in rows)
+
+
+def style_year(counts, totals):
+    """Prefer high coverage of a year's work, discounting very small samples."""
+    supported = [y for y in counts if counts[y] >= 2]
+    if not supported:
+        return max(counts)  # All singletons, retain the existing latest-year tie break.
+    return max(supported, key=lambda y: (counts[y] / (totals[y] + YEAR_SMOOTHING), counts[y], y))
+
+
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
@@ -95,11 +128,55 @@ def read_export(root, artists, preflight):
                 "image_sha256": row["image_sha256"], "tags_sha256": row["exported_text_sha256"],
                 "danbooru_upload_year": candidate["danbooru_upload_year"],
                 "year_source": "preflight" if recovered else "source.created_at",
+                "content_cues": content_cues(post),
                 "base_tags": [identity, *ordinary],
             })
     for rows in groups.values():
         rows.sort(key=lambda row: row["post_id"])
     return groups, skipped, receipt["sha256"]
+
+
+def reduce_content(rows, data):
+    """Shrink the component predicted by repeated content tags within one artist."""
+    import numpy as np
+
+    occurrences = defaultdict(list)
+    for i, row in enumerate(rows):
+        for channel, tags in enumerate(row.get("content_cues", ())):
+            for tag in tags:
+                occurrences[channel, tag].append(i)
+    # Nested series and their characters may have identical membership. Count it once.
+    columns = {}
+    for (channel, _), ids in sorted(occurrences.items()):
+        if 2 <= len(ids) <= len(rows) - 2:
+            columns.setdefault(tuple(ids), 1.0 if channel == 0 else 0.5)
+    if not columns:
+        return data
+    design = np.zeros((len(rows), len(columns)))
+    for j, (ids, weight) in enumerate(columns.items()):
+        design[list(ids), j] = weight
+    design -= design.mean(axis=0)
+    center = data.mean(axis=0)
+    residual = data - center
+    # Solve on the smaller axis. Ridge limits the effect of rare or correlated tags.
+    if design.shape[1] <= len(rows):
+        gram = design.T @ design
+        fit = design @ np.linalg.solve(gram + RIDGE * np.eye(len(gram)), design.T @ residual)
+    else:
+        gram = design @ design.T
+        fit = gram @ np.linalg.solve(gram + RIDGE * np.eye(len(gram)), residual)
+    # Preserve each image's distance to the artist mean before cosine normalization.
+    adjusted = residual - CONTENT_STRENGTH * fit
+    length = np.linalg.norm(adjusted, axis=1, keepdims=True)
+    adjusted = center + adjusted * (np.linalg.norm(residual, axis=1, keepdims=True) / np.maximum(length, 1e-12))
+    norm = np.linalg.norm(adjusted, axis=1, keepdims=True)
+    return np.where((norm > 1e-12) & (length > 1e-12), adjusted / np.maximum(norm, 1e-12), data)
+
+
+def policy(threshold, minimum):
+    return dict(algorithm="complete-cosine", min_similarity=threshold, min_samples=minimum,
+                style_year="smoothed_year_coverage", year_smoothing=YEAR_SMOOTHING,
+                content_adjustment="artist_tag_ridge", strength=CONTENT_STRENGTH, ridge=RIDGE)
 
 
 def hierarchy(rows, vectors):
@@ -114,16 +191,21 @@ def hierarchy(rows, vectors):
     if np.any(norms < 1e-12) or not np.isfinite(norms).all():
         raise ValueError("Invalid feature norm")
     data /= norms
+    data = reduce_content(rows, data)
     tree = linkage(pdist(data, "cosine"), method="complete") if len(rows) > 1 else None
     return data, tree
 
 
 def cluster(rows, vectors, threshold, minimum):
+    return cut_tree(rows, *hierarchy(rows, vectors), threshold, minimum)
+
+
+def cut_tree(rows, data, tree, threshold, minimum):
     """Complete linkage bounds the distance between every pair, including chain endpoints."""
     import numpy as np
     from scipy.cluster.hierarchy import fcluster
 
-    data, tree = hierarchy(rows, vectors)
+    totals = year_totals(rows)
     labels = [1] if tree is None else fcluster(tree, 1 - threshold, criterion="distance")
     members = defaultdict(list)
     for i, label in enumerate(labels):
@@ -135,10 +217,10 @@ def cluster(rows, vectors, threshold, minimum):
         scores = subset @ subset.mean(axis=0)
         ranked = [indices[i] for i in np.argsort(-scores, kind="stable")]
         years = Counter(rows[i]["danbooru_upload_year"] for i in indices)
-        # A lone late return to an old style should not rename a well-supported era.
-        year = max(years, key=lambda y: (years[y], y))
+        year = style_year(years, totals)
         result.append({
             "style_year": year if len(indices) >= minimum else None,
+            "year_support": {"in_group": years[year], "in_artist": totals[year]} if len(indices) >= minimum else None,
             "upload_years": dict(sorted(years.items())),
             "representatives": [rows[i]["image"] for i in ranked[:3]],
             "members": [rows[i].copy() for i in indices],
@@ -157,6 +239,7 @@ def cluster(rows, vectors, threshold, minimum):
         group["style_tags"] = tokens
         group["status"] = "proposed" if year else "insufficient_samples"
         for row in group["members"]:
+            row.pop("content_cues", None)
             artist_tag, *tags = row.pop("base_tags")
             row["training_tags"] = ", ".join([artist_tag, *tokens, *tags]) if year else None
     return result
@@ -208,7 +291,7 @@ def publish(root, output, report, training):
             'background:#faf9f5;color:#263d42}article{border-top:1px solid #becbc7;padding:1em 0}'
             'img{height:180px;max-width:100%;object-fit:contain}figure{display:inline-block;margin:0 1em 0 0}'
             'summary{cursor:pointer}h2{color:#157061}</style><h1>画风时间轴</h1>',
-            '<p>年份为组内最常见上传年份，同票取较晚年份。请检查代表作的笔触与上色。'
+            '<p>按上传年覆盖率选标签，对少样本年份做平滑。只有单张支持时请特别核对。'
             '样本不足的组不进入训练。</p>']
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as work:
@@ -223,6 +306,10 @@ def publish(root, output, report, training):
                 label = ", ".join(group["style_tags"]) or "待复核"
                 years = " · ".join(f"{y} 年 {n} 张" for y, n in group["upload_years"].items())
                 page.append(f'<article><strong>{label}</strong>　{years}<p>')
+                support = group["year_support"]
+                if support:
+                    page.append(f'本组含 {group["style_year"]} 年的 {support["in_group"]} / '
+                                f'{support["in_artist"]} 张入选作品。</p><p>')
                 for name in group["representatives"]:
                     with Image.open(root / name) as image:
                         image.thumbnail((320, 240))
@@ -271,8 +358,7 @@ def run(args, loader=Kaloscope):
             result[artist] = cluster(rows, vectors, args.min_similarity, args.min_samples)
     report = {
         "schema": "bdm-artist-style-v1", "index_sha256": fingerprint, "model": model.metadata,
-        "policy": {"algorithm": "complete-cosine", "min_similarity": args.min_similarity,
-                   "min_samples": args.min_samples, "style_year": "upload_mode_latest_tie"},
+        "policy": policy(args.min_similarity, args.min_samples),
         "artists": result, "skipped": skipped, "training_export": args.write_training,
     }
     publish(root, output, report, args.write_training)

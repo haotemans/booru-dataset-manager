@@ -44,6 +44,8 @@ figcaption{font-size:12px;color:var(--muted);margin-top:4px;text-align:center;fo
 .years strong{display:block;font-size:13px;color:var(--ink)}
 .years .empty{color:#a0acc0}
 .years .empty strong{color:#abb6c5;font-weight:400}
+.years .chosen{box-shadow:inset 0 0 0 2px #285eb0;color:#163f80}
+.support{font-size:13px;margin:8px 0 0}
 summary{cursor:pointer;color:var(--blue)}
 details{margin:10px 0}
 dialog{width:min(92vw,820px);background:#132039;color:white;border:none;padding:14px;border-radius:12px}
@@ -66,7 +68,8 @@ footer{margin-top:22px;font-size:13px}
 </div>
 <section id="list"></section>
 <details id="pending"><summary></summary><div class="photos"></div></details>
-<footer><p id="note"></p><p>分组只依据视觉特征。年份格显示各上传年张数，颜色越深表示该组中该年作品越多。标签采用组内最常见的上传年，并列时取较晚年份。角色、题材、构图也会影响分组。</p>
+<footer><p id="note"></p><p>先用重复的角色、系列和部分题材标签减弱内容对视觉特征的影响，再按相似度分组。年份只参与命名。标签不全或题材和画风同时变化时，请人工核对。</p>
+<p id="rule"></p>
 <p>切换阈值仅更新当前预览。默认显示每组最接近组中心的三张作品。点击图片查看大图，左右方向键切换。</p></footer>
 </main>
 <dialog id="viewer"><img alt="作品预览"><div class="row"><button id="prev">上一张</button><span></span><button id="next">下一张</button><button id="close">关闭</button></div></dialog>
@@ -81,6 +84,7 @@ const stats=ids=>ids.reduce((out,id)=>{
   out[year]=(out[year]||0)+1; return out;
 },{});
 const byYear=stats(rows.map((r,i)=>i));
+$('rule').textContent='色块显示组内张数，蓝框为建议年份。分数为组内该年张数 ÷（该年入选总张数 + '+data.policy.year_smoothing+'）。优先在至少有两张的年份中选最高分，同分看组内张数，再取较晚年份。各年都只有一张时取最新年份，建议复核。';
 $('artist').textContent='@'+data.artist;
 $('artist').insertAdjacentHTML('beforeend','<span>画风时间轴</span>');
 $('model').textContent='Kaloscope  /  '+data.model.model_type+'  ·  本地分析';
@@ -114,7 +118,7 @@ function partition(threshold,minimum){
     const ids=members(id);
     if(ids.length<minimum){pending.push(...ids);continue;}
     const counts=stats(ids);
-    const year=Object.keys(counts).sort((a,b)=>counts[b]-counts[a]||b-a)[0];
+    const year=children(id)[4];
     groups.push({ids,counts,year,top:children(id)[3]});
   }
   groups.sort((a,b)=>a.year-b.year || a.ids[0]-b.ids[0]);
@@ -153,10 +157,18 @@ function render(){
     const suffix=totals[y]>1?' · style'+y+'_'+index[y]:'';
     const card=document.createElement('article');
     card.innerHTML='<div class="row"><h2><small>'+String(i+1).padStart(2,'0')+'</small>year'+y+suffix+'<i>'+g.ids.length+' 张</i></h2><button></button></div><div class="years"></div><div class="photos"></div>';
+    const support=document.createElement('p');
+    support.className='support';
+    support.textContent=y+' 年入选 '+byYear[y]+' 张，本组覆盖 '+g.counts[y]+' 张'+(g.counts[y]===1?' · 仅单张支持，建议复核':'');
+    card.querySelector('.years').after(support);
     for(const year of years){
       const bar=document.createElement('span'),num=g.counts[year]||0;
       bar.innerHTML=year+'<strong>'+(num||'–')+'</strong>';
-      if(num)bar.style.background='rgba(79,143,218,'+(.10+.36*num/Math.max(...Object.values(g.counts)))+')';
+      if(num){
+        bar.style.background='rgba(79,143,218,'+(.10+.36*num/Math.max(...Object.values(g.counts)))+')';
+        bar.title=year+' 年覆盖 '+num+' / '+byYear[year]+' 张 · '+(num===1?'仅单张支持':'平滑得分 '+(num/(byYear[year]+data.policy.year_smoothing)).toFixed(3));
+        if(year===y)bar.className='chosen';
+      }
       else bar.className='empty';
       card.querySelector('.years').append(bar);
     }
