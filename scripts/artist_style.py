@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Cluster a local BDM tag export by artist and propose training-era tags."""
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, namedtuple
 from contextlib import redirect_stdout
 import hashlib
 import html
@@ -19,7 +19,10 @@ else:
 
 
 YEAR_SMOOTHING = 4
-CONTENT_STRENGTH = 0.35
+MAX_STRENGTH = 0.65
+PATCH_WEIGHT = 0.18
+SURFACE_WEIGHT = 0.06
+StyleFeatures = namedtuple("StyleFeatures", "global_vector patches surface")
 RIDGE = 4.0
 # Limit general tags to subject matter. Keep colour, lighting and medium in the embedding.
 SUBJECTS = frozenset("""
@@ -136,54 +139,174 @@ def read_export(root, artists, preflight):
     return groups, skipped, receipt["sha256"]
 
 
-def reduce_content(rows, data):
-    """Shrink the component predicted by repeated content tags within one artist."""
-    import numpy as np
-
+def cue_groups(rows):
+    """Deduplicate tags describing the same set of works, preferring identities."""
     occurrences = defaultdict(list)
     for i, row in enumerate(rows):
         for channel, tags in enumerate(row.get("content_cues", ())):
             for tag in tags:
                 occurrences[channel, tag].append(i)
-    # Nested series and their characters may have identical membership. Count it once.
-    columns = {}
+    groups = [[], []]
+    seen = set()
     for (channel, _), ids in sorted(occurrences.items()):
-        if 2 <= len(ids) <= len(rows) - 2:
-            columns.setdefault(tuple(ids), 1.0 if channel == 0 else 0.5)
+        key = tuple(ids)
+        if 2 <= len(ids) <= len(rows) - 2 and key not in seen:
+            groups[channel].append(ids)
+            seen.add(key)
+    return groups
+
+
+def adaptive_strengths(groups, data):
+    """Estimate excess tag overlap among visual neighbours, excluding self and sharing ties."""
+    import numpy as np
+
+    n = len(data)
+    k = min(5, max(1, (n - 1) // 3))
+    evidence = [[], []]
+    memberships = [[[] for _ in range(n)] for _ in groups]
+    for channel, columns in enumerate(groups):
+        for ids in columns:
+            for i in ids:
+                memberships[channel][i].append(ids)
+    for i in range(n):
+        if not any(channel[i] for channel in memberships):
+            continue
+        scores = np.einsum("ij,j->i", data, data[i])
+        scores[i] = -np.inf
+        cutoff = np.partition(scores, -k)[-k]
+        weights = (scores > cutoff).astype(float)
+        tied = scores == cutoff
+        weights[tied] = (k - weights.sum()) / tied.sum()
+        for values, channel in zip(evidence, memberships):
+            if channel[i]:
+                # Compare the local match rate of each tag to its frequency in all other works.
+                values.append(np.mean([weights[ids].sum() / k - (len(ids) - 1) / (n - 1)
+                                       for ids in channel[i]]))
+    result = {}
+    for name, values in zip(("identity", "subject"), evidence):
+        support = len(values)
+        excess = max(0.0, float(np.mean(values))) if support else 0.0
+        # Noisy estimates and few supported images should both weaken the correction.
+        noise = max(0.02, 2 * float(np.std(values)) / support**0.5) if support else 0.02
+        strength = MAX_STRENGTH * support / (support + 12) * excess / (excess + noise)
+        result[name] = dict(support=support, excess=round(excess, 6), strength=round(strength, 6))
+    return result
+
+
+def reduce_content(rows, data, details=None):
+    """Fit correlated cues jointly, with separate shrinkage for identities and subjects."""
+    import numpy as np
+
+    groups = cue_groups(rows)
+    estimates = adaptive_strengths(groups, data)
+    if details is not None:
+        details.update(estimates)
+    columns = [(ids, weight, estimates[name]["strength"])
+               for name, weight, group in zip(("identity", "subject"), (1.0, 0.5), groups)
+               if estimates[name]["strength"] for ids in group]
     if not columns:
         return data
     design = np.zeros((len(rows), len(columns)))
-    for j, (ids, weight) in enumerate(columns.items()):
-        design[list(ids), j] = weight
+    for j, (ids, weight, _) in enumerate(columns):
+        design[ids, j] = weight
     design -= design.mean(axis=0)
     center = data.mean(axis=0)
     residual = data - center
-    # Solve on the smaller axis. Ridge limits the effect of rare or correlated tags.
+    # Solve on the smaller axis, then scale each cue's contribution before summing.
     if design.shape[1] <= len(rows):
         gram = design.T @ design
-        fit = design @ np.linalg.solve(gram + RIDGE * np.eye(len(gram)), design.T @ residual)
+        coeff = np.linalg.solve(gram + RIDGE * np.eye(len(gram)), design.T @ residual)
     else:
         gram = design @ design.T
-        fit = gram @ np.linalg.solve(gram + RIDGE * np.eye(len(gram)), residual)
-    # Preserve each image's distance to the artist mean before cosine normalization.
-    adjusted = residual - CONTENT_STRENGTH * fit
+        coeff = design.T @ np.linalg.solve(gram + RIDGE * np.eye(len(gram)), residual)
+    design *= [strength for _, _, strength in columns]
+    adjusted = residual - design @ coeff
     length = np.linalg.norm(adjusted, axis=1, keepdims=True)
     adjusted = center + adjusted * (np.linalg.norm(residual, axis=1, keepdims=True) / np.maximum(length, 1e-12))
     norm = np.linalg.norm(adjusted, axis=1, keepdims=True)
     return np.where((norm > 1e-12) & (length > 1e-12), adjusted / np.maximum(norm, 1e-12), data)
 
 
+def fuse_style(data, patches, surface, details):
+    """Match the scale of local variation to the artist's global cosine distances."""
+    import numpy as np
+
+    mean = data.mean(axis=0)
+    center = np.linalg.norm(mean)
+    # Preserve how far each image sits from the main direction of this artist.
+    angle = (data @ mean) / center if center > 1e-8 else np.zeros(len(data))
+    spread = np.sqrt(np.maximum(0, 1 - angle**2))[:, None]
+    parts = []
+    remaining = 1.
+    for name, values, weight in (("patches", patches, PATCH_WEIGHT), ("surface", surface, SURFACE_WEIGHT)):
+        details[name] = 0.
+        if values is None:
+            continue
+        values = np.asarray(values, dtype=np.float64)
+        if values.ndim != 2 or len(values) != len(data) or not np.isfinite(values).all():
+            raise ValueError("Invalid local style features")
+        values = values - values.mean(axis=0)
+        rms = np.sqrt(np.sum(values**2) / len(data))
+        if rms < 1e-8 or center >= 1 - 1e-12:
+            continue
+        # Avoid magnifying small deviations of near-average works.
+        norms = np.linalg.norm(values, axis=1, keepdims=True)
+        values = values / np.maximum(norms, 0.3 * rms)
+        local = np.column_stack((values * spread, angle))
+        lengths = np.linalg.norm(local, axis=1, keepdims=True)
+        if lengths.min() < 1e-12:
+            continue
+        parts.append(np.sqrt(weight) * local / lengths)
+        details[name] = weight
+        remaining -= weight
+    return np.column_stack([np.sqrt(remaining) * data, *parts]) if parts else data
+
+
+def surface_stats(image):
+    """Pool local contrast, edges and shading without matching spatial positions."""
+    import numpy as np
+    from PIL import Image
+
+    scale = min(384 / min(image.size), 768 / max(image.size))
+    size = tuple(max(32, round(side * scale)) for side in image.size)
+    pixels = np.asarray(image.convert("RGB").resize(size, Image.Resampling.LANCZOS)
+                        .convert("YCbCr"), dtype=np.float32)
+    parts = []
+
+    def histogram(values):
+        # Closely spaced bins distinguish flat fills from soft transitions.
+        bins = np.searchsorted([1, 2, 4, 8, 16, 32, 64, 128], np.abs(values), side="right")
+        return np.sqrt(np.bincount(bins.ravel(), minlength=9) / bins.size)
+
+    for step in (1, 4, 12):
+        horizontal = pixels[:, step:] - pixels[:, :-step]
+        vertical = pixels[step:] - pixels[:-step]
+        for plane in (0, slice(1, 3)):
+            parts.append((histogram(horizontal[..., plane]) + histogram(vertical[..., plane])) / 2)
+        # Rapid reversals of luminance capture narrow lines and fine texture.
+        parts.append((histogram(horizontal[:, step:, 0] - horizontal[:, :-step, 0]) +
+                      histogram(vertical[step:, :, 0] - vertical[:-step, :, 0])) / 2)
+    return np.concatenate(parts)
+
+
 def policy(threshold, minimum):
     return dict(algorithm="complete-cosine", min_similarity=threshold, min_samples=minimum,
                 style_year="smoothed_year_coverage", year_smoothing=YEAR_SMOOTHING,
-                content_adjustment="artist_tag_ridge", strength=CONTENT_STRENGTH, ridge=RIDGE)
+                content_adjustment="adaptive_artist_ridge", max_strength=MAX_STRENGTH, ridge=RIDGE)
 
 
-def hierarchy(rows, vectors):
+def hierarchy(rows, vectors, details=None):
     import numpy as np
     from scipy.cluster.hierarchy import linkage
     from scipy.spatial.distance import pdist
 
+    details = {} if details is None else details
+    patches = surface = None
+    if len(vectors) and isinstance(vectors[0], StyleFeatures):
+        if vectors[0].patches is not None:
+            patches = [v.patches for v in vectors]
+        surface = [v.surface for v in vectors]
+        vectors = [v.global_vector for v in vectors]
     data = np.array(vectors, dtype=np.float64)
     if data.ndim != 2 or len(data) != len(rows) or not len(rows) or not np.isfinite(data).all():
         raise ValueError("Expected one finite feature vector per image")
@@ -191,7 +314,8 @@ def hierarchy(rows, vectors):
     if np.any(norms < 1e-12) or not np.isfinite(norms).all():
         raise ValueError("Invalid feature norm")
     data /= norms
-    data = reduce_content(rows, data)
+    data = fuse_style(data, patches, surface, details)
+    data = reduce_content(rows, data, details)
     tree = linkage(pdist(data, "cosine"), method="complete") if len(rows) > 1 else None
     return data, tree
 
@@ -264,11 +388,38 @@ class Kaloscope:
                              loader_sha256=digest(source / "model_loading.py"))
 
     def vector(self, image):
+        import numpy as np
         import torch
+
+        model = self.bundle["model"]
+        backbone = getattr(model, "backbone", None)
+        blocks = getattr(backbone, "blocks", ())
+        patch_stats = []
+
+        def capture(module, args, output):
+            tokens = output[0] if isinstance(output, (tuple, list)) else output
+            patches = tokens[0, 1 + backbone.n_storage_tokens:].float()
+            patches = torch.nn.functional.layer_norm(patches, (patches.shape[-1],))
+            patch_stats.extend((patches.mean(dim=0).cpu().numpy(),
+                                patches.std(dim=0, unbiased=False).cpu().numpy()))
+
+        # Reuse the normal forward pass. Other encoders still get pixel statistics.
         with torch.inference_mode():
             batch = self.bundle["transform"](image).unsqueeze(0)
-            feature = self.bundle["model"](batch, return_features=True)
-            return feature[0].float().cpu().numpy()
+            handles = []
+            try:
+                if self.metadata["model_type"] == "dinov3_vitb16" and len(blocks) >= 6:
+                    for index in (2, 5):
+                        handles.append(blocks[index].register_forward_hook(capture))
+                feature = model(batch, return_features=True)
+            finally:
+                for handle in handles:
+                    handle.remove()
+            if handles and len(patch_stats) != 4:
+                raise ValueError("Missing Kaloscope patch statistics")
+            return StyleFeatures(feature[0].float().cpu().numpy(),
+                                 np.concatenate(patch_stats) if patch_stats else None,
+                                 surface_stats(image))
 
     def extract(self, root, rows):
         from PIL import Image
@@ -302,6 +453,10 @@ def publish(root, output, report, training):
             (stage / "train").mkdir()
         for artist, groups in report["artists"].items():
             page.append(f"<h2>@{html.escape(artist)}</h2>")
+            settings = report["adjustments"][artist]
+            page.append(f'<p>角色和系列校正 {settings["identity"]["strength"]:.1%}　'
+                        f'题材校正 {settings["subject"]["strength"]:.1%}　'
+                        f'局部特征权重 {settings["patches"] + settings["surface"]:.0%}</p>')
             for group in groups:
                 label = ", ".join(group["style_tags"]) or "待复核"
                 years = " · ".join(f"{y} 年 {n} 张" for y, n in group["upload_years"].items())
@@ -352,13 +507,16 @@ def run(args, loader=Kaloscope):
                          f"{dict(Counter(item['reason'] for item in skipped))}")
     with redirect_stdout(sys.stderr):
         model = loader(args.kaloscope, args.model_dir)
-        result = {}
+        result, adjustments = {}, {}
         for artist, rows in sorted(groups.items()):
             vectors = model.extract(root, rows)
-            result[artist] = cluster(rows, vectors, args.min_similarity, args.min_samples)
+            adjustments[artist] = {}
+            data, tree = hierarchy(rows, vectors, adjustments[artist])
+            result[artist] = cut_tree(rows, data, tree, args.min_similarity, args.min_samples)
     report = {
         "schema": "bdm-artist-style-v1", "index_sha256": fingerprint, "model": model.metadata,
         "policy": policy(args.min_similarity, args.min_samples),
+        "adjustments": adjustments,
         "artists": result, "skipped": skipped, "training_export": args.write_training,
     }
     publish(root, output, report, args.write_training)

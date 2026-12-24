@@ -61,6 +61,7 @@ footer{margin-top:22px;font-size:13px}
 <header><div><b>BDM</b>画师数据集　/　画风聚类</div><div id="model"></div></header>
 <div class="row"><h1 id="artist"></h1><div class="metric" id="counts"></div></div>
 <p id="years"></p>
+<p id="adjustment"></p>
 <div class="tools">
 <label>最低相似度 <input id="cut" type="range" min="0" max="1" step="0.01"><b id="value"></b></label>
 <label>最少张数 <input id="size" type="number" min="2" max="9999"></label>
@@ -68,7 +69,7 @@ footer{margin-top:22px;font-size:13px}
 </div>
 <section id="list"></section>
 <details id="pending"><summary></summary><div class="photos"></div></details>
-<footer><p id="note"></p><p>先用重复的角色、系列和部分题材标签减弱内容对视觉特征的影响，再按相似度分组。年份只参与命名。标签不全或题材和画风同时变化时，请人工核对。</p>
+<footer><p id="note"></p><p>结合全图、局部纹理和多尺度明暗与色彩过渡。按画师分别估算角色与系列、题材在近邻中出现的额外频率。校正百分比表示减去各自预测偏差的比例。证据不足时减弱或关闭校正。年份只参与命名。标签不全或题材和画风同时变化时，请人工核对。</p>
 <p id="rule"></p>
 <p>切换阈值仅更新当前预览。默认显示每组最接近组中心的三张作品。点击图片查看大图，左右方向键切换。</p></footer>
 </main>
@@ -89,6 +90,9 @@ $('artist').textContent='@'+data.artist;
 $('artist').insertAdjacentHTML('beforeend','<span>画风时间轴</span>');
 $('model').textContent='Kaloscope  /  '+data.model.model_type+'  ·  本地分析';
 $('years').textContent='上传年份　'+years.map(y=>y+' 年 '+byYear[y]+' 张').join('　·　');
+const settings=data.adjustments[data.artist];
+const adjustment=c=>(100*c.strength).toFixed(1)+'%（'+c.support+' 张可比）';
+$('adjustment').textContent='自适应校正　角色与系列 '+adjustment(settings.identity)+'　·　题材 '+adjustment(settings.subject)+'　｜　局部纹理 '+Math.round(100*settings.patches)+'%　·　明暗与色彩过渡 '+Math.round(100*settings.surface)+'%';
 const skipped={};
 for(const s of data.skipped){
   const label=s.reason==='outside_upload_date_window'?s.danbooru_upload_year+' 年超出范围':

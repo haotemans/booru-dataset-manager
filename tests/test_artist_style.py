@@ -71,8 +71,52 @@ class ClusterTests(unittest.TestCase):
         np.testing.assert_allclose(style.hierarchy(rows, np.eye(4))[0], np.eye(4))
         for r in rows[:2]:
             r["content_cues"] = cues
-        self.assertFalse(np.allclose(style.hierarchy(rows, np.eye(4))[0], np.eye(4)))
+        # Equidistant works provide no evidence of a subject bias.
+        np.testing.assert_allclose(style.hierarchy(rows, np.eye(4))[0], np.eye(4))
         np.testing.assert_allclose(style.hierarchy(rows, [[1, 0]]*4)[0], [[1, 0]]*4)
+
+    def test_strength_follows_artist_and_channel_not_row_order(self):
+        import numpy as np
+        rows = [sample(i, 2025) for i in range(24)]
+        for i, r in enumerate(rows):
+            r["content_cues"] = ({"hero"} if i < 12 else set(), {"sky"} if i % 2 else set())
+        by_hero = [[1., float(i >= 12)] for i in range(24)]
+        by_sky = [[1., float(i % 2)] for i in range(24)]
+        for features, active, other in [(by_hero, "identity", "subject"), (by_sky, "subject", "identity")]:
+            info, reverse = {}, {}
+            vectors, _ = style.hierarchy(rows, features, info)
+            flipped, _ = style.hierarchy(rows[::-1], features[::-1], reverse)
+            np.testing.assert_allclose(vectors, flipped[::-1], atol=1e-10)
+            self.assertEqual(info, reverse)
+            self.assertGreater(info[active]["strength"], 0)
+            self.assertLess(info[active]["strength"], style.MAX_STRENGTH)
+            self.assertEqual(info[other]["strength"], 0)
+        small = {}
+        style.hierarchy(rows[10:14], by_hero[10:14], small)
+        self.assertLess(small["identity"]["strength"], style.MAX_STRENGTH / 4)
+
+    def test_surface_and_patch_statistics_change_similarity_without_hue_labels(self):
+        import numpy as np
+        flat = Image.new("RGB", (128, 128), "white")
+        stripes = Image.fromarray(np.tile(np.repeat(np.array([0, 255], dtype=np.uint8), 4), (128, 16)))
+        smooth, lines = map(style.surface_stats, (flat, stripes))
+        self.assertTrue(np.isfinite(lines).all())
+        self.assertGreater(np.linalg.norm(smooth - lines), .1)
+        np.testing.assert_allclose(lines, style.surface_stats(stripes.transpose(Image.Transpose.ROTATE_90)))
+        rows = [sample(i, 2026) for i in range(4)]
+        global_features = np.eye(4)
+        for patches, surface in [([[1], [1], [0], [0]], [smooth]*4),
+                                 ([None]*4, [smooth, smooth, lines, lines])]:
+            features = [style.StyleFeatures(*parts) for parts in zip(global_features, patches, surface)]
+            info = {}
+            fused, _ = style.hierarchy(rows, features, info)
+            np.testing.assert_allclose(np.linalg.norm(fused, axis=1), 1)
+            self.assertGreater(fused[0] @ fused[1], fused[0] @ fused[2])
+            self.assertEqual(info["patches"], style.PATCH_WEIGHT if patches[0] else 0)
+            self.assertEqual(info["surface"], 0 if patches[0] else style.SURFACE_WEIGHT)
+        invalid = [style.StyleFeatures(x, None, [np.nan]) for x in global_features]
+        with self.assertRaises(ValueError):
+            style.hierarchy(rows, invalid)
 
     def test_late_return_does_not_relabel_old_style(self):
         rows = [sample(i, y) for i, y in enumerate([2020, 2021, 2021, 2026, 2025, 2026, 2022])]

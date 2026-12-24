@@ -129,7 +129,8 @@ def branch_data(rows, data, tree):
 
 
 def report_data(artist, rows, skipped, vectors, metadata, threshold, minimum):
-    data, tree = style.hierarchy(rows, vectors)
+    details = {}
+    data, tree = style.hierarchy(rows, vectors, details)
     stages = style.cut_tree(rows, data, tree, threshold, minimum)
     for group in stages:
         # The gallery does not read reviewed training texts or issue training exports.
@@ -137,6 +138,7 @@ def report_data(artist, rows, skipped, vectors, metadata, threshold, minimum):
             del member["training_tags"]
     return dict(schema="bdm-artist-gallery-v1", artist=artist, model=metadata,
                 policy=style.policy(threshold, minimum),
+                adjustments={artist: details},
                 artists={artist: stages}, skipped=skipped, branches=branch_data(rows, data, tree))
 
 
