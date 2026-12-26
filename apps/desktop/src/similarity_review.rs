@@ -450,8 +450,8 @@ impl BdmApp {
         let current = queue
             .iter()
             .position(|g| g.edges.contains(&self.similarity_review.cursor));
-        let grouped = current
-            .filter(|&i| queue[i].members.len() > 2 && !self.similarity_review.ignored);
+        let grouped =
+            current.filter(|&i| queue[i].members.len() > 2 && !self.similarity_review.ignored);
         if let Some(index) = grouped {
             let state = &self.similarity_review.group;
             if !state.single || state.members != queue[index].members {

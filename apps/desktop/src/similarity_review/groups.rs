@@ -161,7 +161,10 @@ impl BdmApp {
         let key = id as usize;
         let mut title = format!("#{id}");
         if let Some(media) = self.ingest.stored.get(&key) {
-            let hash = state.hashes.entry(id).or_insert_with(|| media.sha256.clone());
+            let hash = state
+                .hashes
+                .entry(id)
+                .or_insert_with(|| media.sha256.clone());
             if *hash != media.sha256 {
                 state.remove.remove(&id);
                 if keeper {
@@ -193,7 +196,11 @@ impl BdmApp {
                 ui.add(egui::Label::new(RichText::new(title).size(12.0)).truncate());
                 ui.horizontal(|ui| {
                     if state.confirming {
-                        let label = if keeper { "指定保留图" } else { "将永久删除" };
+                        let label = if keeper {
+                            "指定保留图"
+                        } else {
+                            "将永久删除"
+                        };
                         ui.colored_label(color, label);
                         return;
                     }
