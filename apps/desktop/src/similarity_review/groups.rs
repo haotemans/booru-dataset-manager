@@ -13,6 +13,69 @@ pub(super) struct GroupState {
 }
 
 impl GroupState {
+    fn choices(&mut self, ui: &mut egui::Ui, id: i64) {
+        let chosen = self.keep == Some(id);
+        let checked = self.remove.contains(&id);
+        let keep = if chosen {
+            "已选保留"
+        } else {
+            "保留此图"
+        };
+        let text = if checked {
+            "已选删除"
+        } else {
+            "勾选删除"
+        };
+        let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+        let size = vec2(width, 30.0);
+        let button = egui::Button::new(keep).selected(chosen);
+        if ui.add_sized(size, button).clicked() {
+            self.select_keep(id);
+        }
+        let button = if checked {
+            egui::Button::new(RichText::new(text).color(BG)).fill(DANGER)
+        } else {
+            egui::Button::new(RichText::new(text).color(DANGER))
+        };
+        if ui.add_enabled(!chosen, button.min_size(size)).clicked() {
+            self.toggle(id);
+        }
+    }
+
+    fn next_step(&mut self, ui: &mut egui::Ui) {
+        let count = self.remove.len();
+        if let Some(keep) = self.keep {
+            ui.label(format!("保留 #{keep} · 已选删除 {count} 张"));
+            if count == 0 {
+                if primary(ui, "勾选其余").clicked() {
+                    self.remove = self
+                        .members
+                        .iter()
+                        .copied()
+                        .filter(|&id| id != keep)
+                        .collect();
+                }
+            } else if primary(ui, &format!("核对删除 {count} 张")).clicked() {
+                self.confirming = true;
+            }
+        } else if count > 0 && count + 1 == self.members.len() {
+            if let Some(&id) = self.members.iter().find(|id| !self.remove.contains(id)) {
+                if primary(ui, &format!("保留 #{id} 并核对删除 {count} 张")).clicked() {
+                    self.select_keep(id);
+                    self.confirming = true;
+                }
+            }
+        } else if count > 0 {
+            ui.colored_label(AMBER, format!("已选删除 {count} 张，请点一张「保留此图」"));
+        } else {
+            ui.colored_label(ACCENT, "第 1 步 · 选择一张保留图");
+        }
+        if ui.button("清空选择").clicked() {
+            self.keep = None;
+            self.remove.clear();
+        }
+    }
+
     fn select_keep(&mut self, id: i64) {
         self.keep = Some(id);
         self.remove.remove(&id);
@@ -185,7 +248,7 @@ impl BdmApp {
             .stroke(egui::Stroke::new(2.0_f32, color))
             .inner_margin(6.0)
             .show(ui, |ui| {
-                let size = vec2(ui.available_width(), 136.0);
+                let size = vec2(ui.available_width(), 126.0);
                 let (rect, click) = ui.allocate_exact_size(size, Sense::click());
                 self.paint_media(ui, rect, key);
                 if click.on_hover_text("在系统查看器打开原图").clicked() && !self.demo {
@@ -204,15 +267,7 @@ impl BdmApp {
                         ui.colored_label(color, label);
                         return;
                     }
-                    if ui.radio(keeper, "保留图").clicked() {
-                        state.select_keep(id);
-                    }
-                    let mut checked = selected;
-                    let label = RichText::new("删除").color(DANGER);
-                    let check = egui::Checkbox::new(&mut checked, label);
-                    if ui.add_enabled(!keeper, check).changed() {
-                        state.toggle(id);
-                    }
+                    state.choices(ui, id);
                 });
             });
     }
@@ -315,7 +370,12 @@ impl BdmApp {
                         let msg = format!("保留 #{id}，永久删除 {n} 张，来源和收藏并入保留图。");
                         ui.colored_label(DANGER, msg);
                         let confirm = egui::Button::new(RichText::new("确认删除").color(BG));
-                        submit = ui.add(confirm.fill(DANGER)).clicked();
+                        let ready = !self.workflow_active() && !self.ingest_active()
+                            && !self.image_editor.active() && !self.demo && !self.is_capture();
+                        submit = ui.add_enabled(ready, confirm.fill(DANGER)).clicked();
+                        if !ready {
+                            ui.label("等待当前任务完成后才能确认");
+                        }
                         if ui.button("取消 · Esc").clicked() {
                             state.confirming = false;
                         }
@@ -329,28 +389,33 @@ impl BdmApp {
                             jump = Some(index + 1);
                         }
                         ui.separator();
-                        let keep = state.keep.map_or("未指定".into(), |id| format!("#{id}"));
-                        ui.label(format!("保留图 {keep} · 已勾选 {} 张删除", state.remove.len()));
-                        let ready = state.keep.is_some() && !state.remove.is_empty()
-                            && !self.workflow_active() && !self.ingest_active()
-                            && !self.image_editor.active() && !self.demo && !self.is_capture();
-                        if ui.add_enabled(ready, egui::Button::new("核对所选")).clicked() {
-                            state.confirming = true;
-                            self.similarity_review.error = None;
-                        }
-                        if ui.button("清空选择").clicked() {
-                            state.keep = None;
-                            state.remove.clear();
-                        }
+                        state.next_step(ui);
                     }
                 });
                 if let Some(message) = &self.similarity_review.error {
                     ui.colored_label(DANGER, message);
+                } else if let Some(message) = &self.similarity_review.notice {
+                    ui.colored_label(ACCENT, message);
                 } else if !state.confirming {
-                    ui.label("点击缩略图查看原图。只删除勾选项，其余图片全部保留。组内可能存在间接关联。");
+                    let hint = match (state.keep, state.remove.is_empty()) {
+                        (None, _) => "点「保留此图」指定一张主图，再勾选要删除的图片。点击缩略图可查看原图。",
+                        (Some(_), true) => "第 2 步 · 逐张点「勾选删除」，或点「勾选其余」选中主图以外的全部图片。",
+                        (Some(_), false) => "第 3 步 · 点击蓝色按钮核对清单。未勾选的图片不会删除。",
+                    };
+                    ui.label(hint);
+                }
+                if !busy && !state.confirming && self.similarity_review.error.is_some() {
+                    if ui.button("重新选择").clicked() {
+                        state.keep = None;
+                        state.remove.clear();
+                        self.similarity_review.error = None;
+                    }
                 }
                 ui.add_enabled_ui(!busy, |ui| self.group_grid(ui, &mut state));
             });
+        if state.keep.is_some() || !state.remove.is_empty() {
+            self.similarity_review.notice = None;
+        }
         if submit {
             let edges = group.edges.iter().map(|&i| pairs[i].clone()).collect();
             if let Err(message) = self.commit_group(ctx, edges, &state) {

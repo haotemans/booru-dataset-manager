@@ -1040,6 +1040,105 @@ mod tests {
         }
     }
     #[test]
+    fn four_card_review_clicks_through_cancel_and_confirm_on_local_files() {
+        use bdm_domain::catalog::{CollectionKind, SourceTag};
+        use bdm_infrastructure::{catalog::SqliteCatalog, ingest::LocalImportSpec};
+        use bdm_ports::CollectionRepository;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalog.sqlite3");
+        let mut repo = SqliteCatalog::open(&path).unwrap();
+        let collection_id = repo
+            .add(
+                CollectionKind::Character,
+                &SourceTag {
+                    provider: bdm_domain::sources::SourceProvider::Danbooru,
+                    id: 1,
+                    name: "group_fixture".into(),
+                    category: 4,
+                    post_count: 4,
+                },
+            )
+            .unwrap()
+            .record
+            .id;
+        let mut images = Vec::new();
+        for id in 1..=4 {
+            let source = directory.path().join(format!("{id}.png"));
+            image::RgbImage::from_pixel(256, 256, image::Rgb([id, 54, 81]))
+                .save(&source)
+                .unwrap();
+            let spec = LocalImportSpec {
+                path: source,
+                collection_id,
+                minimum_short_side: 1,
+                flatten_transparency: false,
+                keep: false,
+                artist: String::new(),
+                character: "group_fixture".into(),
+                general_tags: "test".into(),
+                rating: "g".into(),
+            };
+            let root = directory.path().join("library");
+            let image = repo.import_local_file(&root, &spec).unwrap().media;
+            images.push(image);
+        }
+        for (i, a) in images.iter().enumerate() {
+            for b in &images[i + 1..] {
+                let mut candidate = pair(a.id, b.id);
+                candidate.category = Some(ReviewKind::Variant);
+                repo.save_candidate(&candidate).unwrap();
+            }
+        }
+        let mut app = BdmApp::from_preferences(Preferences::default(), false, None);
+        app.catalog.path = Some(path);
+        app.reload_media().unwrap();
+        app.load_duplicate_review().unwrap();
+        app.open_pair_review(&app.workflows.candidates[0].clone());
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let size = vec2(1278.0, 750.0);
+        let press = |app: &mut BdmApp, label: &str, index: usize| {
+            for _ in 0..3 {
+                frame(&ctx, app, size, vec![]);
+            }
+            let output = frame(&ctx, app, size, vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .nth(index)
+                .unwrap_or_else(|| panic!("missing group control {label}"));
+            click(&ctx, app, size, pos);
+        };
+        press(&mut app, "保留此图", 0);
+        press(&mut app, "勾选其余", 0);
+        press(&mut app, "核对删除 3 张", 0);
+        press(&mut app, "取消 · Esc", 0);
+        assert!(images.iter().all(|m| m.path.is_file()));
+        press(&mut app, "清空选择", 0);
+        press(&mut app, "勾选删除", 1);
+        press(&mut app, "勾选删除", 1);
+        press(&mut app, "保留此图", 0);
+        press(&mut app, "核对删除 2 张", 0);
+        assert!(images.iter().all(|m| m.path.is_file()));
+        press(&mut app, "确认删除", 0);
+        let start = std::time::Instant::now();
+        while app.similarity_review.is_saving() {
+            app.poll_similarity_review(&ctx);
+            assert!(start.elapsed().as_secs() < 20);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(app.similarity_review.error, None);
+        assert!(images[0].path.is_file() && images[3].path.is_file());
+        assert!(!images[1].path.exists() && !images[2].path.exists());
+    }
+
+    #[test]
     fn category_filters_keep_scope_and_ignore_state() {
         let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
         let mut duplicate = pair(1, 2);
