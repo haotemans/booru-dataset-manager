@@ -156,7 +156,8 @@ impl<'a> Search<'a> {
                 continue;
             }
             let raw_hash: String = storage(row.get(1))?;
-            let other_hash = u64::from_str_radix(&raw_hash, 16).map_err(|_| IngestError::Storage)?;
+            let other_hash =
+                u64::from_str_radix(&raw_hash, 16).map_err(|_| IngestError::Storage)?;
             let distance = (hash ^ other_hash).count_ones();
             let raw = storage(row.get_ref(2))?.as_str().ok();
             let cosine = vector.zip(raw).and_then(|(a, json)| {
@@ -253,7 +254,7 @@ fn classify(
     {
         return Some(ReviewKind::Duplicate);
     }
-    if (local || revision) && change.is_some_and(|v| (0.01..=0.35).contains(&v)) {
+    if (local || revision) && change.is_some_and(|v| (0.01..=0.25).contains(&v)) {
         return Some(ReviewKind::Variant);
     }
     (standard || extra).then_some(ReviewKind::Similar)
