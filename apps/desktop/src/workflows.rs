@@ -82,870 +82,6 @@ struct OptimizeInput<'a> {
     target: Option<&'a crate::media_review::hints::RefineTarget>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use bdm_ports::{CollectionRepository, IngestRepository, MediaProvider};
-    use md5::{Digest, Md5};
-
-    struct PipelineFixture {
-        path: PathBuf,
-        app: BdmApp,
-    }
-    impl PipelineFixture {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "bdm-pipeline-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            let mut app =
-                BdmApp::from_preferences(crate::model::Preferences::default(), false, None);
-            app.catalog.path = Some(path.join("catalog.sqlite3"));
-            app.prefs.model_path = path.join("missing-model").display().to_string();
-            let mut repo = app.workflow_repo().unwrap();
-            let collection = repo
-                .add(
-                    bdm_domain::catalog::CollectionKind::Character,
-                    &bdm_domain::catalog::SourceTag {
-                        provider: bdm_domain::sources::SourceProvider::Danbooru,
-                        id: 1,
-                        name: "character".into(),
-                        category: 4,
-                        post_count: 2,
-                    },
-                )
-                .unwrap()
-                .record
-                .id;
-            let mut bytes = std::io::Cursor::new(Vec::new());
-            image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
-                800,
-                800,
-                image::Rgb([30, 60, 90]),
-            ))
-            .write_to(&mut bytes, image::ImageFormat::Png)
-            .unwrap();
-            let bytes = bytes.into_inner();
-            let post = bdm_domain::ingest::SourcePost {
-                created_at: None,
-                provider: bdm_domain::sources::SourceProvider::Danbooru,
-                id: 10,
-                md5: format!("{:x}", Md5::digest(&bytes)),
-                file_url: Some("https://cdn.donmai.us/image.png".into()),
-                file_ext: "png".into(),
-                file_size: bytes.len() as u64,
-                image_width: 800,
-                image_height: 800,
-                tag_string: "character scenery".into(),
-                tag_string_artist: String::new(),
-                tag_string_character: "character".into(),
-                tag_string_general: "scenery".into(),
-                tag_string_copyright: String::new(),
-                tag_string_meta: String::new(),
-                rating: "g".into(),
-                is_deleted: false,
-            };
-            struct Provider(Vec<u8>);
-            impl MediaProvider for Provider {
-                fn posts(
-                    &self,
-                    _: &str,
-                    _: Option<i64>,
-                ) -> Result<Vec<bdm_domain::ingest::SourcePost>, bdm_ports::IngestError>
-                {
-                    Ok(Vec::new())
-                }
-                fn download(
-                    &self,
-                    _: &bdm_domain::ingest::SourcePost,
-                    path: &std::path::Path,
-                    _: &AtomicBool,
-                ) -> Result<(), bdm_ports::IngestError> {
-                    std::fs::write(path, &self.0).map_err(|_| bdm_ports::IngestError::Storage)
-                }
-            }
-            repo.import(
-                &post,
-                &path.join("library"),
-                collection,
-                800,
-                &AtomicBool::new(false),
-                &Provider(bytes),
-            )
-            .unwrap();
-            app.reload_media().unwrap();
-            Self { path, app }
-        }
-        fn finish(&mut self, ctx: &egui::Context) {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while self.app.workflow_active() && std::time::Instant::now() < deadline {
-                self.app.poll_workflows(ctx);
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            assert!(!self.app.workflow_active());
-        }
-    }
-    impl Drop for PipelineFixture {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.path).unwrap();
-        }
-    }
-
-    #[test]
-    fn boot_defers_pair_details_and_old_receipts_but_keeps_offscreen_work() {
-        let mut f = PipelineFixture::new();
-        let mut repo = f.app.workflow_repo().unwrap();
-        let db = rusqlite::Connection::open(f.app.catalog.path.as_ref().unwrap()).unwrap();
-        db.execute_batch(
-            "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<300)
-             INSERT INTO media(id,md5,metadata) SELECT i,printf('%032x',i),m.metadata FROM n CROSS JOIN media m WHERE m.id=1;
-             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100)
-             INSERT INTO workflow_jobs(id,kind,metadata)
-             SELECT i,'optimize',json_object('id',i,'kind','optimize','state',CASE WHEN i=12 THEN 'paused' ELSE 'completed' END,'ids',json_array(i)) FROM n;"
-        ).unwrap();
-        repo.save_candidate(&DuplicateCandidate {
-            first: 1,
-            second: 2,
-            phash_distance: Some(3),
-            cosine: None,
-            category: None,
-            model_version: None,
-            state: "pending".into(),
-        })
-        .unwrap();
-        f.app.reload_media().unwrap();
-        assert!(f.app.workflows.candidates.is_empty());
-        assert!(f.app.workflows.deferred_pairs && f.app.workflows.older_records);
-        assert!(!f.app.ingest.stored.contains_key(&12));
-        assert_eq!(f.app.actionable_workflows()[0].id, 12);
-        assert_eq!(f.app.workflows.jobs.len(), 89);
-        f.app.load_duplicate_review().unwrap();
-        assert_eq!(f.app.pending_similarity_pairs().len(), 1);
-        assert!(!f.app.workflows.deferred_pairs);
-        f.app.load_task_history().unwrap();
-        assert_eq!(f.app.workflows.jobs.len(), 100);
-        assert!(!f.app.workflows.older_records);
-        db.execute("UPDATE workflow_jobs SET metadata=json_set(metadata,'$.state','completed') WHERE id=12", []).unwrap();
-        f.app.reload_media().unwrap();
-        assert_eq!(f.app.workflows.jobs.len(), 64);
-        assert!(f.app.actionable_workflows().is_empty());
-        assert_eq!(repo.list_workflows().unwrap().len(), 100);
-    }
-
-    #[test]
-    fn metadata_walk_spans_pages_but_not_recycled_or_later_media() {
-        let f = PipelineFixture::new();
-        let mut repo = f.app.workflow_repo().unwrap();
-        let db = rusqlite::Connection::open(f.app.catalog.path.as_ref().unwrap()).unwrap();
-        db.execute_batch(
-            "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<600)
-             INSERT INTO media(id,md5,metadata) SELECT i,printf('%032x',i),m.metadata
-             FROM n CROSS JOIN media m WHERE m.id=1;
-             INSERT INTO agent_reviews(media_id,image_sha256,decision,report) VALUES (302,'fixture','recycled','{}');"
-        ).unwrap();
-        let mut seen = Vec::new();
-        walk_active(&mut repo, 513, |_, media| {
-            seen.push(media.id);
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(seen, (1..=513).filter(|&id| id != 302).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn missing_original_notice_tracks_current_files_without_erasing_other_errors() {
-        let mut f = PipelineFixture::new();
-        let media = f.app.ingest.stored.values().next().unwrap().clone();
-        let temporary = media.path.with_extension("missing-test");
-        std::fs::rename(&media.path, &temporary).unwrap();
-        f.app.ingest.error = Some("unrelated download error".into());
-        f.app.reload_media().unwrap();
-        assert_eq!(f.app.ingest.missing_originals, 1);
-        std::fs::rename(&temporary, &media.path).unwrap();
-        f.app.reload_media().unwrap();
-        assert_eq!(f.app.ingest.missing_originals, 0);
-        assert_eq!(
-            f.app.ingest.error.as_deref(),
-            Some("unrelated download error")
-        );
-        assert_eq!(f.app.library.media.len(), 1);
-    }
-
-    #[test]
-    fn optimization_skips_existing_output_by_default_and_overwrite_is_explicit() {
-        let mut f = PipelineFixture::new();
-        let ctx = egui::Context::default();
-        f.app.prefs.profiles.push(crate::model::ApiProfile {
-            id: "test-profile".into(),
-            name: "test".into(),
-            endpoint: "http://127.0.0.1:1/v1".into(),
-            model: "test".into(),
-            concurrency: 2,
-            ..Default::default()
-        });
-        let media = f.app.ingest.stored.values().next().unwrap().clone();
-        f.app
-            .workflow_repo()
-            .unwrap()
-            .write_ai_artifact(&media, "caption", "A landscape.", "test-ai")
-            .unwrap();
-        f.app.action_mode = 0;
-        let error = f
-            .app
-            .start_workflow(&ctx, "optimize", vec![media.id], None)
-            .unwrap_err();
-        assert!(error.contains("均已有"));
-        assert!(!f.app.workflow_active());
-        assert!(f
-            .app
-            .workflow_repo()
-            .unwrap()
-            .list_workflows()
-            .unwrap()
-            .is_empty());
-        f.app.action_mode = 2;
-        f.app
-            .start_workflow(&ctx, "optimize", vec![media.id], None)
-            .unwrap();
-        assert!(
-            matches!(&f.app.dialog, Some(crate::app::Dialog::ImageUpload(scope)) if scope.mode == "joint" && scope.ids.contains(&media.id))
-        );
-        f.app.dialog = None;
-        f.app
-            .workflow_repo()
-            .unwrap()
-            .write_ai_artifact(&media, "tags", "character, scenery", "test-ai")
-            .unwrap();
-        assert!(f
-            .app
-            .start_workflow(&ctx, "optimize", vec![media.id], None)
-            .is_err());
-        f.app.workflows.optimize_hint = "异色瞳左蓝右红".into();
-        f.app
-            .start_workflow(&ctx, "optimize", vec![media.id], None)
-            .unwrap();
-        assert!(
-            matches!(&f.app.dialog, Some(crate::app::Dialog::ImageUpload(scope)) if scope.mode == "joint" && scope.user_hint == "异色瞳左蓝右红" && scope.ids.contains(&media.id))
-        );
-        f.app.workflows.optimize_hint.clear();
-        f.app.action_mode = 1;
-        f.app.workflows.overwrite_optimized = true;
-        f.app
-            .start_workflow(&ctx, "optimize", vec![media.id], None)
-            .unwrap();
-        assert!(
-            matches!(&f.app.dialog, Some(crate::app::Dialog::ImageUpload(scope)) if scope.mode == "tags" && scope.ids.contains(&media.id))
-        );
-        f.app.action_mode = 0;
-        f.app.workflows.overwrite_optimized = true;
-        f.app
-            .start_workflow(&ctx, "optimize", vec![media.id], None)
-            .unwrap();
-        assert!(
-            matches!(&f.app.dialog, Some(crate::app::Dialog::ImageUpload(scope)) if scope.mode == "caption" && scope.ids.contains(&media.id))
-        );
-    }
-
-    #[test]
-    fn imported_local_tags_are_not_review_optimization_results_and_reading_starts_no_jobs() {
-        let mut f = PipelineFixture::new();
-        f.app.reload_workflow_data().unwrap();
-        let media = f.app.library.media[0].clone();
-        let raw = f.app.ingest.stored[&media.id].post.tag_string.clone();
-        let before = f.app.workflow_repo().unwrap().list_artifacts().unwrap();
-        assert!(before
-            .iter()
-            .any(|a| a.provenance == "local-normalization-v1"));
-        assert!(!media.optimized);
-        assert!(!media.caption);
-        for tab in 0..3 {
-            assert_eq!(
-                f.app.review_text(&media, tab),
-                if tab == 0 { raw.clone() } else { String::new() }
-            );
-            assert!(f.app.review_output(media.id, tab).is_none());
-        }
-        assert!(f
-            .app
-            .workflow_repo()
-            .unwrap()
-            .list_workflows()
-            .unwrap()
-            .is_empty());
-        let after = f.app.workflow_repo().unwrap().list_artifacts().unwrap();
-        let snapshot = |artifacts: &[TextArtifact]| {
-            artifacts
-                .iter()
-                .map(|a| {
-                    (
-                        a.media_id,
-                        a.kind.clone(),
-                        a.content.clone(),
-                        a.state.clone(),
-                        a.reviewed,
-                        a.provenance.clone(),
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(snapshot(&before), snapshot(&after));
-        assert!(!f.app.workflow_active());
-    }
-
-    #[test]
-    fn review_generated_targets_are_independent_and_pending_review_outputs_stay_visible() {
-        for kind in ["tags", "caption"] {
-            let mut f = PipelineFixture::new();
-            let stored = f.app.ingest.stored.values().next().unwrap().clone();
-            let raw = stored.post.tag_string.clone();
-            let content = if kind == "tags" {
-                "character, scenery"
-            } else {
-                "A landscape with mountains.\nClear sky."
-            };
-            f.app
-                .workflow_repo()
-                .unwrap()
-                .write_artifact(
-                    &stored,
-                    kind,
-                    content,
-                    "synthetic-test:model:job-1:bdm-text-v1",
-                    "needs_review",
-                )
-                .unwrap();
-            f.app.reload_workflow_data().unwrap();
-            let media = f.app.library.media[0].clone();
-            let tab = if kind == "tags" { 1 } else { 2 };
-            assert_eq!(media.optimized, kind == "tags");
-            assert_eq!(media.caption, kind == "caption");
-            let coverage = f.app.library.coverage();
-            assert_eq!(coverage[1], usize::from(kind == "tags"));
-            assert_eq!(coverage[2], usize::from(kind == "caption"));
-            assert_eq!(coverage[3], 0);
-            assert_eq!(f.app.review_text(&media, 0), raw);
-            assert_eq!(f.app.review_text(&media, tab), content);
-            assert_eq!(f.app.review_text(&media, 3 - tab), "");
-            assert!(!f.app.review_output(media.id, tab).unwrap().reviewed);
-            f.app
-                .workflow_repo()
-                .unwrap()
-                .review_artifact(stored.id, kind)
-                .unwrap();
-            f.app.reload_workflow_data().unwrap();
-            assert!(f.app.review_output(media.id, tab).unwrap().reviewed);
-            assert_eq!(f.app.review_text(&media, tab), content);
-            assert_eq!(f.app.ingest.stored[&media.id].post.tag_string, raw);
-            assert!(f
-                .app
-                .workflow_repo()
-                .unwrap()
-                .list_workflows()
-                .unwrap()
-                .is_empty());
-        }
-    }
-
-    #[test]
-    fn pipeline_analyzes_during_download_without_text_jobs_or_missing_model_loop() {
-        let mut f = PipelineFixture::new();
-        let ctx = egui::Context::default();
-        assert!(!f.app.workflows.auto_analysis_enabled); // Restart requires explicit action.
-        let (sender, receiver) = mpsc::channel();
-        f.app.pending_for_test(receiver);
-        assert!(f.app.ingest_active());
-        f.app.workflows.auto_analysis_enabled = true;
-        f.app.start_background_analysis(&ctx);
-        assert!(f.app.workflow_active());
-        assert!(!f.app.workflow_blocks_ingest());
-        f.finish(&ctx);
-        assert_eq!(f.app.workflows.jobs.len(), 1);
-        assert_eq!(f.app.workflows.jobs[0].kind, "dedup-auto");
-        assert_eq!(f.app.workflows.jobs[0].state, "needs_model");
-        f.app.start_background_analysis(&ctx);
-        assert!(!f.app.workflow_active());
-        assert_eq!(f.app.workflows.jobs.len(), 1);
-        assert!(f
-            .app
-            .workflows
-            .artifacts
-            .keys()
-            .all(|(_, kind)| kind == "tags"));
-        assert!(f
-            .app
-            .workflows
-            .artifacts
-            .values()
-            .all(|a| a.provenance == "local-normalization-v1"));
-        drop(sender);
-        f.app.poll_ingest(&ctx);
-        assert!(!f.app.workflow_active());
-        assert!(!f.app.workflows.metadata_active);
-    }
-
-    #[test]
-    fn applied_relationships_stay_off_collection_page_and_settings_open_only_on_request() {
-        for size in [egui::vec2(1050.0, 720.0), egui::vec2(1440.0, 960.0)] {
-            let ctx = egui::Context::default();
-            crate::theme::setup(&ctx);
-            let mut app = BdmApp::from_preferences(
-                crate::model::Preferences::default(),
-                false,
-                Some(PathBuf::from("synthetic-capture")),
-            );
-            app.workflows.rules.characters = (0..80)
-                .map(|index| CharacterRelation {
-                    base: format!("base_{index}"),
-                    variant: format!("variant_{index}"),
-                    verified: true,
-                    exclusive_group: String::new(),
-                    evidence: if index % 2 == 0 {
-                        bdm_domain::tags::DANBOORU_CHARACTER_IMPLICATION.into()
-                    } else {
-                        "human-confirmed".into()
-                    },
-                })
-                .collect();
-            let snapshot = app.workflows.rules.clone();
-            app.workflows.relationship_summary = Some("关系与本地标签已更新。".into());
-            let height = std::cell::Cell::new(0.0);
-            let scroll_offset = std::cell::Cell::new(0.0);
-            ctx.style_mut(|style| style.animation_time = 0.0);
-            let frame = |app: &mut BdmApp, surface: usize, events: Vec<egui::Event>| {
-                let output = ctx.run(
-                    egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-                        events,
-                        ..Default::default()
-                    },
-                    |ctx| {
-                        egui::CentralPanel::default().show(ctx, |ui| {
-                            if surface == 1 {
-                                let settings = egui::ScrollArea::vertical()
-                                    .vertical_scroll_offset(scroll_offset.get())
-                                    .show(ui, |ui| app.settings_page(ui));
-                                height.set(settings.content_size.y);
-                            } else {
-                                let start = ui.cursor().top();
-                                app.character_relationships(ui);
-                                height.set(ui.cursor().top() - start);
-                            }
-                        });
-                        if surface == 2 {
-                            app.show_dialog(ctx);
-                        }
-                    },
-                );
-                output
-                    .shapes
-                    .into_iter()
-                    .filter_map(|shape| match shape.shape {
-                        egui::epaint::Shape::Text(text) => {
-                            Some((text.galley.text().to_owned(), text.pos))
-                        }
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-            };
-            for _ in 0..3 {
-                frame(&mut app, 0, Vec::new());
-            }
-            let text = frame(&mut app, 0, Vec::new());
-            assert!(
-                height.get() < 1.0,
-                "completed automatic work must use no collection space"
-            );
-            assert!(
-                text.is_empty(),
-                "completed work must show no status, counts or relation controls: {text:?}"
-            );
-            for _ in 0..3 {
-                frame(&mut app, 1, Vec::new());
-            }
-            let nav_pos = frame(&mut app, 1, Vec::new())
-                .into_iter()
-                .find(|(text, _)| text == "编辑与文本")
-                .map(|(_, pos)| pos + egui::vec2(24.0, 8.0))
-                .expect("editing category should be visible in settings navigation");
-            for pressed in [true, false] {
-                frame(
-                    &mut app,
-                    1,
-                    vec![
-                        egui::Event::PointerMoved(nav_pos),
-                        egui::Event::PointerButton {
-                            pos: nav_pos,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: Default::default(),
-                        },
-                    ],
-                );
-            }
-            let scroll_step = size.y * 0.5;
-            let scroll_steps = (height.get() / scroll_step).ceil() as usize;
-            let pos = (0..=scroll_steps)
-                .find_map(|step| {
-                    scroll_offset.set(step as f32 * scroll_step);
-                    frame(&mut app, 1, Vec::new())
-                        .into_iter()
-                        .find(|(text, pos)| {
-                            text == "角色关系设置" && pos.y > 16.0 && pos.y + 24.0 < size.y
-                        })
-                        .map(|(_, pos)| pos + egui::vec2(30.0, 8.0))
-                })
-                .expect("character relationship settings should be reachable in editing section");
-            for pressed in [true, false] {
-                frame(
-                    &mut app,
-                    1,
-                    vec![
-                        egui::Event::PointerMoved(pos),
-                        egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: Default::default(),
-                        },
-                    ],
-                );
-            }
-            assert!(matches!(
-                app.dialog,
-                Some(crate::app::Dialog::CharacterRelations)
-            ));
-            for _ in 0..3 {
-                frame(&mut app, 2, Vec::new());
-            }
-            let text = frame(&mut app, 2, Vec::new());
-            assert!(text.iter().any(|(s, _)| s.contains("base_0")));
-            assert!(text.iter().any(|(s, _)| s == "添加关系"));
-            assert!(
-                !text.iter().any(|(s, _)| s == "确认关系"),
-                "applied relations must not ask for a second review"
-            );
-            assert_eq!(app.workflows.rules, snapshot);
-            assert!(!app.workflow_active());
-            frame(
-                &mut app,
-                2,
-                vec![egui::Event::Key {
-                    key: egui::Key::Escape,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: Default::default(),
-                }],
-            );
-            assert!(app.dialog.is_none());
-            let text = frame(&mut app, 0, Vec::new());
-            assert!(text.is_empty());
-            assert!(height.get() < 1.0);
-            app.workflows.rules.characters.push(CharacterRelation {
-                base: "pending_base".into(),
-                variant: "pending_variant".into(),
-                verified: false,
-                exclusive_group: String::new(),
-                evidence: "ambiguous".into(),
-            });
-            let text = frame(&mut app, 0, Vec::new());
-            assert!(text.iter().any(|(s, _)| s.contains("pending_base")));
-            assert!(text.iter().any(|(s, _)| s == "确认关系"));
-            assert!(!text.iter().any(|(s, _)| s.contains("base_0")));
-            assert!(!text
-                .iter()
-                .any(|(s, _)| s == "处理状态" || s == "自动处理" || s.contains("管理已确认")));
-        }
-    }
-    #[test]
-    fn cached_source_relationships_process_on_character_page_without_network_and_survive_reopen() {
-        let mut f = PipelineFixture::new();
-        let ctx = egui::Context::default();
-        crate::theme::setup(&ctx);
-        let mut rules = f.app.workflows.rules.clone();
-        rules
-            .categories
-            .extend([("base".into(), 4), ("character".into(), 4)]);
-        rules.characters.push(CharacterRelation {
-            base: "base".into(),
-            variant: "character".into(),
-            verified: false,
-            exclusive_group: String::new(),
-            evidence: "Danbooru active implication; semantic hierarchy awaits confirmation".into(),
-        });
-        f.app
-            .workflow_repo()
-            .unwrap()
-            .save_tag_rules(&rules)
-            .unwrap();
-        f.app.workflows.rules = rules;
-        let before = f.app.workflows.artifacts.clone();
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1050.0, 720.0),
-                )),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| f.app.character_relationships(ui));
-            },
-        );
-        assert!(f.app.workflow_active());
-        f.finish(&ctx);
-        assert!(f.app.workflows.rules.characters[0].source_verified());
-        assert_eq!(f.app.workflows.rules.characters[0].exclusive_group, "");
-        assert!(f
-            .app
-            .workflows
-            .relationship_summary
-            .as_ref()
-            .unwrap()
-            .contains("已更新"));
-        assert!(f
-            .app
-            .workflow_repo()
-            .unwrap()
-            .tag_rules()
-            .unwrap()
-            .characters[0]
-            .source_verified());
-        assert_eq!(
-            f.app.workflows.artifacts.keys().collect::<Vec<_>>(),
-            before.keys().collect::<Vec<_>>()
-        );
-        f.app.process_discovered_relationships(&ctx);
-        assert!(
-            !f.app.workflow_active(),
-            "idempotent processing must not launch another worker"
-        );
-    }
-
-    #[test]
-    fn explicit_pause_prevents_new_imports_from_restarting_analysis() {
-        let mut f = PipelineFixture::new();
-        let ctx = egui::Context::default();
-        let (sender, receiver) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        f.app.workflows.pending = Some(receiver);
-        f.app.workflows.cancel = Some(cancel.clone());
-        f.app.workflows.active_kind = Some("dedup-auto".into());
-        f.app.workflows.auto_analysis_enabled = true;
-        f.app.pause_processing();
-        assert!(cancel.load(Ordering::Relaxed));
-        sender.send(Event::Finished(Ok(()))).unwrap();
-        f.app.poll_workflows(&ctx);
-        f.app.start_background_analysis(&ctx);
-        assert!(!f.app.workflow_active());
-        assert!(f
-            .app
-            .workflow_repo()
-            .unwrap()
-            .list_workflows()
-            .unwrap()
-            .is_empty());
-    }
-    #[test]
-    fn active_processing_blocks_download_before_creating_jobs_or_reading_credentials() {
-        let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), false, None);
-        let (_sender, receiver) = mpsc::channel();
-        app.workflows.pending = Some(receiver);
-        let error = app
-            .start_ingest(&egui::Context::default(), None)
-            .unwrap_err();
-        assert!(error.contains("正在处理"));
-        assert!(app.ingest.jobs.is_empty());
-    }
-    #[test]
-    fn similarity_candidates_are_sorted_scoped_and_paginated_without_dispatch() {
-        let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), true, None);
-        app.action_snapshot = (0..24).collect();
-        app.workflows.candidates = (1..23)
-            .map(|id| DuplicateCandidate {
-                first: 0,
-                second: id,
-                phash_distance: Some(12),
-                cosine: Some(0.90 + id as f32 * 0.003),
-                category: None,
-                model_version: Some("fixture".into()),
-                state: "pending".into(),
-            })
-            .collect();
-        assert_eq!(app.similarity_candidates().len(), 22);
-        assert_eq!(app.similarity_candidates()[0].second, 22);
-        app.workflows.candidate_page = 4;
-        let ctx = egui::Context::default();
-        crate::theme::setup(&ctx);
-        app.dialog = Some(crate::app::Dialog::Action("去重".into()));
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1050.0, 720.0),
-                )),
-                ..Default::default()
-            },
-            |ctx| app.shell(ctx),
-        );
-        assert_eq!(app.workflows.candidate_page, 4);
-        app.selected_media.extend([0, 22]);
-        app.action_selected = true;
-        assert_eq!(app.similarity_candidates().len(), 1);
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1050.0, 720.0),
-                )),
-                ..Default::default()
-            },
-            |ctx| app.shell(ctx),
-        );
-        assert_eq!(app.workflows.candidate_page, 0);
-        assert!(app.workflows.jobs.is_empty());
-    }
-
-    #[test]
-    fn invalid_configuration_never_creates_a_resumable_job() {
-        let path = std::env::temp_dir().join(format!(
-            "bdm-workflow-config-{}-{}.sqlite3",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), false, None);
-        app.catalog.path = Some(path.clone());
-        let ctx = egui::Context::default();
-        assert!(app.start_workflow(&ctx, "optimize", vec![1], None).is_err());
-        assert!(app.start_workflow(&ctx, "export", vec![1], None).is_err());
-        assert!(app.start_workflow(&ctx, "dedup", vec![], None).is_err());
-        assert!(app
-            .workflow_repo()
-            .unwrap()
-            .list_workflows()
-            .unwrap()
-            .is_empty());
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn completed_and_superseded_tasks_leave_dashboard_clean_and_history_stays_available() {
-        let ctx = egui::Context::default();
-        crate::theme::setup(&ctx);
-        let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), true, None);
-        app.workflows.jobs = vec![
-            WorkflowJob {
-                id: 1,
-                kind: "dedup-auto".into(),
-                ids: vec![1, 2],
-                cursor: 1,
-                state: "interrupted".into(),
-                ..Default::default()
-            },
-            WorkflowJob {
-                id: 2,
-                kind: "dedup-auto".into(),
-                ids: vec![2],
-                cursor: 1,
-                state: "completed".into(),
-                ..Default::default()
-            },
-        ];
-        assert!(app.actionable_workflows().is_empty());
-        let height = std::cell::Cell::new(0.0);
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let before = ui.cursor().top();
-                app.workflow_status(ui);
-                height.set(ui.cursor().top() - before);
-            });
-        });
-        assert!(
-            height.get() < 1.0,
-            "finished work must not leave an empty task card"
-        );
-        assert_eq!(app.workflows.jobs.len(), 2);
-        app.workflows.jobs[0].ids.push(3);
-        assert_eq!(app.actionable_workflows().len(), 1);
-        app.workflows.candidates = vec![DuplicateCandidate {
-            first: 1,
-            second: 2,
-            phash_distance: Some(12),
-            cosine: Some(0.96),
-            category: None,
-            model_version: Some("fixture".into()),
-            state: "pending".into(),
-        }];
-        let output = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| app.workflow_status(ui));
-        });
-        fn texts(shape: &egui::Shape, result: &mut Vec<String>) {
-            match shape {
-                egui::Shape::Text(text) => result.push(text.galley.text().into()),
-                egui::Shape::Vec(shapes) => {
-                    for shape in shapes {
-                        texts(shape, result)
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut text = Vec::new();
-        for shape in output.shapes {
-            texts(&shape.shape, &mut text);
-        }
-        assert!(text.iter().any(|text| text == "看图审核"));
-        assert!(!text.iter().any(|text| text.contains("旧任务")
-            || text.contains("历史任务")
-            || text.contains("待审核候选")
-            || text.contains("重新筛查")));
-    }
-
-    #[test]
-    fn scan_completion_opens_visual_pairs_but_never_interrupts_an_existing_review() {
-        let mut f = PipelineFixture::new();
-        let ctx = egui::Context::default();
-        let (sender, receiver) = mpsc::channel();
-        f.app.workflows.pending = Some(receiver);
-        f.app.dialog = Some(crate::app::Dialog::Action("去重".into()));
-        sender.send(Event::Finished(Ok(()))).unwrap();
-        f.app.poll_workflows(&ctx);
-        assert!(f.app.dialog.is_none());
-        // Inject synthetic media/candidates in demo mode to test the completion handoff only.
-        let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), true, None);
-        app.action_snapshot = vec![1, 2];
-        app.workflows.candidates = vec![DuplicateCandidate {
-            first: 1,
-            second: 2,
-            phash_distance: Some(12),
-            cosine: Some(0.96),
-            category: None,
-            model_version: Some("fixture".into()),
-            state: "pending".into(),
-        }];
-        for existing in [
-            crate::app::Dialog::Action("去重".into()),
-            crate::app::Dialog::Media(1),
-        ] {
-            let (sender, receiver) = mpsc::channel();
-            app.workflows.pending = Some(receiver);
-            app.dialog = Some(existing);
-            sender.send(Event::Finished(Ok(()))).unwrap();
-            app.poll_workflows(&ctx);
-            assert!(matches!(
-                app.dialog,
-                Some(crate::app::Dialog::Similarity | crate::app::Dialog::Media(1))
-            ));
-        }
-    }
-}
 struct ExportCheck {
     job: WorkflowJob,
     pending: Receiver<Result<bdm_infrastructure::export::Preview, String>>,
@@ -2813,5 +1949,870 @@ impl BdmApp {
                     ui.add_space(8.0);
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bdm_ports::{CollectionRepository, IngestRepository, MediaProvider};
+    use md5::{Digest, Md5};
+
+    struct PipelineFixture {
+        path: PathBuf,
+        app: BdmApp,
+    }
+    impl PipelineFixture {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "bdm-pipeline-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let mut app =
+                BdmApp::from_preferences(crate::model::Preferences::default(), false, None);
+            app.catalog.path = Some(path.join("catalog.sqlite3"));
+            app.prefs.model_path = path.join("missing-model").display().to_string();
+            let mut repo = app.workflow_repo().unwrap();
+            let collection = repo
+                .add(
+                    bdm_domain::catalog::CollectionKind::Character,
+                    &bdm_domain::catalog::SourceTag {
+                        provider: bdm_domain::sources::SourceProvider::Danbooru,
+                        id: 1,
+                        name: "character".into(),
+                        category: 4,
+                        post_count: 2,
+                    },
+                )
+                .unwrap()
+                .record
+                .id;
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+                800,
+                800,
+                image::Rgb([30, 60, 90]),
+            ))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+            let bytes = bytes.into_inner();
+            let post = bdm_domain::ingest::SourcePost {
+                created_at: None,
+                provider: bdm_domain::sources::SourceProvider::Danbooru,
+                id: 10,
+                md5: format!("{:x}", Md5::digest(&bytes)),
+                file_url: Some("https://cdn.donmai.us/image.png".into()),
+                file_ext: "png".into(),
+                file_size: bytes.len() as u64,
+                image_width: 800,
+                image_height: 800,
+                tag_string: "character scenery".into(),
+                tag_string_artist: String::new(),
+                tag_string_character: "character".into(),
+                tag_string_general: "scenery".into(),
+                tag_string_copyright: String::new(),
+                tag_string_meta: String::new(),
+                rating: "g".into(),
+                is_deleted: false,
+            };
+            struct Provider(Vec<u8>);
+            impl MediaProvider for Provider {
+                fn posts(
+                    &self,
+                    _: &str,
+                    _: Option<i64>,
+                ) -> Result<Vec<bdm_domain::ingest::SourcePost>, bdm_ports::IngestError>
+                {
+                    Ok(Vec::new())
+                }
+                fn download(
+                    &self,
+                    _: &bdm_domain::ingest::SourcePost,
+                    path: &std::path::Path,
+                    _: &AtomicBool,
+                ) -> Result<(), bdm_ports::IngestError> {
+                    std::fs::write(path, &self.0).map_err(|_| bdm_ports::IngestError::Storage)
+                }
+            }
+            repo.import(
+                &post,
+                &path.join("library"),
+                collection,
+                800,
+                &AtomicBool::new(false),
+                &Provider(bytes),
+            )
+            .unwrap();
+            app.reload_media().unwrap();
+            Self { path, app }
+        }
+        fn finish(&mut self, ctx: &egui::Context) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while self.app.workflow_active() && std::time::Instant::now() < deadline {
+                self.app.poll_workflows(ctx);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(!self.app.workflow_active());
+        }
+    }
+    impl Drop for PipelineFixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.path).unwrap();
+        }
+    }
+
+    #[test]
+    fn boot_defers_pair_details_and_old_receipts_but_keeps_offscreen_work() {
+        let mut f = PipelineFixture::new();
+        let mut repo = f.app.workflow_repo().unwrap();
+        let db = rusqlite::Connection::open(f.app.catalog.path.as_ref().unwrap()).unwrap();
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<300)
+             INSERT INTO media(id,md5,metadata) SELECT i,printf('%032x',i),m.metadata FROM n CROSS JOIN media m WHERE m.id=1;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100)
+             INSERT INTO workflow_jobs(id,kind,metadata)
+             SELECT i,'optimize',json_object('id',i,'kind','optimize','state',CASE WHEN i=12 THEN 'paused' ELSE 'completed' END,'ids',json_array(i)) FROM n;"
+        ).unwrap();
+        repo.save_candidate(&DuplicateCandidate {
+            first: 1,
+            second: 2,
+            phash_distance: Some(3),
+            cosine: None,
+            category: None,
+            model_version: None,
+            state: "pending".into(),
+        })
+        .unwrap();
+        f.app.reload_media().unwrap();
+        assert!(f.app.workflows.candidates.is_empty());
+        assert!(f.app.workflows.deferred_pairs && f.app.workflows.older_records);
+        assert!(!f.app.ingest.stored.contains_key(&12));
+        assert_eq!(f.app.actionable_workflows()[0].id, 12);
+        assert_eq!(f.app.workflows.jobs.len(), 89);
+        f.app.load_duplicate_review().unwrap();
+        assert_eq!(f.app.pending_similarity_pairs().len(), 1);
+        assert!(!f.app.workflows.deferred_pairs);
+        f.app.load_task_history().unwrap();
+        assert_eq!(f.app.workflows.jobs.len(), 100);
+        assert!(!f.app.workflows.older_records);
+        db.execute("UPDATE workflow_jobs SET metadata=json_set(metadata,'$.state','completed') WHERE id=12", []).unwrap();
+        f.app.reload_media().unwrap();
+        assert_eq!(f.app.workflows.jobs.len(), 64);
+        assert!(f.app.actionable_workflows().is_empty());
+        assert_eq!(repo.list_workflows().unwrap().len(), 100);
+    }
+
+    #[test]
+    fn metadata_walk_spans_pages_but_not_recycled_or_later_media() {
+        let f = PipelineFixture::new();
+        let mut repo = f.app.workflow_repo().unwrap();
+        let db = rusqlite::Connection::open(f.app.catalog.path.as_ref().unwrap()).unwrap();
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<600)
+             INSERT INTO media(id,md5,metadata) SELECT i,printf('%032x',i),m.metadata
+             FROM n CROSS JOIN media m WHERE m.id=1;
+             INSERT INTO agent_reviews(media_id,image_sha256,decision,report) VALUES (302,'fixture','recycled','{}');"
+        ).unwrap();
+        let mut seen = Vec::new();
+        walk_active(&mut repo, 513, |_, media| {
+            seen.push(media.id);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, (1..=513).filter(|&id| id != 302).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn missing_original_notice_tracks_current_files_without_erasing_other_errors() {
+        let mut f = PipelineFixture::new();
+        let media = f.app.ingest.stored.values().next().unwrap().clone();
+        let temporary = media.path.with_extension("missing-test");
+        std::fs::rename(&media.path, &temporary).unwrap();
+        f.app.ingest.error = Some("unrelated download error".into());
+        f.app.reload_media().unwrap();
+        assert_eq!(f.app.ingest.missing_originals, 1);
+        std::fs::rename(&temporary, &media.path).unwrap();
+        f.app.reload_media().unwrap();
+        assert_eq!(f.app.ingest.missing_originals, 0);
+        assert_eq!(
+            f.app.ingest.error.as_deref(),
+            Some("unrelated download error")
+        );
+        assert_eq!(f.app.library.media.len(), 1);
+    }
+
+    #[test]
+    fn optimization_skips_existing_output_by_default_and_overwrite_is_explicit() {
+        let mut f = PipelineFixture::new();
+        let ctx = egui::Context::default();
+        f.app.prefs.profiles.push(crate::model::ApiProfile {
+            id: "test-profile".into(),
+            name: "test".into(),
+            endpoint: "http://127.0.0.1:1/v1".into(),
+            model: "test".into(),
+            concurrency: 2,
+            ..Default::default()
+        });
+        let media = f.app.ingest.stored.values().next().unwrap().clone();
+        f.app
+            .workflow_repo()
+            .unwrap()
+            .write_ai_artifact(&media, "caption", "A landscape.", "test-ai")
+            .unwrap();
+        f.app.action_mode = 0;
+        let error = f
+            .app
+            .start_workflow(&ctx, "optimize", vec![media.id], None)
+            .unwrap_err();
+        assert!(error.contains("均已有"));
+        assert!(!f.app.workflow_active());
+        assert!(f
+            .app
+            .workflow_repo()
+            .unwrap()
+            .list_workflows()
+            .unwrap()
+            .is_empty());
+        f.app.action_mode = 2;
+        f.app
+            .start_workflow(&ctx, "optimize", vec![media.id], None)
+            .unwrap();
+        assert!(
+            matches!(&f.app.dialog, Some(crate::app::Dialog::ImageUpload(scope)) if scope.mode == "joint" && scope.ids.contains(&media.id))
+        );
+        f.app.dialog = None;
+        f.app
+            .workflow_repo()
+            .unwrap()
+            .write_ai_artifact(&media, "tags", "character, scenery", "test-ai")
+            .unwrap();
+        assert!(f
+            .app
+            .start_workflow(&ctx, "optimize", vec![media.id], None)
+            .is_err());
+        f.app.workflows.optimize_hint = "异色瞳左蓝右红".into();
+        f.app
+            .start_workflow(&ctx, "optimize", vec![media.id], None)
+            .unwrap();
+        assert!(
+            matches!(&f.app.dialog, Some(crate::app::Dialog::ImageUpload(scope)) if scope.mode == "joint" && scope.user_hint == "异色瞳左蓝右红" && scope.ids.contains(&media.id))
+        );
+        f.app.workflows.optimize_hint.clear();
+        f.app.action_mode = 1;
+        f.app.workflows.overwrite_optimized = true;
+        f.app
+            .start_workflow(&ctx, "optimize", vec![media.id], None)
+            .unwrap();
+        assert!(
+            matches!(&f.app.dialog, Some(crate::app::Dialog::ImageUpload(scope)) if scope.mode == "tags" && scope.ids.contains(&media.id))
+        );
+        f.app.action_mode = 0;
+        f.app.workflows.overwrite_optimized = true;
+        f.app
+            .start_workflow(&ctx, "optimize", vec![media.id], None)
+            .unwrap();
+        assert!(
+            matches!(&f.app.dialog, Some(crate::app::Dialog::ImageUpload(scope)) if scope.mode == "caption" && scope.ids.contains(&media.id))
+        );
+    }
+
+    #[test]
+    fn imported_local_tags_are_not_review_optimization_results_and_reading_starts_no_jobs() {
+        let mut f = PipelineFixture::new();
+        f.app.reload_workflow_data().unwrap();
+        let media = f.app.library.media[0].clone();
+        let raw = f.app.ingest.stored[&media.id].post.tag_string.clone();
+        let before = f.app.workflow_repo().unwrap().list_artifacts().unwrap();
+        assert!(before
+            .iter()
+            .any(|a| a.provenance == "local-normalization-v1"));
+        assert!(!media.optimized);
+        assert!(!media.caption);
+        for tab in 0..3 {
+            assert_eq!(
+                f.app.review_text(&media, tab),
+                if tab == 0 { raw.clone() } else { String::new() }
+            );
+            assert!(f.app.review_output(media.id, tab).is_none());
+        }
+        assert!(f
+            .app
+            .workflow_repo()
+            .unwrap()
+            .list_workflows()
+            .unwrap()
+            .is_empty());
+        let after = f.app.workflow_repo().unwrap().list_artifacts().unwrap();
+        let snapshot = |artifacts: &[TextArtifact]| {
+            artifacts
+                .iter()
+                .map(|a| {
+                    (
+                        a.media_id,
+                        a.kind.clone(),
+                        a.content.clone(),
+                        a.state.clone(),
+                        a.reviewed,
+                        a.provenance.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(snapshot(&before), snapshot(&after));
+        assert!(!f.app.workflow_active());
+    }
+
+    #[test]
+    fn review_generated_targets_are_independent_and_pending_review_outputs_stay_visible() {
+        for kind in ["tags", "caption"] {
+            let mut f = PipelineFixture::new();
+            let stored = f.app.ingest.stored.values().next().unwrap().clone();
+            let raw = stored.post.tag_string.clone();
+            let content = if kind == "tags" {
+                "character, scenery"
+            } else {
+                "A landscape with mountains.\nClear sky."
+            };
+            f.app
+                .workflow_repo()
+                .unwrap()
+                .write_artifact(
+                    &stored,
+                    kind,
+                    content,
+                    "synthetic-test:model:job-1:bdm-text-v1",
+                    "needs_review",
+                )
+                .unwrap();
+            f.app.reload_workflow_data().unwrap();
+            let media = f.app.library.media[0].clone();
+            let tab = if kind == "tags" { 1 } else { 2 };
+            assert_eq!(media.optimized, kind == "tags");
+            assert_eq!(media.caption, kind == "caption");
+            let coverage = f.app.library.coverage();
+            assert_eq!(coverage[1], usize::from(kind == "tags"));
+            assert_eq!(coverage[2], usize::from(kind == "caption"));
+            assert_eq!(coverage[3], 0);
+            assert_eq!(f.app.review_text(&media, 0), raw);
+            assert_eq!(f.app.review_text(&media, tab), content);
+            assert_eq!(f.app.review_text(&media, 3 - tab), "");
+            assert!(!f.app.review_output(media.id, tab).unwrap().reviewed);
+            f.app
+                .workflow_repo()
+                .unwrap()
+                .review_artifact(stored.id, kind)
+                .unwrap();
+            f.app.reload_workflow_data().unwrap();
+            assert!(f.app.review_output(media.id, tab).unwrap().reviewed);
+            assert_eq!(f.app.review_text(&media, tab), content);
+            assert_eq!(f.app.ingest.stored[&media.id].post.tag_string, raw);
+            assert!(f
+                .app
+                .workflow_repo()
+                .unwrap()
+                .list_workflows()
+                .unwrap()
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn pipeline_analyzes_during_download_without_text_jobs_or_missing_model_loop() {
+        let mut f = PipelineFixture::new();
+        let ctx = egui::Context::default();
+        assert!(!f.app.workflows.auto_analysis_enabled); // Restart requires explicit action.
+        let (sender, receiver) = mpsc::channel();
+        f.app.pending_for_test(receiver);
+        assert!(f.app.ingest_active());
+        f.app.workflows.auto_analysis_enabled = true;
+        f.app.start_background_analysis(&ctx);
+        assert!(f.app.workflow_active());
+        assert!(!f.app.workflow_blocks_ingest());
+        f.finish(&ctx);
+        assert_eq!(f.app.workflows.jobs.len(), 1);
+        assert_eq!(f.app.workflows.jobs[0].kind, "dedup-auto");
+        assert_eq!(f.app.workflows.jobs[0].state, "needs_model");
+        f.app.start_background_analysis(&ctx);
+        assert!(!f.app.workflow_active());
+        assert_eq!(f.app.workflows.jobs.len(), 1);
+        assert!(f
+            .app
+            .workflows
+            .artifacts
+            .keys()
+            .all(|(_, kind)| kind == "tags"));
+        assert!(f
+            .app
+            .workflows
+            .artifacts
+            .values()
+            .all(|a| a.provenance == "local-normalization-v1"));
+        drop(sender);
+        f.app.poll_ingest(&ctx);
+        assert!(!f.app.workflow_active());
+        assert!(!f.app.workflows.metadata_active);
+    }
+
+    #[test]
+    fn applied_relationships_stay_off_collection_page_and_settings_open_only_on_request() {
+        for size in [egui::vec2(1050.0, 720.0), egui::vec2(1440.0, 960.0)] {
+            let ctx = egui::Context::default();
+            crate::theme::setup(&ctx);
+            let mut app = BdmApp::from_preferences(
+                crate::model::Preferences::default(),
+                false,
+                Some(PathBuf::from("synthetic-capture")),
+            );
+            app.workflows.rules.characters = (0..80)
+                .map(|index| CharacterRelation {
+                    base: format!("base_{index}"),
+                    variant: format!("variant_{index}"),
+                    verified: true,
+                    exclusive_group: String::new(),
+                    evidence: if index % 2 == 0 {
+                        bdm_domain::tags::DANBOORU_CHARACTER_IMPLICATION.into()
+                    } else {
+                        "human-confirmed".into()
+                    },
+                })
+                .collect();
+            let snapshot = app.workflows.rules.clone();
+            app.workflows.relationship_summary = Some("关系与本地标签已更新。".into());
+            let height = std::cell::Cell::new(0.0);
+            let scroll_offset = std::cell::Cell::new(0.0);
+            ctx.style_mut(|style| style.animation_time = 0.0);
+            let frame = |app: &mut BdmApp, surface: usize, events: Vec<egui::Event>| {
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            if surface == 1 {
+                                let settings = egui::ScrollArea::vertical()
+                                    .vertical_scroll_offset(scroll_offset.get())
+                                    .show(ui, |ui| app.settings_page(ui));
+                                height.set(settings.content_size.y);
+                            } else {
+                                let start = ui.cursor().top();
+                                app.character_relationships(ui);
+                                height.set(ui.cursor().top() - start);
+                            }
+                        });
+                        if surface == 2 {
+                            app.show_dialog(ctx);
+                        }
+                    },
+                );
+                output
+                    .shapes
+                    .into_iter()
+                    .filter_map(|shape| match shape.shape {
+                        egui::epaint::Shape::Text(text) => {
+                            Some((text.galley.text().to_owned(), text.pos))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            for _ in 0..3 {
+                frame(&mut app, 0, Vec::new());
+            }
+            let text = frame(&mut app, 0, Vec::new());
+            assert!(
+                height.get() < 1.0,
+                "completed automatic work must use no collection space"
+            );
+            assert!(
+                text.is_empty(),
+                "completed work must show no status, counts or relation controls: {text:?}"
+            );
+            for _ in 0..3 {
+                frame(&mut app, 1, Vec::new());
+            }
+            let nav_pos = frame(&mut app, 1, Vec::new())
+                .into_iter()
+                .find(|(text, _)| text == "编辑与文本")
+                .map(|(_, pos)| pos + egui::vec2(24.0, 8.0))
+                .expect("editing category should be visible in settings navigation");
+            for pressed in [true, false] {
+                frame(
+                    &mut app,
+                    1,
+                    vec![
+                        egui::Event::PointerMoved(nav_pos),
+                        egui::Event::PointerButton {
+                            pos: nav_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+            let scroll_step = size.y * 0.5;
+            let scroll_steps = (height.get() / scroll_step).ceil() as usize;
+            let pos = (0..=scroll_steps)
+                .find_map(|step| {
+                    scroll_offset.set(step as f32 * scroll_step);
+                    frame(&mut app, 1, Vec::new())
+                        .into_iter()
+                        .find(|(text, pos)| {
+                            text == "角色关系设置" && pos.y > 16.0 && pos.y + 24.0 < size.y
+                        })
+                        .map(|(_, pos)| pos + egui::vec2(30.0, 8.0))
+                })
+                .expect("character relationship settings should be reachable in editing section");
+            for pressed in [true, false] {
+                frame(
+                    &mut app,
+                    1,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+            assert!(matches!(
+                app.dialog,
+                Some(crate::app::Dialog::CharacterRelations)
+            ));
+            for _ in 0..3 {
+                frame(&mut app, 2, Vec::new());
+            }
+            let text = frame(&mut app, 2, Vec::new());
+            assert!(text.iter().any(|(s, _)| s.contains("base_0")));
+            assert!(text.iter().any(|(s, _)| s == "添加关系"));
+            assert!(
+                !text.iter().any(|(s, _)| s == "确认关系"),
+                "applied relations must not ask for a second review"
+            );
+            assert_eq!(app.workflows.rules, snapshot);
+            assert!(!app.workflow_active());
+            frame(
+                &mut app,
+                2,
+                vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }],
+            );
+            assert!(app.dialog.is_none());
+            let text = frame(&mut app, 0, Vec::new());
+            assert!(text.is_empty());
+            assert!(height.get() < 1.0);
+            app.workflows.rules.characters.push(CharacterRelation {
+                base: "pending_base".into(),
+                variant: "pending_variant".into(),
+                verified: false,
+                exclusive_group: String::new(),
+                evidence: "ambiguous".into(),
+            });
+            let text = frame(&mut app, 0, Vec::new());
+            assert!(text.iter().any(|(s, _)| s.contains("pending_base")));
+            assert!(text.iter().any(|(s, _)| s == "确认关系"));
+            assert!(!text.iter().any(|(s, _)| s.contains("base_0")));
+            assert!(!text
+                .iter()
+                .any(|(s, _)| s == "处理状态" || s == "自动处理" || s.contains("管理已确认")));
+        }
+    }
+    #[test]
+    fn cached_source_relationships_process_on_character_page_without_network_and_survive_reopen() {
+        let mut f = PipelineFixture::new();
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let mut rules = f.app.workflows.rules.clone();
+        rules
+            .categories
+            .extend([("base".into(), 4), ("character".into(), 4)]);
+        rules.characters.push(CharacterRelation {
+            base: "base".into(),
+            variant: "character".into(),
+            verified: false,
+            exclusive_group: String::new(),
+            evidence: "Danbooru active implication; semantic hierarchy awaits confirmation".into(),
+        });
+        f.app
+            .workflow_repo()
+            .unwrap()
+            .save_tag_rules(&rules)
+            .unwrap();
+        f.app.workflows.rules = rules;
+        let before = f.app.workflows.artifacts.clone();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1050.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| f.app.character_relationships(ui));
+            },
+        );
+        assert!(f.app.workflow_active());
+        f.finish(&ctx);
+        assert!(f.app.workflows.rules.characters[0].source_verified());
+        assert_eq!(f.app.workflows.rules.characters[0].exclusive_group, "");
+        assert!(f
+            .app
+            .workflows
+            .relationship_summary
+            .as_ref()
+            .unwrap()
+            .contains("已更新"));
+        assert!(f
+            .app
+            .workflow_repo()
+            .unwrap()
+            .tag_rules()
+            .unwrap()
+            .characters[0]
+            .source_verified());
+        assert_eq!(
+            f.app.workflows.artifacts.keys().collect::<Vec<_>>(),
+            before.keys().collect::<Vec<_>>()
+        );
+        f.app.process_discovered_relationships(&ctx);
+        assert!(
+            !f.app.workflow_active(),
+            "idempotent processing must not launch another worker"
+        );
+    }
+
+    #[test]
+    fn explicit_pause_prevents_new_imports_from_restarting_analysis() {
+        let mut f = PipelineFixture::new();
+        let ctx = egui::Context::default();
+        let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        f.app.workflows.pending = Some(receiver);
+        f.app.workflows.cancel = Some(cancel.clone());
+        f.app.workflows.active_kind = Some("dedup-auto".into());
+        f.app.workflows.auto_analysis_enabled = true;
+        f.app.pause_processing();
+        assert!(cancel.load(Ordering::Relaxed));
+        sender.send(Event::Finished(Ok(()))).unwrap();
+        f.app.poll_workflows(&ctx);
+        f.app.start_background_analysis(&ctx);
+        assert!(!f.app.workflow_active());
+        assert!(f
+            .app
+            .workflow_repo()
+            .unwrap()
+            .list_workflows()
+            .unwrap()
+            .is_empty());
+    }
+    #[test]
+    fn active_processing_blocks_download_before_creating_jobs_or_reading_credentials() {
+        let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), false, None);
+        let (_sender, receiver) = mpsc::channel();
+        app.workflows.pending = Some(receiver);
+        let error = app
+            .start_ingest(&egui::Context::default(), None)
+            .unwrap_err();
+        assert!(error.contains("正在处理"));
+        assert!(app.ingest.jobs.is_empty());
+    }
+    #[test]
+    fn similarity_candidates_are_sorted_scoped_and_paginated_without_dispatch() {
+        let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), true, None);
+        app.action_snapshot = (0..24).collect();
+        app.workflows.candidates = (1..23)
+            .map(|id| DuplicateCandidate {
+                first: 0,
+                second: id,
+                phash_distance: Some(12),
+                cosine: Some(0.90 + id as f32 * 0.003),
+                category: None,
+                model_version: Some("fixture".into()),
+                state: "pending".into(),
+            })
+            .collect();
+        assert_eq!(app.similarity_candidates().len(), 22);
+        assert_eq!(app.similarity_candidates()[0].second, 22);
+        app.workflows.candidate_page = 4;
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        app.dialog = Some(crate::app::Dialog::Action("去重".into()));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1050.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.shell(ctx),
+        );
+        assert_eq!(app.workflows.candidate_page, 4);
+        app.selected_media.extend([0, 22]);
+        app.action_selected = true;
+        assert_eq!(app.similarity_candidates().len(), 1);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1050.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.shell(ctx),
+        );
+        assert_eq!(app.workflows.candidate_page, 0);
+        assert!(app.workflows.jobs.is_empty());
+    }
+
+    #[test]
+    fn invalid_configuration_never_creates_a_resumable_job() {
+        let path = std::env::temp_dir().join(format!(
+            "bdm-workflow-config-{}-{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), false, None);
+        app.catalog.path = Some(path.clone());
+        let ctx = egui::Context::default();
+        assert!(app.start_workflow(&ctx, "optimize", vec![1], None).is_err());
+        assert!(app.start_workflow(&ctx, "export", vec![1], None).is_err());
+        assert!(app.start_workflow(&ctx, "dedup", vec![], None).is_err());
+        assert!(app
+            .workflow_repo()
+            .unwrap()
+            .list_workflows()
+            .unwrap()
+            .is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn completed_and_superseded_tasks_leave_dashboard_clean_and_history_stays_available() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), true, None);
+        app.workflows.jobs = vec![
+            WorkflowJob {
+                id: 1,
+                kind: "dedup-auto".into(),
+                ids: vec![1, 2],
+                cursor: 1,
+                state: "interrupted".into(),
+                ..Default::default()
+            },
+            WorkflowJob {
+                id: 2,
+                kind: "dedup-auto".into(),
+                ids: vec![2],
+                cursor: 1,
+                state: "completed".into(),
+                ..Default::default()
+            },
+        ];
+        assert!(app.actionable_workflows().is_empty());
+        let height = std::cell::Cell::new(0.0);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let before = ui.cursor().top();
+                app.workflow_status(ui);
+                height.set(ui.cursor().top() - before);
+            });
+        });
+        assert!(
+            height.get() < 1.0,
+            "finished work must not leave an empty task card"
+        );
+        assert_eq!(app.workflows.jobs.len(), 2);
+        app.workflows.jobs[0].ids.push(3);
+        assert_eq!(app.actionable_workflows().len(), 1);
+        app.workflows.candidates = vec![DuplicateCandidate {
+            first: 1,
+            second: 2,
+            phash_distance: Some(12),
+            cosine: Some(0.96),
+            category: None,
+            model_version: Some("fixture".into()),
+            state: "pending".into(),
+        }];
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.workflow_status(ui));
+        });
+        fn texts(shape: &egui::Shape, result: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => result.push(text.galley.text().into()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        texts(shape, result)
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut text = Vec::new();
+        for shape in output.shapes {
+            texts(&shape.shape, &mut text);
+        }
+        assert!(text.iter().any(|text| text == "看图审核"));
+        assert!(!text.iter().any(|text| text.contains("旧任务")
+            || text.contains("历史任务")
+            || text.contains("待审核候选")
+            || text.contains("重新筛查")));
+    }
+
+    #[test]
+    fn scan_completion_opens_visual_pairs_but_never_interrupts_an_existing_review() {
+        let mut f = PipelineFixture::new();
+        let ctx = egui::Context::default();
+        let (sender, receiver) = mpsc::channel();
+        f.app.workflows.pending = Some(receiver);
+        f.app.dialog = Some(crate::app::Dialog::Action("去重".into()));
+        sender.send(Event::Finished(Ok(()))).unwrap();
+        f.app.poll_workflows(&ctx);
+        assert!(f.app.dialog.is_none());
+        // Inject synthetic media/candidates in demo mode to test the completion handoff only.
+        let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), true, None);
+        app.action_snapshot = vec![1, 2];
+        app.workflows.candidates = vec![DuplicateCandidate {
+            first: 1,
+            second: 2,
+            phash_distance: Some(12),
+            cosine: Some(0.96),
+            category: None,
+            model_version: Some("fixture".into()),
+            state: "pending".into(),
+        }];
+        for existing in [
+            crate::app::Dialog::Action("去重".into()),
+            crate::app::Dialog::Media(1),
+        ] {
+            let (sender, receiver) = mpsc::channel();
+            app.workflows.pending = Some(receiver);
+            app.dialog = Some(existing);
+            sender.send(Event::Finished(Ok(()))).unwrap();
+            app.poll_workflows(&ctx);
+            assert!(matches!(
+                app.dialog,
+                Some(crate::app::Dialog::Similarity | crate::app::Dialog::Media(1))
+            ));
+        }
     }
 }

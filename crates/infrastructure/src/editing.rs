@@ -34,1191 +34,6 @@ pub fn model_directory(root: &Path) -> PathBuf {
     root.join("models/inpainting")
 }
 
-#[cfg(test)]
-mod tests {
-    mod deletion_hold;
-    mod redownload_identity;
-    use super::*;
-    use bdm_ports::IngestRepository;
-    fn imported() -> crate::workflow_tests::Fixture {
-        let mut f = crate::workflow_tests::fixture();
-        f.repo
-            .import(
-                &f.post,
-                &f.directory.path().join("library"),
-                f.collection,
-                800,
-                &AtomicBool::new(false),
-                &f.provider,
-            )
-            .unwrap();
-        f
-    }
-    fn synthetic(media: &StoredMedia) -> RepairPreview {
-        let directory = tempfile::tempdir().unwrap();
-        let output = directory.path().join("preview.png");
-        let mask = directory.path().join("mask.png");
-        let mut image = image::open(&media.path).unwrap().to_rgba8();
-        for y in 100..120 {
-            for x in 100..140 {
-                image.put_pixel(x, y, image::Rgba([255, 0, 0, 255]));
-            }
-        }
-        image.save(&output).unwrap();
-        image::GrayImage::from_fn(image.width(), image.height(), |x, y| {
-            image::Luma([if (100..140).contains(&x) && (100..120).contains(&y) {
-                255
-            } else {
-                0
-            }])
-        })
-        .save(&mask)
-        .unwrap();
-        RepairPreview {
-            directory,
-            image: output,
-            mask,
-            parent_sha256: media.sha256.clone(),
-            model: "synthetic-test".into(),
-            regions: vec![MaskRegion::Rectangle {
-                start: [100.0, 100.0],
-                end: [140.0, 120.0],
-            }],
-            crop: None,
-            training: None,
-        }
-    }
-    mod changed_files;
-    #[test]
-    fn repeated_crops_keep_one_original_and_one_current_image_and_restore_full_download() {
-        for (extension, format) in [("png", ImageFormat::Png), ("jpg", ImageFormat::Jpeg)] {
-            let mut f = crate::workflow_tests::fixture();
-            let mut encoded = std::io::Cursor::new(Vec::new());
-            image::load_from_memory(&f.provider.bytes)
-                .unwrap()
-                .write_to(&mut encoded, format)
-                .unwrap();
-            f.provider.bytes = encoded.into_inner();
-            f.post.file_ext = extension.into();
-            f.post.file_size = f.provider.bytes.len() as u64;
-            f.post.md5 = format!("{:x}", md5::Md5::digest(&f.provider.bytes));
-            let cancel = AtomicBool::new(false);
-            f.repo
-                .import(
-                    &f.post,
-                    &f.directory.path().join("library"),
-                    f.collection,
-                    800,
-                    &cancel,
-                    &f.provider,
-                )
-                .unwrap();
-            let original = f.repo.list_media().unwrap().remove(0);
-            let directory = original.path.parent().unwrap();
-            let image_count = || {
-                fs::read_dir(directory)
-                    .unwrap()
-                    .map(|e| e.unwrap().path())
-                    .filter(|p| {
-                        p.file_name().unwrap() != "preview.png"
-                            && matches!(
-                                p.extension().and_then(|v| v.to_str()),
-                                Some("png" | "jpg" | "jpeg" | "webp")
-                            )
-                    })
-                    .count()
-            };
-            assert_eq!(image_count(), 1);
-            let raw_tags = fs::read(original.path.with_extension("raw_tags.txt")).unwrap();
-            let mut current = original.clone();
-            for index in 0..3 {
-                let preview = native_crop_preview(
-                    &current,
-                    CropRect {
-                        x: if index == 0 { 16 } else { 0 },
-                        y: if index == 0 { 16 } else { 0 },
-                        width: 768,
-                        height: 768,
-                    },
-                    &cancel,
-                )
-                .unwrap();
-                current = f.repo.commit_repair(original.id, &preview).unwrap();
-                assert_eq!(image_count(), 2);
-                assert!(!directory.join(".edit-source").exists());
-                let archive = current
-                    .edit
-                    .as_ref()
-                    .unwrap()
-                    .source_archive
-                    .as_ref()
-                    .unwrap();
-                assert_eq!(fs::read(&archive.path).unwrap(), f.provider.bytes);
-                assert_eq!(
-                    image::open(&current.path).unwrap().to_rgba8(),
-                    image::open(&preview.image).unwrap().to_rgba8()
-                );
-            }
-            let restored = f.repo.restore_downloaded_original(original.id).unwrap();
-            assert_eq!(restored.path, original.path);
-            assert!(restored.edit.is_none());
-            assert_eq!(fs::read(&restored.path).unwrap(), f.provider.bytes);
-            assert_eq!(image_count(), 1);
-            assert_eq!(
-                fs::read(restored.path.with_extension("raw_tags.txt")).unwrap(),
-                raw_tags
-            );
-            let preview = native_crop_preview(
-                &restored,
-                CropRect {
-                    x: 16,
-                    y: 16,
-                    width: 768,
-                    height: 768,
-                },
-                &cancel,
-            )
-            .unwrap();
-            f.repo.commit_repair(original.id, &preview).unwrap();
-            assert_eq!(image_count(), 2);
-        }
-    }
-    #[test]
-    fn training_crop_keeps_download_bytes_roundtrips_restore_and_exports_matching_config() {
-        let mut f = crate::workflow_tests::fixture();
-        let mut encoded = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
-            2000,
-            1600,
-            image::Rgb([30, 80, 150]),
-        ))
-        .write_to(&mut encoded, ImageFormat::Png)
-        .unwrap();
-        f.provider.bytes = encoded.into_inner();
-        f.post.image_width = 2000;
-        f.post.image_height = 1600;
-        f.post.file_size = f.provider.bytes.len() as u64;
-        f.post.md5 = format!("{:x}", md5::Md5::digest(&f.provider.bytes));
-        let cancel = AtomicBool::new(false);
-        f.repo
-            .import(
-                &f.post,
-                &f.directory.path().join("library"),
-                f.collection,
-                800,
-                &cancel,
-                &f.provider,
-            )
-            .unwrap();
-        let media = f.repo.list_media().unwrap().remove(0);
-        let original = fs::read(&media.path).unwrap();
-        let raw = fs::read(media.path.with_extension("raw_tags.txt")).unwrap();
-        let preview = training_crop_preview(
-            &media,
-            CropRect {
-                x: 100,
-                y: 100,
-                width: 1600,
-                height: 1280,
-            },
-            1024,
-            &cancel,
-        )
-        .unwrap();
-        assert_eq!(
-            image::open(&preview.image).unwrap().dimensions(),
-            (1120, 896)
-        );
-        let first = f.repo.commit_repair(media.id, &preview).unwrap();
-        let archive = first
-            .edit
-            .as_ref()
-            .unwrap()
-            .source_archive
-            .as_ref()
-            .unwrap();
-        assert!(archive.downloaded_original);
-        assert_eq!(fs::read(&archive.path).unwrap(), original);
-        assert_eq!(first.post, media.post);
-        assert_eq!(
-            fs::read(first.path.with_extension("raw_tags.txt")).unwrap(),
-            raw
-        );
-        let preview = training_crop_preview(
-            &first,
-            CropRect {
-                x: 0,
-                y: 0,
-                width: 1120,
-                height: 896,
-            },
-            768,
-            &cancel,
-        )
-        .unwrap();
-        let second = f.repo.commit_repair(media.id, &preview).unwrap();
-        assert_eq!(
-            second.edit.as_ref().unwrap().source_archive.as_ref(),
-            Some(archive)
-        );
-        assert!(f.repo.restore_last_edit(media.id).is_err());
-        let restored = f.repo.restore_downloaded_original(media.id).unwrap();
-        assert_eq!(restored.dimensions(), media.dimensions());
-        assert!(restored.edit.is_none());
-        assert_eq!(fs::read(&restored.path).unwrap(), original);
-        let preview = training_crop_preview(
-            &restored,
-            CropRect {
-                x: 100,
-                y: 100,
-                width: 1600,
-                height: 1280,
-            },
-            1024,
-            &cancel,
-        )
-        .unwrap();
-        let restored = f.repo.commit_repair(media.id, &preview).unwrap();
-        f.repo.set_media_keep(media.id, true).unwrap();
-        f.repo
-            .write_artifact(
-                &restored,
-                "caption",
-                "A blue training image.",
-                "test",
-                "complete",
-            )
-            .unwrap();
-        let mut job = f.repo.new_workflow("export", vec![media.id]).unwrap();
-        job.mode = "caption".into();
-        job.export_layout = "flat".into();
-        let destination = f.directory.path().join("training-export");
-        crate::export::run(&mut f.repo, &mut job, &destination, &cancel, |_| {}).unwrap();
-        let config = fs::read_to_string(destination.join("dataset.toml")).unwrap();
-        assert!(config.contains("resolution = [1024, 1024]"));
-        assert!(config.contains("bucket_no_upscale = true"));
-        assert!(config.contains("bucket_reso_steps = 32"));
-        assert_eq!(
-            image::image_dimensions(destination.join(format!("media_{}.png", media.id))).unwrap(),
-            (1120, 896)
-        );
-        let manual = format!("{config}\n# user modification\n");
-        fs::write(destination.join("dataset.toml"), &manual).unwrap();
-        let mut repeated = f.repo.new_workflow("export", vec![media.id]).unwrap();
-        repeated.mode = "caption".into();
-        repeated.export_layout = "flat".into();
-        assert!(
-            crate::export::run(&mut f.repo, &mut repeated, &destination, &cancel, |_| {}).is_err()
-        );
-        assert_eq!(
-            fs::read_to_string(destination.join("dataset.toml")).unwrap(),
-            manual
-        );
-    }
-
-    #[test]
-    fn redownload_restores_originals_without_retaining_old_edit_images() {
-        for crop in [false, true] {
-            let mut f = imported();
-            let media = f.repo.list_media().unwrap().remove(0);
-            let original = fs::read(&media.path).unwrap();
-            let raw_tags = fs::read(media.path.with_extension("raw_tags.txt")).unwrap();
-            let preview = if crop {
-                crop_preview(
-                    &media,
-                    CropRect {
-                        x: 5,
-                        y: 6,
-                        width: 300,
-                        height: 200,
-                    },
-                    &AtomicBool::new(false),
-                )
-                .unwrap()
-            } else {
-                synthetic(&media)
-            };
-            let edited = f.repo.commit_repair(media.id, &preview).unwrap();
-            assert_ne!(fs::read(&edited.path).unwrap(), original);
-            let restored = f
-                .repo
-                .redownload_original(media.id, &f.provider, &AtomicBool::new(false))
-                .unwrap();
-            assert_eq!(restored, media);
-            assert_eq!(f.repo.list_media().unwrap()[0], restored);
-            assert_eq!(fs::read(&restored.path).unwrap(), original);
-            assert_eq!(
-                image::open(&restored.path).unwrap().dimensions(),
-                restored.dimensions()
-            );
-            assert_eq!(
-                fs::read(restored.path.with_extension("raw_tags.txt")).unwrap(),
-                raw_tags
-            );
-            let backups: Vec<_> = fs::read_dir(restored.path.parent().unwrap())
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .filter(|path| {
-                    path.file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .starts_with(".redownload-backup-")
-                })
-                .collect();
-            assert!(backups.is_empty());
-            f.repo.recover_repairs().unwrap();
-            assert_eq!(f.repo.list_media().unwrap()[0], restored);
-        }
-    }
-
-    #[test]
-    fn redownload_rejects_invalid_source_without_replacing_edited_file() {
-        let mut f = imported();
-        let media = f.repo.list_media().unwrap().remove(0);
-        let edited = f.repo.commit_repair(media.id, &synthetic(&media)).unwrap();
-        let bytes = fs::read(&edited.path).unwrap();
-        let thumbnail = fs::read(&edited.thumbnail).unwrap();
-        f.provider.bytes[0] ^= 1;
-        assert!(matches!(
-            f.repo
-                .redownload_original(media.id, &f.provider, &AtomicBool::new(false)),
-            Err(IngestError::Integrity)
-        ));
-        assert_eq!(f.repo.list_media().unwrap()[0], edited);
-        assert_eq!(fs::read(&edited.path).unwrap(), bytes);
-        assert_eq!(fs::read(&edited.thumbnail).unwrap(), thumbnail);
-    }
-    #[test]
-    fn nested_native_crop_offsets_include_alignment_and_skip_unknown_history() {
-        let mut f = imported();
-        let original = f.repo.list_media().unwrap().remove(0);
-        let cancel = AtomicBool::new(false);
-        let first = CropRect {
-            x: 3,
-            y: 5,
-            width: 793,
-            height: 791,
-        };
-        let p1 = native_crop_preview(&original, first, &cancel).unwrap();
-        let first_saved = f.repo.commit_repair(original.id, &p1).unwrap();
-        assert_eq!(first_saved.dimensions(), (768, 768));
-        let second = CropRect {
-            x: 5,
-            y: 11,
-            width: 733,
-            height: 710,
-        };
-        let p2 = crop_preview(&first_saved, second, &cancel).unwrap();
-        let mut legacy = serde_json::to_value(&first_saved).unwrap();
-        legacy["edit"]
-            .as_object_mut()
-            .unwrap()
-            .remove("source_crop");
-        let legacy: StoredMedia = serde_json::from_value(legacy).unwrap();
-        assert!(source_crop(&legacy, &p2).is_none());
-        let mut invalid = first_saved.clone();
-        invalid
-            .edit
-            .as_mut()
-            .unwrap()
-            .source_crop
-            .as_mut()
-            .unwrap()
-            .x = u32::MAX;
-        assert!(source_crop(&invalid, &p2).is_none());
-
-        let final_image = f.repo.commit_repair(original.id, &p2).unwrap();
-        let expected = CropRect {
-            x: 20,
-            y: 27,
-            width: 733,
-            height: 710,
-        };
-        assert_eq!(
-            final_image.edit.as_ref().unwrap().source_crop,
-            Some(expected)
-        );
-        let reloaded = f.repo.media_by_id(original.id).unwrap().unwrap();
-        assert_eq!(reloaded.edit.as_ref().unwrap().source_crop, Some(expected));
-        let original_pixels = image::load_from_memory(&f.provider.bytes).unwrap();
-        assert_eq!(
-            original_pixels
-                .crop_imm(expected.x, expected.y, expected.width, expected.height)
-                .to_rgb8(),
-            image::open(&final_image.path).unwrap().to_rgb8()
-        );
-        let restored = f.repo.restore_downloaded_original(original.id).unwrap();
-        assert!(restored.edit.is_none());
-        assert_eq!(restored.sha256, original.sha256);
-    }
-
-    #[test]
-    fn crop_is_local_exact_and_repeated_edits_export_current_dimensions() {
-        let mut f = imported();
-        let media = f.repo.list_media().unwrap().remove(0);
-        let original = image::open(&media.path).unwrap();
-        let cancel = AtomicBool::new(false);
-        let rect = CropRect {
-            x: 50,
-            y: 60,
-            width: 600,
-            height: 400,
-        };
-        assert!(crop_preview(&media, rect, &AtomicBool::new(true)).is_err());
-        assert!(crop_preview(
-            &media,
-            CropRect {
-                x: u32::MAX,
-                ..rect
-            },
-            &cancel
-        )
-        .is_err());
-        let preview = crop_preview(&media, rect, &cancel).unwrap();
-        assert_eq!(
-            image::open(&preview.image).unwrap().to_rgba8(),
-            original.crop_imm(50, 60, 600, 400).to_rgba8()
-        );
-        assert_eq!(hash(&media.path).unwrap(), media.sha256);
-        let edited = f.repo.commit_repair(media.id, &preview).unwrap();
-        assert_eq!(edited.dimensions(), (600, 400));
-        assert_eq!(edited.post, media.post);
-        assert_eq!(edited.id, media.id);
-        assert_eq!(edited.edit.as_ref().unwrap().crop, Some(rect));
-        assert!(edited.edit.as_ref().unwrap().mask.as_os_str().is_empty());
-        assert!(f.repo.commit_repair(media.id, &preview).is_err());
-        let repair = synthetic(&edited);
-        let repaired = f.repo.commit_repair(media.id, &repair).unwrap();
-        assert_eq!(repaired.dimensions(), (600, 400));
-        let preview = crop_preview(
-            &repaired,
-            CropRect {
-                x: 5,
-                y: 6,
-                width: 300,
-                height: 200,
-            },
-            &cancel,
-        )
-        .unwrap();
-        let cropped = f.repo.commit_repair(media.id, &preview).unwrap();
-        assert_eq!(cropped.dimensions(), (300, 200));
-        assert_eq!(
-            cropped.edit.as_ref().unwrap().source_crop,
-            Some(CropRect {
-                x: 55,
-                y: 66,
-                width: 300,
-                height: 200
-            })
-        );
-        assert_eq!(cropped.edit.as_ref().unwrap().source_sha256, media.sha256);
-        f.repo.set_media_keep(media.id, true).unwrap();
-        f.repo
-            .write_artifact(&cropped, "caption", "A cropped scene.", "test", "complete")
-            .unwrap();
-        let mut job = f.repo.new_workflow("export", vec![media.id]).unwrap();
-        job.mode = "caption".into();
-        let destination = f.directory.path().join("export");
-        crate::export::run(&mut f.repo, &mut job, &destination, &cancel, |_| {}).unwrap();
-        let directory = destination.join(format!("media_{}", media.id));
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&fs::read(directory.join("manifest.json")).unwrap()).unwrap();
-        assert_eq!(
-            manifest["current_dimensions"],
-            serde_json::json!([300, 200])
-        );
-        assert_eq!(manifest["source"]["image_width"], 800);
-    }
-    #[test]
-    fn crop_recovery_finishes_confirmed_file_and_dimensions_after_database_failure() {
-        let mut f = imported();
-        f.repo.recover_desktop_repairs().unwrap();
-        let media = f.repo.list_media().unwrap().remove(0);
-        let preview = crop_preview(
-            &media,
-            CropRect {
-                x: 20,
-                y: 30,
-                width: 300,
-                height: 500,
-            },
-            &AtomicBool::new(false),
-        )
-        .unwrap();
-        f.repo.connection.execute_batch("CREATE TRIGGER fail_crop BEFORE UPDATE OF metadata ON media BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;").unwrap();
-        assert!(f.repo.commit_repair(media.id, &preview).is_err());
-        f.repo
-            .connection
-            .execute_batch("DROP TRIGGER fail_crop;")
-            .unwrap();
-        // A hot startup must consume the audited pending-intent boundary and
-        // must not reapply the crop after its next cursor step.
-        f.repo.recover_desktop_repairs().unwrap();
-        f.repo.recover_desktop_repairs().unwrap();
-        let edited = f.repo.list_media().unwrap().remove(0);
-        assert_eq!(edited.dimensions(), (300, 500));
-        assert_eq!(
-            image::open(&edited.path).unwrap().dimensions(),
-            edited.dimensions()
-        );
-        assert_eq!(hash(&edited.path).unwrap(), edited.sha256);
-        assert_eq!(edited.post, media.post);
-    }
-    #[test]
-    fn repair_cursor_retries_temporarily_offline_media_after_cold_and_warm_open() {
-        for warm in [false, true] {
-            let mut f = imported();
-            if warm {
-                f.repo.recover_desktop_repairs().unwrap();
-            }
-            let media = f.repo.list_media().unwrap().remove(0);
-            let preview = crop_preview(
-                &media,
-                CropRect {
-                    x: 20,
-                    y: 30,
-                    width: 300,
-                    height: 500,
-                },
-                &AtomicBool::new(false),
-            )
-            .unwrap();
-            f.repo
-                .connection
-                .execute_batch(
-                    "CREATE TRIGGER fail_crop BEFORE UPDATE OF metadata ON media
-                 BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;",
-                )
-                .unwrap();
-            assert!(f.repo.commit_repair(media.id, &preview).is_err());
-            f.repo
-                .connection
-                .execute_batch("DROP TRIGGER fail_crop;")
-                .unwrap();
-            drop(preview);
-
-            let directory = media.path.parent().unwrap();
-            let journal = directory.join(".repair-journal.json");
-            assert!(journal.is_file());
-            let offline = f.directory.path().join("unmounted");
-            fs::rename(directory, &offline).unwrap();
-            f.repo.recover_desktop_repairs().unwrap();
-            assert_eq!(
-                f.repo.media_by_id(media.id).unwrap().unwrap().sha256,
-                media.sha256
-            );
-            fs::rename(&offline, directory).unwrap();
-            f.repo.recover_desktop_repairs().unwrap();
-            f.repo.recover_desktop_repairs().unwrap();
-            assert!(
-                !journal.exists(),
-                "recovery skipped a pending journal (warm={warm})"
-            );
-            let current = f.repo.media_by_id(media.id).unwrap().unwrap();
-            assert_eq!(current.dimensions(), (300, 500));
-            assert_eq!(hash(&current.path).unwrap(), current.sha256);
-            let count: i64 = f
-                .repo
-                .connection
-                .query_row(
-                    "SELECT count(*) FROM audit_log WHERE action='crop_commit'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(count, 1);
-        }
-    }
-
-    #[test]
-    fn cancellation_stale_preview_and_confirmed_edit_preserve_source_text_and_identity() {
-        let mut f = imported();
-        let media = f.repo.list_media().unwrap().remove(0);
-        let raw = fs::read(media.path.with_extension("raw_tags.txt")).unwrap();
-        let tags = f.repo.list_artifacts().unwrap()[0].content.clone();
-        let original = fs::read(&media.path).unwrap();
-        let cancelled = synthetic(&media);
-        let temp = cancelled.directory.path().to_owned();
-        drop(cancelled);
-        assert!(!temp.exists());
-        assert_eq!(fs::read(&media.path).unwrap(), original);
-        let mut stale = synthetic(&media);
-        stale.parent_sha256 = "stale".into();
-        assert!(f.repo.commit_repair(media.id, &stale).is_err());
-        assert_eq!(fs::read(&media.path).unwrap(), original);
-        let preview = synthetic(&media);
-        let edited = f.repo.commit_repair(media.id, &preview).unwrap();
-        assert_eq!(edited.path, media.path);
-        assert_eq!(edited.post, media.post);
-        assert_eq!(edited.collections, media.collections);
-        assert_ne!(edited.sha256, media.sha256);
-        assert_eq!(edited.edit.as_ref().unwrap().source_sha256, media.sha256);
-        assert_eq!(hash(&edited.path).unwrap(), edited.sha256);
-        assert_eq!(
-            fs::read(media.path.with_extension("raw_tags.txt")).unwrap(),
-            raw
-        );
-        assert_eq!(f.repo.list_artifacts().unwrap()[0].content, tags);
-        assert_eq!(f.repo.list_media().unwrap().len(), 1);
-        f.repo.recover_repairs().unwrap();
-        let preview = synthetic(&edited);
-        let next = f.repo.commit_repair(media.id, &preview).unwrap();
-        assert_eq!(next.edit.unwrap().source_sha256, media.sha256);
-        assert!(!media
-            .path
-            .parent()
-            .unwrap()
-            .join(".repair-journal.json")
-            .exists());
-    }
-    #[test]
-    fn edited_jpeg_webp_and_png_save_lossless_png_with_matching_paths_and_exports() {
-        for (extension, format) in [
-            ("jpg", ImageFormat::Jpeg),
-            ("webp", ImageFormat::WebP),
-            ("png", ImageFormat::Png),
-        ] {
-            let mut f = crate::workflow_tests::fixture();
-            let image = image::load_from_memory(&f.provider.bytes)
-                .unwrap()
-                .to_rgb8();
-            let mut bytes = std::io::Cursor::new(Vec::new());
-            image::DynamicImage::ImageRgb8(image)
-                .write_to(&mut bytes, format)
-                .unwrap();
-            f.provider.bytes = bytes.into_inner();
-            f.post.md5 = format!("{:x}", md5::Md5::digest(&f.provider.bytes));
-            f.post.file_ext = extension.into();
-            f.post.file_size = f.provider.bytes.len() as u64;
-            f.repo
-                .import(
-                    &f.post,
-                    &f.directory.path().join("library"),
-                    f.collection,
-                    800,
-                    &AtomicBool::new(false),
-                    &f.provider,
-                )
-                .unwrap();
-            let media = f.repo.list_media().unwrap().remove(0);
-            let original_bytes = fs::read(&media.path).unwrap();
-            let preview = synthetic(&media);
-            let edited = f.repo.commit_repair(media.id, &preview).unwrap();
-            assert_eq!(
-                image::guess_format(&fs::read(&edited.path).unwrap()).unwrap(),
-                ImageFormat::Png
-            );
-            assert_eq!(edited.current_extension(), "png");
-            assert_eq!(edited.post, media.post);
-            assert_eq!(
-                image::open(&edited.path).unwrap().to_rgba8(),
-                image::open(&preview.image).unwrap().to_rgba8()
-            );
-            let restored = f.repo.restore_last_edit(media.id).unwrap();
-            assert_eq!(restored.path, media.path);
-            assert_eq!(fs::read(&restored.path).unwrap(), original_bytes);
-            let preview = synthetic(&restored);
-            let edited = f.repo.commit_repair(media.id, &preview).unwrap();
-            assert_eq!(image::open(&edited.path).unwrap().dimensions(), (800, 800));
-            let cropped = crop_preview(
-                &edited,
-                CropRect {
-                    x: 50,
-                    y: 60,
-                    width: 600,
-                    height: 400,
-                },
-                &AtomicBool::new(false),
-            )
-            .unwrap();
-            let edited = f.repo.commit_repair(media.id, &cropped).unwrap();
-            assert_eq!(
-                image::guess_format(&fs::read(&edited.path).unwrap()).unwrap(),
-                ImageFormat::Png
-            );
-            assert_eq!(image::open(&edited.path).unwrap().dimensions(), (600, 400));
-            assert_eq!(
-                image::open(&edited.path).unwrap().to_rgba8(),
-                image::open(&cropped.image).unwrap().to_rgba8()
-            );
-            f.repo.set_media_keep(edited.id, true).unwrap();
-            f.repo
-                .write_artifact(&edited, "caption", "A test image.", "test", "complete")
-                .unwrap();
-            let mut job = f.repo.new_workflow("export", vec![edited.id]).unwrap();
-            job.mode = "caption".into();
-            job.export_layout = "flat".into();
-            let output = f.directory.path().join("png-export");
-            crate::export::run(
-                &mut f.repo,
-                &mut job,
-                &output,
-                &AtomicBool::new(false),
-                |_| {},
-            )
-            .unwrap();
-            assert_eq!(
-                fs::read(output.join(format!("media_{}.png", edited.id))).unwrap(),
-                fs::read(&edited.path).unwrap()
-            );
-            assert!(!output.join(format!("media_{}.jpg", edited.id)).exists());
-            let downloaded = f
-                .repo
-                .redownload_original(edited.id, &f.provider, &AtomicBool::new(false))
-                .unwrap();
-            assert_eq!(downloaded.path, media.path);
-            assert_eq!(fs::read(downloaded.path).unwrap(), original_bytes);
-        }
-    }
-
-    #[test]
-    fn legacy_jpeg_crop_rebuild_uses_verified_original_and_safely_migrates_flat_export() {
-        let mut f = crate::workflow_tests::fixture();
-        let mut bytes = std::io::Cursor::new(Vec::new());
-        image::load_from_memory(&f.provider.bytes)
-            .unwrap()
-            .write_to(&mut bytes, ImageFormat::Jpeg)
-            .unwrap();
-        f.provider.bytes = bytes.into_inner();
-        f.post.file_ext = "jpg".into();
-        f.post.file_size = f.provider.bytes.len() as u64;
-        f.post.md5 = format!("{:x}", md5::Md5::digest(&f.provider.bytes));
-        let cancel = AtomicBool::new(false);
-        f.repo
-            .import(
-                &f.post,
-                &f.directory.path().join("library"),
-                f.collection,
-                800,
-                &cancel,
-                &f.provider,
-            )
-            .unwrap();
-        let original = f.repo.list_media().unwrap().remove(0);
-        let crop = CropRect {
-            x: 16,
-            y: 16,
-            width: 768,
-            height: 768,
-        };
-        let preview = training_crop_preview(&original, crop, 2048, &cancel).unwrap();
-        let mut legacy = f.repo.commit_repair(original.id, &preview).unwrap();
-        let png_path = legacy.path.clone();
-        let mut lossy = std::io::Cursor::new(Vec::new());
-        image::open(&png_path)
-            .unwrap()
-            .write_to(&mut lossy, ImageFormat::Jpeg)
-            .unwrap();
-        fs::write(&original.path, lossy.get_ref()).unwrap();
-        fs::remove_file(&png_path).unwrap();
-        legacy.path = original.path.clone();
-        legacy.sha256 = hash(&legacy.path).unwrap();
-        legacy.edit.as_mut().unwrap().output_sha256 = legacy.sha256.clone();
-        f.repo
-            .connection
-            .execute(
-                "UPDATE media SET metadata=?2 WHERE id=?1",
-                params![legacy.id, serde_json::to_string(&legacy).unwrap()],
-            )
-            .unwrap();
-        f.repo.set_media_keep(legacy.id, true).unwrap();
-        f.repo
-            .write_artifact(&legacy, "caption", "A test crop.", "test", "complete")
-            .unwrap();
-        let export = f.directory.path().join("export");
-        let mut job = f.repo.new_workflow("export", vec![legacy.id]).unwrap();
-        job.mode = "caption".into();
-        job.export_layout = "flat".into();
-        crate::export::run(&mut f.repo, &mut job, &export, &cancel, |_| {}).unwrap();
-        let backup = f.directory.path().join("repair-backup");
-        assert_eq!(
-            f.repo.repair_jpeg_crops_as_png(&backup, false).unwrap()[0].state,
-            "ready"
-        );
-        assert_eq!(hash(&legacy.path).unwrap(), legacy.sha256);
-        assert_eq!(
-            f.repo.repair_jpeg_crops_as_png(&backup, true).unwrap()[0].state,
-            "rebuilt"
-        );
-        let rebuilt = f.repo.list_media().unwrap().remove(0);
-        assert_eq!(rebuilt.current_extension(), "png");
-        assert!(rebuilt.keep);
-        assert_eq!(rebuilt.post, original.post);
-        assert_eq!(
-            image::open(&rebuilt.path).unwrap().to_rgba8(),
-            image::open(&preview.image).unwrap().to_rgba8()
-        );
-        assert_eq!(
-            fs::read(backup.join(format!("media_{}/before.jpg", legacy.id))).unwrap(),
-            lossy.into_inner()
-        );
-        assert!(backup.join("catalog-before.sqlite3").is_file());
-        job.cursor = 0;
-        crate::export::run(&mut f.repo, &mut job, &export, &cancel, |_| {}).unwrap();
-        assert!(!export.join(format!("media_{}.jpg", legacy.id)).exists());
-        assert_eq!(
-            fs::read(export.join(format!("media_{}.png", legacy.id))).unwrap(),
-            fs::read(&rebuilt.path).unwrap()
-        );
-        assert!(!export.join(".bdm-manifests/replaced-images").exists());
-        assert!(f
-            .repo
-            .repair_jpeg_crops_as_png(&backup, false)
-            .unwrap()
-            .is_empty());
-    }
-
-    #[test]
-    fn verified_original_rebuild_restores_native_crop_pixels_above_2048_without_resizing() {
-        let mut f = crate::workflow_tests::fixture();
-        let mut encoded = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(3000, 2500, |x, y| {
-            image::Rgb([(x % 251) as u8, (y % 251) as u8, ((x + y) % 251) as u8])
-        }))
-        .write_to(&mut encoded, ImageFormat::Jpeg)
-        .unwrap();
-        f.provider.bytes = encoded.into_inner();
-        f.post.image_width = 3000;
-        f.post.image_height = 2500;
-        f.post.file_ext = "jpg".into();
-        f.post.file_size = f.provider.bytes.len() as u64;
-        f.post.md5 = format!("{:x}", md5::Md5::digest(&f.provider.bytes));
-        let cancel = AtomicBool::new(false);
-        f.repo
-            .import(
-                &f.post,
-                &f.directory.path().join("library"),
-                f.collection,
-                800,
-                &cancel,
-                &f.provider,
-            )
-            .unwrap();
-        let original = f.repo.list_media().unwrap().remove(0);
-        let crop = CropRect {
-            x: 37,
-            y: 53,
-            width: 2880,
-            height: 2304,
-        };
-        let small = training_crop_preview(&original, crop, 1024, &cancel).unwrap();
-        let old = f.repo.commit_repair(original.id, &small).unwrap();
-        assert!(old.dimensions().0 < crop.width);
-        let downloads = f.directory.path().join("fresh");
-        let fresh = downloads.join(format!("media_{}/original.jpg", old.id));
-        fs::create_dir_all(fresh.parent().unwrap()).unwrap();
-        fs::write(&fresh, b"not the original").unwrap();
-        let backup = f.directory.path().join("native-rebuild");
-        assert_eq!(
-            f.repo
-                .rebuild_native_crops_from_originals(&backup, false, &downloads)
-                .unwrap()[0]
-                .state,
-            "unchanged"
-        );
-        assert_eq!(hash(&old.path).unwrap(), old.sha256);
-        fs::write(&fresh, &f.provider.bytes).unwrap();
-        assert_eq!(
-            f.repo
-                .rebuild_native_crops_from_originals(&backup, true, &downloads)
-                .unwrap()[0]
-                .state,
-            "rebuilt"
-        );
-        let native = f.repo.list_media().unwrap().remove(0);
-        assert_eq!(native.dimensions(), (2880, 2304));
-        assert!(
-            native
-                .edit
-                .as_ref()
-                .unwrap()
-                .training
-                .as_ref()
-                .unwrap()
-                .native
-        );
-        let expected = image::load_from_memory(&f.provider.bytes)
-            .unwrap()
-            .crop_imm(crop.x, crop.y, crop.width, crop.height);
-        assert_eq!(
-            image::open(&native.path).unwrap().to_rgba8(),
-            expected.to_rgba8()
-        );
-        assert_eq!(native.post, original.post);
-        assert_eq!(
-            hash(&backup.join(format!("media_{}/before.png", old.id))).unwrap(),
-            old.sha256
-        );
-    }
-
-    #[test]
-    fn png_path_transition_recovers_after_catalog_failure_without_touching_source_jpeg() {
-        let mut f = crate::workflow_tests::fixture();
-        let mut encoded = std::io::Cursor::new(Vec::new());
-        image::load_from_memory(&f.provider.bytes)
-            .unwrap()
-            .write_to(&mut encoded, ImageFormat::Jpeg)
-            .unwrap();
-        f.provider.bytes = encoded.into_inner();
-        f.post.file_ext = "jpg".into();
-        f.post.md5 = format!("{:x}", md5::Md5::digest(&f.provider.bytes));
-        f.post.file_size = f.provider.bytes.len() as u64;
-        f.repo
-            .import(
-                &f.post,
-                &f.directory.path().join("library"),
-                f.collection,
-                800,
-                &AtomicBool::new(false),
-                &f.provider,
-            )
-            .unwrap();
-        let media = f.repo.list_media().unwrap().remove(0);
-        let preview = synthetic(&media);
-        f.repo.connection.execute_batch("CREATE TRIGGER fail_png BEFORE UPDATE OF metadata ON media BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;").unwrap();
-        assert!(f.repo.commit_repair(media.id, &preview).is_err());
-        assert_eq!(hash(&media.path).unwrap(), media.sha256);
-        f.repo
-            .connection
-            .execute_batch("DROP TRIGGER fail_png;")
-            .unwrap();
-        f.repo.recover_repairs().unwrap();
-        let edited = f.repo.list_media().unwrap().remove(0);
-        assert_eq!(edited.current_extension(), "png");
-        assert_eq!(
-            image::open(&edited.path).unwrap().to_rgba8(),
-            image::open(&preview.image).unwrap().to_rgba8()
-        );
-        assert!(!media.path.exists());
-        assert_eq!(
-            hash(
-                &edited
-                    .edit
-                    .as_ref()
-                    .unwrap()
-                    .source_archive
-                    .as_ref()
-                    .unwrap()
-                    .path
-            )
-            .unwrap(),
-            media.sha256
-        );
-    }
-
-    #[test]
-    fn occupied_repair_slots_abort_without_touching_original_or_prior_files() {
-        let mut f = imported();
-        let media = f.repo.list_media().unwrap().remove(0);
-        let directory = media.path.parent().unwrap();
-        let thumb = fs::read(&media.thumbnail).unwrap();
-        let preview = synthetic(&media);
-        let sibling = f.directory.path().join("unrelated.txt");
-        let prior = b"unrelated text, not an edit";
-        fs::write(&sibling, prior).unwrap();
-        let slots = [
-            ".repair-output",
-            ".repair-thumbnail",
-            ".repair-mask",
-            ".repair-journal.json",
-        ];
-        for name in slots {
-            let occupied = directory.join(name);
-            fs::hard_link(&sibling, &occupied).unwrap();
-            let result = f.repo.commit_repair(media.id, &preview);
-            assert!(
-                matches!(result, Err(IngestError::StorageDetails(ref msg)) if msg.contains("未覆盖"))
-            );
-            assert_eq!(fs::read(&sibling).unwrap(), prior);
-            assert_eq!(fs::read(&occupied).unwrap(), prior);
-            assert_eq!(hash(&media.path).unwrap(), media.sha256);
-            assert_eq!(fs::read(&media.thumbnail).unwrap(), thumb);
-            assert_eq!(f.repo.list_media().unwrap(), vec![media.clone()]);
-            for other in slots.into_iter().filter(|slot| *slot != name) {
-                assert!(!directory.join(other).try_exists().unwrap());
-            }
-            fs::remove_file(occupied).unwrap();
-        }
-        let edited = f.repo.commit_repair(media.id, &preview).unwrap();
-        assert_ne!(edited.sha256, media.sha256);
-        assert_eq!(hash(&edited.path).unwrap(), edited.sha256);
-        assert_eq!(fs::read(&sibling).unwrap(), prior);
-        for name in slots {
-            assert!(!directory.join(name).try_exists().unwrap());
-        }
-    }
-
-    #[test]
-    fn failed_audit_releases_only_uncommitted_parts_and_the_edit_can_retry() {
-        let mut f = imported();
-        let media = f.repo.list_media().unwrap().remove(0);
-        let preview = synthetic(&media);
-        let directory = media.path.parent().unwrap();
-        f.repo
-            .connection
-            .execute_batch(
-                "CREATE TRIGGER fail_pending BEFORE INSERT ON audit_log
-             WHEN NEW.action='inpainting_commit_pending'
-             BEGIN SELECT RAISE(ABORT,'synthetic audit failure'); END;",
-            )
-            .unwrap();
-        assert!(f.repo.commit_repair(media.id, &preview).is_err());
-        assert_eq!(hash(&media.path).unwrap(), media.sha256);
-        assert_eq!(f.repo.list_media().unwrap(), vec![media.clone()]);
-        for name in [
-            ".repair-output",
-            ".repair-thumbnail",
-            ".repair-mask",
-            ".repair-journal.json",
-        ] {
-            assert!(!directory.join(name).try_exists().unwrap());
-        }
-        f.repo
-            .connection
-            .execute_batch("DROP TRIGGER fail_pending;")
-            .unwrap();
-        let saved = f.repo.commit_repair(media.id, &preview).unwrap();
-        assert_eq!(hash(&saved.path).unwrap(), saved.sha256);
-        let restore = directory.join(".restore-output");
-        let restore_thumb = directory.join(".restore-thumbnail");
-        fs::write(&restore, b"prior").unwrap();
-        fs::write(&restore_thumb, b"prior thumb").unwrap();
-        let restored = f.repo.restore_downloaded_original(media.id).unwrap();
-        assert_eq!(hash(&restored.path).unwrap(), media.sha256);
-        assert_eq!(fs::read(restore).unwrap(), b"prior");
-        assert_eq!(fs::read(restore_thumb).unwrap(), b"prior thumb");
-    }
-
-    #[test]
-    fn failure_cleanup_does_not_remove_changed_uncommitted_parts() {
-        let root = tempfile::tempdir().unwrap();
-        let slot = root.path().join(".repair-mask");
-        let mut staging = RepairStaging::default();
-        staging.add(&slot, b"first").unwrap();
-        fs::write(&slot, b"later").unwrap();
-        drop(staging);
-        assert_eq!(fs::read(&slot).unwrap(), b"later");
-    }
-
-    #[test]
-    fn confirmed_edit_recovers_after_file_replacement_before_catalog_commit() {
-        let mut f = imported();
-        let media = f.repo.list_media().unwrap().remove(0);
-        let preview = synthetic(&media);
-        f.repo.connection.execute_batch("CREATE TRIGGER fail_edit BEFORE UPDATE OF metadata ON media BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;").unwrap();
-        assert!(f.repo.commit_repair(media.id, &preview).is_err());
-        assert!(media
-            .path
-            .parent()
-            .unwrap()
-            .join(".repair-journal.json")
-            .is_file());
-        f.repo
-            .connection
-            .execute_batch("DROP TRIGGER fail_edit;")
-            .unwrap();
-        f.repo.recover_repairs().unwrap();
-        let edited = f.repo.list_media().unwrap().remove(0);
-        assert_eq!(hash(&edited.path).unwrap(), edited.sha256);
-        assert!(edited.edit.is_some());
-        assert!(!media
-            .path
-            .parent()
-            .unwrap()
-            .join(".repair-journal.json")
-            .exists());
-    }
-    #[test]
-    #[ignore = "Runs installed Anime LaMa locally on a synthetic image; no image upload"]
-    fn native_anime_lama_preview_preserves_unmasked_pixels_and_current_file() {
-        let f = imported();
-        let media = f.repo.list_media().unwrap().remove(0);
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let bytes = fs::read(&media.path).unwrap();
-        let started = std::time::Instant::now();
-        let preview = preview(
-            &root,
-            &media,
-            "anime-lama",
-            vec![MaskRegion::Rectangle {
-                start: [100.0, 100.0],
-                end: [150.0, 140.0],
-            }],
-            &AtomicBool::new(false),
-        )
-        .unwrap();
-        let output = image::open(&preview.image).unwrap().to_rgba8();
-        let original = image::open(&media.path).unwrap().to_rgba8();
-        assert_eq!(output.dimensions(), original.dimensions());
-        assert_eq!(fs::read(&media.path).unwrap(), bytes);
-        for (x, y, p) in original.enumerate_pixels() {
-            if !(100..150).contains(&x) || !(100..140).contains(&y) {
-                assert_eq!(output.get_pixel(x, y), p);
-            }
-        }
-        assert!(original
-            .enumerate_pixels()
-            .any(|(x, y, p)| output.get_pixel(x, y) != p));
-        println!(
-            "Real Anime LaMa preview completed in {:?}",
-            started.elapsed()
-        );
-        let started = std::time::Instant::now();
-        let brush = MaskRegion::Brush {
-            points: (0..240)
-                .map(|i| {
-                    let angle = i as f32 * std::f32::consts::TAU / 239.0;
-                    [630.0 + 40.0 * angle.cos(), 640.0 + 55.0 * angle.sin()]
-                })
-                .collect(),
-            radius: 2.0,
-        };
-        let preview = super::preview(
-            &root,
-            &media,
-            "anime-lama",
-            vec![brush.clone()],
-            &AtomicBool::new(false),
-        )
-        .unwrap();
-        let output = image::open(&preview.image).unwrap().to_rgba8();
-        assert_eq!(fs::read(&media.path).unwrap(), bytes);
-        for (x, y, p) in original.enumerate_pixels() {
-            if !brush.contains(x as f32 + 0.5, y as f32 + 0.5) {
-                assert_eq!(output.get_pixel(x, y), p);
-            }
-        }
-        assert!(original
-            .enumerate_pixels()
-            .any(|(x, y, p)| output.get_pixel(x, y) != p));
-        println!(
-            "Real Anime LaMa long-brush preview completed in {:?}",
-            started.elapsed()
-        );
-    }
-
-    #[test]
-    #[ignore = "Measures full-resolution brush mask generation on synthetic pixels"]
-    fn long_brush_mask_benchmark() {
-        let regions = [MaskRegion::Brush {
-            points: (0..240)
-                .map(|i| {
-                    let angle = i as f32 * std::f32::consts::TAU / 239.0;
-                    [820.0 + 85.0 * angle.cos(), 800.0 + 110.0 * angle.sin()]
-                })
-                .collect(),
-            radius: 2.0,
-        }];
-        let cancel = AtomicBool::new(false);
-        for size in [(1024, 1024), (4000, 3000)] {
-            let started = std::time::Instant::now();
-            let selected = mask::rasterize(size.0, size.1, &regions, &cancel).unwrap();
-            println!("Bounded brush mask {size:?}: {:?}", started.elapsed());
-            assert!(selected.pixels().any(|p| p[0] > 0));
-        }
-    }
-}
 pub fn runtime(root: &Path) -> PathBuf {
     root.join(if cfg!(windows) {
         "target/analysis-runtime/Scripts/python.exe"
@@ -3247,4 +2062,1190 @@ fn cleanup_after_overwrite(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    mod deletion_hold;
+    mod redownload_identity;
+    use super::*;
+    use bdm_ports::IngestRepository;
+    fn imported() -> crate::workflow_tests::Fixture {
+        let mut f = crate::workflow_tests::fixture();
+        f.repo
+            .import(
+                &f.post,
+                &f.directory.path().join("library"),
+                f.collection,
+                800,
+                &AtomicBool::new(false),
+                &f.provider,
+            )
+            .unwrap();
+        f
+    }
+    fn synthetic(media: &StoredMedia) -> RepairPreview {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("preview.png");
+        let mask = directory.path().join("mask.png");
+        let mut image = image::open(&media.path).unwrap().to_rgba8();
+        for y in 100..120 {
+            for x in 100..140 {
+                image.put_pixel(x, y, image::Rgba([255, 0, 0, 255]));
+            }
+        }
+        image.save(&output).unwrap();
+        image::GrayImage::from_fn(image.width(), image.height(), |x, y| {
+            image::Luma([if (100..140).contains(&x) && (100..120).contains(&y) {
+                255
+            } else {
+                0
+            }])
+        })
+        .save(&mask)
+        .unwrap();
+        RepairPreview {
+            directory,
+            image: output,
+            mask,
+            parent_sha256: media.sha256.clone(),
+            model: "synthetic-test".into(),
+            regions: vec![MaskRegion::Rectangle {
+                start: [100.0, 100.0],
+                end: [140.0, 120.0],
+            }],
+            crop: None,
+            training: None,
+        }
+    }
+    mod changed_files;
+    #[test]
+    fn repeated_crops_keep_one_original_and_one_current_image_and_restore_full_download() {
+        for (extension, format) in [("png", ImageFormat::Png), ("jpg", ImageFormat::Jpeg)] {
+            let mut f = crate::workflow_tests::fixture();
+            let mut encoded = std::io::Cursor::new(Vec::new());
+            image::load_from_memory(&f.provider.bytes)
+                .unwrap()
+                .write_to(&mut encoded, format)
+                .unwrap();
+            f.provider.bytes = encoded.into_inner();
+            f.post.file_ext = extension.into();
+            f.post.file_size = f.provider.bytes.len() as u64;
+            f.post.md5 = format!("{:x}", md5::Md5::digest(&f.provider.bytes));
+            let cancel = AtomicBool::new(false);
+            f.repo
+                .import(
+                    &f.post,
+                    &f.directory.path().join("library"),
+                    f.collection,
+                    800,
+                    &cancel,
+                    &f.provider,
+                )
+                .unwrap();
+            let original = f.repo.list_media().unwrap().remove(0);
+            let directory = original.path.parent().unwrap();
+            let image_count = || {
+                fs::read_dir(directory)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .filter(|p| {
+                        p.file_name().unwrap() != "preview.png"
+                            && matches!(
+                                p.extension().and_then(|v| v.to_str()),
+                                Some("png" | "jpg" | "jpeg" | "webp")
+                            )
+                    })
+                    .count()
+            };
+            assert_eq!(image_count(), 1);
+            let raw_tags = fs::read(original.path.with_extension("raw_tags.txt")).unwrap();
+            let mut current = original.clone();
+            for index in 0..3 {
+                let preview = native_crop_preview(
+                    &current,
+                    CropRect {
+                        x: if index == 0 { 16 } else { 0 },
+                        y: if index == 0 { 16 } else { 0 },
+                        width: 768,
+                        height: 768,
+                    },
+                    &cancel,
+                )
+                .unwrap();
+                current = f.repo.commit_repair(original.id, &preview).unwrap();
+                assert_eq!(image_count(), 2);
+                assert!(!directory.join(".edit-source").exists());
+                let archive = current
+                    .edit
+                    .as_ref()
+                    .unwrap()
+                    .source_archive
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(fs::read(&archive.path).unwrap(), f.provider.bytes);
+                assert_eq!(
+                    image::open(&current.path).unwrap().to_rgba8(),
+                    image::open(&preview.image).unwrap().to_rgba8()
+                );
+            }
+            let restored = f.repo.restore_downloaded_original(original.id).unwrap();
+            assert_eq!(restored.path, original.path);
+            assert!(restored.edit.is_none());
+            assert_eq!(fs::read(&restored.path).unwrap(), f.provider.bytes);
+            assert_eq!(image_count(), 1);
+            assert_eq!(
+                fs::read(restored.path.with_extension("raw_tags.txt")).unwrap(),
+                raw_tags
+            );
+            let preview = native_crop_preview(
+                &restored,
+                CropRect {
+                    x: 16,
+                    y: 16,
+                    width: 768,
+                    height: 768,
+                },
+                &cancel,
+            )
+            .unwrap();
+            f.repo.commit_repair(original.id, &preview).unwrap();
+            assert_eq!(image_count(), 2);
+        }
+    }
+    #[test]
+    fn training_crop_keeps_download_bytes_roundtrips_restore_and_exports_matching_config() {
+        let mut f = crate::workflow_tests::fixture();
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            2000,
+            1600,
+            image::Rgb([30, 80, 150]),
+        ))
+        .write_to(&mut encoded, ImageFormat::Png)
+        .unwrap();
+        f.provider.bytes = encoded.into_inner();
+        f.post.image_width = 2000;
+        f.post.image_height = 1600;
+        f.post.file_size = f.provider.bytes.len() as u64;
+        f.post.md5 = format!("{:x}", md5::Md5::digest(&f.provider.bytes));
+        let cancel = AtomicBool::new(false);
+        f.repo
+            .import(
+                &f.post,
+                &f.directory.path().join("library"),
+                f.collection,
+                800,
+                &cancel,
+                &f.provider,
+            )
+            .unwrap();
+        let media = f.repo.list_media().unwrap().remove(0);
+        let original = fs::read(&media.path).unwrap();
+        let raw = fs::read(media.path.with_extension("raw_tags.txt")).unwrap();
+        let preview = training_crop_preview(
+            &media,
+            CropRect {
+                x: 100,
+                y: 100,
+                width: 1600,
+                height: 1280,
+            },
+            1024,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(
+            image::open(&preview.image).unwrap().dimensions(),
+            (1120, 896)
+        );
+        let first = f.repo.commit_repair(media.id, &preview).unwrap();
+        let archive = first
+            .edit
+            .as_ref()
+            .unwrap()
+            .source_archive
+            .as_ref()
+            .unwrap();
+        assert!(archive.downloaded_original);
+        assert_eq!(fs::read(&archive.path).unwrap(), original);
+        assert_eq!(first.post, media.post);
+        assert_eq!(
+            fs::read(first.path.with_extension("raw_tags.txt")).unwrap(),
+            raw
+        );
+        let preview = training_crop_preview(
+            &first,
+            CropRect {
+                x: 0,
+                y: 0,
+                width: 1120,
+                height: 896,
+            },
+            768,
+            &cancel,
+        )
+        .unwrap();
+        let second = f.repo.commit_repair(media.id, &preview).unwrap();
+        assert_eq!(
+            second.edit.as_ref().unwrap().source_archive.as_ref(),
+            Some(archive)
+        );
+        assert!(f.repo.restore_last_edit(media.id).is_err());
+        let restored = f.repo.restore_downloaded_original(media.id).unwrap();
+        assert_eq!(restored.dimensions(), media.dimensions());
+        assert!(restored.edit.is_none());
+        assert_eq!(fs::read(&restored.path).unwrap(), original);
+        let preview = training_crop_preview(
+            &restored,
+            CropRect {
+                x: 100,
+                y: 100,
+                width: 1600,
+                height: 1280,
+            },
+            1024,
+            &cancel,
+        )
+        .unwrap();
+        let restored = f.repo.commit_repair(media.id, &preview).unwrap();
+        f.repo.set_media_keep(media.id, true).unwrap();
+        f.repo
+            .write_artifact(
+                &restored,
+                "caption",
+                "A blue training image.",
+                "test",
+                "complete",
+            )
+            .unwrap();
+        let mut job = f.repo.new_workflow("export", vec![media.id]).unwrap();
+        job.mode = "caption".into();
+        job.export_layout = "flat".into();
+        let destination = f.directory.path().join("training-export");
+        crate::export::run(&mut f.repo, &mut job, &destination, &cancel, |_| {}).unwrap();
+        let config = fs::read_to_string(destination.join("dataset.toml")).unwrap();
+        assert!(config.contains("resolution = [1024, 1024]"));
+        assert!(config.contains("bucket_no_upscale = true"));
+        assert!(config.contains("bucket_reso_steps = 32"));
+        assert_eq!(
+            image::image_dimensions(destination.join(format!("media_{}.png", media.id))).unwrap(),
+            (1120, 896)
+        );
+        let manual = format!("{config}\n# user modification\n");
+        fs::write(destination.join("dataset.toml"), &manual).unwrap();
+        let mut repeated = f.repo.new_workflow("export", vec![media.id]).unwrap();
+        repeated.mode = "caption".into();
+        repeated.export_layout = "flat".into();
+        assert!(
+            crate::export::run(&mut f.repo, &mut repeated, &destination, &cancel, |_| {}).is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("dataset.toml")).unwrap(),
+            manual
+        );
+    }
+
+    #[test]
+    fn redownload_restores_originals_without_retaining_old_edit_images() {
+        for crop in [false, true] {
+            let mut f = imported();
+            let media = f.repo.list_media().unwrap().remove(0);
+            let original = fs::read(&media.path).unwrap();
+            let raw_tags = fs::read(media.path.with_extension("raw_tags.txt")).unwrap();
+            let preview = if crop {
+                crop_preview(
+                    &media,
+                    CropRect {
+                        x: 5,
+                        y: 6,
+                        width: 300,
+                        height: 200,
+                    },
+                    &AtomicBool::new(false),
+                )
+                .unwrap()
+            } else {
+                synthetic(&media)
+            };
+            let edited = f.repo.commit_repair(media.id, &preview).unwrap();
+            assert_ne!(fs::read(&edited.path).unwrap(), original);
+            let restored = f
+                .repo
+                .redownload_original(media.id, &f.provider, &AtomicBool::new(false))
+                .unwrap();
+            assert_eq!(restored, media);
+            assert_eq!(f.repo.list_media().unwrap()[0], restored);
+            assert_eq!(fs::read(&restored.path).unwrap(), original);
+            assert_eq!(
+                image::open(&restored.path).unwrap().dimensions(),
+                restored.dimensions()
+            );
+            assert_eq!(
+                fs::read(restored.path.with_extension("raw_tags.txt")).unwrap(),
+                raw_tags
+            );
+            let backups: Vec<_> = fs::read_dir(restored.path.parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(".redownload-backup-")
+                })
+                .collect();
+            assert!(backups.is_empty());
+            f.repo.recover_repairs().unwrap();
+            assert_eq!(f.repo.list_media().unwrap()[0], restored);
+        }
+    }
+
+    #[test]
+    fn redownload_rejects_invalid_source_without_replacing_edited_file() {
+        let mut f = imported();
+        let media = f.repo.list_media().unwrap().remove(0);
+        let edited = f.repo.commit_repair(media.id, &synthetic(&media)).unwrap();
+        let bytes = fs::read(&edited.path).unwrap();
+        let thumbnail = fs::read(&edited.thumbnail).unwrap();
+        f.provider.bytes[0] ^= 1;
+        assert!(matches!(
+            f.repo
+                .redownload_original(media.id, &f.provider, &AtomicBool::new(false)),
+            Err(IngestError::Integrity)
+        ));
+        assert_eq!(f.repo.list_media().unwrap()[0], edited);
+        assert_eq!(fs::read(&edited.path).unwrap(), bytes);
+        assert_eq!(fs::read(&edited.thumbnail).unwrap(), thumbnail);
+    }
+    #[test]
+    fn nested_native_crop_offsets_include_alignment_and_skip_unknown_history() {
+        let mut f = imported();
+        let original = f.repo.list_media().unwrap().remove(0);
+        let cancel = AtomicBool::new(false);
+        let first = CropRect {
+            x: 3,
+            y: 5,
+            width: 793,
+            height: 791,
+        };
+        let p1 = native_crop_preview(&original, first, &cancel).unwrap();
+        let first_saved = f.repo.commit_repair(original.id, &p1).unwrap();
+        assert_eq!(first_saved.dimensions(), (768, 768));
+        let second = CropRect {
+            x: 5,
+            y: 11,
+            width: 733,
+            height: 710,
+        };
+        let p2 = crop_preview(&first_saved, second, &cancel).unwrap();
+        let mut legacy = serde_json::to_value(&first_saved).unwrap();
+        legacy["edit"]
+            .as_object_mut()
+            .unwrap()
+            .remove("source_crop");
+        let legacy: StoredMedia = serde_json::from_value(legacy).unwrap();
+        assert!(source_crop(&legacy, &p2).is_none());
+        let mut invalid = first_saved.clone();
+        invalid
+            .edit
+            .as_mut()
+            .unwrap()
+            .source_crop
+            .as_mut()
+            .unwrap()
+            .x = u32::MAX;
+        assert!(source_crop(&invalid, &p2).is_none());
+
+        let final_image = f.repo.commit_repair(original.id, &p2).unwrap();
+        let expected = CropRect {
+            x: 20,
+            y: 27,
+            width: 733,
+            height: 710,
+        };
+        assert_eq!(
+            final_image.edit.as_ref().unwrap().source_crop,
+            Some(expected)
+        );
+        let reloaded = f.repo.media_by_id(original.id).unwrap().unwrap();
+        assert_eq!(reloaded.edit.as_ref().unwrap().source_crop, Some(expected));
+        let original_pixels = image::load_from_memory(&f.provider.bytes).unwrap();
+        assert_eq!(
+            original_pixels
+                .crop_imm(expected.x, expected.y, expected.width, expected.height)
+                .to_rgb8(),
+            image::open(&final_image.path).unwrap().to_rgb8()
+        );
+        let restored = f.repo.restore_downloaded_original(original.id).unwrap();
+        assert!(restored.edit.is_none());
+        assert_eq!(restored.sha256, original.sha256);
+    }
+
+    #[test]
+    fn crop_is_local_exact_and_repeated_edits_export_current_dimensions() {
+        let mut f = imported();
+        let media = f.repo.list_media().unwrap().remove(0);
+        let original = image::open(&media.path).unwrap();
+        let cancel = AtomicBool::new(false);
+        let rect = CropRect {
+            x: 50,
+            y: 60,
+            width: 600,
+            height: 400,
+        };
+        assert!(crop_preview(&media, rect, &AtomicBool::new(true)).is_err());
+        assert!(crop_preview(
+            &media,
+            CropRect {
+                x: u32::MAX,
+                ..rect
+            },
+            &cancel
+        )
+        .is_err());
+        let preview = crop_preview(&media, rect, &cancel).unwrap();
+        assert_eq!(
+            image::open(&preview.image).unwrap().to_rgba8(),
+            original.crop_imm(50, 60, 600, 400).to_rgba8()
+        );
+        assert_eq!(hash(&media.path).unwrap(), media.sha256);
+        let edited = f.repo.commit_repair(media.id, &preview).unwrap();
+        assert_eq!(edited.dimensions(), (600, 400));
+        assert_eq!(edited.post, media.post);
+        assert_eq!(edited.id, media.id);
+        assert_eq!(edited.edit.as_ref().unwrap().crop, Some(rect));
+        assert!(edited.edit.as_ref().unwrap().mask.as_os_str().is_empty());
+        assert!(f.repo.commit_repair(media.id, &preview).is_err());
+        let repair = synthetic(&edited);
+        let repaired = f.repo.commit_repair(media.id, &repair).unwrap();
+        assert_eq!(repaired.dimensions(), (600, 400));
+        let preview = crop_preview(
+            &repaired,
+            CropRect {
+                x: 5,
+                y: 6,
+                width: 300,
+                height: 200,
+            },
+            &cancel,
+        )
+        .unwrap();
+        let cropped = f.repo.commit_repair(media.id, &preview).unwrap();
+        assert_eq!(cropped.dimensions(), (300, 200));
+        assert_eq!(
+            cropped.edit.as_ref().unwrap().source_crop,
+            Some(CropRect {
+                x: 55,
+                y: 66,
+                width: 300,
+                height: 200
+            })
+        );
+        assert_eq!(cropped.edit.as_ref().unwrap().source_sha256, media.sha256);
+        f.repo.set_media_keep(media.id, true).unwrap();
+        f.repo
+            .write_artifact(&cropped, "caption", "A cropped scene.", "test", "complete")
+            .unwrap();
+        let mut job = f.repo.new_workflow("export", vec![media.id]).unwrap();
+        job.mode = "caption".into();
+        let destination = f.directory.path().join("export");
+        crate::export::run(&mut f.repo, &mut job, &destination, &cancel, |_| {}).unwrap();
+        let directory = destination.join(format!("media_{}", media.id));
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(directory.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(
+            manifest["current_dimensions"],
+            serde_json::json!([300, 200])
+        );
+        assert_eq!(manifest["source"]["image_width"], 800);
+    }
+    #[test]
+    fn crop_recovery_finishes_confirmed_file_and_dimensions_after_database_failure() {
+        let mut f = imported();
+        f.repo.recover_desktop_repairs().unwrap();
+        let media = f.repo.list_media().unwrap().remove(0);
+        let preview = crop_preview(
+            &media,
+            CropRect {
+                x: 20,
+                y: 30,
+                width: 300,
+                height: 500,
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        f.repo.connection.execute_batch("CREATE TRIGGER fail_crop BEFORE UPDATE OF metadata ON media BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;").unwrap();
+        assert!(f.repo.commit_repair(media.id, &preview).is_err());
+        f.repo
+            .connection
+            .execute_batch("DROP TRIGGER fail_crop;")
+            .unwrap();
+        // A hot startup must consume the audited pending-intent boundary and
+        // must not reapply the crop after its next cursor step.
+        f.repo.recover_desktop_repairs().unwrap();
+        f.repo.recover_desktop_repairs().unwrap();
+        let edited = f.repo.list_media().unwrap().remove(0);
+        assert_eq!(edited.dimensions(), (300, 500));
+        assert_eq!(
+            image::open(&edited.path).unwrap().dimensions(),
+            edited.dimensions()
+        );
+        assert_eq!(hash(&edited.path).unwrap(), edited.sha256);
+        assert_eq!(edited.post, media.post);
+    }
+    #[test]
+    fn repair_cursor_retries_temporarily_offline_media_after_cold_and_warm_open() {
+        for warm in [false, true] {
+            let mut f = imported();
+            if warm {
+                f.repo.recover_desktop_repairs().unwrap();
+            }
+            let media = f.repo.list_media().unwrap().remove(0);
+            let preview = crop_preview(
+                &media,
+                CropRect {
+                    x: 20,
+                    y: 30,
+                    width: 300,
+                    height: 500,
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            f.repo
+                .connection
+                .execute_batch(
+                    "CREATE TRIGGER fail_crop BEFORE UPDATE OF metadata ON media
+                 BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;",
+                )
+                .unwrap();
+            assert!(f.repo.commit_repair(media.id, &preview).is_err());
+            f.repo
+                .connection
+                .execute_batch("DROP TRIGGER fail_crop;")
+                .unwrap();
+            drop(preview);
+
+            let directory = media.path.parent().unwrap();
+            let journal = directory.join(".repair-journal.json");
+            assert!(journal.is_file());
+            let offline = f.directory.path().join("unmounted");
+            fs::rename(directory, &offline).unwrap();
+            f.repo.recover_desktop_repairs().unwrap();
+            assert_eq!(
+                f.repo.media_by_id(media.id).unwrap().unwrap().sha256,
+                media.sha256
+            );
+            fs::rename(&offline, directory).unwrap();
+            f.repo.recover_desktop_repairs().unwrap();
+            f.repo.recover_desktop_repairs().unwrap();
+            assert!(
+                !journal.exists(),
+                "recovery skipped a pending journal (warm={warm})"
+            );
+            let current = f.repo.media_by_id(media.id).unwrap().unwrap();
+            assert_eq!(current.dimensions(), (300, 500));
+            assert_eq!(hash(&current.path).unwrap(), current.sha256);
+            let count: i64 = f
+                .repo
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM audit_log WHERE action='crop_commit'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+    }
+
+    #[test]
+    fn cancellation_stale_preview_and_confirmed_edit_preserve_source_text_and_identity() {
+        let mut f = imported();
+        let media = f.repo.list_media().unwrap().remove(0);
+        let raw = fs::read(media.path.with_extension("raw_tags.txt")).unwrap();
+        let tags = f.repo.list_artifacts().unwrap()[0].content.clone();
+        let original = fs::read(&media.path).unwrap();
+        let cancelled = synthetic(&media);
+        let temp = cancelled.directory.path().to_owned();
+        drop(cancelled);
+        assert!(!temp.exists());
+        assert_eq!(fs::read(&media.path).unwrap(), original);
+        let mut stale = synthetic(&media);
+        stale.parent_sha256 = "stale".into();
+        assert!(f.repo.commit_repair(media.id, &stale).is_err());
+        assert_eq!(fs::read(&media.path).unwrap(), original);
+        let preview = synthetic(&media);
+        let edited = f.repo.commit_repair(media.id, &preview).unwrap();
+        assert_eq!(edited.path, media.path);
+        assert_eq!(edited.post, media.post);
+        assert_eq!(edited.collections, media.collections);
+        assert_ne!(edited.sha256, media.sha256);
+        assert_eq!(edited.edit.as_ref().unwrap().source_sha256, media.sha256);
+        assert_eq!(hash(&edited.path).unwrap(), edited.sha256);
+        assert_eq!(
+            fs::read(media.path.with_extension("raw_tags.txt")).unwrap(),
+            raw
+        );
+        assert_eq!(f.repo.list_artifacts().unwrap()[0].content, tags);
+        assert_eq!(f.repo.list_media().unwrap().len(), 1);
+        f.repo.recover_repairs().unwrap();
+        let preview = synthetic(&edited);
+        let next = f.repo.commit_repair(media.id, &preview).unwrap();
+        assert_eq!(next.edit.unwrap().source_sha256, media.sha256);
+        assert!(!media
+            .path
+            .parent()
+            .unwrap()
+            .join(".repair-journal.json")
+            .exists());
+    }
+    #[test]
+    fn edited_jpeg_webp_and_png_save_lossless_png_with_matching_paths_and_exports() {
+        for (extension, format) in [
+            ("jpg", ImageFormat::Jpeg),
+            ("webp", ImageFormat::WebP),
+            ("png", ImageFormat::Png),
+        ] {
+            let mut f = crate::workflow_tests::fixture();
+            let image = image::load_from_memory(&f.provider.bytes)
+                .unwrap()
+                .to_rgb8();
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(image)
+                .write_to(&mut bytes, format)
+                .unwrap();
+            f.provider.bytes = bytes.into_inner();
+            f.post.md5 = format!("{:x}", md5::Md5::digest(&f.provider.bytes));
+            f.post.file_ext = extension.into();
+            f.post.file_size = f.provider.bytes.len() as u64;
+            f.repo
+                .import(
+                    &f.post,
+                    &f.directory.path().join("library"),
+                    f.collection,
+                    800,
+                    &AtomicBool::new(false),
+                    &f.provider,
+                )
+                .unwrap();
+            let media = f.repo.list_media().unwrap().remove(0);
+            let original_bytes = fs::read(&media.path).unwrap();
+            let preview = synthetic(&media);
+            let edited = f.repo.commit_repair(media.id, &preview).unwrap();
+            assert_eq!(
+                image::guess_format(&fs::read(&edited.path).unwrap()).unwrap(),
+                ImageFormat::Png
+            );
+            assert_eq!(edited.current_extension(), "png");
+            assert_eq!(edited.post, media.post);
+            assert_eq!(
+                image::open(&edited.path).unwrap().to_rgba8(),
+                image::open(&preview.image).unwrap().to_rgba8()
+            );
+            let restored = f.repo.restore_last_edit(media.id).unwrap();
+            assert_eq!(restored.path, media.path);
+            assert_eq!(fs::read(&restored.path).unwrap(), original_bytes);
+            let preview = synthetic(&restored);
+            let edited = f.repo.commit_repair(media.id, &preview).unwrap();
+            assert_eq!(image::open(&edited.path).unwrap().dimensions(), (800, 800));
+            let cropped = crop_preview(
+                &edited,
+                CropRect {
+                    x: 50,
+                    y: 60,
+                    width: 600,
+                    height: 400,
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let edited = f.repo.commit_repair(media.id, &cropped).unwrap();
+            assert_eq!(
+                image::guess_format(&fs::read(&edited.path).unwrap()).unwrap(),
+                ImageFormat::Png
+            );
+            assert_eq!(image::open(&edited.path).unwrap().dimensions(), (600, 400));
+            assert_eq!(
+                image::open(&edited.path).unwrap().to_rgba8(),
+                image::open(&cropped.image).unwrap().to_rgba8()
+            );
+            f.repo.set_media_keep(edited.id, true).unwrap();
+            f.repo
+                .write_artifact(&edited, "caption", "A test image.", "test", "complete")
+                .unwrap();
+            let mut job = f.repo.new_workflow("export", vec![edited.id]).unwrap();
+            job.mode = "caption".into();
+            job.export_layout = "flat".into();
+            let output = f.directory.path().join("png-export");
+            crate::export::run(
+                &mut f.repo,
+                &mut job,
+                &output,
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read(output.join(format!("media_{}.png", edited.id))).unwrap(),
+                fs::read(&edited.path).unwrap()
+            );
+            assert!(!output.join(format!("media_{}.jpg", edited.id)).exists());
+            let downloaded = f
+                .repo
+                .redownload_original(edited.id, &f.provider, &AtomicBool::new(false))
+                .unwrap();
+            assert_eq!(downloaded.path, media.path);
+            assert_eq!(fs::read(downloaded.path).unwrap(), original_bytes);
+        }
+    }
+
+    #[test]
+    fn legacy_jpeg_crop_rebuild_uses_verified_original_and_safely_migrates_flat_export() {
+        let mut f = crate::workflow_tests::fixture();
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::load_from_memory(&f.provider.bytes)
+            .unwrap()
+            .write_to(&mut bytes, ImageFormat::Jpeg)
+            .unwrap();
+        f.provider.bytes = bytes.into_inner();
+        f.post.file_ext = "jpg".into();
+        f.post.file_size = f.provider.bytes.len() as u64;
+        f.post.md5 = format!("{:x}", md5::Md5::digest(&f.provider.bytes));
+        let cancel = AtomicBool::new(false);
+        f.repo
+            .import(
+                &f.post,
+                &f.directory.path().join("library"),
+                f.collection,
+                800,
+                &cancel,
+                &f.provider,
+            )
+            .unwrap();
+        let original = f.repo.list_media().unwrap().remove(0);
+        let crop = CropRect {
+            x: 16,
+            y: 16,
+            width: 768,
+            height: 768,
+        };
+        let preview = training_crop_preview(&original, crop, 2048, &cancel).unwrap();
+        let mut legacy = f.repo.commit_repair(original.id, &preview).unwrap();
+        let png_path = legacy.path.clone();
+        let mut lossy = std::io::Cursor::new(Vec::new());
+        image::open(&png_path)
+            .unwrap()
+            .write_to(&mut lossy, ImageFormat::Jpeg)
+            .unwrap();
+        fs::write(&original.path, lossy.get_ref()).unwrap();
+        fs::remove_file(&png_path).unwrap();
+        legacy.path = original.path.clone();
+        legacy.sha256 = hash(&legacy.path).unwrap();
+        legacy.edit.as_mut().unwrap().output_sha256 = legacy.sha256.clone();
+        f.repo
+            .connection
+            .execute(
+                "UPDATE media SET metadata=?2 WHERE id=?1",
+                params![legacy.id, serde_json::to_string(&legacy).unwrap()],
+            )
+            .unwrap();
+        f.repo.set_media_keep(legacy.id, true).unwrap();
+        f.repo
+            .write_artifact(&legacy, "caption", "A test crop.", "test", "complete")
+            .unwrap();
+        let export = f.directory.path().join("export");
+        let mut job = f.repo.new_workflow("export", vec![legacy.id]).unwrap();
+        job.mode = "caption".into();
+        job.export_layout = "flat".into();
+        crate::export::run(&mut f.repo, &mut job, &export, &cancel, |_| {}).unwrap();
+        let backup = f.directory.path().join("repair-backup");
+        assert_eq!(
+            f.repo.repair_jpeg_crops_as_png(&backup, false).unwrap()[0].state,
+            "ready"
+        );
+        assert_eq!(hash(&legacy.path).unwrap(), legacy.sha256);
+        assert_eq!(
+            f.repo.repair_jpeg_crops_as_png(&backup, true).unwrap()[0].state,
+            "rebuilt"
+        );
+        let rebuilt = f.repo.list_media().unwrap().remove(0);
+        assert_eq!(rebuilt.current_extension(), "png");
+        assert!(rebuilt.keep);
+        assert_eq!(rebuilt.post, original.post);
+        assert_eq!(
+            image::open(&rebuilt.path).unwrap().to_rgba8(),
+            image::open(&preview.image).unwrap().to_rgba8()
+        );
+        assert_eq!(
+            fs::read(backup.join(format!("media_{}/before.jpg", legacy.id))).unwrap(),
+            lossy.into_inner()
+        );
+        assert!(backup.join("catalog-before.sqlite3").is_file());
+        job.cursor = 0;
+        crate::export::run(&mut f.repo, &mut job, &export, &cancel, |_| {}).unwrap();
+        assert!(!export.join(format!("media_{}.jpg", legacy.id)).exists());
+        assert_eq!(
+            fs::read(export.join(format!("media_{}.png", legacy.id))).unwrap(),
+            fs::read(&rebuilt.path).unwrap()
+        );
+        assert!(!export.join(".bdm-manifests/replaced-images").exists());
+        assert!(f
+            .repo
+            .repair_jpeg_crops_as_png(&backup, false)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn verified_original_rebuild_restores_native_crop_pixels_above_2048_without_resizing() {
+        let mut f = crate::workflow_tests::fixture();
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(3000, 2500, |x, y| {
+            image::Rgb([(x % 251) as u8, (y % 251) as u8, ((x + y) % 251) as u8])
+        }))
+        .write_to(&mut encoded, ImageFormat::Jpeg)
+        .unwrap();
+        f.provider.bytes = encoded.into_inner();
+        f.post.image_width = 3000;
+        f.post.image_height = 2500;
+        f.post.file_ext = "jpg".into();
+        f.post.file_size = f.provider.bytes.len() as u64;
+        f.post.md5 = format!("{:x}", md5::Md5::digest(&f.provider.bytes));
+        let cancel = AtomicBool::new(false);
+        f.repo
+            .import(
+                &f.post,
+                &f.directory.path().join("library"),
+                f.collection,
+                800,
+                &cancel,
+                &f.provider,
+            )
+            .unwrap();
+        let original = f.repo.list_media().unwrap().remove(0);
+        let crop = CropRect {
+            x: 37,
+            y: 53,
+            width: 2880,
+            height: 2304,
+        };
+        let small = training_crop_preview(&original, crop, 1024, &cancel).unwrap();
+        let old = f.repo.commit_repair(original.id, &small).unwrap();
+        assert!(old.dimensions().0 < crop.width);
+        let downloads = f.directory.path().join("fresh");
+        let fresh = downloads.join(format!("media_{}/original.jpg", old.id));
+        fs::create_dir_all(fresh.parent().unwrap()).unwrap();
+        fs::write(&fresh, b"not the original").unwrap();
+        let backup = f.directory.path().join("native-rebuild");
+        assert_eq!(
+            f.repo
+                .rebuild_native_crops_from_originals(&backup, false, &downloads)
+                .unwrap()[0]
+                .state,
+            "unchanged"
+        );
+        assert_eq!(hash(&old.path).unwrap(), old.sha256);
+        fs::write(&fresh, &f.provider.bytes).unwrap();
+        assert_eq!(
+            f.repo
+                .rebuild_native_crops_from_originals(&backup, true, &downloads)
+                .unwrap()[0]
+                .state,
+            "rebuilt"
+        );
+        let native = f.repo.list_media().unwrap().remove(0);
+        assert_eq!(native.dimensions(), (2880, 2304));
+        assert!(
+            native
+                .edit
+                .as_ref()
+                .unwrap()
+                .training
+                .as_ref()
+                .unwrap()
+                .native
+        );
+        let expected = image::load_from_memory(&f.provider.bytes)
+            .unwrap()
+            .crop_imm(crop.x, crop.y, crop.width, crop.height);
+        assert_eq!(
+            image::open(&native.path).unwrap().to_rgba8(),
+            expected.to_rgba8()
+        );
+        assert_eq!(native.post, original.post);
+        assert_eq!(
+            hash(&backup.join(format!("media_{}/before.png", old.id))).unwrap(),
+            old.sha256
+        );
+    }
+
+    #[test]
+    fn png_path_transition_recovers_after_catalog_failure_without_touching_source_jpeg() {
+        let mut f = crate::workflow_tests::fixture();
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::load_from_memory(&f.provider.bytes)
+            .unwrap()
+            .write_to(&mut encoded, ImageFormat::Jpeg)
+            .unwrap();
+        f.provider.bytes = encoded.into_inner();
+        f.post.file_ext = "jpg".into();
+        f.post.md5 = format!("{:x}", md5::Md5::digest(&f.provider.bytes));
+        f.post.file_size = f.provider.bytes.len() as u64;
+        f.repo
+            .import(
+                &f.post,
+                &f.directory.path().join("library"),
+                f.collection,
+                800,
+                &AtomicBool::new(false),
+                &f.provider,
+            )
+            .unwrap();
+        let media = f.repo.list_media().unwrap().remove(0);
+        let preview = synthetic(&media);
+        f.repo.connection.execute_batch("CREATE TRIGGER fail_png BEFORE UPDATE OF metadata ON media BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;").unwrap();
+        assert!(f.repo.commit_repair(media.id, &preview).is_err());
+        assert_eq!(hash(&media.path).unwrap(), media.sha256);
+        f.repo
+            .connection
+            .execute_batch("DROP TRIGGER fail_png;")
+            .unwrap();
+        f.repo.recover_repairs().unwrap();
+        let edited = f.repo.list_media().unwrap().remove(0);
+        assert_eq!(edited.current_extension(), "png");
+        assert_eq!(
+            image::open(&edited.path).unwrap().to_rgba8(),
+            image::open(&preview.image).unwrap().to_rgba8()
+        );
+        assert!(!media.path.exists());
+        assert_eq!(
+            hash(
+                &edited
+                    .edit
+                    .as_ref()
+                    .unwrap()
+                    .source_archive
+                    .as_ref()
+                    .unwrap()
+                    .path
+            )
+            .unwrap(),
+            media.sha256
+        );
+    }
+
+    #[test]
+    fn occupied_repair_slots_abort_without_touching_original_or_prior_files() {
+        let mut f = imported();
+        let media = f.repo.list_media().unwrap().remove(0);
+        let directory = media.path.parent().unwrap();
+        let thumb = fs::read(&media.thumbnail).unwrap();
+        let preview = synthetic(&media);
+        let sibling = f.directory.path().join("unrelated.txt");
+        let prior = b"unrelated text, not an edit";
+        fs::write(&sibling, prior).unwrap();
+        let slots = [
+            ".repair-output",
+            ".repair-thumbnail",
+            ".repair-mask",
+            ".repair-journal.json",
+        ];
+        for name in slots {
+            let occupied = directory.join(name);
+            fs::hard_link(&sibling, &occupied).unwrap();
+            let result = f.repo.commit_repair(media.id, &preview);
+            assert!(
+                matches!(result, Err(IngestError::StorageDetails(ref msg)) if msg.contains("未覆盖"))
+            );
+            assert_eq!(fs::read(&sibling).unwrap(), prior);
+            assert_eq!(fs::read(&occupied).unwrap(), prior);
+            assert_eq!(hash(&media.path).unwrap(), media.sha256);
+            assert_eq!(fs::read(&media.thumbnail).unwrap(), thumb);
+            assert_eq!(f.repo.list_media().unwrap(), vec![media.clone()]);
+            for other in slots.into_iter().filter(|slot| *slot != name) {
+                assert!(!directory.join(other).try_exists().unwrap());
+            }
+            fs::remove_file(occupied).unwrap();
+        }
+        let edited = f.repo.commit_repair(media.id, &preview).unwrap();
+        assert_ne!(edited.sha256, media.sha256);
+        assert_eq!(hash(&edited.path).unwrap(), edited.sha256);
+        assert_eq!(fs::read(&sibling).unwrap(), prior);
+        for name in slots {
+            assert!(!directory.join(name).try_exists().unwrap());
+        }
+    }
+
+    #[test]
+    fn failed_audit_releases_only_uncommitted_parts_and_the_edit_can_retry() {
+        let mut f = imported();
+        let media = f.repo.list_media().unwrap().remove(0);
+        let preview = synthetic(&media);
+        let directory = media.path.parent().unwrap();
+        f.repo
+            .connection
+            .execute_batch(
+                "CREATE TRIGGER fail_pending BEFORE INSERT ON audit_log
+             WHEN NEW.action='inpainting_commit_pending'
+             BEGIN SELECT RAISE(ABORT,'synthetic audit failure'); END;",
+            )
+            .unwrap();
+        assert!(f.repo.commit_repair(media.id, &preview).is_err());
+        assert_eq!(hash(&media.path).unwrap(), media.sha256);
+        assert_eq!(f.repo.list_media().unwrap(), vec![media.clone()]);
+        for name in [
+            ".repair-output",
+            ".repair-thumbnail",
+            ".repair-mask",
+            ".repair-journal.json",
+        ] {
+            assert!(!directory.join(name).try_exists().unwrap());
+        }
+        f.repo
+            .connection
+            .execute_batch("DROP TRIGGER fail_pending;")
+            .unwrap();
+        let saved = f.repo.commit_repair(media.id, &preview).unwrap();
+        assert_eq!(hash(&saved.path).unwrap(), saved.sha256);
+        let restore = directory.join(".restore-output");
+        let restore_thumb = directory.join(".restore-thumbnail");
+        fs::write(&restore, b"prior").unwrap();
+        fs::write(&restore_thumb, b"prior thumb").unwrap();
+        let restored = f.repo.restore_downloaded_original(media.id).unwrap();
+        assert_eq!(hash(&restored.path).unwrap(), media.sha256);
+        assert_eq!(fs::read(restore).unwrap(), b"prior");
+        assert_eq!(fs::read(restore_thumb).unwrap(), b"prior thumb");
+    }
+
+    #[test]
+    fn failure_cleanup_does_not_remove_changed_uncommitted_parts() {
+        let root = tempfile::tempdir().unwrap();
+        let slot = root.path().join(".repair-mask");
+        let mut staging = RepairStaging::default();
+        staging.add(&slot, b"first").unwrap();
+        fs::write(&slot, b"later").unwrap();
+        drop(staging);
+        assert_eq!(fs::read(&slot).unwrap(), b"later");
+    }
+
+    #[test]
+    fn confirmed_edit_recovers_after_file_replacement_before_catalog_commit() {
+        let mut f = imported();
+        let media = f.repo.list_media().unwrap().remove(0);
+        let preview = synthetic(&media);
+        f.repo.connection.execute_batch("CREATE TRIGGER fail_edit BEFORE UPDATE OF metadata ON media BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;").unwrap();
+        assert!(f.repo.commit_repair(media.id, &preview).is_err());
+        assert!(media
+            .path
+            .parent()
+            .unwrap()
+            .join(".repair-journal.json")
+            .is_file());
+        f.repo
+            .connection
+            .execute_batch("DROP TRIGGER fail_edit;")
+            .unwrap();
+        f.repo.recover_repairs().unwrap();
+        let edited = f.repo.list_media().unwrap().remove(0);
+        assert_eq!(hash(&edited.path).unwrap(), edited.sha256);
+        assert!(edited.edit.is_some());
+        assert!(!media
+            .path
+            .parent()
+            .unwrap()
+            .join(".repair-journal.json")
+            .exists());
+    }
+    #[test]
+    #[ignore = "Runs installed Anime LaMa locally on a synthetic image; no image upload"]
+    fn native_anime_lama_preview_preserves_unmasked_pixels_and_current_file() {
+        let f = imported();
+        let media = f.repo.list_media().unwrap().remove(0);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let bytes = fs::read(&media.path).unwrap();
+        let started = std::time::Instant::now();
+        let preview = preview(
+            &root,
+            &media,
+            "anime-lama",
+            vec![MaskRegion::Rectangle {
+                start: [100.0, 100.0],
+                end: [150.0, 140.0],
+            }],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let output = image::open(&preview.image).unwrap().to_rgba8();
+        let original = image::open(&media.path).unwrap().to_rgba8();
+        assert_eq!(output.dimensions(), original.dimensions());
+        assert_eq!(fs::read(&media.path).unwrap(), bytes);
+        for (x, y, p) in original.enumerate_pixels() {
+            if !(100..150).contains(&x) || !(100..140).contains(&y) {
+                assert_eq!(output.get_pixel(x, y), p);
+            }
+        }
+        assert!(original
+            .enumerate_pixels()
+            .any(|(x, y, p)| output.get_pixel(x, y) != p));
+        println!(
+            "Real Anime LaMa preview completed in {:?}",
+            started.elapsed()
+        );
+        let started = std::time::Instant::now();
+        let brush = MaskRegion::Brush {
+            points: (0..240)
+                .map(|i| {
+                    let angle = i as f32 * std::f32::consts::TAU / 239.0;
+                    [630.0 + 40.0 * angle.cos(), 640.0 + 55.0 * angle.sin()]
+                })
+                .collect(),
+            radius: 2.0,
+        };
+        let preview = super::preview(
+            &root,
+            &media,
+            "anime-lama",
+            vec![brush.clone()],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let output = image::open(&preview.image).unwrap().to_rgba8();
+        assert_eq!(fs::read(&media.path).unwrap(), bytes);
+        for (x, y, p) in original.enumerate_pixels() {
+            if !brush.contains(x as f32 + 0.5, y as f32 + 0.5) {
+                assert_eq!(output.get_pixel(x, y), p);
+            }
+        }
+        assert!(original
+            .enumerate_pixels()
+            .any(|(x, y, p)| output.get_pixel(x, y) != p));
+        println!(
+            "Real Anime LaMa long-brush preview completed in {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    #[ignore = "Measures full-resolution brush mask generation on synthetic pixels"]
+    fn long_brush_mask_benchmark() {
+        let regions = [MaskRegion::Brush {
+            points: (0..240)
+                .map(|i| {
+                    let angle = i as f32 * std::f32::consts::TAU / 239.0;
+                    [820.0 + 85.0 * angle.cos(), 800.0 + 110.0 * angle.sin()]
+                })
+                .collect(),
+            radius: 2.0,
+        }];
+        let cancel = AtomicBool::new(false);
+        for size in [(1024, 1024), (4000, 3000)] {
+            let started = std::time::Instant::now();
+            let selected = mask::rasterize(size.0, size.1, &regions, &cancel).unwrap();
+            println!("Bounded brush mask {size:?}: {:?}", started.elapsed());
+            assert!(selected.pixels().any(|p| p[0] > 0));
+        }
+    }
 }

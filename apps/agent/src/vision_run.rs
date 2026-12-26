@@ -646,10 +646,10 @@ pub(super) fn run(
     let summary = json!({"event":"summary","ok":ok,"reason":reason,"source":"local_bridge",
         "dispatched":stats.offered,"accepted_receipts":stats.accepted,
         "completed_items":stats.completed,"host_failures":stats.host_failed,"rejected_responses":stats.rejected,
-        "host_failure_rate":(reported>0).then(||stats.host_failed as f64 / reported as f64),
+        "host_failure_rate":(reported>0).then_some(stats.host_failed as f64 / reported as f64),
         "unconfirmed":stats.offered-stats.accepted-stats.host_failed-stats.rejected,"prefetched":stats.prefetched,
         "peak_in_flight":stats.in_flight_peak,"preparation_ms":stats.prepared_ms,
-        "wall_ms":wall.as_millis(),"accepted_steps_per_hour":(stats.accepted>0 && !wall.is_zero()).then(||stats.accepted as f64*3600.0/wall.as_secs_f64()),
-        "average_response_and_write_ms":(stats.accepted>0).then(||stats.round_trip_ms as f64/stats.accepted as f64)});
+        "wall_ms":wall.as_millis(),"accepted_steps_per_hour":(stats.accepted>0 && !wall.is_zero()).then_some(stats.accepted as f64*3600.0/wall.as_secs_f64()),
+        "average_response_and_write_ms":(stats.accepted>0).then_some(stats.round_trip_ms as f64/stats.accepted as f64)});
     Ok(runner.pipe.write(summary, None).is_ok() && ok)
 }

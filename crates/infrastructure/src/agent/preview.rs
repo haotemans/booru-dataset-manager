@@ -52,43 +52,6 @@ mod large_webp_tests;
 #[cfg(test)]
 mod persistent_tests;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn entry(bytes: Arc<[u8]>) -> Cached {
-        Cached {
-            image: ServiceImage {
-                bytes,
-                mime_type: "image/png",
-            },
-            native: (1, 1),
-            display: (1, 1),
-            sha256: String::new(),
-            token: String::new(),
-            facts: Value::Null,
-        }
-    }
-    #[test]
-    fn cache_evicts_old_entries_and_stays_within_encoded_memory_budget() {
-        let mut cache = Cache::default();
-        for i in 0..MAX_ENTRIES {
-            cache.insert(i.to_string(), entry(Arc::from([0_u8; 16])));
-        }
-        assert!(cache.get("0").is_some());
-        cache.insert("new".into(), entry(Arc::from([0_u8; 16])));
-        assert_eq!(cache.entries.len(), MAX_ENTRIES);
-        assert!(cache.get("1").is_none());
-        assert!(cache.get("0").is_some());
-        let bytes: Arc<[u8]> = Arc::from(vec![0; 4 * 1024 * 1024]);
-        for i in 0..12 {
-            cache.insert(format!("large-{i}"), entry(bytes.clone()));
-            assert!(cache.bytes <= cache.max_bytes);
-            assert!(cache.entries.len() <= MAX_ENTRIES);
-        }
-        assert!(cache.get("large-0").is_none());
-        assert!(cache.get("large-11").is_some());
-    }
-}
 impl Default for PreviewOptions {
     fn default() -> Self {
         Self {
@@ -470,4 +433,42 @@ fn prepare_sized(
         tier: "render",
         stats: cache.stats,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn entry(bytes: Arc<[u8]>) -> Cached {
+        Cached {
+            image: ServiceImage {
+                bytes,
+                mime_type: "image/png",
+            },
+            native: (1, 1),
+            display: (1, 1),
+            sha256: String::new(),
+            token: String::new(),
+            facts: Value::Null,
+        }
+    }
+    #[test]
+    fn cache_evicts_old_entries_and_stays_within_encoded_memory_budget() {
+        let mut cache = Cache::default();
+        for i in 0..MAX_ENTRIES {
+            cache.insert(i.to_string(), entry(Arc::from([0_u8; 16])));
+        }
+        assert!(cache.get("0").is_some());
+        cache.insert("new".into(), entry(Arc::from([0_u8; 16])));
+        assert_eq!(cache.entries.len(), MAX_ENTRIES);
+        assert!(cache.get("1").is_none());
+        assert!(cache.get("0").is_some());
+        let bytes: Arc<[u8]> = Arc::from(vec![0; 4 * 1024 * 1024]);
+        for i in 0..12 {
+            cache.insert(format!("large-{i}"), entry(bytes.clone()));
+            assert!(cache.bytes <= cache.max_bytes);
+            assert!(cache.entries.len() <= MAX_ENTRIES);
+        }
+        assert!(cache.get("large-0").is_none());
+        assert!(cache.get("large-11").is_some());
+    }
 }

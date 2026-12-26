@@ -16,428 +16,6 @@ use std::{
     },
 };
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use bdm_domain::ingest::SourcePost;
-
-    #[test]
-    fn review_defaults_to_thumbnail_and_original_requires_explicit_loading() {
-        let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), false, None);
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("original.png");
-        let thumbnail = directory.path().join("thumbnail.png");
-        image::RgbImage::from_pixel(80, 60, image::Rgb([30, 60, 90]))
-            .save(&path)
-            .unwrap();
-        image::RgbImage::from_pixel(16, 12, image::Rgb([30, 60, 90]))
-            .save(&thumbnail)
-            .unwrap();
-        app.ingest.stored.insert(
-            1,
-            StoredMedia {
-                training_master: None,
-                artist_scope: Default::default(),
-                character_override: Default::default(),
-                id: 1,
-                path: path.clone(),
-                thumbnail,
-                sha256: String::new(),
-                source_sha256: String::new(),
-                collections: BTreeSet::new(),
-                keep: false,
-                minimum_short_side: 1,
-                flatten_transparency: true,
-                edit: None,
-                post: SourcePost {
-                    created_at: None,
-                    provider: bdm_domain::sources::SourceProvider::Danbooru,
-                    id: 100,
-                    md5: String::new(),
-                    file_url: None,
-                    file_ext: "png".into(),
-                    file_size: 1,
-                    image_width: 80,
-                    image_height: 60,
-                    tag_string: String::new(),
-                    tag_string_artist: String::new(),
-                    tag_string_character: String::new(),
-                    tag_string_general: String::new(),
-                    tag_string_copyright: String::new(),
-                    tag_string_meta: String::new(),
-                    rating: "g".into(),
-                    is_deleted: false,
-                },
-            },
-        );
-        let media = Media {
-            id: 1,
-            artist: None,
-            character: None,
-            tags: Vec::new(),
-            keep: false,
-            optimized: false,
-            caption: false,
-            width: 80,
-            height: 60,
-            rating: 1,
-        };
-        app.library.media = vec![media.clone(), Media { id: 2, ..media }];
-        let ctx = egui::Context::default();
-        crate::theme::setup(&ctx);
-        app.open_media(1);
-        for _ in 0..3 {
-            review_frame(&ctx, &mut app, Vec::new());
-        }
-        let thumbnail_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !app.ingest.textures.contains_key(&1) {
-            app.ingest.thumbnails.poll(&ctx, &mut app.ingest.textures);
-            review_frame(&ctx, &mut app, Vec::new());
-            assert!(std::time::Instant::now() < thumbnail_deadline);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(app.review_texture(&ctx, 1).is_none());
-        assert!(app.ingest.detail_requested.is_none());
-        assert!(app.ingest.detail_pending.is_none());
-        assert!(app.ingest.detail_error.is_none());
-        assert_eq!(app.ingest.textures[&1].size(), [16, 12]);
-        click_original_control(&ctx, &mut app);
-        assert_eq!(app.ingest.detail_requested, Some(1));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let texture = loop {
-            if let Some(texture) = app.review_texture(&ctx, 1) {
-                break texture;
-            }
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        };
-        assert_eq!(texture.size(), [80, 60]);
-        assert!(app.review_texture(&ctx, 2).is_none());
-        // Returning to thumbnails releases the original; polling cannot start it again.
-        click_original_control(&ctx, &mut app);
-        assert!(app.ingest.detail_texture.is_none());
-        assert!(app.review_texture(&ctx, 1).is_none());
-        assert!(app.ingest.detail_pending.is_none());
-
-        // A late decode reply is discarded when navigation changes the current image.
-        let (sender, receiver) = mpsc::channel();
-        app.ingest.detail_requested = Some(1);
-        app.ingest.detail_pending = Some((1, receiver));
-        app.dialog = Some(crate::app::Dialog::Media(2));
-        review_frame(&ctx, &mut app, Vec::new());
-        assert!(sender.send(Ok(egui::ColorImage::example())).is_err());
-        assert!(app.ingest.detail_requested.is_none());
-        assert!(app.ingest.detail_texture.is_none());
-        app.open_media(1);
-        review_frame(&ctx, &mut app, Vec::new());
-        assert!(app.ingest.detail_pending.is_none());
-
-        std::fs::write(&path, b"invalid image").unwrap();
-        assert!(app.review_texture(&ctx, 1).is_none());
-        assert!(
-            app.ingest.detail_error.is_none(),
-            "browsing must not decode even a corrupt original"
-        );
-        click_original_control(&ctx, &mut app);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while app.ingest.detail_error.is_none() {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            app.review_texture(&ctx, 1);
-        }
-        assert!(app.review_texture(&ctx, 1).is_none());
-        assert!(
-            app.ingest.detail_pending.is_none(),
-            "failed images must wait for explicit retry"
-        );
-        image::RgbImage::from_pixel(80, 60, image::Rgb([30, 60, 90]))
-            .save(&path)
-            .unwrap();
-        app.load_review_original(&ctx, 1);
-        while app.review_texture(&ctx, 1).is_none() {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        review_frame(
-            &ctx,
-            &mut app,
-            vec![egui::Event::Key {
-                key: egui::Key::Escape,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: Default::default(),
-            }],
-        );
-        assert!(app.dialog.is_none());
-        assert!(app.ingest.detail_requested.is_none());
-        assert!(app.ingest.detail_texture.is_none());
-        app.open_media(1);
-        review_frame(&ctx, &mut app, Vec::new());
-        assert!(app.review_texture(&ctx, 1).is_none());
-        assert!(app.ingest.detail_pending.is_none());
-
-        // The saved default applies once per image; a manual thumbnail override survives idle frames.
-        toggle_original_setting(&ctx, &mut app);
-        assert!(app.prefs.auto_load_review_original);
-        app.open_media(1);
-        review_frame(&ctx, &mut app, Vec::new());
-        assert_eq!(app.ingest.detail_requested, Some(1));
-        click_original_control(&ctx, &mut app);
-        for _ in 0..3 {
-            review_frame(&ctx, &mut app, Vec::new());
-        }
-        assert!(app.ingest.detail_requested.is_none());
-        assert!(app.ingest.detail_pending.is_none());
-        let mut second = app.ingest.stored[&1].clone();
-        second.id = 2;
-        app.ingest.stored.insert(2, second);
-        app.dialog = Some(crate::app::Dialog::Media(2));
-        review_frame(&ctx, &mut app, Vec::new());
-        assert_eq!(app.ingest.detail_requested, Some(2));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while app.review_texture(&ctx, 2).is_none() {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        toggle_original_setting(&ctx, &mut app);
-        assert!(!app.prefs.auto_load_review_original);
-        app.open_media(1);
-        review_frame(&ctx, &mut app, Vec::new());
-        assert!(app.ingest.detail_requested.is_none());
-        assert!(app.ingest.detail_pending.is_none());
-    }
-
-    fn toggle_original_setting(ctx: &egui::Context, app: &mut BdmApp) {
-        let frame = |app: &mut BdmApp, events| {
-            app.ingest.original_setting_button = None;
-            let _ = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        vec2(1050.0, 720.0),
-                    )),
-                    events,
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        egui::ScrollArea::vertical().show(ui, |ui| app.settings_page(ui));
-                    });
-                },
-            );
-        };
-        // Center the actual checkbox after layout. Wait for scrolling and hit testing
-        // to settle before sending a real click, independent of fonts and card height.
-        frame(app, Vec::new());
-        app.ingest.reveal_original_setting = true;
-        frame(app, Vec::new());
-        let mut last = None;
-        let pos = (0..90)
-            .find_map(|_| {
-                frame(app, Vec::new());
-                let current = app.ingest.original_setting_button;
-                let stable = current == last;
-                last = current;
-                current.filter(|_| stable).map(|rect| rect.center())
-            })
-            .expect("original image preference should be visible and enabled after scrolling");
-        for pressed in [true, false] {
-            frame(
-                app,
-                vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: Default::default(),
-                    },
-                ],
-            );
-        }
-    }
-
-    fn review_frame(ctx: &egui::Context, app: &mut BdmApp, events: Vec<egui::Event>) {
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    vec2(1050.0, 720.0),
-                )),
-                events,
-                ..Default::default()
-            },
-            |ctx| app.show_dialog(ctx),
-        );
-    }
-
-    fn click_original_control(ctx: &egui::Context, app: &mut BdmApp) {
-        let pos = app.media_review.load_original_button.unwrap().center();
-        for pressed in [true, false] {
-            review_frame(
-                ctx,
-                app,
-                vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: Default::default(),
-                    },
-                ],
-            );
-        }
-    }
-
-    #[test]
-    fn only_managed_downloads_offer_pause_and_unknown_states_have_no_action() {
-        for active in [false, true] {
-            assert_eq!(download_action(true, active, "running"), Some("暂停"));
-            assert_eq!(download_action(true, active, "queued"), Some("暂停"));
-            assert_eq!(download_action(true, active, "paused"), Some("继续"));
-            assert_eq!(download_action(true, active, "pausing"), None);
-            assert_eq!(download_action(true, active, "cancelled"), None);
-            for managed in [false, true] {
-                assert_eq!(download_action(managed, active, "unknown"), None);
-                assert_eq!(download_action(managed, active, "completed"), None);
-            }
-        }
-        assert_eq!(download_action(false, true, "running"), None);
-        assert_eq!(download_action(false, true, "cancelled"), None);
-        assert_eq!(download_action(false, false, "running"), None);
-        assert_eq!(download_action(false, false, "queued"), Some("启动"));
-        assert_eq!(download_action(false, false, "interrupted"), Some("继续"));
-        for state in ["cancelled", "deferred", "failed"] {
-            assert_eq!(download_action(false, false, state), Some("重试"));
-        }
-    }
-
-    #[test]
-    fn desktop_cancel_stops_the_batch_and_offers_retry_only_after_worker_exit() {
-        use bdm_domain::catalog::{CollectionKind, SourceTag};
-        use bdm_infrastructure::{catalog::SqliteCatalog, providers::UnavailableProvider};
-        use bdm_ports::{CatalogError, CollectionRepository, IngestError};
-
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("catalog.sqlite3");
-        let mut repo = SqliteCatalog::open(&path).unwrap();
-        let record = repo
-            .add(
-                CollectionKind::Artist,
-                &SourceTag {
-                    provider: bdm_domain::sources::SourceProvider::Danbooru,
-                    id: 1,
-                    name: "test_artist".into(),
-                    category: 1,
-                    post_count: 1,
-                },
-            )
-            .unwrap()
-            .record;
-        let mut job = repo
-            .new_job(record.id, record.name, directory.path().join("images"), 800)
-            .unwrap();
-        let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), false, None);
-        app.catalog.path = Some(path);
-        let (sender, receiver) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        app.ingest.pending = Some(receiver);
-        app.ingest.cancel = Some(cancel.clone());
-
-        let ctx = egui::Context::default();
-        crate::theme::setup(&ctx);
-        let frame = |app: &mut BdmApp, events| {
-            ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        vec2(1050.0, 720.0),
-                    )),
-                    events,
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| app.dashboard(ui));
-                },
-            )
-            .shapes
-            .into_iter()
-            .filter_map(|shape| match shape.shape {
-                egui::Shape::Text(t) => {
-                    Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.0))
-                }
-                _ => None,
-            })
-            .collect::<BTreeMap<_, _>>()
-        };
-        // A slow first source lookup need not send a progress row before cancellation.
-        frame(&mut app, vec![]);
-        let shown = frame(&mut app, vec![]);
-        assert!(!shown.contains_key("暂无进行中的任务"));
-        let pos = shown["取消本批"];
-        for pressed in [true, false] {
-            frame(
-                &mut app,
-                vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: Default::default(),
-                    },
-                ],
-            );
-        }
-        assert!(cancel.load(Ordering::Relaxed));
-        let provider = UnavailableProvider(CatalogError::Network);
-        assert_eq!(
-            bdm_application::ingest::run_with_fallback(
-                &provider,
-                &provider,
-                &mut repo,
-                &mut job,
-                &cancel,
-                |progress| sender.send(progress.clone()).unwrap()
-            ),
-            Err(IngestError::Cancelled)
-        );
-        app.poll_ingest(&ctx);
-        let waiting = frame(&mut app, vec![]);
-        assert!(waiting.contains_key("取消中"));
-        assert!(!waiting.contains_key("重试"));
-        drop(sender);
-        app.poll_ingest(&ctx);
-        let finished = frame(&mut app, vec![]);
-        assert_eq!(repo.list_jobs().unwrap()[0].state, "cancelled");
-        assert!(finished.contains_key("已取消") && finished.contains_key("重试"));
-        for absent in ["取消本批", "取消中", "暂停", "继续"] {
-            assert!(!finished.contains_key(absent), "{absent}");
-        }
-    }
-
-    #[test]
-    fn active_download_keeps_text_work_manual() {
-        let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), false, None);
-        let path =
-            std::env::temp_dir().join(format!("bdm-ingest-gate-{}.sqlite3", std::process::id()));
-        app.catalog.path = Some(path.clone());
-        let (_sender, receiver) = mpsc::channel();
-        app.ingest.pending = Some(receiver);
-        let ctx = egui::Context::default();
-        app.start_background_analysis(&ctx);
-        assert!(!app.workflow_active());
-        let error = app
-            .start_workflow(&ctx, "optimize", vec![1], None)
-            .unwrap_err();
-        assert!(error.contains("正在下载"));
-        assert!(app.workflows.jobs.is_empty());
-        std::fs::remove_file(path).unwrap();
-    }
-}
-
 // Agent-owned downloads have independent pause/resume controls. A local
 // worker only has one cancellation signal for the entire batch.
 fn download_action(managed: bool, local_active: bool, state: &str) -> Option<&'static str> {
@@ -1305,5 +883,427 @@ impl BdmApp {
             }
         });
         ui.add_space(12.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bdm_domain::ingest::SourcePost;
+
+    #[test]
+    fn review_defaults_to_thumbnail_and_original_requires_explicit_loading() {
+        let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), false, None);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("original.png");
+        let thumbnail = directory.path().join("thumbnail.png");
+        image::RgbImage::from_pixel(80, 60, image::Rgb([30, 60, 90]))
+            .save(&path)
+            .unwrap();
+        image::RgbImage::from_pixel(16, 12, image::Rgb([30, 60, 90]))
+            .save(&thumbnail)
+            .unwrap();
+        app.ingest.stored.insert(
+            1,
+            StoredMedia {
+                training_master: None,
+                artist_scope: Default::default(),
+                character_override: Default::default(),
+                id: 1,
+                path: path.clone(),
+                thumbnail,
+                sha256: String::new(),
+                source_sha256: String::new(),
+                collections: BTreeSet::new(),
+                keep: false,
+                minimum_short_side: 1,
+                flatten_transparency: true,
+                edit: None,
+                post: SourcePost {
+                    created_at: None,
+                    provider: bdm_domain::sources::SourceProvider::Danbooru,
+                    id: 100,
+                    md5: String::new(),
+                    file_url: None,
+                    file_ext: "png".into(),
+                    file_size: 1,
+                    image_width: 80,
+                    image_height: 60,
+                    tag_string: String::new(),
+                    tag_string_artist: String::new(),
+                    tag_string_character: String::new(),
+                    tag_string_general: String::new(),
+                    tag_string_copyright: String::new(),
+                    tag_string_meta: String::new(),
+                    rating: "g".into(),
+                    is_deleted: false,
+                },
+            },
+        );
+        let media = Media {
+            id: 1,
+            artist: None,
+            character: None,
+            tags: Vec::new(),
+            keep: false,
+            optimized: false,
+            caption: false,
+            width: 80,
+            height: 60,
+            rating: 1,
+        };
+        app.library.media = vec![media.clone(), Media { id: 2, ..media }];
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        app.open_media(1);
+        for _ in 0..3 {
+            review_frame(&ctx, &mut app, Vec::new());
+        }
+        let thumbnail_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !app.ingest.textures.contains_key(&1) {
+            app.ingest.thumbnails.poll(&ctx, &mut app.ingest.textures);
+            review_frame(&ctx, &mut app, Vec::new());
+            assert!(std::time::Instant::now() < thumbnail_deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.review_texture(&ctx, 1).is_none());
+        assert!(app.ingest.detail_requested.is_none());
+        assert!(app.ingest.detail_pending.is_none());
+        assert!(app.ingest.detail_error.is_none());
+        assert_eq!(app.ingest.textures[&1].size(), [16, 12]);
+        click_original_control(&ctx, &mut app);
+        assert_eq!(app.ingest.detail_requested, Some(1));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let texture = loop {
+            if let Some(texture) = app.review_texture(&ctx, 1) {
+                break texture;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(texture.size(), [80, 60]);
+        assert!(app.review_texture(&ctx, 2).is_none());
+        // Returning to thumbnails releases the original; polling cannot start it again.
+        click_original_control(&ctx, &mut app);
+        assert!(app.ingest.detail_texture.is_none());
+        assert!(app.review_texture(&ctx, 1).is_none());
+        assert!(app.ingest.detail_pending.is_none());
+
+        // A late decode reply is discarded when navigation changes the current image.
+        let (sender, receiver) = mpsc::channel();
+        app.ingest.detail_requested = Some(1);
+        app.ingest.detail_pending = Some((1, receiver));
+        app.dialog = Some(crate::app::Dialog::Media(2));
+        review_frame(&ctx, &mut app, Vec::new());
+        assert!(sender.send(Ok(egui::ColorImage::example())).is_err());
+        assert!(app.ingest.detail_requested.is_none());
+        assert!(app.ingest.detail_texture.is_none());
+        app.open_media(1);
+        review_frame(&ctx, &mut app, Vec::new());
+        assert!(app.ingest.detail_pending.is_none());
+
+        std::fs::write(&path, b"invalid image").unwrap();
+        assert!(app.review_texture(&ctx, 1).is_none());
+        assert!(
+            app.ingest.detail_error.is_none(),
+            "browsing must not decode even a corrupt original"
+        );
+        click_original_control(&ctx, &mut app);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.ingest.detail_error.is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            app.review_texture(&ctx, 1);
+        }
+        assert!(app.review_texture(&ctx, 1).is_none());
+        assert!(
+            app.ingest.detail_pending.is_none(),
+            "failed images must wait for explicit retry"
+        );
+        image::RgbImage::from_pixel(80, 60, image::Rgb([30, 60, 90]))
+            .save(&path)
+            .unwrap();
+        app.load_review_original(&ctx, 1);
+        while app.review_texture(&ctx, 1).is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        review_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(app.dialog.is_none());
+        assert!(app.ingest.detail_requested.is_none());
+        assert!(app.ingest.detail_texture.is_none());
+        app.open_media(1);
+        review_frame(&ctx, &mut app, Vec::new());
+        assert!(app.review_texture(&ctx, 1).is_none());
+        assert!(app.ingest.detail_pending.is_none());
+
+        // The saved default applies once per image; a manual thumbnail override survives idle frames.
+        toggle_original_setting(&ctx, &mut app);
+        assert!(app.prefs.auto_load_review_original);
+        app.open_media(1);
+        review_frame(&ctx, &mut app, Vec::new());
+        assert_eq!(app.ingest.detail_requested, Some(1));
+        click_original_control(&ctx, &mut app);
+        for _ in 0..3 {
+            review_frame(&ctx, &mut app, Vec::new());
+        }
+        assert!(app.ingest.detail_requested.is_none());
+        assert!(app.ingest.detail_pending.is_none());
+        let mut second = app.ingest.stored[&1].clone();
+        second.id = 2;
+        app.ingest.stored.insert(2, second);
+        app.dialog = Some(crate::app::Dialog::Media(2));
+        review_frame(&ctx, &mut app, Vec::new());
+        assert_eq!(app.ingest.detail_requested, Some(2));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.review_texture(&ctx, 2).is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        toggle_original_setting(&ctx, &mut app);
+        assert!(!app.prefs.auto_load_review_original);
+        app.open_media(1);
+        review_frame(&ctx, &mut app, Vec::new());
+        assert!(app.ingest.detail_requested.is_none());
+        assert!(app.ingest.detail_pending.is_none());
+    }
+
+    fn toggle_original_setting(ctx: &egui::Context, app: &mut BdmApp) {
+        let frame = |app: &mut BdmApp, events| {
+            app.ingest.original_setting_button = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(1050.0, 720.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| app.settings_page(ui));
+                    });
+                },
+            );
+        };
+        // Center the actual checkbox after layout. Wait for scrolling and hit testing
+        // to settle before sending a real click, independent of fonts and card height.
+        frame(app, Vec::new());
+        app.ingest.reveal_original_setting = true;
+        frame(app, Vec::new());
+        let mut last = None;
+        let pos = (0..90)
+            .find_map(|_| {
+                frame(app, Vec::new());
+                let current = app.ingest.original_setting_button;
+                let stable = current == last;
+                last = current;
+                current.filter(|_| stable).map(|rect| rect.center())
+            })
+            .expect("original image preference should be visible and enabled after scrolling");
+        for pressed in [true, false] {
+            frame(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+    }
+
+    fn review_frame(ctx: &egui::Context, app: &mut BdmApp, events: Vec<egui::Event>) {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(1050.0, 720.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.show_dialog(ctx),
+        );
+    }
+
+    fn click_original_control(ctx: &egui::Context, app: &mut BdmApp) {
+        let pos = app.media_review.load_original_button.unwrap().center();
+        for pressed in [true, false] {
+            review_frame(
+                ctx,
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn only_managed_downloads_offer_pause_and_unknown_states_have_no_action() {
+        for active in [false, true] {
+            assert_eq!(download_action(true, active, "running"), Some("暂停"));
+            assert_eq!(download_action(true, active, "queued"), Some("暂停"));
+            assert_eq!(download_action(true, active, "paused"), Some("继续"));
+            assert_eq!(download_action(true, active, "pausing"), None);
+            assert_eq!(download_action(true, active, "cancelled"), None);
+            for managed in [false, true] {
+                assert_eq!(download_action(managed, active, "unknown"), None);
+                assert_eq!(download_action(managed, active, "completed"), None);
+            }
+        }
+        assert_eq!(download_action(false, true, "running"), None);
+        assert_eq!(download_action(false, true, "cancelled"), None);
+        assert_eq!(download_action(false, false, "running"), None);
+        assert_eq!(download_action(false, false, "queued"), Some("启动"));
+        assert_eq!(download_action(false, false, "interrupted"), Some("继续"));
+        for state in ["cancelled", "deferred", "failed"] {
+            assert_eq!(download_action(false, false, state), Some("重试"));
+        }
+    }
+
+    #[test]
+    fn desktop_cancel_stops_the_batch_and_offers_retry_only_after_worker_exit() {
+        use bdm_domain::catalog::{CollectionKind, SourceTag};
+        use bdm_infrastructure::{catalog::SqliteCatalog, providers::UnavailableProvider};
+        use bdm_ports::{CatalogError, CollectionRepository, IngestError};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalog.sqlite3");
+        let mut repo = SqliteCatalog::open(&path).unwrap();
+        let record = repo
+            .add(
+                CollectionKind::Artist,
+                &SourceTag {
+                    provider: bdm_domain::sources::SourceProvider::Danbooru,
+                    id: 1,
+                    name: "test_artist".into(),
+                    category: 1,
+                    post_count: 1,
+                },
+            )
+            .unwrap()
+            .record;
+        let mut job = repo
+            .new_job(record.id, record.name, directory.path().join("images"), 800)
+            .unwrap();
+        let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), false, None);
+        app.catalog.path = Some(path);
+        let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        app.ingest.pending = Some(receiver);
+        app.ingest.cancel = Some(cancel.clone());
+
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let frame = |app: &mut BdmApp, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(1050.0, 720.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.dashboard(ui));
+                },
+            )
+            .shapes
+            .into_iter()
+            .filter_map(|shape| match shape.shape {
+                egui::Shape::Text(t) => {
+                    Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.0))
+                }
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>()
+        };
+        // A slow first source lookup need not send a progress row before cancellation.
+        frame(&mut app, vec![]);
+        let shown = frame(&mut app, vec![]);
+        assert!(!shown.contains_key("暂无进行中的任务"));
+        let pos = shown["取消本批"];
+        for pressed in [true, false] {
+            frame(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        assert!(cancel.load(Ordering::Relaxed));
+        let provider = UnavailableProvider(CatalogError::Network);
+        assert_eq!(
+            bdm_application::ingest::run_with_fallback(
+                &provider,
+                &provider,
+                &mut repo,
+                &mut job,
+                &cancel,
+                |progress| sender.send(progress.clone()).unwrap()
+            ),
+            Err(IngestError::Cancelled)
+        );
+        app.poll_ingest(&ctx);
+        let waiting = frame(&mut app, vec![]);
+        assert!(waiting.contains_key("取消中"));
+        assert!(!waiting.contains_key("重试"));
+        drop(sender);
+        app.poll_ingest(&ctx);
+        let finished = frame(&mut app, vec![]);
+        assert_eq!(repo.list_jobs().unwrap()[0].state, "cancelled");
+        assert!(finished.contains_key("已取消") && finished.contains_key("重试"));
+        for absent in ["取消本批", "取消中", "暂停", "继续"] {
+            assert!(!finished.contains_key(absent), "{absent}");
+        }
+    }
+
+    #[test]
+    fn active_download_keeps_text_work_manual() {
+        let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), false, None);
+        let path =
+            std::env::temp_dir().join(format!("bdm-ingest-gate-{}.sqlite3", std::process::id()));
+        app.catalog.path = Some(path.clone());
+        let (_sender, receiver) = mpsc::channel();
+        app.ingest.pending = Some(receiver);
+        let ctx = egui::Context::default();
+        app.start_background_analysis(&ctx);
+        assert!(!app.workflow_active());
+        let error = app
+            .start_workflow(&ctx, "optimize", vec![1], None)
+            .unwrap_err();
+        assert!(error.contains("正在下载"));
+        assert!(app.workflows.jobs.is_empty());
+        std::fs::remove_file(path).unwrap();
     }
 }
