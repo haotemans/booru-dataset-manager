@@ -433,12 +433,14 @@ impl BdmApp {
                     };
                     ui.label(hint);
                 }
-                if !busy && !state.confirming && self.similarity_review.error.is_some() {
-                    if ui.button("重新选择").clicked() {
-                        state.keep = None;
-                        state.remove.clear();
-                        self.similarity_review.error = None;
-                    }
+                if !busy
+                    && !state.confirming
+                    && self.similarity_review.error.is_some()
+                    && ui.button("重新选择").clicked()
+                {
+                    state.keep = None;
+                    state.remove.clear();
+                    self.similarity_review.error = None;
                 }
                 ui.add_enabled_ui(!busy, |ui| self.group_grid(ui, &mut state));
             });
