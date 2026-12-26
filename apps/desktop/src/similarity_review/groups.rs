@@ -182,7 +182,7 @@ impl BdmApp {
         egui::Frame::none()
             .fill(BG)
             .rounding(6.0)
-            .stroke(egui::Stroke::new(2.0, color))
+            .stroke(egui::Stroke::new(2.0_f32, color))
             .inner_margin(6.0)
             .show(ui, |ui| {
                 let size = vec2(ui.available_width(), 136.0);
