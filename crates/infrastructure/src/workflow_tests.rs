@@ -2349,6 +2349,7 @@ fn visual_review_decisions_preserve_survivor_sources_and_reject_stale_pairs() {
             second: second.id,
             phash_distance: Some(12),
             cosine: Some(0.96),
+            category: None,
             model_version: Some("fixture".into()),
             state: "pending".into(),
         };
@@ -3405,6 +3406,7 @@ mod held_deletion_safety {
             second: b.id,
             phash_distance: Some(0),
             cosine: Some(1.0),
+            category: None,
             model_version: Some("fixture".into()),
             state: "pending".into(),
         };

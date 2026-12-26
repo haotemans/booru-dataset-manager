@@ -3,12 +3,43 @@ use crate::{
     theme::*,
     widgets::*,
 };
-use bdm_domain::dedup::DuplicateCandidate;
+use bdm_domain::dedup::{DuplicateCandidate, ReviewKind};
 use eframe::egui::{self, vec2, Rect, RichText, Sense};
 use std::{
     path::PathBuf,
     sync::mpsc::{self, Receiver, TryRecvError},
 };
+
+fn category_label(kind: ReviewKind) -> &'static str {
+    match kind {
+        ReviewKind::Duplicate => "重复图",
+        ReviewKind::Variant => "差分图",
+        ReviewKind::Similar => "相似图",
+    }
+}
+
+pub(crate) fn category_tabs(
+    ui: &mut egui::Ui,
+    pairs: &[DuplicateCandidate],
+    filter: &mut Option<ReviewKind>,
+) {
+    ui.selectable_value(filter, None, format!("全部 {}", pairs.len()));
+    for kind in [
+        ReviewKind::Duplicate,
+        ReviewKind::Variant,
+        ReviewKind::Similar,
+    ] {
+        let count = pairs.iter().filter(|p| p.review_kind() == kind).count();
+        let label = format!("{} {count}", category_label(kind));
+        let tip = match kind {
+            ReviewKind::Duplicate => "画面高度一致，注意格式、分辨率与压缩损失",
+            ReviewKind::Variant => "检查局部修改、表情、服装与版本差别，可两张都保留",
+            ReviewKind::Similar => "画面相关或证据不足，需看图确认",
+        };
+        ui.selectable_value(filter, Some(kind), label)
+            .on_hover_text(tip);
+    }
+}
 
 #[derive(Default)]
 struct Original {
@@ -80,6 +111,7 @@ struct ReviewIntent {
 
 #[derive(Default)]
 pub struct SimilarityReview {
+    filter: Option<ReviewKind>,
     pair: Option<(i64, i64)>,
     hashes: Option<[String; 2]>,
     scope: Option<std::collections::BTreeSet<i64>>,
@@ -159,6 +191,7 @@ impl BdmApp {
     }
 
     pub(crate) fn open_pair_review(&mut self, pair: &DuplicateCandidate) {
+        self.similarity_review.filter = None;
         self.similarity_review.ignored = pair.state == "rejected";
         self.similarity_review.scope = Some(
             self.workflows
@@ -173,6 +206,10 @@ impl BdmApp {
     pub(crate) fn open_scoped_pair_review(&mut self, pair: &DuplicateCandidate) {
         self.similarity_review.ignored = pair.state == "rejected";
         self.similarity_review.scope = Some(self.action_ids().into_iter().collect());
+        self.similarity_review.filter = self
+            .workflows
+            .candidate_filter
+            .filter(|kind| *kind == pair.review_kind());
         self.begin_pair_review(pair);
     }
 
@@ -189,13 +226,12 @@ impl BdmApp {
     }
 
     fn review_similarity_pairs(&self) -> Vec<DuplicateCandidate> {
-        self.similarity_pairs(self.similarity_review.ignored)
+        self.similarity_pairs_in_scope(self.similarity_review.ignored)
             .into_iter()
             .filter(|pair| {
                 self.similarity_review
-                    .scope
-                    .as_ref()
-                    .is_none_or(|scope| scope.contains(&pair.first) && scope.contains(&pair.second))
+                    .filter
+                    .is_none_or(|kind| pair.review_kind() == kind)
             })
             .collect()
     }
@@ -437,9 +473,10 @@ impl BdmApp {
         }
         let mut close = false;
         let mut switch_to = None;
+        let mut filter = self.similarity_review.filter;
         let screen = crate::window_chrome::content_rect(ctx);
         let size = screen.size() - vec2(24.0, 32.0);
-        egui::Window::new("相似图审核")
+        egui::Window::new("去重审核")
             .id("similarity_review_fullscreen".into())
             .order(egui::Order::Foreground)
             .title_bar(false)
@@ -468,7 +505,10 @@ impl BdmApp {
                 }
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(header), |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("相似图审核").font(medium(17.0)));
+                        ui.label(RichText::new("去重审核").font(medium(17.0)));
+                        if let Some(pair) = &pair {
+                            badge(ui, category_label(pair.review_kind()), ACCENT);
+                        }
                         if !pairs.is_empty() {
                             badge(
                                 ui,
@@ -476,6 +516,10 @@ impl BdmApp {
                                 ACCENT,
                             );
                         }
+                        ui.add_enabled_ui(!self.similarity_review.is_saving(), |ui| {
+                            let scoped = self.similarity_pairs_in_scope(self.similarity_review.ignored);
+                            category_tabs(ui, &scoped, &mut filter);
+                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             close |= icon_button(ui, "close", "结束审核 · Esc", false).clicked();
                         });
@@ -492,10 +536,15 @@ impl BdmApp {
                             }
                         }
                         if let Some(pair) = &pair {
-                            let score = pair.cosine.filter(|v| v.is_finite()).map_or("—".into(), |v| format!("{:.1}%", v * 100.0));
+                            let score = pair.cosine.filter(|v| v.is_finite()).map_or("—".into(), |v| format!("{:.4}%", v * 100.0));
                             let distance = pair.phash_distance.map_or("—".into(), |d| d.to_string());
-                            ui.label(RichText::new(format!("相似度 {score} · pHash {distance}")).size(12.0).color(MUTED))
+                            ui.label(RichText::new(format!("DINOv3 {score} · pHash {distance}")).size(12.0).color(MUTED))
                                 .on_hover_text("相似度越高、pHash 距离越小，画面越接近；仍需检查背景、表情、服装等差异。");
+                            if pair.review_kind() == ReviewKind::Duplicate {
+                                if let Some(hint) = self.quality_hint(pair) {
+                                    ui.label(RichText::new(hint).size(12.0).color(ACCENT));
+                                }
+                            }
                         }
                     });
                 });
@@ -514,7 +563,7 @@ impl BdmApp {
                         if self.similarity_review.ignored {
                             empty(ui, "暂无已忽略项", "忽略的误报会保存在这里，随时可恢复审核", "check");
                         } else {
-                            empty(ui, "审核完成", "当前范围没有待审核候选，可切换「已忽略」重新查看", "check");
+                            empty(ui, "审核完成", "当前分类没有待审核候选，可切换「全部」或「已忽略」查看", "check");
                         }
                     });
                 }
@@ -645,7 +694,11 @@ impl BdmApp {
                 });
             });
         if let Some(ignored) = switch_to {
+            self.similarity_review.filter = None;
             self.switch_similarity_view(ignored);
+        } else if self.similarity_review.filter != filter {
+            self.similarity_review.filter = filter;
+            self.switch_similarity_view(self.similarity_review.ignored);
         }
         close
     }
@@ -660,6 +713,24 @@ impl BdmApp {
                     .is_none_or(|scope| scope.contains(&pair.first) && scope.contains(&pair.second))
             })
             .collect()
+    }
+
+    fn quality_hint(&self, pair: &DuplicateCandidate) -> Option<&'static str> {
+        let quality = |id: i64| {
+            let row = self.library.media.iter().find(|m| m.id == id as usize)?;
+            let file = &self.ingest.stored.get(&(id as usize))?.path;
+            let png = file.extension()?.to_str()?.eq_ignore_ascii_case("png");
+            Some((row.width * row.height, png))
+        };
+        let a = quality(pair.first)?;
+        let b = quality(pair.second)?;
+        match (a.0.cmp(&b.0), a.1, b.1) {
+            (std::cmp::Ordering::Greater, _, _) => Some("建议核对左图 · 分辨率更高"),
+            (std::cmp::Ordering::Less, _, _) => Some("建议核对右图 · 分辨率更高"),
+            (_, true, false) => Some("优先核对左图 · 同尺寸 PNG"),
+            (_, false, true) => Some("优先核对右图 · 同尺寸 PNG"),
+            _ => None,
+        }
     }
 
     fn comparison_image(&mut self, ui: &mut egui::Ui, panel: Rect, index: usize, id: i64) {
@@ -797,7 +868,7 @@ impl BdmApp {
                         .to_ascii_uppercase();
                     ui.label(
                         RichText::new(format!(
-                            "{} × {} · {format}",
+                            "#{id} · {} × {} · {format}",
                             dimensions.x as usize, dimensions.y as usize,
                         ))
                         .size(11.0)
@@ -824,6 +895,7 @@ mod tests {
             second,
             phash_distance: Some(12),
             cosine: Some(0.96),
+            category: None,
             model_version: Some("fixture".into()),
             state: "pending".into(),
         }
@@ -942,6 +1014,28 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn category_filters_keep_scope_and_ignore_state() {
+        let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
+        let mut duplicate = pair(1, 2);
+        duplicate.category = Some(ReviewKind::Duplicate);
+        let mut variant = pair(3, 4);
+        variant.category = Some(ReviewKind::Variant);
+        let mut ignored = pair(2, 3);
+        ignored.category = Some(ReviewKind::Variant);
+        ignored.state = "rejected".into();
+        app.workflows.candidates = vec![duplicate, variant.clone(), ignored.clone(), pair(5, 6)];
+        app.action_snapshot = vec![1, 2, 3, 4];
+        app.workflows.candidate_filter = Some(ReviewKind::Variant);
+        app.open_scoped_pair_review(&variant);
+        assert_eq!(app.review_similarity_pairs(), vec![variant]);
+        app.switch_similarity_view(true);
+        assert_eq!(app.review_similarity_pairs(), vec![ignored]);
+        app.switch_similarity_view(false);
+        app.similarity_review.filter = None;
+        assert_eq!(app.review_similarity_pairs().len(), 2);
+    }
+
     #[test]
     fn scope_and_close_preserve_candidates_and_discard_late_original_replies() {
         let ctx = egui::Context::default();

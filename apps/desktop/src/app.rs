@@ -1071,6 +1071,7 @@ impl BdmApp {
                             second: 2,
                             phash_distance: Some(1),
                             cosine: None,
+                            category: None,
                             model_version: None,
                             state: "pending".into(),
                         }];
@@ -1292,6 +1293,7 @@ impl BdmApp {
                             second: 2,
                             phash_distance: Some(12),
                             cosine: Some(0.95957),
+                            category: None,
                             model_version: Some("synthetic-capture".into()),
                             state: "pending".into(),
                         }];
@@ -1339,6 +1341,7 @@ impl BdmApp {
                             second: ids[1] as i64,
                             phash_distance: Some(12),
                             cosine: Some(0.96),
+                            category: None,
                             model_version: Some("synthetic-capture".into()),
                             state: "pending".into(),
                         };

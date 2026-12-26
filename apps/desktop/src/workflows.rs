@@ -212,6 +212,7 @@ mod tests {
             second: 2,
             phash_distance: Some(3),
             cosine: None,
+            category: None,
             model_version: None,
             state: "pending".into(),
         })
@@ -770,6 +771,7 @@ mod tests {
                 second: id,
                 phash_distance: Some(12),
                 cosine: Some(0.90 + id as f32 * 0.003),
+                category: None,
                 model_version: Some("fixture".into()),
                 state: "pending".into(),
             })
@@ -877,6 +879,7 @@ mod tests {
             second: 2,
             phash_distance: Some(12),
             cosine: Some(0.96),
+            category: None,
             model_version: Some("fixture".into()),
             state: "pending".into(),
         }];
@@ -923,6 +926,7 @@ mod tests {
             second: 2,
             phash_distance: Some(12),
             cosine: Some(0.96),
+            category: None,
             model_version: Some("fixture".into()),
             state: "pending".into(),
         }];
@@ -980,6 +984,7 @@ pub struct WorkflowSettings {
     pub export_folders: bool,
     pub export_multires: bool,
     pub candidate_page: usize,
+    pub(crate) candidate_filter: Option<bdm_domain::dedup::ReviewKind>,
     auto_analysis_waiting: bool,
     pub(crate) auto_analysis_enabled: bool,
     pub metadata_active: bool,
@@ -1828,7 +1833,7 @@ impl BdmApp {
         if self.workflows.deferred_pairs
             && !self.demo
             && !self.is_capture()
-            && ui.button("载入相似图审核记录").clicked()
+            && ui.button("载入去重审核记录").clicked()
         {
             if let Err(error) = self.load_duplicate_review() {
                 self.workflows.error = Some(error);
@@ -2008,7 +2013,7 @@ impl BdmApp {
             }
             if !pairs.is_empty() {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("相似图").strong());
+                    ui.label(RichText::new("去重候选").strong());
                     badge(ui, &pairs.len().to_string(), ACCENT);
                     if primary(ui, "看图审核").clicked() {
                         self.open_pair_review(&pairs[0]);
@@ -2732,7 +2737,18 @@ impl BdmApp {
     }
 
     pub fn candidate_review(&mut self, ui: &mut egui::Ui) {
-        let candidates = self.similarity_candidates();
+        let mut candidates = self.similarity_candidates();
+        let mut filter = self.workflows.candidate_filter;
+        ui.horizontal(|ui| {
+            crate::similarity_review::category_tabs(ui, &candidates, &mut filter);
+        });
+        if filter != self.workflows.candidate_filter {
+            self.workflows.candidate_filter = filter;
+            self.workflows.candidate_page = 0;
+        }
+        if let Some(kind) = filter {
+            candidates.retain(|pair| pair.review_kind() == kind);
+        }
         let pages = candidates.len().div_ceil(5).max(1);
         self.workflows.candidate_page = self.workflows.candidate_page.min(pages - 1);
         if candidates.is_empty() {

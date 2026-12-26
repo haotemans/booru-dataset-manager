@@ -1,5 +1,13 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewKind {
+    Duplicate,
+    Variant,
+    Similar,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DuplicateCandidate {
     pub first: i64,
@@ -7,9 +15,21 @@ pub struct DuplicateCandidate {
     pub phash_distance: Option<u32>,
     pub cosine: Option<f32>,
     pub model_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<ReviewKind>,
     pub state: String,
 }
 impl DuplicateCandidate {
+    pub fn review_kind(&self) -> ReviewKind {
+        self.category.unwrap_or_else(|| {
+            if self.dual_confirmed() {
+                ReviewKind::Duplicate
+            } else {
+                ReviewKind::Similar
+            }
+        })
+    }
+
     pub fn dual_confirmed(&self) -> bool {
         self.phash_distance.is_some_and(|d| d <= 2)
             && self
@@ -56,6 +76,7 @@ mod tests {
             second: 2,
             phash_distance: Some(2),
             cosine: None,
+            category: None,
             model_version: None,
             state: "pending".into(),
         };

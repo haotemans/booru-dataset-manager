@@ -3,7 +3,10 @@ use crate::{
     ingest::storage,
     workflows::{matches_working_file, phash, WorkflowJob},
 };
-use bdm_domain::dedup::DuplicateCandidate;
+use bdm_domain::{
+    dedup::{DuplicateCandidate, ReviewKind},
+    ingest::StoredMedia,
+};
 use bdm_ports::IngestError;
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
@@ -64,94 +67,196 @@ fn buckets(hash: u64, vector: Option<&[f32]>) -> Vec<String> {
     result
 }
 
-fn candidate_features(
-    repo: &SqliteCatalog,
-    id: i64,
-    keys: &[String],
-    review: Option<(f32, &[f32])>,
-) -> Result<Vec<(i64, String, Option<String>)>, IngestError> {
-    if let Some((threshold, vector)) = review {
-        let count: i64 = storage(repo.connection.query_row(
-            "SELECT count(*) FROM visual_features WHERE version=?1",
-            [VERSION],
-            |row| row.get(0),
-        ))?;
-        if count <= 2000 {
-            // Exact streamed retrieval for small libraries avoids hash-bucket misses on background variants.
-            let mut query = storage(repo.connection.prepare("SELECT media_id,phash,embedding FROM visual_features WHERE version=?1 AND media_id<>?2 ORDER BY media_id"))?;
-            let rows = storage(query.query_map(params![VERSION, id], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            }))?;
-            let mut matches = Vec::new();
-            for row in rows {
-                let row = storage(row)?;
-                let other_hash =
-                    u64::from_str_radix(&row.1, 16).map_err(|_| IngestError::Storage)?;
-                let other_keys = buckets(other_hash, None);
-                let hash_match = keys[..3].iter().any(|key| other_keys.contains(key));
-                let score = row
-                    .2
-                    .as_ref()
-                    .and_then(|json| serde_json::from_str::<Vec<f32>>(json).ok())
-                    .filter(|v| valid_vector(v))
-                    .map(|v| vector.iter().zip(v).map(|(a, b)| a * b).sum::<f32>());
-                if hash_match || score.is_some_and(|score| score >= threshold) {
-                    matches.push(row);
-                }
-            }
-            return Ok(matches);
-        }
+// Choose the search strategy by the requested scope, not the whole catalog.
+// Scope IDs travel as one JSON parameter to avoid SQLite's variable limit.
+const EXACT_LIMIT: usize = 8192;
+const EXACT_SCOPE: &str = "SELECT media_id,phash,embedding FROM visual_features
+    WHERE version=?1 AND media_id<>?2 AND media_id IN (SELECT value FROM json_each(?3))";
+const EXACT_ALL: &str = "SELECT media_id,phash,embedding FROM visual_features
+    WHERE version=?1 AND media_id<>?2";
+const INDEXED: &str = "SELECT media_id,phash,embedding FROM visual_features
+    WHERE version=?1 AND media_id<>?2 AND media_id IN (
+        SELECT media_id FROM visual_buckets WHERE version=?1
+        AND bucket IN (SELECT value FROM json_each(?3)))";
+
+type Hit = (i64, u32, Option<f32>);
+
+struct Search<'a> {
+    scope: Option<&'a BTreeSet<i64>>,
+    scope_json: Option<String>,
+    indexed: bool,
+    vectors: std::collections::HashMap<i64, (String, Vec<f32>)>,
+}
+
+impl<'a> Search<'a> {
+    fn new(repo: &SqliteCatalog, scope: Option<&'a BTreeSet<i64>>) -> Result<Self, IngestError> {
+        let size = match scope {
+            Some(ids) => ids.len(),
+            None => storage(repo.connection.query_row(
+                "SELECT count(*) FROM visual_features WHERE version=?1",
+                [VERSION],
+                |row| row.get::<_, usize>(0),
+            ))?,
+        };
+        let indexed = size > EXACT_LIMIT;
+        let scope_json = storage(
+            scope
+                .filter(|_| !indexed)
+                .map(serde_json::to_string)
+                .transpose(),
+        )?;
+        Ok(Self {
+            scope,
+            scope_json,
+            indexed,
+            vectors: Default::default(),
+        })
     }
-    let mut search_keys = keys.to_vec();
-    if review.is_some() {
-        for key in &keys[3..] {
-            if let Some((table, signature)) = key.split_once(':') {
-                if let Ok(signature) = signature.parse::<u16>() {
-                    for bit in 0..12 {
-                        search_keys.push(format!("{table}:{}", signature ^ (1 << bit)));
+
+    fn matches(
+        &mut self,
+        repo: &SqliteCatalog,
+        id: i64,
+        hash: u64,
+        vector: Option<&[f32]>,
+        keys: &[String],
+        threshold: Option<f32>,
+    ) -> Result<Vec<Hit>, IngestError> {
+        // No per-bucket or global ID cut. In particular, a strong pHash hit
+        // must never compete with unrelated, older vector neighbours.
+        let mut query = storage(repo.connection.prepare_cached(if self.indexed {
+            INDEXED
+        } else if self.scope_json.is_some() {
+            EXACT_SCOPE
+        } else {
+            EXACT_ALL
+        }))?;
+        let mut rows = if self.indexed {
+            let mut probes = keys.to_vec();
+            for key in &keys[3..] {
+                if let Some((table, signature)) = key.split_once(':') {
+                    if let Ok(signature) = signature.parse::<u16>() {
+                        for bit in 0..12 {
+                            probes.push(format!("{table}:{}", signature ^ (1 << bit)));
+                        }
                     }
                 }
             }
+            let json = storage(serde_json::to_string(&probes))?;
+            storage(query.query(params![VERSION, id, json]))?
+        } else if let Some(json) = &self.scope_json {
+            storage(query.query(params![VERSION, id, json]))?
+        } else {
+            storage(query.query(params![VERSION, id]))?
+        };
+        let mut hits = Vec::new();
+        while let Some(row) = storage(rows.next())? {
+            let other: i64 = storage(row.get(0))?;
+            if self.indexed && self.scope.is_some_and(|ids| !ids.contains(&other)) {
+                continue;
+            }
+            let raw_hash: String = storage(row.get(1))?;
+            let other_hash = u64::from_str_radix(&raw_hash, 16).map_err(|_| IngestError::Storage)?;
+            let distance = (hash ^ other_hash).count_ones();
+            let raw = storage(row.get_ref(2))?.as_str().ok();
+            let cosine = vector.zip(raw).and_then(|(a, json)| {
+                // Recheck the serialized value under the media lock on every
+                // pass. Concurrent edits must invalidate cached vectors.
+                if let Some((previous, b)) = self.vectors.get(&other) {
+                    if previous == json {
+                        return Some(dot(a, b));
+                    }
+                }
+                let b: Vec<f32> = serde_json::from_str(json).ok()?;
+                if !valid_vector(&b) {
+                    return None;
+                }
+                let score = dot(a, &b);
+                if self.vectors.len() < EXACT_LIMIT {
+                    self.vectors.insert(other, (json.to_owned(), b));
+                }
+                Some(score)
+            });
+            if distance <= 2
+                || cosine.is_some_and(|s| s >= threshold.unwrap_or(0.997))
+                || (threshold.is_some() && distance <= 20 && cosine.is_some_and(|s| s >= 0.94))
+            {
+                hits.push((other, distance, cosine));
+            }
         }
+        Ok(hits)
     }
-    search_keys.sort();
-    search_keys.dedup();
-    // Preserve the former per-bucket 128-candidate and global 512-candidate
-    // retrieval caps in a single SQL query. Previously each bucket issued
-    // its own SELECT and every candidate required another SELECT by media ID.
-    let placeholders = vec!["?"; search_keys.len()].join(",");
-    let sql = format!(
-        "WITH ranked AS (
-           SELECT media_id, bucket,
-                  ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY media_id DESC) AS pos
-           FROM visual_buckets
-           WHERE version=? AND bucket IN ({placeholders}) AND media_id<>?
-         ),
-         candidates AS (
-           SELECT DISTINCT media_id FROM ranked WHERE pos<=128
-           ORDER BY media_id ASC LIMIT 512
-         )
-         SELECT f.media_id, f.phash, f.embedding
-         FROM candidates AS c
-         JOIN visual_features AS f ON f.media_id=c.media_id AND f.version=?
-         ORDER BY f.media_id"
-    );
-    let mut args = Vec::<rusqlite::types::Value>::with_capacity(search_keys.len() + 3);
-    args.push(rusqlite::types::Value::Text(VERSION.into()));
-    args.extend(search_keys.into_iter().map(rusqlite::types::Value::Text));
-    args.push(rusqlite::types::Value::Integer(id));
-    args.push(rusqlite::types::Value::Text(VERSION.into()));
-    let mut query = storage(repo.connection.prepare(&sql))?;
-    let rows = storage(
-        query.query_map(rusqlite::params_from_iter(args.iter()), |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        }),
-    )?;
-    storage(rows.collect())
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| x * y)
+        .sum::<f32>()
+        .clamp(-1.0, 1.0)
+}
+
+fn changed_fraction(left: &Path, right: &Path) -> Option<f32> {
+    let preview = |path: &Path| {
+        let image = crate::ingest::open_bounded(path).ok()?;
+        let small = image.resize_exact(96, 96, image::imageops::FilterType::Triangle);
+        Some(small.to_rgb8())
+    };
+    let a = preview(left)?;
+    let b = preview(right)?;
+    let changed = a
+        .pixels()
+        .zip(b.pixels())
+        .filter(|(x, y)| (0..3).any(|c| x[c].abs_diff(y[c]) > 32))
+        .count();
+    Some(changed as f32 / (96 * 96) as f32)
+}
+
+fn classify(
+    a: &StoredMedia,
+    b: &StoredMedia,
+    distance: u32,
+    cosine: Option<f32>,
+    threshold: Option<f32>,
+) -> Option<ReviewKind> {
+    let score = cosine.unwrap_or(0.0);
+    let standard = distance <= 2 || score >= threshold.unwrap_or(0.997);
+    let related = distance <= 20 && score >= 0.94;
+    let right = &b.post.tag_string_artist;
+    let same_artist = related
+        && a.post
+            .tag_string_artist
+            .split_whitespace()
+            .any(|artist| right.split_whitespace().any(|tag| tag == artist));
+    let tagged = |media: &StoredMedia, tags: &[&str]| {
+        media
+            .post
+            .tag_string_meta
+            .split_whitespace()
+            .any(|tag| tags.contains(&tag))
+    };
+    let sets = ["variant_set", "large_variant_set"];
+    let variants = same_artist && tagged(a, &sets) && tagged(b, &sets);
+    let revisions = ["revision", "textless_version"];
+    let revision = same_artist && (tagged(a, &revisions) || tagged(b, &revisions));
+    let extra = threshold.is_some() && (variants || revision);
+    let local = same_artist && distance <= 12 && score >= 0.98;
+    if !(standard || extra || (threshold.is_some() && local)) {
+        return None;
+    }
+    if variants {
+        return Some(ReviewKind::Variant);
+    }
+    let change = changed_fraction(&a.thumbnail, &b.thumbnail);
+    if (distance <= 6 && score >= 0.997 && standard && change.is_none_or(|v| v <= 0.01))
+        || (distance <= 2 && cosine.is_none() && change.is_some_and(|v| v <= 0.01))
+    {
+        return Some(ReviewKind::Duplicate);
+    }
+    if (local || revision) && change.is_some_and(|v| (0.01..=0.35).contains(&v)) {
+        return Some(ReviewKind::Variant);
+    }
+    (standard || extra).then_some(ReviewKind::Similar)
 }
 
 fn analysis_python(executable: Option<&Path>, override_path: Option<PathBuf>) -> PathBuf {
@@ -324,6 +429,7 @@ fn run_with_phash(
     } else {
         job.analysis_scope.clone()
     };
+    let mut search = Search::new(repo, (job.kind != "dedup-auto").then_some(&scope))?;
     let model_present = root.join("model.safetensors").is_file();
     let mut worker: Option<Worker> = None;
     job.state = "running".into();
@@ -508,39 +614,22 @@ fn run_with_phash(
                 .review_similarity
                 .filter(|value| value.is_finite())
                 .map(|value| value.clamp(0.85, 1.0));
-            let features = candidate_features(repo, id, &keys, threshold.zip(vector.as_deref()))?;
-            for (other, other_hash, other_vector) in features {
-                if job.kind != "dedup-auto" && !scope.contains(&other) {
+            let hits = search.matches(repo, id, hash, vector.as_deref(), &keys, threshold)?;
+            for (other, distance, cosine) in hits {
+                let Some(other_media) = repo.media_by_id(other)? else {
                     continue;
-                }
-                let distance = (hash
-                    ^ u64::from_str_radix(&other_hash, 16).map_err(|_| IngestError::Storage)?)
-                .count_ones();
-                let cosine = if let (Some(a), Some(b)) = (&vector, other_vector) {
-                    let b: Vec<f32> = storage(serde_json::from_str(&b))?;
-                    if !valid_vector(a) || !valid_vector(&b) {
-                        None
-                    } else {
-                        Some(
-                            a.iter()
-                                .zip(b)
-                                .map(|(x, y)| x * y)
-                                .sum::<f32>()
-                                .clamp(-1.0, 1.0),
-                        )
-                    }
-                } else {
-                    None
                 };
-                if distance > 2 && !cosine.is_some_and(|s| s >= threshold.unwrap_or(0.997)) {
+                let Some(category) = classify(&media, &other_media, distance, cosine, threshold)
+                else {
                     continue;
-                }
+                };
                 let pair = DuplicateCandidate {
                     first: id.min(other),
                     second: id.max(other),
                     phash_distance: Some(distance),
                     cosine,
                     model_version: vector.as_ref().map(|_| VERSION.into()),
+                    category: Some(category),
                     state: "pending".into(),
                 };
                 let rejected = repo.candidate_rejected(pair.first, pair.second)?;
@@ -549,20 +638,15 @@ fn run_with_phash(
                 }
                 // Even two matching signals and bound embeddings are not proof of
                 // byte identity or consent. This applies equally to resumed v7 jobs.
-                if pair.dual_confirmed() {
-                    let Some(other_media) = repo.media_by_id(other)? else {
-                        continue;
-                    };
-                    if !matches_working_file(&other_media) {
-                        job.analysis_errors
-                            .entry(id)
-                            .or_default()
-                            .push(format!("Pair {id}/{other} changed; review deferred"));
-                        if !job.deferred.contains(&id) {
-                            job.deferred.push(id);
-                        }
-                        continue;
+                if pair.dual_confirmed() && !matches_working_file(&other_media) {
+                    job.analysis_errors
+                        .entry(id)
+                        .or_default()
+                        .push(format!("Pair {id}/{other} changed; review deferred"));
+                    if !job.deferred.contains(&id) {
+                        job.deferred.push(id);
                     }
+                    continue;
                 }
                 repo.save_candidate(&pair)?;
                 job.dedup_review_pairs.insert((pair.first, pair.second));
@@ -897,6 +981,73 @@ mod tests {
         valid[0] = 1.0;
         assert!(valid_vector(&valid));
     }
+    #[test]
+    fn older_candidates_cannot_crowd_out_scoped_or_indexed_matches() {
+        let f = crate::workflow_tests::fixture();
+        let db = &f.repo.connection;
+        db.execute_batch(
+            "CREATE TEMP TABLE visual_features(media_id INTEGER PRIMARY KEY,version,phash,embedding);
+             CREATE TEMP TABLE visual_buckets(media_id,version,bucket);",
+        )
+        .unwrap();
+        db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<8300)
+             INSERT INTO visual_features SELECT i,?1,'0000000000000000',NULL FROM n",
+            [VERSION],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO visual_buckets SELECT media_id,version,'p0:0' FROM visual_features",
+            [],
+        )
+        .unwrap();
+        let keys = buckets(0, None);
+        let scope = BTreeSet::from([8299, 8300]);
+        let mut scoped = Search::new(&f.repo, Some(&scope)).unwrap();
+        assert!(!scoped.indexed);
+        let hits = scoped.matches(&f.repo, 8300, 0, None, &keys, None).unwrap();
+        assert_eq!(hits, vec![(8299, 0, None)]);
+        let mut auto = Search::new(&f.repo, None).unwrap();
+        assert!(auto.indexed);
+        let hits = auto.matches(&f.repo, 8300, 0, None, &keys, None).unwrap();
+        assert_eq!(hits.len(), 8299);
+        assert!(hits.contains(&(8299, 0, None)));
+        assert!(hits.contains(&(1, 0, None)));
+    }
+
+    #[test]
+    fn cross_format_and_tagged_variants_have_separate_review_routes() {
+        let mut f = crate::workflow_tests::fixture();
+        let root = f.directory.path().join("library");
+        let cancel = AtomicBool::new(false);
+        f.repo
+            .import(&f.post, &root, f.collection, 800, &cancel, &f.provider)
+            .unwrap();
+        let mut a = f.repo.list_media().unwrap().remove(0);
+        a.post.tag_string_artist = "artist".into();
+        a.post.file_ext = "png".into();
+        let mut b = a.clone();
+        b.post.file_ext = "jpg".into();
+        let strict = Some(0.999);
+        assert_eq!(
+            classify(&a, &b, 0, Some(0.998), strict),
+            Some(ReviewKind::Duplicate)
+        );
+        assert_eq!(
+            classify(&a, &b, 16, Some(0.96), Some(0.95)),
+            Some(ReviewKind::Similar)
+        );
+        a.post.tag_string_meta = "large_variant_set".into();
+        b.post.tag_string_meta = "variant_set".into();
+        assert_eq!(
+            classify(&a, &b, 12, Some(0.946), strict),
+            Some(ReviewKind::Variant)
+        );
+        assert_eq!(classify(&a, &b, 12, Some(0.946), None), None);
+        b.post.tag_string_artist = "different".into();
+        assert_eq!(classify(&a, &b, 12, Some(0.946), strict), None);
+    }
+
     #[test]
     fn phash_distance_two_always_shares_a_retrieval_bucket() {
         let hash = 0x63af127898ac4831;

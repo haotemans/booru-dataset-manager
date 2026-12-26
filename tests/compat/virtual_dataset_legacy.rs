@@ -39,6 +39,7 @@ fn virtual_dataset_v7_legacy_reader_and_deletion_gate() {
         second: second.id,
         phash_distance: Some(1),
         cosine: Some(0.999),
+        category: None,
         model_version: Some("synthetic".into()),
         state: "pending".into(),
     };

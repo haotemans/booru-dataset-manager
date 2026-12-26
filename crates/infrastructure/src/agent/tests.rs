@@ -1012,6 +1012,7 @@ fn delete_rejected_requires_confirm_and_reject_decision_and_preserves_survivor()
             second,
             phash_distance: Some(0),
             cosine: Some(1.0),
+            category: None,
             model_version: Some("synthetic-test".into()),
             state: "pending".into(),
         })

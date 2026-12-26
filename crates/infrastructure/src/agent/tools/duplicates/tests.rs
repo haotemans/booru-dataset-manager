@@ -52,6 +52,7 @@ impl PairFixture {
             second: second.id,
             phash_distance: Some(0),
             cosine: Some(1.0),
+            category: None,
             model_version: Some("synthetic-test".into()),
             state: "pending".into(),
         };
@@ -247,6 +248,7 @@ fn scoped_lookup_ignores_unrelated_rows_and_returns_accurate_truncation() {
             second: i,
             phash_distance: None,
             cosine: None,
+            category: None,
             model_version: None,
             state: if i == 2 {
                 "rejected".into()

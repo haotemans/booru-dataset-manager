@@ -48,7 +48,7 @@ impl BdmApp {
             Dialog::Profile(_) => "API 配置",
             Dialog::ImageUpload(_) => "确认发送图片",
             Dialog::CharacterRelations => "角色关系设置",
-            Dialog::Similarity => "相似图审核",
+            Dialog::Similarity => "去重审核",
             Dialog::Media(_) => "图片审核",
             Dialog::Recycle => "回收站",
             Dialog::Delete { .. } => {
@@ -710,13 +710,11 @@ impl BdmApp {
         ui.separator();
         ui.add_space(16.0);
         if kind == "去重" {
-            ui.checkbox(
-                &mut self.prefs.similar_image_review,
-                "相似图审核",
-            ).on_hover_text("背景或内容变化列为候选，供看图审核；自动删重仍要求 pHash ≤ 2 且 DINOv3 ≥ 0.997。");
+            ui.checkbox(&mut self.prefs.similar_image_review, "补查差分和相似图")
+                .on_hover_text("同画师差分会参考版本标签和局部变化，单独筛查。仅生成候选，不自动删除。");
             ui.add_enabled_ui(self.prefs.similar_image_review, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("相似度门槛");
+                    ui.label("一般相似图门槛");
                     ui.add(
                         egui::DragValue::new(&mut self.prefs.review_similarity)
                             .range(0.85..=1.0)
