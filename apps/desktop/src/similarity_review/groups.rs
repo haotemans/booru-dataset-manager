@@ -370,8 +370,11 @@ impl BdmApp {
                         let msg = format!("保留 #{id}，永久删除 {n} 张，来源和收藏并入保留图。");
                         ui.colored_label(DANGER, msg);
                         let confirm = egui::Button::new(RichText::new("确认删除").color(BG));
-                        let ready = !self.workflow_active() && !self.ingest_active()
-                            && !self.image_editor.active() && !self.demo && !self.is_capture();
+                        let ready = !self.workflow_active()
+                            && !self.ingest_active()
+                            && !self.image_editor.active()
+                            && !self.demo
+                            && !self.is_capture();
                         submit = ui.add_enabled(ready, confirm.fill(DANGER)).clicked();
                         if !ready {
                             ui.label("等待当前任务完成后才能确认");
@@ -381,11 +384,17 @@ impl BdmApp {
                         }
                     } else {
                         let n = queue.len();
-                        if ui.add_enabled(index > 0, egui::Button::new("上一组")).clicked() {
+                        if ui
+                            .add_enabled(index > 0, egui::Button::new("上一组"))
+                            .clicked()
+                        {
                             jump = Some(index - 1);
                         }
                         ui.label(format!("{} / {n} 组", index + 1));
-                        if ui.add_enabled(index + 1 < n, egui::Button::new("下一组")).clicked() {
+                        if ui
+                            .add_enabled(index + 1 < n, egui::Button::new("下一组"))
+                            .clicked()
+                        {
                             jump = Some(index + 1);
                         }
                         ui.separator();
@@ -398,9 +407,15 @@ impl BdmApp {
                     ui.colored_label(ACCENT, message);
                 } else if !state.confirming {
                     let hint = match (state.keep, state.remove.is_empty()) {
-                        (None, _) => "点「保留此图」指定一张主图，再勾选要删除的图片。点击缩略图可查看原图。",
-                        (Some(_), true) => "第 2 步 · 逐张点「勾选删除」，或点「勾选其余」选中主图以外的全部图片。",
-                        (Some(_), false) => "第 3 步 · 点击蓝色按钮核对清单。未勾选的图片不会删除。",
+                        (None, _) => {
+                            "点「保留此图」指定一张主图，再勾选要删除的图片。点击缩略图可查看原图。"
+                        }
+                        (Some(_), true) => {
+                            "第 2 步 · 逐张点「勾选删除」，或点「勾选其余」选中主图以外的全部图片。"
+                        }
+                        (Some(_), false) => {
+                            "第 3 步 · 点击蓝色按钮核对清单。未勾选的图片不会删除。"
+                        }
                     };
                     ui.label(hint);
                 }
