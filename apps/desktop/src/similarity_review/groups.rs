@@ -76,6 +76,15 @@ impl GroupState {
         }
     }
 
+    // A bulk selection can include rows the virtualized grid has never loaded.
+    fn pending_previews(&self) -> usize {
+        self.remove
+            .iter()
+            .chain(self.keep.iter())
+            .filter(|&id| !self.hashes.contains_key(id))
+            .count()
+    }
+
     fn select_keep(&mut self, id: i64) {
         self.keep = Some(id);
         self.remove.remove(&id);
@@ -370,13 +379,18 @@ impl BdmApp {
                         let msg = format!("保留 #{id}，永久删除 {n} 张，来源和收藏并入保留图。");
                         ui.colored_label(DANGER, msg);
                         let confirm = egui::Button::new(RichText::new("确认删除").color(BG));
-                        let ready = !self.workflow_active()
+                        let missing = state.pending_previews();
+                        let ready = missing == 0
+                            && !self.workflow_active()
                             && !self.ingest_active()
                             && !self.image_editor.active()
                             && !self.demo
                             && !self.is_capture();
                         submit = ui.add_enabled(ready, confirm.fill(DANGER)).clicked();
-                        if !ready {
+                        if missing > 0 {
+                            let hint = format!("请向下滚动核对，还有 {missing} 张未加载");
+                            ui.colored_label(AMBER, hint);
+                        } else if !ready {
                             ui.label("等待当前任务完成后才能确认");
                         }
                         if ui.button("取消 · Esc").clicked() {
@@ -481,5 +495,10 @@ mod tests {
         selection.toggle(1);
         selection.toggle(3);
         assert_eq!(selection.remove, BTreeSet::from([2, 3]));
+        selection.hashes.insert(1, "keeper".into());
+        selection.hashes.insert(2, "visible".into());
+        assert_eq!(selection.pending_previews(), 1);
+        selection.hashes.insert(3, "scrolled".into());
+        assert_eq!(selection.pending_previews(), 0);
     }
 }
