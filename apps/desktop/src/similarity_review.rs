@@ -1,3 +1,5 @@
+mod groups;
+
 use crate::{
     app::{BdmApp, Dialog},
     theme::*,
@@ -111,6 +113,8 @@ struct ReviewIntent {
 
 #[derive(Default)]
 pub struct SimilarityReview {
+    group: groups::GroupState,
+    saving_group: Option<groups::Saving>,
     filter: Option<ReviewKind>,
     pair: Option<(i64, i64)>,
     hashes: Option<[String; 2]>,
@@ -141,7 +145,7 @@ impl SimilarityReview {
         self.pan = vec2(0.05, 0.0);
     }
     pub fn is_saving(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.saving_group.is_some()
     }
     pub fn release(&mut self) {
         self.originals = Default::default();
@@ -214,6 +218,7 @@ impl BdmApp {
     }
 
     fn begin_pair_review(&mut self, pair: &DuplicateCandidate) {
+        self.similarity_review.group = Default::default();
         self.similarity_review.release();
         self.similarity_review.cursor = self
             .review_similarity_pairs()
@@ -237,6 +242,7 @@ impl BdmApp {
     }
 
     pub(crate) fn poll_similarity_review(&mut self, ctx: &egui::Context) {
+        self.poll_group(ctx);
         let Some(receiver) = &self.similarity_review.pending else {
             return;
         };
@@ -290,7 +296,7 @@ impl BdmApp {
         survivor: Option<i64>,
         restore: bool,
     ) -> Result<(), String> {
-        if self.similarity_review.pending.is_some()
+        if self.similarity_review.is_saving()
             || self.workflow_active()
             || self.ingest_active()
             || self.image_editor.active()
@@ -413,6 +419,7 @@ impl BdmApp {
     }
 
     fn switch_similarity_view(&mut self, ignored: bool) {
+        self.similarity_review.group = Default::default();
         self.similarity_review.release();
         self.similarity_review.ignored = ignored;
         self.similarity_review.cursor = 0;
@@ -439,6 +446,21 @@ impl BdmApp {
             .similarity_review
             .cursor
             .min(pairs.len().saturating_sub(1));
+        let queue = groups::groups(&pairs);
+        let current = queue
+            .iter()
+            .position(|g| g.edges.contains(&self.similarity_review.cursor));
+        let grouped = current
+            .filter(|&i| queue[i].members.len() > 2 && !self.similarity_review.ignored);
+        if let Some(index) = grouped {
+            let state = &self.similarity_review.group;
+            if !state.single || state.members != queue[index].members {
+                self.similarity_review.release();
+                return self.show_group(ctx, &pairs, &queue, index);
+            }
+        } else {
+            self.similarity_review.group = Default::default();
+        }
         let pair = pairs.get(self.similarity_review.cursor).cloned();
         if let Some(pair) = &pair {
             if let Err(error) = self.cache_rows(&[pair.first as usize, pair.second as usize]) {
@@ -519,6 +541,9 @@ impl BdmApp {
                         ui.add_enabled_ui(!self.similarity_review.is_saving(), |ui| {
                             let scoped = self.similarity_pairs_in_scope(self.similarity_review.ignored);
                             category_tabs(ui, &scoped, &mut filter);
+                            if grouped.is_some() && ui.button("返回整组").clicked() {
+                                self.similarity_review.group.single = false;
+                            }
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             close |= icon_button(ui, "close", "结束审核 · Esc", false).clicked();
@@ -568,7 +593,7 @@ impl BdmApp {
                     });
                 }
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(footer), |ui| {
-                    let busy = self.similarity_review.pending.is_some();
+                    let busy = self.similarity_review.is_saving();
                     if let Some(error) = &self.similarity_review.error {
                         ui.label(RichText::new("保存失败，未继续下一对").color(DANGER).size(12.0)).on_hover_text(error);
                     } else if let Some(keep) = self.similarity_review.confirm_survivor {

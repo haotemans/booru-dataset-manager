@@ -700,6 +700,22 @@ impl BdmApp {
             self.capture_step = 54;
             self.capture_redownload_notice();
         }
+        let groups = std::env::args().any(|arg| arg == "--capture-groups");
+        if groups && self.capture_step == 0 && self.capture_frames == 0 {
+            self.library = crate::model::Library::demo();
+            self.workflows.candidates = (1..13)
+                .map(|id| bdm_domain::dedup::DuplicateCandidate {
+                    first: 0,
+                    second: id,
+                    phash_distance: Some(8),
+                    cosine: Some(0.985),
+                    category: Some(bdm_domain::dedup::ReviewKind::Variant),
+                    model_version: Some("synthetic-capture".into()),
+                    state: "pending".into(),
+                })
+                .collect();
+            self.open_pair_review(&self.workflows.candidates[0].clone());
+        }
         let review_layout = std::env::args().any(|arg| arg == "--capture-review-layout");
         if review_layout && self.capture_step == 0 && self.capture_frames == 0 {
             self.capture_step = 37;
@@ -740,7 +756,7 @@ impl BdmApp {
                 3
             } else if board || download_queries {
                 2
-            } else if task_status || source_settings || training_crop {
+            } else if groups || task_status || source_settings || training_crop {
                 1
             } else if review_layout {
                 44
@@ -829,6 +845,8 @@ impl BdmApp {
                             "{}.png",
                             if collections {
                                 ["artists", "characters", "artist-style"][self.capture_step]
+                            } else if groups {
+                                "group-review"
                             } else if board {
                                 if self.capture_step == 0 {
                                     "agent-board"
@@ -934,7 +952,7 @@ impl BdmApp {
                     }
                     continue;
                 }
-                if task_status || source_settings || training_crop {
+                if groups || task_status || source_settings || training_crop {
                     let _ = std::fs::write(
                         dir.join("capture.complete"),
                         "Task status capture completed",

@@ -150,8 +150,9 @@ impl BdmApp {
         {
             close = true;
         }
-        if matches!(dialog, Dialog::Delete { .. } | Dialog::Recycle)
-            && self.media_review.recycle.busy()
+        if (matches!(dialog, Dialog::Delete { .. } | Dialog::Recycle)
+            && self.media_review.recycle.busy())
+            || (matches!(dialog, Dialog::Similarity) && self.similarity_review.is_saving())
         {
             close = false;
             open = true;

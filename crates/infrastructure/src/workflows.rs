@@ -981,6 +981,60 @@ impl SqliteCatalog {
         self.delete_media_locked(ids, survivor, reason)
     }
 
+    /// A single human decision may span a connected set of variants. Only the
+    /// explicitly selected removals are authorized, never the whole component.
+    pub fn resolve_visual_group(
+        &mut self,
+        pairs: &[DuplicateCandidate],
+        hashes: &std::collections::BTreeMap<i64, String>,
+        keep: i64,
+        remove: &BTreeSet<i64>,
+    ) -> Result<(), IngestError> {
+        let lock = self.media_lock.clone();
+        let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
+        self.recover_overwrites_locked()?;
+        if remove.is_empty() || remove.contains(&keep) {
+            return Err(IngestError::Integrity);
+        }
+        let kind = pairs.first().ok_or(IngestError::Integrity)?.review_kind();
+        let mut links = std::collections::BTreeMap::<i64, Vec<i64>>::new();
+        {
+            let mut query = storage(self.connection.prepare(
+                "SELECT metadata FROM duplicate_candidates WHERE first_id=?1 AND second_id=?2",
+            ))?;
+            for pair in pairs {
+                let raw: String =
+                    storage(query.query_row([pair.first, pair.second], |r| r.get(0)))?;
+                if pair.state != "pending"
+                    || pair.first >= pair.second
+                    || pair.review_kind() != kind
+                    || storage(serde_json::from_str::<DuplicateCandidate>(&raw))? != *pair
+                {
+                    return Err(IngestError::Integrity);
+                }
+                links.entry(pair.first).or_default().push(pair.second);
+                links.entry(pair.second).or_default().push(pair.first);
+            }
+        }
+        let mut seen = BTreeSet::new();
+        let mut todo = vec![keep];
+        while let Some(id) = todo.pop() {
+            if seen.insert(id) {
+                todo.extend(links.get(&id).ok_or(IngestError::Integrity)?);
+            }
+        }
+        if seen.len() != links.len() || !remove.is_subset(&seen) {
+            return Err(IngestError::Integrity);
+        }
+        for id in remove.iter().copied().chain([keep]) {
+            let media = self.media_by_id(id)?.ok_or(IngestError::Integrity)?;
+            if hashes.get(&id) != Some(&media.sha256) || !matches_working_file(&media) {
+                return Err(IngestError::Integrity);
+            }
+        }
+        self.delete_media_locked(remove, Some(keep), "human-confirmed visual group")
+    }
+
     /// Persist the exact pair reviewed by the user; stale/replaced images require a new review.
     pub fn resolve_candidate(
         &mut self,

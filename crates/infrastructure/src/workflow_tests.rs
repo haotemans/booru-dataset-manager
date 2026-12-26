@@ -3748,3 +3748,64 @@ fn incremental_discovery_and_multi_person_override_control_export_and_repair() {
         "kay_(arknights), 2girls"
     );
 }
+
+#[test]
+fn group_review_checks_every_selected_file_and_only_removes_explicit_ids() {
+    use bdm_domain::dedup::{DuplicateCandidate, ReviewKind};
+    let mut f = fixture();
+    let root = f.directory.path().join("library");
+    let cancel = AtomicBool::new(false);
+    for value in 1..=4 {
+        let image = image::RgbImage::from_pixel(800, 800, image::Rgb([value, 2, 3]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        f.provider.bytes = bytes.into_inner();
+        f.post.id += 1;
+        f.post.md5 = format!("{:x}", Md5::digest(&f.provider.bytes));
+        f.post.file_size = f.provider.bytes.len() as u64;
+        f.repo
+            .import(&f.post, &root, f.collection, 800, &cancel, &f.provider)
+            .unwrap();
+    }
+    let mut rows = f.repo.list_media().unwrap();
+    rows.sort_by_key(|m| m.id);
+    let pairs: Vec<_> = rows
+        .windows(2)
+        .map(|w| DuplicateCandidate {
+            first: w[0].id,
+            second: w[1].id,
+            phash_distance: Some(6),
+            cosine: Some(0.99),
+            model_version: Some("fixture".into()),
+            category: Some(ReviewKind::Variant),
+            state: "pending".into(),
+        })
+        .collect();
+    for pair in &pairs {
+        f.repo.save_candidate(pair).unwrap();
+    }
+    let hashes: std::collections::BTreeMap<_, _> =
+        rows.iter().map(|m| (m.id, m.sha256.clone())).collect();
+    let keep = rows[0].id;
+    let remove = BTreeSet::from([rows[1].id, rows[3].id]);
+    let mut stale = hashes.clone();
+    stale.insert(rows[3].id, "stale".into());
+    assert!(f
+        .repo
+        .resolve_visual_group(&pairs, &stale, keep, &remove)
+        .is_err());
+    assert!(f
+        .repo
+        .resolve_visual_group(&pairs[..1], &hashes, keep, &remove)
+        .is_err());
+    assert!(rows.iter().all(|m| m.path.is_file()));
+    f.repo
+        .resolve_visual_group(&pairs, &hashes, keep, &remove)
+        .unwrap();
+    assert_eq!(f.repo.list_media().unwrap().len(), 2);
+    for row in rows {
+        assert_eq!(row.path.is_file(), !remove.contains(&row.id));
+    }
+}

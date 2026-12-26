@@ -71,7 +71,9 @@ fn click(f: &mut Fixture, ctx: &egui::Context, label: &str) {
         frame(f, ctx, events);
     }
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(5);
+    // Windows CI can spend more than five seconds flushing an import while
+    // other filesystem tests run. Keep the polling loop and stall diagnostic.
+    let deadline = started + Duration::from_secs(if cfg!(windows) { 20 } else { 5 });
     while f.app.dataset_panel.as_ref().is_some_and(|p| {
         p.busy.is_some() || p.recipe.busy() || p.intake.as_ref().is_some_and(intake::Editor::busy)
     }) {
