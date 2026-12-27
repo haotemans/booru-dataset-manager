@@ -239,8 +239,11 @@ impl BdmApp {
                                 vec2(width, width * 1.08),
                                 Sense::click(),
                             );
-                            let (image_count, latest) = if self.ingest.pages.is_none() {
-                                let images = self.associated_media(self.prefs.page, &self.artist_scope(c.id));
+                            let scope = self.artist_scope(c.id);
+                            let (image_count, latest) = if self.demo || self.is_capture()
+                                || (self.ingest.pages.is_none() && scope.len() > 1)
+                            {
+                                let images = self.associated_media(self.prefs.page, &scope);
                                 (images.len(), images.iter().map(|m| m.id).max())
                             } else {
                                 self.ingest.collection_summaries.get(&c.id).copied().unwrap_or_default()

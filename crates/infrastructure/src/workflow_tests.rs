@@ -325,6 +325,38 @@ fn add_test_artist(
 }
 
 #[test]
+fn merged_artist_gallery_deduplicates_full_and_incremental_results() {
+    use crate::catalog::projection::GalleryQuery;
+    use bdm_domain::sources::SourceProvider;
+    let mut f = fixture();
+    let a = add_test_artist(&mut f, "artist", SourceProvider::Danbooru, 3001);
+    let b = add_test_artist(&mut f, "artist", SourceProvider::Gelbooru, 3002);
+    assert_ne!(a, b);
+    let root = f.directory.path().join("library");
+    let cancel = AtomicBool::new(false);
+    f.repo
+        .import(&f.post, &root, a, 800, &cancel, &f.provider)
+        .unwrap();
+    let id = f.repo.list_media().unwrap()[0].id as usize;
+    f.repo
+        .connection
+        .execute(
+            "INSERT OR IGNORE INTO collection_media(collection_id,media_id) VALUES(?1,?2)",
+            rusqlite::params![b, id],
+        )
+        .unwrap();
+    let query = GalleryQuery {
+        collections: BTreeSet::from([a as usize, b as usize]),
+        ..Default::default()
+    };
+    let changed = BTreeSet::from([id]);
+    for delta in [None, Some(&changed)] {
+        let rows = f.repo.gallery_search_rows(&query, delta).unwrap();
+        assert_eq!(rows, vec![(0, id)]);
+    }
+}
+
+#[test]
 fn artist_download_scope_preserves_raw_authors_and_does_not_discover_unselected_artists() {
     let mut f = fixture();
     f.post.tag_string = "artist other_artist character scenery".into();
@@ -1750,6 +1782,10 @@ fn configured_short_side_filters_before_download_and_accepts_lowered_minimum() {
         let mut reopened =
             SqliteCatalog::open(&f.directory.path().join("catalog.sqlite3")).unwrap();
         assert_eq!(reopened.list_jobs().unwrap()[0].minimum_short_side, minimum);
+        assert_eq!(
+            reopened.download_skip_counts(job.id).unwrap(),
+            (u64::from(!imported), 0)
+        );
         if imported {
             let media = reopened.list_media().unwrap().remove(0);
             assert_eq!(media.minimum_short_side, minimum);

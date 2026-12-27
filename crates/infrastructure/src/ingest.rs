@@ -338,6 +338,16 @@ impl SqliteCatalog {
             .collect()
     }
 
+    pub fn download_skip_counts(&self, job: i64) -> Result<(u64, u64), IngestError> {
+        storage(self.connection.query_row(
+            "SELECT count(*) FILTER (WHERE outcome='resolution_below_minimum'),
+                    count(*) FILTER (WHERE outcome='source_unavailable')
+             FROM ingest_outcomes WHERE job_id=?1",
+            [job],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ))
+    }
+
     pub fn new_job(
         &mut self,
         collection_id: i64,

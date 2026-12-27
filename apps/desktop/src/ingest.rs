@@ -798,17 +798,12 @@ impl BdmApp {
                     ui.add_space(6.0);
                 }
                 let active = self.ingest_active();
-                let managed = self
-                    .catalog
-                    .path
-                    .as_deref()
-                    .and_then(|path| {
-                        bdm_infrastructure::catalog::SqliteCatalog::connect_existing(path, true)
-                            .ok()
-                    })
-                    .is_some_and(|repo| {
-                        bdm_infrastructure::agent::jobs::managed_download(&repo, job.id)
-                    });
+                let catalog = self.catalog.path.as_deref().and_then(|path| {
+                    bdm_infrastructure::catalog::SqliteCatalog::connect_existing(path, true).ok()
+                });
+                let managed = catalog.as_ref().is_some_and(|repo| {
+                    bdm_infrastructure::agent::jobs::managed_download(repo, job.id)
+                });
                 let action = download_action(managed, active, &job.state);
                 let mut clear = false;
                 let clicked = task_row(
@@ -842,7 +837,26 @@ impl BdmApp {
                                 },
                             ),
                         ] {
-                            task_metric(ui, label, value, color);
+                            if label == "跳过" && value > 0 {
+                                ui.small(format!("跳过 {value} ⓘ")).on_hover_ui(|ui| {
+                                    let counts = catalog
+                                        .as_ref()
+                                        .and_then(|db| db.download_skip_counts(job.id).ok());
+                                    if let Some((small, unavailable)) = counts {
+                                        let other = value.saturating_sub(small + unavailable);
+                                        ui.label(format!("尺寸不足 {small}"));
+                                        ui.label(format!("源文件不可用 {unavailable}"));
+                                        ui.label(format!("其他 {other}"));
+                                        if small > 0 {
+                                            ui.label("可选「不限尺寸下载」补下小图。");
+                                        }
+                                    } else {
+                                        ui.label("暂时无法读取跳过原因");
+                                    }
+                                });
+                            } else {
+                                task_metric(ui, label, value, color);
+                            }
                         }
                         if !active && !self.demo && !self.is_capture() {
                             clear = ui
