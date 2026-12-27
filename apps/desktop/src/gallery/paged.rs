@@ -562,11 +562,14 @@ impl BdmApp {
                 if repo.is_none() {
                     repo = Some(self.pager_repo()?);
                 }
-                let pair = repo
-                    .as_ref()
-                    .unwrap()
-                    .gallery_summary(id)
-                    .map_err(|e| e.to_string())?;
+                let db = repo.as_ref().unwrap();
+                let scope = self.artist_scope(id);
+                let pair = if scope.len() == 1 {
+                    db.gallery_summary(id).map_err(|e| e.to_string())?
+                } else {
+                    let ids = db.gallery_members(&scope).map_err(|e| e.to_string())?;
+                    (ids.len(), ids.last().copied())
+                };
                 self.ingest.collection_summaries.insert(id, pair);
             }
             if let Some(cover) = self.ingest.collection_summaries[&id].1 {
@@ -578,7 +581,10 @@ impl BdmApp {
 
     fn gallery_query(&self) -> GalleryQuery {
         GalleryQuery {
-            collection: self.context,
+            collections: self
+                .context
+                .map(|id| self.artist_scope(id))
+                .unwrap_or_default(),
             source: match self.source_filter {
                 1 => Some("danbooru"),
                 2 => Some("gelbooru"),

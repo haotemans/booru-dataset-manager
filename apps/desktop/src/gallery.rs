@@ -36,10 +36,55 @@ fn collection_search_key(value: &str) -> String {
         .to_lowercase()
 }
 
+impl Library {
+    pub(crate) fn gallery_scope(&self, page: Page, ids: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let mut scope = ids.clone();
+        if page == Page::Artist {
+            let tags: BTreeSet<_> = self
+                .artists
+                .iter()
+                .filter(|c| ids.contains(&c.id) && c.provider.key() != "pixiv")
+                .map(|c| c.tag.as_str())
+                .collect();
+            for c in &self.artists {
+                if c.provider.key() != "pixiv" && tags.contains(c.tag.as_str()) {
+                    scope.insert(c.id);
+                }
+            }
+        }
+        scope
+    }
+
+    fn gallery_cards(&self, page: Page, query: &str) -> Vec<Collection> {
+        let mut cards: Vec<_> = self
+            .collections(page)
+            .iter()
+            .rev()
+            .filter(|c| query.is_empty() || collection_search_key(&c.tag).contains(query))
+            .cloned()
+            .collect();
+        if page == Page::Artist {
+            // Prefer an explicitly added source over a locally discovered tag.
+            let mut seen = BTreeSet::new();
+            cards.sort_by_key(|c| c.api_count.is_none());
+            cards.retain(|c| {
+                self.is_query(c.id) || c.provider.key() == "pixiv" || seen.insert(c.tag.clone())
+            });
+            cards.sort_by_key(|c| std::cmp::Reverse(c.id));
+        }
+        cards
+    }
+}
+
 impl BdmApp {
+    pub(crate) fn artist_scope(&self, id: usize) -> BTreeSet<usize> {
+        self.library
+            .gallery_scope(self.prefs.page, &BTreeSet::from([id]))
+    }
+
     pub fn scope_media(&self) -> Vec<&Media> {
         if let Some(id) = self.context {
-            self.associated_media(self.prefs.page, &BTreeSet::from([id]))
+            self.associated_media(self.prefs.page, &self.artist_scope(id))
         } else {
             self.library.media.iter().collect()
         }
@@ -81,14 +126,7 @@ impl BdmApp {
         ui.add_space(12.0);
         self.training_sets(ui);
         let query = collection_search_key(&self.query);
-        let collections: Vec<_> = self
-            .library
-            .collections(self.prefs.page)
-            .iter()
-            .rev()
-            .filter(|c| query.is_empty() || collection_search_key(&c.tag).contains(&query))
-            .cloned()
-            .collect();
+        let collections = self.library.gallery_cards(self.prefs.page, &query);
         let total = collections.len();
         let pages = total.div_ceil(self.prefs.page_size).max(1);
         self.page_number = self.page_number.min(pages - 1);
@@ -201,8 +239,8 @@ impl BdmApp {
                                 vec2(width, width * 1.08),
                                 Sense::click(),
                             );
-                            let (image_count, latest) = if self.demo || self.is_capture() {
-                                let images = self.associated_media(self.prefs.page, &BTreeSet::from([c.id]));
+                            let (image_count, latest) = if self.ingest.pages.is_none() {
+                                let images = self.associated_media(self.prefs.page, &self.artist_scope(c.id));
                                 (images.len(), images.iter().map(|m| m.id).max())
                             } else {
                                 self.ingest.collection_summaries.get(&c.id).copied().unwrap_or_default()
@@ -280,7 +318,7 @@ impl BdmApp {
                                             } else if self.demo {
                                                 "示例 API 总数，未发起远程请求"
                                             } else {
-                                                "添加时从 Danbooru 获取的总数；本地下载数单独显示"
+                                                "单个来源的 API 帖子总数，含尺寸不符或源文件不可用的帖子。下载菜单可选择不限尺寸。"
                                             },
                                         );
                                     },
@@ -312,7 +350,8 @@ impl BdmApp {
                     .on_hover_text("删除所选记录及关联图片")
                     .clicked()
                 {
-                    self.open_collection_deletion(self.prefs.page, &self.selected.clone());
+                    let ids = self.library.gallery_scope(self.prefs.page, &self.selected);
+                    self.open_collection_deletion(self.prefs.page, &ids);
                 }
                 return;
             }
@@ -900,6 +939,35 @@ mod tests {
         click(&mut app, egui::Modifiers::NONE);
         assert!(matches!(app.dialog, Some(Dialog::Media(id)) if id == media.id));
         assert_eq!(app.selected_media.len(), 1);
+    }
+
+    #[test]
+    fn artist_cards_join_booru_sources_but_keep_queries_and_pixiv_separate() {
+        use bdm_domain::sources::SourceProvider;
+        let mut library = Library::default();
+        let mut artist = Collection {
+            id: 1,
+            tag: "nvl".into(),
+            provider: SourceProvider::Gelbooru,
+            api_count: Some(509),
+        };
+        library.artists.push(artist.clone());
+        artist.id = 2;
+        artist.provider = SourceProvider::Danbooru;
+        artist.api_count = None;
+        library.artists.push(artist.clone());
+        artist.id = 3;
+        library.queries.push(artist.clone());
+        artist.id = 4;
+        artist.provider = SourceProvider::Pixiv;
+        library.artists.push(artist);
+        let cards = library.gallery_cards(Page::Artist, "nvl");
+        assert_eq!(cards.len(), 3);
+        assert_eq!(cards[2].id, 1);
+        let ids = BTreeSet::from([1]);
+        let scope = library.gallery_scope(Page::Artist, &ids);
+        assert_eq!(scope, BTreeSet::from([1, 2]));
+        assert_eq!(library.gallery_scope(Page::Character, &ids), ids);
     }
 
     #[test]

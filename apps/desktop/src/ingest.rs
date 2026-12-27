@@ -395,7 +395,7 @@ impl BdmApp {
     }
 
     pub fn start_ingest(&mut self, ctx: &egui::Context, resume: Option<i64>) -> Result<(), String> {
-        self.start_ingest_policy(ctx, resume, false)
+        self.start_ingest_policy(ctx, resume, false, self.prefs.minimum_short_side)
     }
 
     fn start_ingest_policy(
@@ -403,6 +403,7 @@ impl BdmApp {
         ctx: &egui::Context,
         resume: Option<i64>,
         master_only: bool,
+        minimum: u32,
     ) -> Result<(), String> {
         if master_only && resume.is_some() {
             return Err("继续任务不能改变已确认的源文件保留策略。".into());
@@ -479,7 +480,7 @@ impl BdmApp {
                             c.id as i64,
                             c.tag.clone(),
                             root.clone(),
-                            self.prefs.minimum_short_side,
+                            minimum,
                             self.prefs.flatten_transparency,
                         )
                         .map_err(|e| e.to_string())?;
@@ -651,16 +652,16 @@ impl BdmApp {
             && !self.workflow_blocks_ingest()
             && (self.context.is_some() || !self.selected.is_empty());
         ui.horizontal(|ui| {
-            // The arrow belongs to the download button: it only picks where this
-            // one download keeps its originals.
+            let minimum = self.prefs.minimum_short_side;
+            let hint = format!("下载图片（短边 ≥ {minimum} px），展开菜单可选不限尺寸");
             ui.spacing_mut().item_spacing.x = 0.0;
             if ui
-                .add_enabled_ui(enabled, |ui| icon_button(ui, "download", "下载图片", false))
+                .add_enabled_ui(enabled, |ui| icon_button(ui, "download", &hint, false))
                 .inner
                 .on_disabled_hover_text("选择画师、角色或标签查询卡片，或进入单个收藏的图库。")
                 .clicked()
             {
-                self.start_download(ui.ctx(), false);
+                self.start_download(ui.ctx(), false, minimum);
             }
             let menu = ui.add_enabled_ui(enabled, |ui| {
                 egui::menu::menu_custom_button(
@@ -670,9 +671,19 @@ impl BdmApp {
                         .min_size(vec2(24.0, 40.0)),
                     |ui| {
                         ui.set_max_width(230.0);
+                        if ui
+                            .button("不限尺寸下载（保留原图）")
+                            .on_hover_text("重新扫描并复用已有图片。无可用源文件的帖子仍会跳过。")
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            self.start_download(ui.ctx(), false, 1);
+                        }
+                        ui.separator();
+                        ui.label(format!("按设置下载 · 短边 ≥ {minimum} px"));
                         if ui.button("保留原图并下载").clicked() {
                             ui.close_menu();
-                            self.start_download(ui.ctx(), false);
+                            self.start_download(ui.ctx(), false, minimum);
                         }
                         if ui
                             .button("只存 JPEG 母版并下载")
@@ -680,7 +691,7 @@ impl BdmApp {
                             .clicked()
                         {
                             ui.close_menu();
-                            self.start_download(ui.ctx(), true);
+                            self.start_download(ui.ctx(), true, minimum);
                         }
                     },
                 )
@@ -701,22 +712,15 @@ impl BdmApp {
                 },
             );
             arrow
-                .on_hover_text("这次的存放方式")
+                .on_hover_text("本次下载的尺寸和存放方式")
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
         });
     }
 
     /// `master_only` runs this one download without keeping the full originals.
-    fn start_download(&mut self, ctx: &egui::Context, master_only: bool) {
-        let started = if master_only {
-            self.start_ingest_policy(ctx, None, true)
-                .map(|_| "已启动下载：只存 JPEG 母版。")
-        } else {
-            self.start_ingest(ctx, None)
-                .map(|_| "下载任务已启动，可在总览查看进度。")
-        };
-        match started {
-            Ok(message) => self.notify(ctx, message),
+    fn start_download(&mut self, ctx: &egui::Context, master_only: bool, minimum: u32) {
+        match self.start_ingest_policy(ctx, None, master_only, minimum) {
+            Ok(()) => self.notify(ctx, "下载任务已启动，可在总览查看进度。"),
             Err(error) => {
                 self.notify(ctx, &error);
                 self.ingest.error = Some(error);

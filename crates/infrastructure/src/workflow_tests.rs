@@ -1711,6 +1711,7 @@ fn configured_short_side_filters_before_download_and_accepts_lowered_minimum() {
         (799, 900, 800, false),
         (900, 799, 800, false),
         (800, 900, 801, false),
+        (320, 480, 1, true),
         (640, 900, 640, true),
         (900, 640, 640, true),
     ] {

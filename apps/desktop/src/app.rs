@@ -279,9 +279,9 @@ impl BdmApp {
         self.workflows.optimize_hint.clear();
         self.action_snapshot = if let Some(pages) = &self.ingest.pages {
             let scope = if self.gallery {
-                self.context.map(|id| BTreeSet::from([id]))
+                self.context.map(|id| self.artist_scope(id))
             } else if !self.selected.is_empty() {
-                Some(self.selected.clone())
+                Some(self.library.gallery_scope(self.prefs.page, &self.selected))
             } else {
                 Some(
                     self.library
@@ -305,10 +305,13 @@ impl BdmApp {
         } else if self.gallery {
             self.scope_media().iter().map(|m| m.id).collect()
         } else if !self.selected.is_empty() {
-            self.associated_media(self.prefs.page, &self.selected)
-                .iter()
-                .map(|m| m.id)
-                .collect()
+            self.associated_media(
+                self.prefs.page,
+                &self.library.gallery_scope(self.prefs.page, &self.selected),
+            )
+            .iter()
+            .map(|m| m.id)
+            .collect()
         } else {
             self.associated_media(
                 self.prefs.page,

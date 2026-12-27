@@ -14,7 +14,7 @@ use std::{
 
 #[derive(Default, Clone, PartialEq, Eq, Debug)]
 pub struct GalleryQuery {
-    pub collection: Option<usize>,
+    pub collections: BTreeSet<usize>,
     pub source: Option<&'static str>,
     pub tokens: Vec<String>,
     pub review: usize,
@@ -312,16 +312,16 @@ impl SqliteCatalog {
         if let Some(ids) = changed {
             sql.push_str("json_each(?) ids CROSS JOIN media m ON m.id=ids.value ");
             args.push(storage(serde_json::to_string(ids))?.into());
-        } else if let Some(collection) = query.collection {
-            sql.push_str("collection_media cm CROSS JOIN media m ON m.id=cm.media_id AND cm.collection_id=? ");
-            args.push((collection as i64).into());
+        } else if !query.collections.is_empty() {
+            sql.push_str("(SELECT DISTINCT media_id FROM collection_media WHERE collection_id IN (SELECT value FROM json_each(?))) cm CROSS JOIN media m ON m.id=cm.media_id ");
+            args.push(storage(serde_json::to_string(&query.collections))?.into());
         } else {
             sql.push_str("media m ");
         }
         sql.push_str("WHERE NOT EXISTS(SELECT 1 FROM agent_reviews r WHERE r.media_id=m.id AND r.decision='recycled')");
-        if let (Some(_), Some(collection)) = (changed, query.collection) {
-            sql.push_str(" AND EXISTS(SELECT 1 FROM collection_media cm WHERE cm.media_id=m.id AND cm.collection_id=?)");
-            args.push((collection as i64).into());
+        if changed.is_some() && !query.collections.is_empty() {
+            sql.push_str(" AND EXISTS(SELECT 1 FROM collection_media cm WHERE cm.media_id=m.id AND cm.collection_id IN (SELECT value FROM json_each(?)))");
+            args.push(storage(serde_json::to_string(&query.collections))?.into());
         }
         if let Some(source) = query.source {
             sql.push_str(
