@@ -162,6 +162,7 @@ impl BdmApp {
         } else {
             if matches!(&dialog, Dialog::Action(_)) {
                 self.reset_export_check();
+                self.workflows.export_full = false;
             }
             if matches!(&dialog, Dialog::Add) {
                 self.cancel_tag_lookup();
@@ -813,13 +814,27 @@ impl BdmApp {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     let width = (ui.available_width() - 12.0) / 2.0;
                     let detail = if self.workflows.export_folders { "逐图文件夹" } else { "扁平 · 图片 + TXT" };
-                    if choice_card(ui, "image", "原尺寸", detail, !self.workflows.export_multires, width)
+                    if choice_card(ui, "image", "原尺寸", detail, !self.workflows.export_multires && !self.workflows.export_full, width)
                         .on_hover_text("默认：保留当前分辨率，所有档位混合直出同一目录，不缩小、不放大。附 1024 训练参考配置，缩放由训练脚本完成。")
-                        .clicked() { self.workflows.export_multires = false; self.workflows.export_folders = false; }
+                        .clicked() { self.workflows.export_full = false; self.workflows.export_multires = false; self.workflows.export_folders = false; }
                     if choice_card(ui, "layers", "多分辨率", "768 · 1024 · 1536 · 2048", self.workflows.export_multires, width)
                         .on_hover_text("生成四个独立目录，各自放置图片和同名 TXT；不放大小图，尺寸不足的档位跳过。原文件不修改。")
-                        .clicked() { self.workflows.export_multires = true; self.workflows.export_folders = false; }
+                        .clicked() { self.workflows.export_full = false; self.workflows.export_multires = true; self.workflows.export_folders = false; }
                 });
+                ui.add_space(8.0);
+                if choice_card(
+                    ui, "artist", "Full 训练 · 3000 张",
+                    "新画师 12 位 × 50 张　老画师 120 位 × 20 张 · 新旧图混合",
+                    self.workflows.export_full, ui.available_width(),
+                ).clicked() {
+                    self.workflows.export_full = true;
+                    self.workflows.export_multires = false;
+                    self.workflows.export_folders = false;
+                }
+                if self.workflows.export_full {
+                    ui.add_space(6.0);
+                    ui.label("本图库成功导出过作品的画师算老画师。每张图只选一次，缺额时提示，不写入文件。");
+                }
                 ui.add_space(16.0);
                 section(ui, "保存位置", "");
                 ui.add_space(8.0);
@@ -830,10 +845,14 @@ impl BdmApp {
                         .margin(vec2(12.0, 10.0)),
                 );
                 ui.add_space(8.0);
+                if self.workflows.export_full {
+                    ui.label("每轮请选独立空目录，按原尺寸导出图片和同名 TXT。");
+                } else {
                 ui.horizontal(|ui| {
                     icon_label(ui, "lock", "保留已有 TXT", "同目录再次导出时，更新经导出清单和哈希核实的图片，已有 TXT 原样保留；人工改图会提示冲突，不生成旧图备份。");
                     hint(ui, "所有档位符合条件的图片均可导出；默认扁平结构，每张图片配一个同名 TXT。");
                 });
+                }
             }
         }
             });
@@ -912,7 +931,7 @@ impl BdmApp {
                     }
                 }
                 let close = tool_button(ui, "close", "返回", false).clicked();
-                if kind == "导出" {
+                if kind == "导出" && !self.workflows.export_full {
                     ui.menu_button("更多", |ui| {
                         ui.add_enabled_ui(!self.workflows.export_multires, |ui| {
                             ui.checkbox(&mut self.workflows.export_folders, "每张图片独立文件夹");

@@ -8,6 +8,7 @@ use std::path::PathBuf;
 pub struct Preview {
     pub summary: String,
     pub fingerprint: String,
+    pub full: Option<full::Selection>,
 }
 
 #[derive(Serialize)]
@@ -254,6 +255,12 @@ impl Plan {
                 }
                 rows.push(row);
             }
+            let unavailable = digest.is_none() || rows[first].action == "skipped";
+            if !job.full_artists.is_empty() && unavailable {
+                return Err(IngestError::StorageDetails(
+                    "Full 训练图片或文本已失效，请重新检查。".into(),
+                ));
+            }
             if rows[first..].iter().any(|row| row.action != "skipped") {
                 let details = annotations::checked_details(
                     repo,
@@ -384,6 +391,8 @@ impl Plan {
             requested_kind: &'a str,
             layout: &'a str,
             summary: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            full_artists: Option<&'a [String]>,
             items: &'a [Entry],
         }
         let data = Report {
@@ -392,6 +401,7 @@ impl Plan {
             requested_kind: &job.mode,
             layout: &job.export_layout,
             summary: &summary,
+            full_artists: (!job.full_artists.is_empty()).then_some(&job.full_artists),
             items: &self.rows,
         };
         let mut temp = storage(tempfile::NamedTempFile::new_in(root))?;
@@ -423,5 +433,6 @@ pub fn preview(repo: &SqliteCatalog, job: &WorkflowJob) -> Result<Preview, Inges
     Ok(Preview {
         summary: plan.summary(),
         fingerprint: plan.fingerprint()?,
+        full: None,
     })
 }

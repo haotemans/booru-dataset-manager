@@ -248,6 +248,68 @@ fn export_fixture() -> (
 }
 
 #[test]
+fn full_round_freezes_three_thousand_distinct_ids_and_rechecks_eligibility() {
+    let (mut f, mut job, root) = export_fixture();
+    // Reuse a small source fixture to exercise the real read-only planner
+    // without copying 3000 images. The first artist spans two providers.
+    let db = &f.repo.connection;
+    db.execute_batch(
+        "WITH RECURSIVE seq(n) AS (SELECT 100 UNION ALL SELECT n+1 FROM seq WHERE n<231)
+         INSERT INTO collections(id,category,tag) SELECT n,1,'artist_'||n FROM seq;
+         INSERT INTO collections(id,provider,category,tag) VALUES(232,'gelbooru',1,'artist_100');
+         WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<3000)
+         INSERT INTO media(id,md5,metadata,keep)
+         SELECT n+1000,printf('%032x',n),(SELECT metadata FROM media LIMIT 1),1 FROM seq;
+         INSERT INTO text_artifacts(media_id,kind,content,sha256,provenance,state)
+         SELECT id,'caption','A landscape.','test','test','complete' FROM media WHERE id>1000;
+         INSERT INTO collection_media(collection_id,media_id)
+         SELECT CASE WHEN id<=1025 THEN 232 WHEN id<=1600 THEN 100+(id-1001)/50
+                     ELSE 112+(id-1601)/20 END,id FROM media WHERE id>1000;
+         INSERT INTO collection_media VALUES(100,1001);
+         INSERT INTO workflow_jobs(kind,metadata)
+         SELECT 'export',json_object('state','completed','accepted',json_group_array(id))
+         FROM media WHERE id>1600 AND id%2=0;
+         INSERT INTO workflow_jobs(kind,metadata)
+         VALUES('export',json_object('state','paused','accepted',json_array(1001)));",
+    )
+    .unwrap();
+    job.ids = (1001..=4000).collect();
+    let checked = full::preview(&f.repo, &job).unwrap();
+    assert!(checked.summary.contains("新图 1200 张，旧图 1200 张"));
+    let selected = checked.full.unwrap();
+    assert_eq!(selected.artists.len(), 132);
+    assert_eq!(selected.ids.len(), 3000);
+    let mut sorted = selected.ids.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, job.ids);
+    job.ids = selected.ids;
+    job.full_artists = selected.artists;
+    job.export_fingerprint = checked.fingerprint;
+    full::validate(&f.repo, &job, &root).unwrap();
+    assert!(!root.exists());
+
+    db.execute("UPDATE media SET keep=0 WHERE id=1001", [])
+        .unwrap();
+    assert!(full::preview(&f.repo, &job).is_err());
+    let cancel = AtomicBool::new(false);
+    assert!(run(&mut f.repo, &mut job, &root, &cancel, |_| {}).is_err());
+    assert!(!root.exists());
+}
+
+#[test]
+fn full_preview_never_uses_an_occupied_folder_or_silently_exports_a_short_round() {
+    let (f, job, root) = export_fixture();
+    let error = full::preview(&f.repo, &job).err().unwrap().to_string();
+    assert!(error.contains("0/12") && error.contains("0/120"));
+    assert!(!root.exists());
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("existing.txt"), "manual").unwrap();
+    let error = full::preview(&f.repo, &job).err().unwrap().to_string();
+    assert!(error.contains("空目录"));
+    assert_eq!(fs::read(root.join("existing.txt")).unwrap(), b"manual");
+}
+
+#[test]
 fn export_preview_is_read_only_and_rechecks_approval_before_writing() {
     let (mut f, mut job, root) = export_fixture();
     let check = preview(&f.repo, &job).unwrap();

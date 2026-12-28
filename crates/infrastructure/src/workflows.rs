@@ -41,6 +41,9 @@ pub struct WorkflowJob {
     pub destination: String,
     /// "flat" for training-ready image/TXT pairs; empty means legacy folder layout.
     pub export_layout: String,
+    /// Ordered Full groups, matching the frozen ID chunks. Empty for ordinary exports.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub full_artists: Vec<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub export_fingerprint: String,
     #[serde(skip_serializing_if = "String::is_empty")]

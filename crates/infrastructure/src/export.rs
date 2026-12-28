@@ -20,6 +20,7 @@ fn budget<T>(result: std::io::Result<T>) -> Result<T, IngestError> {
 }
 
 mod annotations;
+pub mod full;
 pub mod gallery_recipe;
 mod guard;
 pub mod offline_snapshot;
@@ -78,6 +79,9 @@ pub fn run(
     repo.save_workflow(job)?;
     let result: Result<(), IngestError> = (|| {
         guard::directory(destination)?;
+        if !job.full_artists.is_empty() {
+            full::validate(repo, job, destination)?;
+        }
         let mut plan = report::Plan::build(job, destination, repo)?;
         if !job.export_fingerprint.is_empty() {
             if job.export_fingerprint != plan.fingerprint()? {

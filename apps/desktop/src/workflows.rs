@@ -83,14 +83,16 @@ struct OptimizeInput<'a> {
 }
 
 struct ExportCheck {
+    full: bool,
     job: WorkflowJob,
     pending: Receiver<Result<bdm_infrastructure::export::Preview, String>>,
     preview: Option<bdm_infrastructure::export::Preview>,
 }
 
 impl ExportCheck {
-    fn matches(&self, job: &WorkflowJob) -> bool {
-        self.job.destination == job.destination
+    fn matches(&self, job: &WorkflowJob, full: bool) -> bool {
+        self.full == full
+            && self.job.destination == job.destination
             && self.job.mode == job.mode
             && self.job.export_layout == job.export_layout
             && self.job.ids == job.ids
@@ -119,6 +121,7 @@ pub struct WorkflowSettings {
     /// Explicit opt-in to old per-image folder structure.
     pub export_folders: bool,
     pub export_multires: bool,
+    pub export_full: bool,
     pub candidate_page: usize,
     pub(crate) candidate_filter: Option<bdm_domain::dedup::ReviewKind>,
     auto_analysis_waiting: bool,
@@ -142,7 +145,9 @@ impl BdmApp {
             return Err("请输入导出目录的绝对路径。".into());
         }
         job.destination = destination.display().to_string();
-        job.export_layout = if self.workflows.export_multires {
+        job.export_layout = if self.workflows.export_full {
+            "flat"
+        } else if self.workflows.export_multires {
             "multi-resolution"
         } else if self.workflows.export_folders {
             "folders"
@@ -171,6 +176,7 @@ impl BdmApp {
         let (tx, pending) = mpsc::channel();
         let repaint = ctx.clone();
         let request = job.clone();
+        let full = self.workflows.export_full;
         std::thread::Builder::new()
             .name("export-preview".into())
             .spawn(move || {
@@ -178,8 +184,13 @@ impl BdmApp {
                 let result = SqliteCatalog::connect_existing(&path, true)
                     .map_err(|e| e.to_string())
                     .and_then(|repo| {
-                        bdm_infrastructure::export::preview(&repo, &request)
-                            .map_err(|e| e.to_string())
+                        use bdm_infrastructure::export;
+                        if full {
+                            export::full::preview(&repo, &request)
+                        } else {
+                            export::preview(&repo, &request)
+                        }
+                        .map_err(|e| e.to_string())
                     });
                 let _ = tx.send(result);
                 repaint.request_repaint();
@@ -187,6 +198,7 @@ impl BdmApp {
             .map_err(|e| e.to_string())?;
         self.workflows.error = None;
         self.workflows.export_check = Some(ExportCheck {
+            full,
             job,
             pending,
             preview: None,
@@ -206,7 +218,7 @@ impl BdmApp {
         let Some(check) = self.workflows.export_check.as_mut() else {
             return "检查导出";
         };
-        if !valid || !check.matches(&job) {
+        if !valid || !check.matches(&job, self.workflows.export_full) {
             self.reset_export_check();
             return "检查导出";
         }
@@ -226,7 +238,9 @@ impl BdmApp {
         }
         if let Some(preview) = &check.preview {
             ui.label(&preview.summary);
-            ui.label("已有 TXT 将原样保留。若需全部使用新文本，请换用空目录。");
+            if !check.full {
+                ui.label("已有 TXT 将原样保留。若需全部使用新文本，请换用空目录。");
+            }
             if ui.link("改用其他目录").clicked() {
                 self.workflows.export_root.clear();
                 self.reset_export_check();
@@ -478,10 +492,18 @@ impl BdmApp {
             let Some(check) = self.workflows.export_check.take() else {
                 return Err("请先检查导出范围和已有 TXT。".into());
             };
-            if !check.matches(&job) {
+            if !check.matches(&job, self.workflows.export_full) {
                 return Err("导出设置已变化，请重新检查。".into());
             }
-            job.export_fingerprint = check.preview.ok_or("导出检查尚未完成。")?.fingerprint;
+            let preview = check.preview.ok_or("导出检查尚未完成。")?;
+            if check.full != preview.full.is_some() {
+                return Err("请重新检查 Full 导出范围。".into());
+            }
+            if let Some(selection) = preview.full {
+                job.ids = selection.ids;
+                job.full_artists = selection.artists;
+            }
+            job.export_fingerprint = preview.fingerprint;
         }
         if job.kind.starts_with("dedup") && resume.is_none() && self.prefs.similar_image_review {
             job.review_similarity = Some(self.prefs.review_similarity);
