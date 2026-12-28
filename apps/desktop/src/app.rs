@@ -1594,7 +1594,10 @@ mod tests {
         let restarted = BdmApp::from_preferences(saved, false, None);
         assert!(!restarted.prefs.confirm_image_edits);
         assert!(restarted.prefs.auto_load_review_original);
-        assert_eq!(restarted.prefs.repair_tool, crate::image_editor::Tool::Brush);
+        assert_eq!(
+            restarted.prefs.repair_tool,
+            crate::image_editor::Tool::Brush
+        );
         assert!(restarted.prefs.browse_auto_advance);
         assert!(!restarted.prefs.review_auto_advance);
         assert_eq!(restarted.prefs.review_positions, vec![(u64::MAX, 37)]);
