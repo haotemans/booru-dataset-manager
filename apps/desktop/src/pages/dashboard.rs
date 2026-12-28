@@ -249,7 +249,7 @@ fn tile(ui: &mut Ui, title: &str, kind: &str, value: Option<usize>, color: Color
         rect,
         10.0,
         if hover { SOFT } else { NAV },
-        Stroke::new(1.0, if hover { HOVER_LINE } else { LINE }),
+        Stroke::new(1.0_f32, if hover { HOVER_LINE } else { LINE }),
     );
     let origin = rect.min + vec2(16.0, 21.0);
     icon(
@@ -326,7 +326,7 @@ fn ring(ui: &mut Ui, kept: usize, total: usize) {
     let fraction = ratio(kept, total);
     let radius = 47.0;
     ui.painter()
-        .circle_stroke(center, radius, Stroke::new(10.0, LINE));
+        .circle_stroke(center, radius, Stroke::new(10.0_f32, LINE));
     if kept > 0 {
         let points = (0..=100)
             .map(|i| {
@@ -335,7 +335,7 @@ fn ring(ui: &mut Ui, kept: usize, total: usize) {
             })
             .collect();
         ui.painter()
-            .add(egui::Shape::line(points, Stroke::new(10.0, TEAL)));
+            .add(egui::Shape::line(points, Stroke::new(10.0_f32, TEAL)));
     }
     ui.painter().text(
         center - vec2(0.0, 8.0),
