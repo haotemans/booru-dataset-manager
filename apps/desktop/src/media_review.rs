@@ -1059,21 +1059,19 @@ impl BdmApp {
             self.media_review.canvas = Some(stage);
         }
         let previous_zoom = self.media_review.view.zoom;
-        if response.hovered() {
+        // Smooth wheel deltas may outlive the pointer. Never apply the tail
+        // around the canvas center after the cursor leaves the image area.
+        let pointer = ui.input(|i| i.pointer.hover_pos());
+        if let Some(pointer) = pointer.filter(|p| response.hovered() && stage.contains(*p)) {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.0 {
-                let pointer = response.hover_pos().unwrap_or(stage.center());
                 self.media_review
                     .view
                     .zoom_at(stage, pointer, (scroll * 0.005).exp());
             }
             let pinch = ui.input(|i| i.zoom_delta());
             if (pinch - 1.0).abs() > f32::EPSILON {
-                self.media_review.view.zoom_at(
-                    stage,
-                    response.hover_pos().unwrap_or(stage.center()),
-                    pinch,
-                );
+                self.media_review.view.zoom_at(stage, pointer, pinch);
             }
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
