@@ -10,23 +10,37 @@ pub(super) fn rasterize(
     cancel: &AtomicBool,
 ) -> Result<GrayImage, IngestError> {
     let mut mask = GrayImage::new(width, height);
+    visit(width, height, regions, cancel, &mut |x, y| {
+        mask.put_pixel(x, y, Luma([255]));
+    })?;
+    Ok(mask)
+}
+
+pub(super) fn visit(
+    width: u32,
+    height: u32,
+    regions: &[MaskRegion],
+    cancel: &AtomicBool,
+    set: &mut dyn FnMut(u32, u32),
+) -> Result<(), IngestError> {
+    let size = (width, height);
     for region in regions {
         if cancel.load(Ordering::Relaxed) {
             return Err(IngestError::Cancelled);
         }
         match region {
             MaskRegion::Rectangle { start, end } => {
-                paint(&mut mask, &[*start, *end], 0.0, region, cancel)?;
+                paint(size, set, &[*start, *end], 0.0, region, cancel)?;
             }
             MaskRegion::Polygon { points } => {
-                paint(&mut mask, points, 0.0, region, cancel)?;
+                paint(size, set, points, 0.0, region, cancel)?;
             }
             MaskRegion::Brush { points, radius } => {
                 if !radius.is_finite() || *radius < 0.0 {
                     return Err(IngestError::InvalidMedia);
                 }
                 if points.len() == 1 {
-                    paint(&mut mask, points, *radius, region, cancel)?;
+                    paint(size, set, points, *radius, region, cancel)?;
                 }
                 // A stroke is the union of its capsules. Only visit pixels near each
                 // segment, rather than testing the entire stroke at every image pixel.
@@ -35,7 +49,7 @@ pub(super) fn rasterize(
                         points: segment.to_vec(),
                         radius: *radius,
                     };
-                    paint(&mut mask, segment, *radius, &capsule, cancel)?;
+                    paint(size, set, segment, *radius, &capsule, cancel)?;
                 }
             }
         }
@@ -43,11 +57,12 @@ pub(super) fn rasterize(
     if cancel.load(Ordering::Relaxed) {
         return Err(IngestError::Cancelled);
     }
-    Ok(mask)
+    Ok(())
 }
 
 fn paint(
-    mask: &mut GrayImage,
+    (width, height): (u32, u32),
+    set: &mut dyn FnMut(u32, u32),
     points: &[[f32; 2]],
     radius: f32,
     region: &MaskRegion,
@@ -70,23 +85,23 @@ fn paint(
     // Conservative bounds include fractional pixel centers and endpoint rounding.
     let left = (min[0] - radius - 1.0)
         .floor()
-        .clamp(0.0, mask.width() as f32) as u32;
+        .clamp(0.0, width as f32) as u32;
     let top = (min[1] - radius - 1.0)
         .floor()
-        .clamp(0.0, mask.height() as f32) as u32;
+        .clamp(0.0, height as f32) as u32;
     let right = (max[0] + radius + 1.0)
         .ceil()
-        .clamp(0.0, mask.width() as f32) as u32;
+        .clamp(0.0, width as f32) as u32;
     let bottom = (max[1] + radius + 1.0)
         .ceil()
-        .clamp(0.0, mask.height() as f32) as u32;
+        .clamp(0.0, height as f32) as u32;
     for y in top..bottom {
         if cancel.load(Ordering::Relaxed) {
             return Err(IngestError::Cancelled);
         }
         for x in left..right {
-            if mask.get_pixel(x, y)[0] == 0 && region.contains(x as f32 + 0.5, y as f32 + 0.5) {
-                mask.put_pixel(x, y, Luma([255]));
+            if region.contains(x as f32 + 0.5, y as f32 + 0.5) {
+                set(x, y);
             }
         }
     }

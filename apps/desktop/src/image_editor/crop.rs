@@ -36,12 +36,55 @@ pub fn ordered_ratios() -> Vec<usize> {
 pub struct CropState {
     pub selection: Option<Rect>,
     pub ratio: usize,
+    preset: Option<Rect>,
     drag: Option<(egui::Pos2, Rect, bool)>,
 }
 impl CropState {
     pub(super) fn clear_session(&mut self) {
         self.selection = None;
+        self.preset = None;
         self.drag = None;
+    }
+    pub(super) fn adjusted(&self) -> bool {
+        self.selection.is_some() && self.selection != self.preset
+    }
+
+    /// A preset alone isn't an edit. Preserve the framing of a hand-adjusted
+    /// box, fitting it to the image before clamping its center at the edges.
+    pub(super) fn choose(&mut self, ratio: usize, size: Vec2) {
+        self.ratio = ratio;
+        let Some(previous) = self.selection.filter(|_| self.adjusted()) else {
+            self.center(size);
+            return;
+        };
+        let aspect = self
+            .ratio_value(size)
+            .unwrap_or_else(|| previous.aspect_ratio());
+        let width = (previous.area() * aspect)
+            .sqrt()
+            .min(size.x)
+            .min(size.y * aspect);
+        let step = |value: f32, limit: f32| {
+            if limit < 32.0 {
+                limit
+            } else {
+                ((value / 32.0).round() * 32.0).clamp(32.0, (limit / 32.0).floor() * 32.0)
+            }
+        };
+        let dimensions = vec2(step(width, size.x), step(width / aspect, size.y));
+        let rect = Rect::from_center_size(previous.center().round(), dimensions);
+        self.selection = Some(moved(rect, Vec2::ZERO, size));
+        self.preset = None;
+        self.drag = None;
+    }
+
+    fn saved_frame(&self, size: Vec2) -> Option<Rect> {
+        let r = self.pixels(size)?;
+        let plan = bdm_domain::training::automatic_plan(r.width, r.height).ok()?;
+        Some(Rect::from_min_size(
+            pos2((r.x + plan.offset[0]) as f32, (r.y + plan.offset[1]) as f32),
+            vec2(plan.output[0] as f32, plan.output[1] as f32),
+        ))
     }
     pub fn ratio_value(&self, size: Vec2) -> Option<f32> {
         if self.ratio == RATIOS.len() - 1 {
@@ -75,6 +118,7 @@ impl CropState {
                 .intersect(Rect::from_min_size(egui::Pos2::ZERO, size)),
         );
         self.drag = None;
+        self.preset = self.selection;
         crate::diagnostics::event(format!(
             "crop_centered ratio={} dimensions={size:?} selection={:?}",
             self.ratio, self.selection
@@ -97,7 +141,7 @@ impl CropState {
                 {
                     let origin = pixel(p, image, size);
                     let origin = pos2(origin[0], origin[1]);
-                    let corner = self.selection.and_then(|r| {
+                    let corner = self.saved_frame(size).or(self.selection).and_then(|r| {
                         corners(r)
                             .into_iter()
                             .enumerate()
@@ -138,7 +182,7 @@ impl CropState {
                 self.drag = None;
             }
         }
-        if let Some(r) = self.selection {
+        if let Some(r) = self.saved_frame(size).or(self.selection) {
             let r = Rect::from_min_max(
                 screen([r.min.x, r.min.y], image, size),
                 screen([r.max.x, r.max.y], image, size),
@@ -223,6 +267,41 @@ fn moved(r: Rect, delta: Vec2, size: Vec2) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn changing_ratio_preserves_the_manual_center_and_only_clamps_at_edges() {
+        let size = vec2(2560.0, 1920.0);
+        let mut crop = CropState::default();
+        crop.choose(3, size);
+        assert!(!crop.adjusted());
+        crop.choose(5, size);
+        assert!(!crop.adjusted());
+        let center = pos2(830.0, 900.0);
+        crop.selection = Some(Rect::from_center_size(center, vec2(960.0, 1280.0)));
+        crop.choose(5, size);
+        let r = crop.saved_frame(size).unwrap();
+        assert_eq!(r.center(), center);
+        assert_eq!((r.width() % 32.0, r.height() % 32.0), (0.0, 0.0));
+        assert!(crop.adjusted());
+        crop.selection = Some(Rect::from_min_size(pos2(0.0, 100.0), vec2(800.0, 1200.0)));
+        crop.choose(6, size);
+        let r = crop.saved_frame(size).unwrap();
+        assert_eq!(r.left(), 0.0);
+        assert_eq!(r.center().y, 700.0);
+        crop.clear_session();
+        assert!(!crop.adjusted());
+    }
+
+    #[test]
+    fn visible_frame_is_the_exact_native_save_rectangle() {
+        let crop = CropState {
+            selection: Some(Rect::from_min_size(pos2(8.0, 3.0), vec2(1025.0, 1050.0))),
+            ..Default::default()
+        };
+        let r = crop.saved_frame(vec2(1200.0, 1200.0)).unwrap();
+        assert_eq!(r.min, pos2(8.0, 16.0));
+        assert_eq!(r.size(), vec2(1024.0, 1024.0));
+    }
+
     #[test]
     fn centered_ratios_can_be_moved_at_image_boundaries() {
         for width in (1..5000).step_by(37) {

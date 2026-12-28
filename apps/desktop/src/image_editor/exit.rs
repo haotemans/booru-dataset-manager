@@ -3,6 +3,14 @@
 use super::*;
 use crate::app::Dialog;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EditorTarget {
+    Review,
+    Crop(usize),
+    Repair,
+    Inspector,
+}
+
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExitSave {
     #[default]
@@ -12,6 +20,50 @@ pub(crate) enum ExitSave {
 }
 
 impl BdmApp {
+    pub(crate) fn change_editor_tool(&mut self, ctx: &egui::Context, id: usize, next: EditorTarget) {
+        if self.image_editor.active() || self.image_editor.pending_exit.is_some() {
+            return;
+        }
+        self.image_editor.reset(id);
+        if self.image_editor.cropping && matches!(next, EditorTarget::Crop(_)) {
+            // Changing preset keeps the current edit and its dirty state.
+            if self.image_editor.preview.is_none() {
+                self.enter_editor_tool(ctx, id, next);
+                return;
+            }
+        }
+        if self.image_editor.has_draft(id) {
+            self.image_editor.next_tool = Some(next);
+            self.image_editor.pending_exit = Some((id, Some(Dialog::Media(id))));
+            ctx.request_repaint();
+            return;
+        }
+        self.image_editor.discard();
+        self.enter_editor_tool(ctx, id, next);
+    }
+
+    fn enter_editor_tool(&mut self, ctx: &egui::Context, id: usize, next: EditorTarget) {
+        self.image_editor.reset(id);
+        match next {
+            EditorTarget::Crop(index) => {
+                let Some(media) = self.review_media(id) else {
+                    return;
+                };
+                let size = vec2(media.width as f32, media.height as f32);
+                self.image_editor.visible = true;
+                self.image_editor.cropping = true;
+                self.image_editor.crop.choose(index, size);
+            }
+            EditorTarget::Repair => {
+                self.image_editor.visible = true;
+                self.image_editor.tool = self.prefs.repair_tool;
+            }
+            EditorTarget::Inspector => self.media_review.sidebar = true,
+            EditorTarget::Review => {}
+        }
+        ctx.request_repaint();
+    }
+
     fn exit_save_action(&self, id: usize) -> Result<&'static str, &'static str> {
         let state = &self.image_editor;
         if state.media_id != Some(id) || state.stale_pixels {
@@ -24,13 +76,16 @@ impl BdmApp {
             return Err("请等待当前任务结束。");
         }
         let media = self.ingest.stored.get(&id).ok_or("无法读取工作图。")?;
+        if state.fill.has_changes() && state.draft.is_empty() && state.regions.is_empty() {
+            return Ok("保存填色并离开");
+        }
+        if !state.draft.is_empty() || (state.fill.enabled && !state.regions.is_empty()) {
+            return Err("请先完成当前选区或填充，再保存修复。");
+        }
         if let Some(preview) = &state.preview {
             return (preview.parent_sha256 == media.sha256)
                 .then_some("保存预览并离开")
                 .ok_or("工作图已变化，旧预览不能覆盖新版本。");
-        }
-        if !state.draft.is_empty() {
-            return Err("请先完成当前选区，再保存修复。");
         }
         if state.cropping {
             let (w, h) = media.dimensions();
@@ -55,7 +110,7 @@ impl BdmApp {
 
     fn begin_exit_save(&mut self, ctx: &egui::Context, id: usize) -> Result<(), String> {
         self.exit_save_action(id)?;
-        if self.image_editor.preview.is_some() {
+        if self.image_editor.preview.is_some() || self.image_editor.fill.has_changes() {
             self.editor_commit(ctx, id)?;
         } else {
             self.editor_start_with_mode(ctx, id, false, true);
@@ -135,6 +190,12 @@ impl BdmApp {
             }
         }
         if leave && !stay {
+            if let Some(tool) = self.image_editor.next_tool.take() {
+                self.image_editor.discard();
+                self.dialog = Some(Dialog::Media(id));
+                self.enter_editor_tool(ctx, id, tool);
+                return;
+            }
             if let Some(order) = self.image_editor.next_order.take() {
                 self.review_order = order;
             }
@@ -143,6 +204,7 @@ impl BdmApp {
         } else {
             if stay {
                 self.image_editor.next_order = None;
+                self.image_editor.next_tool = None;
                 self.image_editor.exit_save = ExitSave::Idle;
             } else {
                 self.image_editor.pending_exit = Some((id, next));

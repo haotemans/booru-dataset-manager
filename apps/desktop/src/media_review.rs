@@ -1,5 +1,6 @@
 use crate::{
     app::{BdmApp, Dialog},
+    image_editor::EditorTarget,
     model::Media,
     theme::*,
     widgets::*,
@@ -10,6 +11,14 @@ use std::sync::mpsc::Receiver;
 
 pub(crate) mod hints;
 mod training;
+
+pub(crate) fn pressed_once(ctx: &egui::Context, target: egui::Key) -> bool {
+    ctx.input(|i| {
+        !i.modifiers.any() && i.events.iter().any(|event| matches!(event,
+            egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                if *key == target && !modifiers.any()))
+    })
+}
 
 pub struct ReviewState {
     pub(crate) recycle: crate::review::RecyclePanel,
@@ -304,7 +313,17 @@ impl BdmApp {
         }
         let screen = crate::window_chrome::content_rect(ctx);
         self.image_editor.reset(id);
+        let was_editing = self.image_editor.visible || self.image_editor.active();
         self.editor_poll(ctx);
+        if !was_editing && !redownload_blocks_review && !ctx.wants_keyboard_input()
+            && !ctx.memory(|m| m.any_popup_open())
+        {
+            if pressed_once(ctx, egui::Key::C) {
+                self.change_editor_tool(ctx, id, EditorTarget::Crop(self.image_editor.crop.ratio));
+            } else if pressed_once(ctx, egui::Key::R) {
+                self.change_editor_tool(ctx, id, EditorTarget::Repair);
+            }
+        }
         let size = screen.size() - vec2(16.0, 16.0);
         let mut close = false;
         let response = egui::Window::new("图片工作台")
@@ -516,7 +535,7 @@ impl BdmApp {
                         });
                     },
                 );
-                let review_keys = !self.redownload_blocks_review(id)
+                let review_keys = !was_editing && !self.redownload_blocks_review(id)
                     && !self.image_editor.active()
                     && !self.image_editor.visible
                     && !self.image_editor.cropping
@@ -563,6 +582,9 @@ impl BdmApp {
                     self.selected_media
                         .extend(self.review_order.iter().copied());
                 }
+                if was_editing || self.image_editor.visible {
+                    decision = None;
+                }
                 if let Some(value) = decision {
                     let success = if value == 1 && (self.demo || self.is_capture()) {
                         self.reject_media(id);
@@ -604,32 +626,25 @@ impl BdmApp {
     ) {
         let id = media.id;
         let inpainting = self.image_editor.visible && !self.image_editor.cropping;
-        let busy = self.image_editor.active() || self.image_editor.preview.is_some();
+        let busy = self.image_editor.active();
         ui.horizontal_centered(|ui| {
             ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.spacing_mut().interact_size.y = 28.0;
             ui.spacing_mut().button_padding = vec2(8.0, 4.0);
             self.crop_confirm_button(ui, id);
-            let crop_pending = self.image_editor.crop.selection.is_some();
             let edit = ui
-                .add_enabled_ui(!busy && !crop_pending, |ui| tool_button(ui, "brush", "修复", inpainting))
+                .add_enabled_ui(!busy, |ui| tool_button(ui, "brush", "修复", inpainting))
                 .inner
-                .on_hover_text("局部修复");
-            let edit = if crop_pending {
-                edit.on_disabled_hover_text("请先保存裁剪，或在“更多”中退出裁剪，再使用修复。")
-            } else {
-                edit
-            };
+                .on_hover_text("局部修复 · R");
             #[cfg(test)]
             {
                 self.image_editor.editor_button = Some(edit.rect);
                 self.image_editor.repair_focus = Some(edit.id);
             }
             if edit.clicked() {
-                self.image_editor.visible = !inpainting;
-                self.image_editor.cropping = false;
-                ui.ctx().request_repaint();
+                let target = if inpainting { EditorTarget::Review } else { EditorTarget::Repair };
+                self.change_editor_tool(ui.ctx(), id, target);
             }
             let inspecting = self.media_review.sidebar && !inpainting;
             let description = ui
@@ -647,9 +662,10 @@ impl BdmApp {
                 self.media_review.description_focus = Some(description.id);
             }
             if description.clicked() {
-                self.media_review.sidebar = !inspecting;
                 if inpainting {
-                    self.image_editor.visible = false;
+                    self.change_editor_tool(ui.ctx(), id, EditorTarget::Inspector);
+                } else {
+                    self.media_review.sidebar = !inspecting;
                 }
                 ui.ctx().request_repaint();
             }
@@ -667,11 +683,7 @@ impl BdmApp {
                         self.media_review.exit_crop_focus = Some(exit_crop.id);
                     }
                     if exit_crop.clicked() {
-                        self.image_editor.preview = None;
-                        self.image_editor.texture = None;
-                        self.image_editor.close_tools();
-                        self.image_editor.error.clear();
-                        self.media_review.view = CanvasView::default();
+                        self.change_editor_tool(ui.ctx(), id, EditorTarget::Review);
                         ui.close_menu();
                     }
                 }
@@ -947,10 +959,12 @@ impl BdmApp {
             }
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
-        let selecting = self.image_editor.visible
-            && (self.image_editor.cropping
-                || self.image_editor.tool != crate::image_editor::Tool::Pan)
-            && self.image_editor.preview.is_none();
+        if preview.is_none() && self.ingest.detail_requested != Some(media.id)
+            && (self.media_review.view.zoom > 1.0 || self.image_editor.visible)
+        {
+            self.load_review_original(ui.ctx(), media.id);
+        }
+        let selecting = self.image_editor.selecting();
         if response.dragged_by(egui::PointerButton::Secondary)
             || (!selecting && response.dragged_by(egui::PointerButton::Primary))
         {
@@ -983,7 +997,7 @@ impl BdmApp {
         } else {
             self.paint_media(&canvas_ui, image_rect, media.id);
         }
-        if pixels != ReviewPixels::Derived {
+        if pixels != ReviewPixels::Derived && !self.image_editor.visible {
             self.paint_annotation_boxes(canvas_ui.painter(), image_rect, media.id);
         }
         self.editor_canvas(&canvas_ui, &response, image_rect, dimensions);
@@ -2178,15 +2192,21 @@ mod tests {
         let regions = app.image_editor.regions.clone();
         let repair = app.image_editor.repair_focus.unwrap();
         press(&mut app, repair);
-        assert!(!app.image_editor.visible && app.media_review.sidebar);
+        assert!(app.image_editor.pending_exit.is_some() && app.image_editor.visible);
+        key(&ctx, &mut app, egui::Key::Escape);
         assert_eq!(app.image_editor.regions, regions);
+        app.image_editor.regions.clear();
+        frame(&ctx, &mut app, size, vec![]);
+        let repair = app.image_editor.repair_focus.unwrap();
+        press(&mut app, repair);
+        assert!(!app.image_editor.visible && app.media_review.sidebar);
         assert_eq!(app.media_review.canvas.unwrap().width(), narrowed);
 
         let inspector = app.media_review.description_focus.unwrap();
         press(&mut app, inspector);
         assert!(!app.media_review.sidebar && !app.image_editor.visible);
         assert_eq!(app.media_review.canvas.unwrap().width(), full_width);
-        assert_eq!(app.image_editor.regions, regions);
+        assert!(app.image_editor.regions.is_empty());
         let output = actual_pixels_frame(&ctx, &mut app, vec![]);
         assert!(!has_painted_text(&output, |text| text == "原始标签" || text == "修复工作台"));
         assert!(has_painted_text(&output, |text| text == "图片工作台"));
@@ -2330,11 +2350,10 @@ mod tests {
         let ratio = app.image_editor.ratio_focus.unwrap();
         ctx.memory_mut(|m| m.request_focus(ratio));
         press(&mut app, egui::Key::Enter);
-        let crop = app
-            .image_editor
-            .crop
-            .selection
-            .expect("ratio created a draft");
+        let preset = app.image_editor.crop.selection.unwrap();
+        assert!(!app.image_editor.has_draft(files[15].0));
+        let crop = preset.shrink(8.0);
+        app.image_editor.crop.selection = Some(crop);
         let output = shell_frame(&mut app, None);
         assert!(has_painted_text(&output, |label| label == "返回图库"));
         assert!(has_painted_text(&output, |label| label == "裁剪工作台"));
@@ -2345,6 +2364,7 @@ mod tests {
         assert!(app.image_editor.pending_exit.is_none());
         assert_eq!(app.image_editor.crop.selection, Some(crop));
 
+        app.image_editor.crop.selection = Some(preset);
         // Explicitly exit this one crop workflow, then verify that shortcuts
         // resume and the labeled Back command returns to the originating page.
         tab_to(&ctx, &mut app, false, "更多", |r| r.more_focus);
@@ -3081,8 +3101,13 @@ mod tests {
         assert!(app.image_editor.cropping);
         assert_eq!(app.image_editor.crop.selection, Some(crop));
 
-        // The existing explicit ratio toggle cancels the crop; switching is now allowed.
+        assert!(app.image_editor.pending_exit.is_some());
+        key(&ctx, &mut app, egui::Key::Escape);
+        assert_eq!(app.image_editor.crop.selection, Some(crop));
+        // Toggling the same ratio is guarded, just like a tool change.
         activate(&mut app, true);
+        assert!(app.image_editor.pending_exit.is_some());
+        discard_draft(&ctx, &mut app);
         assert!(!app.image_editor.cropping && app.image_editor.crop.selection.is_none());
         activate(&mut app, false);
         assert!(app.image_editor.visible && !app.image_editor.cropping);
@@ -3100,14 +3125,38 @@ mod tests {
                     });
             }
             activate(&mut app, true);
+            assert!(app.image_editor.pending_exit.is_some());
             assert!(!app.image_editor.cropping && app.image_editor.crop.selection.is_none());
             assert_eq!(app.image_editor.draft.is_empty(), !open_polygon);
             assert_eq!(app.image_editor.regions.len(), usize::from(!open_polygon));
+            if open_polygon {
+                key(&ctx, &mut app, egui::Key::Escape);
+            }
         }
-        app.image_editor.regions.clear();
-        activate(&mut app, true);
+        discard_draft(&ctx, &mut app);
         assert!(app.image_editor.cropping && app.image_editor.crop.selection.is_some());
+        assert!(app.image_editor.regions.is_empty());
         assert!(matches!(app.dialog, Some(Dialog::Media(3))));
+    }
+
+    fn discard_draft(ctx: &egui::Context, app: &mut BdmApp) {
+        let size = vec2(1050.0, 720.0);
+        for _ in 0..3 {
+            frame(ctx, app, size, vec![]);
+        }
+        let pos = app.image_editor.discard_button.unwrap().center();
+        for pressed in [true, false] {
+            frame(ctx, app, size, vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        assert!(app.image_editor.pending_exit.is_none());
     }
 
     fn tab_to(
@@ -3181,7 +3230,9 @@ mod tests {
                 r.description_focus
             });
             key(&ctx, &mut app, egui::Key::Enter);
-            assert!(app.media_review.sidebar && !app.image_editor.visible);
+            assert!(app.image_editor.pending_exit.is_some());
+            key(&ctx, &mut app, egui::Key::Escape);
+            assert!(app.media_review.sidebar && app.image_editor.visible);
             assert!(!app.image_editor.cropping && app.image_editor.crop.selection.is_none());
             assert_eq!(app.image_editor.draft, draft);
             assert_eq!(app.image_editor.regions, regions);
@@ -3222,6 +3273,9 @@ mod tests {
         assert_eq!(app.image_editor.crop.selection, Some(selection));
         tab_to(&ctx, &mut app, false, "退出裁剪", |r| r.exit_crop_focus);
         key(&ctx, &mut app, egui::Key::Enter);
+        assert!(app.image_editor.pending_exit.is_some());
+        assert_eq!(app.image_editor.crop.selection, Some(selection));
+        discard_draft(&ctx, &mut app);
         assert!(!app.image_editor.visible && app.image_editor.crop.selection.is_none());
         assert!(
             !app.image_editor.cropping,

@@ -24,6 +24,7 @@ use std::{
 
 const WORKER: &str = include_str!("../../../scripts/inpainting_worker.py");
 mod blend;
+pub mod fill;
 mod mask;
 mod overwrite;
 #[cfg(any(windows, all(test, target_os = "linux")))]
