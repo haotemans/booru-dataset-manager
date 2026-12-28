@@ -131,15 +131,21 @@ impl Surface {
 fn draw(pixels: &mut RgbaImage, stroke: &Stroke) -> Result<Option<CropRect>, IngestError> {
     let (w, h) = pixels.dimensions();
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0, 0);
-    mask::visit(w, h, &stroke.regions, &AtomicBool::new(false), &mut |x, y| {
-        if pixels.get_pixel(x, y).0 != stroke.color {
-            pixels.put_pixel(x, y, Rgba(stroke.color));
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x + 1);
-            max_y = max_y.max(y + 1);
-        }
-    })?;
+    mask::visit(
+        w,
+        h,
+        &stroke.regions,
+        &AtomicBool::new(false),
+        &mut |x, y| {
+            if pixels.get_pixel(x, y).0 != stroke.color {
+                pixels.put_pixel(x, y, Rgba(stroke.color));
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x + 1);
+                max_y = max_y.max(y + 1);
+            }
+        },
+    )?;
     Ok((min_x < max_x).then(|| CropRect {
         x: min_x,
         y: min_y,
@@ -188,7 +194,10 @@ mod tests {
             end: [8.0, 6.0],
         }];
         let dirty = canvas.apply(rect.clone(), ink, true).unwrap().unwrap();
-        assert_eq!((dirty.x, dirty.y, dirty.width, dirty.height), (8, 6, 12, 11));
+        assert_eq!(
+            (dirty.x, dirty.y, dirty.width, dirty.height),
+            (8, 6, 12, 11)
+        );
         assert!(canvas.apply(rect.clone(), ink, true).unwrap().is_none());
         let brush = MaskRegion::Brush {
             points: vec![[9.0, 11.0], [28.0, 11.0]],
@@ -216,7 +225,10 @@ mod tests {
                 source.get_pixel(x, y).0
             };
             assert_eq!(pixel.0, expected);
-            assert_eq!(mask.get_pixel(x, y)[0] > 0, inside(&brush) || inside(&rect[0]));
+            assert_eq!(
+                mask.get_pixel(x, y)[0] > 0,
+                inside(&brush) || inside(&rect[0])
+            );
         }
     }
 }

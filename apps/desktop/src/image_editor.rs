@@ -15,8 +15,8 @@ mod crop;
 mod exit;
 mod fill;
 mod panel;
-pub(crate) use exit::EditorTarget;
 pub use crop::CropState;
+pub(crate) use exit::EditorTarget;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Tool {
@@ -734,11 +734,21 @@ impl BdmApp {
             return Err("当前无法保存编辑，请等待其他任务结束后重试。".into());
         }
         let path = self.catalog.path.clone().ok_or("本地数据库未打开。")?;
-        let prepared = match self.image_editor.fill.surface.as_ref().filter(|s| s.changed()) {
+        let prepared = match self
+            .image_editor
+            .fill
+            .surface
+            .as_ref()
+            .filter(|s| s.changed())
+        {
             Some(surface) => Err(surface
                 .snapshot(self.image_editor.preview.as_ref())
                 .map_err(|e| e.to_string())?),
-            None => Ok(self.image_editor.preview.take().ok_or("没有可保存的编辑结果。")?),
+            None => Ok(self
+                .image_editor
+                .preview
+                .take()
+                .ok_or("没有可保存的编辑结果。")?),
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
@@ -881,7 +891,10 @@ impl BdmApp {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             }
             if response.clicked_by(egui::PointerButton::Primary) {
-                if let Some(p) = response.interact_pointer_pos().filter(|p| image.contains(*p)) {
+                if let Some(p) = response
+                    .interact_pointer_pos()
+                    .filter(|p| image.contains(*p))
+                {
                     self.sample_fill(ui.ctx(), pixel(p, image, size));
                 }
             }
@@ -946,7 +959,8 @@ impl BdmApp {
                     .interact_pointer_pos()
                     .filter(|p| image.contains(*p))
                 {
-                    self.image_editor.finish_brush(ui.ctx(), vec![pixel(p, image, size)]);
+                    self.image_editor
+                        .finish_brush(ui.ctx(), vec![pixel(p, image, size)]);
                 }
             }
         }
@@ -1617,7 +1631,11 @@ pub(crate) mod tests {
         assert_eq!(editing::hash(&media.path).unwrap(), media.sha256);
         app.editor_commit(&ctx, id).unwrap();
         finish(&mut app, &ctx);
-        assert!(app.image_editor.error.is_empty(), "{}", app.image_editor.error);
+        assert!(
+            app.image_editor.error.is_empty(),
+            "{}",
+            app.image_editor.error
+        );
         assert!(!app.image_editor.visible && !app.image_editor.has_draft(id));
         assert!(matches!(app.dialog, Some(crate::app::Dialog::Media(n)) if n == id));
         let after = &app.ingest.stored[&id];

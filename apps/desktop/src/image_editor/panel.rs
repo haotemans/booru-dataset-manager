@@ -38,11 +38,13 @@ impl BdmApp {
                             state.undo_repair(ui.ctx());
                         }
                         if ready {
-                            compare = ui.button("按住对比")
+                            compare = ui
+                                .button("按住对比")
                                 .on_hover_text("按住鼠标或空格查看修复前的图片")
                                 .is_pointer_button_down_on();
                         }
-                        if !state.regions.is_empty() && (!ready || state.fill.enabled)
+                        if !state.regions.is_empty()
+                            && (!ready || state.fill.enabled)
                             && ui.button("清空选区").clicked()
                         {
                             state.regions.clear();
@@ -58,7 +60,11 @@ impl BdmApp {
                 if busy {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(if self.image_editor.saving { "正在保存…" } else { "正在处理…" });
+                        ui.label(if self.image_editor.saving {
+                            "正在保存…"
+                        } else {
+                            "正在处理…"
+                        });
                         if ui.button("取消任务").clicked() {
                             if let Some(cancel) = &self.image_editor.cancel {
                                 cancel.store(true, Ordering::Relaxed);
@@ -69,10 +75,14 @@ impl BdmApp {
                 }
                 let state = &self.image_editor;
                 if state.preview.is_some() || state.fill.enabled {
-                    let save = writable && (state.preview.is_some() || state.fill.has_changes())
-                        && state.draft.is_empty() && (!state.fill.enabled || state.regions.is_empty())
-                        && state.show_preview && !state.fill.busy();
-                    if action(ui, "保存修复 · Enter", save, true).clicked() || (save && enter) {
+                    let save = writable
+                        && (state.preview.is_some() || state.fill.has_changes())
+                        && state.draft.is_empty()
+                        && (!state.fill.enabled || state.regions.is_empty())
+                        && state.show_preview
+                        && !state.fill.busy();
+                    if action(ui, "保存修复 · Enter", save, true).clicked() || (save && enter)
+                    {
                         if let Err(error) = self.editor_commit(ui.ctx(), id) {
                             self.image_editor.error = error;
                         }
@@ -80,7 +90,10 @@ impl BdmApp {
                 } else {
                     let root = crate::paths::project_root();
                     let installed = editing::model_ready(&root, state.model_name());
-                    let can_preview = writable && installed && !state.regions.is_empty() && state.draft.is_empty();
+                    let can_preview = writable
+                        && installed
+                        && !state.regions.is_empty()
+                        && state.draft.is_empty();
                     let label = if self.prefs.confirm_image_edits {
                         "生成预览 · Enter"
                     } else {
@@ -95,11 +108,16 @@ impl BdmApp {
                             ui,
                             real && editing::runtime(&root).is_file(),
                             egui::Button::new("安装所选模型"),
-                        ).clicked() {
+                        )
+                        .clicked()
+                        {
                             self.editor_start(ui.ctx(), id, true);
                         }
                         if !editing::runtime(&root).is_file() {
-                            ui.colored_label(AMBER, "请先运行 scripts/setup_analysis.ps1 安装本地运行环境。");
+                            ui.colored_label(
+                                AMBER,
+                                "请先运行 scripts/setup_analysis.ps1 安装本地运行环境。",
+                            );
                         }
                     }
                 }
@@ -115,8 +133,12 @@ impl BdmApp {
             let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
             let can_switch = !self.image_editor.fill.has_changes()
                 && (self.image_editor.preview.is_none() || self.image_editor.regions.is_empty());
-            if ui.add_enabled_ui(can_switch, |ui| choice(ui, "模型修复", !fill, width))
-                .inner.on_disabled_hover_text("请先保存或撤销填色和新增选区。").clicked() && fill
+            if ui
+                .add_enabled_ui(can_switch, |ui| choice(ui, "模型修复", !fill, width))
+                .inner
+                .on_disabled_hover_text("请先保存或撤销填色和新增选区。")
+                .clicked()
+                && fill
             {
                 let state = &mut self.image_editor;
                 state.fill = Default::default();
@@ -133,7 +155,10 @@ impl BdmApp {
         let state = &mut self.image_editor;
         if state.fill.enabled {
             ui.horizontal_wrapped(|ui| {
-                if ui.selectable_label(state.fill.picking, "吸管 · Alt").clicked() {
+                if ui
+                    .selectable_label(state.fill.picking, "吸管 · Alt")
+                    .clicked()
+                {
                     state.fill.picking = !state.fill.picking;
                 }
                 if let Some(color) = state.fill.swatch() {
@@ -148,9 +173,15 @@ impl BdmApp {
                 }
             });
             let reuse = state.regions.is_empty() && state.preview.is_some();
-            let enabled = (reuse || !state.regions.is_empty()) && state.draft.is_empty()
-                && state.fill.color.is_some() && state.show_preview;
-            let label = if reuse { "填充原选区" } else { "填充选区" };
+            let enabled = (reuse || !state.regions.is_empty())
+                && state.draft.is_empty()
+                && state.fill.color.is_some()
+                && state.show_preview;
+            let label = if reuse {
+                "填充原选区"
+            } else {
+                "填充选区"
+            };
             if action(ui, label, enabled, false).clicked() {
                 state.fill_areas(ui.ctx(), None);
             }
@@ -158,7 +189,11 @@ impl BdmApp {
         } else if state.preview.is_none() {
             egui::ComboBox::from_id_salt("repair-model")
                 .width(ui.available_width() - 24.0)
-                .selected_text(if state.model == 0 { "Anime LaMa · 二次元" } else { "LaMa · 通用" })
+                .selected_text(if state.model == 0 {
+                    "Anime LaMa · 二次元"
+                } else {
+                    "LaMa · 通用"
+                })
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut state.model, 0, "Anime LaMa · 二次元");
                     ui.selectable_value(&mut state.model, 1, "LaMa · 通用");
@@ -195,11 +230,10 @@ impl BdmApp {
         if state.tool == Tool::Brush {
             ui.add(egui::Slider::new(&mut state.radius, 2.0..=150.0).text("半径 px"));
         }
-        if state.tool == Tool::Polygon && add_enabled_button(
-            ui,
-            state.draft.len() >= 3,
-            egui::Button::new("完成多边形"),
-        ).clicked() {
+        if state.tool == Tool::Polygon
+            && add_enabled_button(ui, state.draft.len() >= 3, egui::Button::new("完成多边形"))
+                .clicked()
+        {
             state.regions.push(MaskRegion::Polygon {
                 points: std::mem::take(&mut state.draft),
             });

@@ -20,7 +20,12 @@ pub(crate) enum ExitSave {
 }
 
 impl BdmApp {
-    pub(crate) fn change_editor_tool(&mut self, ctx: &egui::Context, id: usize, next: EditorTarget) {
+    pub(crate) fn change_editor_tool(
+        &mut self,
+        ctx: &egui::Context,
+        id: usize,
+        next: EditorTarget,
+    ) {
         if self.image_editor.active() || self.image_editor.pending_exit.is_some() {
             return;
         }

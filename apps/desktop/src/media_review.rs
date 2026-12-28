@@ -14,9 +14,12 @@ mod training;
 
 pub(crate) fn pressed_once(ctx: &egui::Context, target: egui::Key) -> bool {
     ctx.input(|i| {
-        !i.modifiers.any() && i.events.iter().any(|event| matches!(event,
+        !i.modifiers.any()
+            && i.events.iter().any(|event| {
+                matches!(event,
             egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
-                if *key == target && !modifiers.any()))
+                if *key == target && !modifiers.any())
+            })
     })
 }
 
@@ -315,7 +318,9 @@ impl BdmApp {
         self.image_editor.reset(id);
         let was_editing = self.image_editor.visible || self.image_editor.active();
         self.editor_poll(ctx);
-        if !was_editing && !redownload_blocks_review && !ctx.wants_keyboard_input()
+        if !was_editing
+            && !redownload_blocks_review
+            && !ctx.wants_keyboard_input()
             && !ctx.memory(|m| m.any_popup_open())
         {
             if pressed_once(ctx, egui::Key::C) {
@@ -535,7 +540,8 @@ impl BdmApp {
                         });
                     },
                 );
-                let review_keys = !was_editing && !self.redownload_blocks_review(id)
+                let review_keys = !was_editing
+                    && !self.redownload_blocks_review(id)
                     && !self.image_editor.active()
                     && !self.image_editor.visible
                     && !self.image_editor.cropping
@@ -959,7 +965,8 @@ impl BdmApp {
             }
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
-        if preview.is_none() && self.ingest.detail_requested != Some(media.id)
+        if preview.is_none()
+            && self.ingest.detail_requested != Some(media.id)
             && (self.media_review.view.zoom > 1.0 || self.image_editor.visible)
         {
             self.load_review_original(ui.ctx(), media.id);
@@ -3146,15 +3153,20 @@ mod tests {
         }
         let pos = app.image_editor.discard_button.unwrap().center();
         for pressed in [true, false] {
-            frame(ctx, app, size, vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ]);
+            frame(
+                ctx,
+                app,
+                size,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
         }
         assert!(app.image_editor.pending_exit.is_none());
     }

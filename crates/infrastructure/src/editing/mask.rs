@@ -83,18 +83,10 @@ fn paint(
         }
     }
     // Conservative bounds include fractional pixel centers and endpoint rounding.
-    let left = (min[0] - radius - 1.0)
-        .floor()
-        .clamp(0.0, width as f32) as u32;
-    let top = (min[1] - radius - 1.0)
-        .floor()
-        .clamp(0.0, height as f32) as u32;
-    let right = (max[0] + radius + 1.0)
-        .ceil()
-        .clamp(0.0, width as f32) as u32;
-    let bottom = (max[1] + radius + 1.0)
-        .ceil()
-        .clamp(0.0, height as f32) as u32;
+    let left = (min[0] - radius - 1.0).floor().clamp(0.0, width as f32) as u32;
+    let top = (min[1] - radius - 1.0).floor().clamp(0.0, height as f32) as u32;
+    let right = (max[0] + radius + 1.0).ceil().clamp(0.0, width as f32) as u32;
+    let bottom = (max[1] + radius + 1.0).ceil().clamp(0.0, height as f32) as u32;
     for y in top..bottom {
         if cancel.load(Ordering::Relaxed) {
             return Err(IngestError::Cancelled);

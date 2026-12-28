@@ -53,8 +53,9 @@ impl EditorState {
         // A GPU-limited texture is scaled; its coordinates aren't native.
         if let Some(texture) = self.texture.as_mut().filter(|t| t.size() == size) {
             if let Some(area) = dirty {
-                let patch = image::imageops::crop_imm(pixels, area.x, area.y, area.width, area.height)
-                    .to_image();
+                let patch =
+                    image::imageops::crop_imm(pixels, area.x, area.y, area.width, area.height)
+                        .to_image();
                 texture.set_partial(
                     [area.x as usize, area.y as usize],
                     egui::ColorImage::from_rgba_unmultiplied(
