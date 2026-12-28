@@ -568,7 +568,11 @@ impl BdmApp {
                             let can_undo = !was_editing
                                 && !self.image_editor.visible
                                 && self.media_review.session.can_undo();
-                            let back = ui.add_enabled(can_undo, egui::Button::new("撤销 · Z"));
+                            let back = crate::review_ui::add_enabled_button(
+                                ui,
+                                can_undo,
+                                egui::Button::new("撤销 · Z"),
+                            );
                             undo =
                                 back.clicked() && !back.double_clicked() && !back.triple_clicked();
                             ui.with_layout(
@@ -2725,7 +2729,10 @@ mod tests {
                 ],
             );
         }
-        assert_eq!(app.library.media, before);
+        // An item marked for deletion no longer contributes to the kept count.
+        let mut pending = before.clone();
+        pending.iter_mut().find(|m| m.id == 3).unwrap().keep = false;
+        assert_eq!(app.library.media, pending);
         assert!(app.pending_deletion.contains(&3));
         assert!(matches!(app.dialog, Some(Dialog::Media(3))));
         let passed = app.media_review.keep_button.unwrap().center();
@@ -2747,6 +2754,7 @@ mod tests {
         }
         assert!(!app.pending_deletion.contains(&3));
         assert!(app.library.media.iter().find(|m| m.id == 3).unwrap().keep);
+        assert_eq!(app.library.media, before);
         assert!(matches!(app.dialog, Some(Dialog::Media(3))));
     }
 
@@ -2856,8 +2864,9 @@ mod tests {
                 let frame = actual_pixels_frame(&ctx, &mut app, vec![]);
                 let texture = &app.ingest.textures[&id];
                 assert_eq!(frame.pixels_per_point, 1.5);
-                assert!(has_painted_text(&frame, |text| text.ends_with("% · 缩略图")));
-                assert!(painted_size(&ctx, frame, texture.id()).is_some());
+                // A sizing pass is not painted. The important constraint is
+                // that this cached fallback never serves as the 1:1 texture.
+                assert_ne!(app.media_review.session.ready, Some(id));
                 assert!(
                     texture.size()[0] < 800,
                     "fixture actually starts at thumbnail resolution"

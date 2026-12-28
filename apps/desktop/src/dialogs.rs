@@ -12,6 +12,8 @@ impl BdmApp {
         self.media_review.reset_canvas();
         if !matches!(self.dialog, Some(Dialog::Media(_))) {
             self.media_review.previews = Default::default();
+            self.media_review.session = Default::default();
+            self.media_review.questions.clear();
         }
         self.image_editor.discard();
         if self.dialog.is_none()

@@ -48,6 +48,9 @@ SAFE_TABLES = OTHER_TABLES | MEDIA_TABLES.keys()
 # shipped table definitions. A portable job must not carry another machine's
 # recovery cursor or dispatch history.
 V3_LOCAL_TABLES = {
+    "desktop_edit_guard": """CREATE TABLE desktop_edit_guard(
+        media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+        owner TEXT NOT NULL, expires INTEGER NOT NULL)""",
     "desktop_artifact_cursor": """CREATE TABLE desktop_artifact_cursor (
         id INTEGER PRIMARY KEY CHECK(id=1), event_id INTEGER NOT NULL CHECK(event_id>=0))""",
     "desktop_repair_cursor": """CREATE TABLE desktop_repair_cursor (
@@ -398,7 +401,8 @@ def rebase_batch_catalog(stage, destination, manifest, entries, mapped):
                     or db.execute("SELECT 1 FROM agent_work WHERE lease IS NOT NULL OR owner IS NOT NULL").fetchone()
                     or db.execute("SELECT 1 FROM media WHERE id NOT IN keep_media").fetchone()):
                 raise BackupError("Catalog and manifest do not describe one portable, stopped batch.")
-            for name in ("agent_claims", "agent_daemon", "agent_receipts", "agent_upload_intent", EVENT_TABLE, REFRESH_SCHEDULE_TABLE):
+            for name in ("agent_claims", "agent_daemon", "agent_receipts", "agent_upload_intent",
+                         "desktop_edit_guard", EVENT_TABLE, REFRESH_SCHEDULE_TABLE):
                 if name in present and db.execute(f"SELECT 1 FROM {name}").fetchone():
                     raise BackupError("The package contains active session state.")
             for media_id, raw in db.execute("SELECT id,metadata FROM media").fetchall():

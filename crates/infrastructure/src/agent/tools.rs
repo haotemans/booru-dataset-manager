@@ -1562,38 +1562,40 @@ pub(super) fn assess(
         rusqlite::TransactionBehavior::Immediate,
     ))?;
     let prior = previous.as_ref().filter(|p| p["image_sha256"] == m.sha256);
-    // A corrected structured verdict cannot be silently replaced via the legacy
-    // endpoint. Recheck at the write boundary, not just before visual inference.
-    if route.is_some() || prior.is_some_and(|p| p["report"]["curation"].is_object()) {
-        let same_image: bool = storage(transaction.query_row(
-            "SELECT keep=?2 AND json_extract(metadata,'$.sha256')=?3 FROM media WHERE id=?1",
-            params![m.id, m.keep, m.sha256],
-            |r| r.get(0),
-        ))?;
-        if !same_image || previous != repo.agent_review_value(m.id)? {
-            return Err(guidance_error(
-                "annotation_conflict",
-                "Review changed before commit.",
-                json!({"action":"replan_after_review"}),
-            ));
-        }
-        if (m.keep && prior.is_none())
-            || prior.is_some_and(|p| {
-                let old = &p["report"];
-                old["human_override"].is_object()
-                    || old["annotation_hold"].is_object()
-                    || old["recycle"]["restored_at"].is_number()
-                    || (old["decision"].is_string() && old["decision"] != p["decision"])
-                    || (old["curation"].is_object() && route.is_none())
-                    || (decision == "reject" && old["curation_route"]["queue"] == "special_use")
-            })
-        {
-            return Err(guidance_error(
-                "human_review_required",
-                "Preserve the current human decision or structured review.",
-                json!({"action":"leave_for_human_review"}),
-            ));
-        }
+    // Recheck at the write boundary. A standalone assessment may also have
+    // started before a desktop edit or verdict, even with unchanged pixels.
+    repo.require_unedited(m.id)?;
+    let same_image: bool = storage(transaction.query_row(
+        "SELECT keep=?2 AND json_extract(metadata,'$.sha256')=?3 FROM media WHERE id=?1",
+        params![m.id, m.keep, m.sha256],
+        |r| r.get(0),
+    ))?;
+    if !same_image || previous != repo.agent_review_value(m.id)? {
+        return Err(guidance_error(
+            "annotation_conflict",
+            "Review changed before commit.",
+            json!({"action":"replan_after_review"}),
+        ));
+    }
+    let structured = route.is_some() || prior.is_some_and(|p| p["report"]["curation"].is_object());
+    if (structured && m.keep && prior.is_none())
+        || prior.is_some_and(|p| {
+            let old = &p["report"];
+            let protected = old["annotation_hold"].is_object()
+                || old["recycle"]["restored_at"].is_number()
+                || (old["decision"].is_string() && old["decision"] != p["decision"])
+                || (old["curation"].is_object() && route.is_none())
+                || (decision == "reject" && old["curation_route"]["queue"] == "special_use");
+            old["human_override"].is_object()
+                || super::recycle::desktop_verdict(old)
+                || (structured && protected)
+        })
+    {
+        return Err(guidance_error(
+            "human_review_required",
+            "Preserve the current human decision or structured review.",
+            json!({"action":"leave_for_human_review"}),
+        ));
     }
     state::save_review(repo, m.id, &m.sha256, decision, &report, None)?;
     if !preliminary {

@@ -1642,8 +1642,15 @@ pub(crate) mod tests {
         }
         assert_eq!(app.image_editor.fill.color, Some([4, 5, 80, 255]));
         app.image_editor.fill_areas(&ctx, None);
+        app.image_editor.regions.push(MaskRegion::Rectangle {
+            start: [90.0, 90.0],
+            end: [100.0, 100.0],
+        });
         app.image_editor.finish_brush(&ctx, vec![[300.0, 300.0]]);
         app.image_editor.undo_repair(&ctx);
+        assert_eq!(app.image_editor.regions.len(), 1);
+        app.image_editor.undo_repair(&ctx);
+        assert!(app.image_editor.regions.is_empty());
         assert!(app.image_editor.fill.has_changes());
         assert_eq!(editing::hash(&media.path).unwrap(), media.sha256);
         app.editor_commit(&ctx, id).unwrap();

@@ -47,6 +47,7 @@ impl BdmApp {
                             && (!ready || state.fill.enabled)
                             && ui.button("清空选区").clicked()
                         {
+                            state.fill.clear_selection();
                             state.regions.clear();
                             state.draft.clear();
                         }

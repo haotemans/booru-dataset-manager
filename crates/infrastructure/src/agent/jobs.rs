@@ -592,6 +592,31 @@ pub(crate) fn remove_media_work(
     Ok(())
 }
 
+/// Withdraw only idle visual work on the rejected image. Revoking an old
+/// generation must never interrupt a writer, another human or an export.
+pub(super) fn defer_rejected(
+    tx: &rusqlite::Transaction<'_>,
+    media: i64,
+) -> Result<(), IngestError> {
+    let mut q = storage(tx.prepare(
+        "UPDATE agent_work SET stage='deferred',lease=NULL,owner=NULL,expires=0,
+             generation=generation+1,viewed=NULL,preview=NULL,last_error='desktop_rejected'
+         WHERE media_id=?1 AND busy=0 AND stage IN ('local','triage','crop','final','annotation')
+           AND job_id IN (SELECT id FROM agent_jobs WHERE state IN ('running','paused')
+              AND json_extract(options,'$.mode') IN ('curate','annotate'))
+           AND NOT EXISTS(SELECT 1 FROM agent_handoffs h
+                          WHERE h.job_id=agent_work.job_id AND h.human=1)
+         RETURNING job_id",
+    ))?;
+    let ids = storage(q.query_map([media], |r| r.get(0)))?;
+    let jobs: BTreeSet<i64> = storage(ids.collect())?;
+    drop(q);
+    for job in jobs {
+        update_progress(tx, job, Some("desktop_rejected"))?;
+    }
+    Ok(())
+}
+
 fn update_progress(
     tx: &rusqlite::Transaction<'_>,
     id: i64,
@@ -1654,6 +1679,7 @@ fn work(
             let safe = matches!(
                 code,
                 "invalid_arguments"
+                    | "media_leased"
                     | "preview_required"
                     | "output_not_requested"
                     | "invalid_caption"

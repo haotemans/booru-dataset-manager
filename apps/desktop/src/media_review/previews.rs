@@ -42,6 +42,10 @@ impl BdmApp {
         if self.demo || self.is_capture() {
             return None;
         }
+        if self.media_review.session.newer == Some(id) {
+            // Resizing or zooming must not decode a replaced path before consent.
+            return self.media_review.previews.textures.get(&id).cloned();
+        }
         let edge = ((stage.width().max(stage.height()) * ctx.pixels_per_point()).ceil() as u32)
             .clamp(768, 2048);
         if self.media_review.previews.edge + 256 < edge {

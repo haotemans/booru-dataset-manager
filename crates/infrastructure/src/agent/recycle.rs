@@ -1,6 +1,7 @@
 //! Logical quarantine. No file moves, no purging, no new path supplied by callers.
 //! An ordinary final reject is still just a review proposal until explicitly staged.
 mod desktop;
+pub(super) use desktop::human_report as desktop_verdict;
 mod verdict;
 pub use verdict::DesktopDecision;
 mod guard;

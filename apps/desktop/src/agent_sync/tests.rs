@@ -306,10 +306,15 @@ fn native_external_crop_refreshes_path_and_failed_texture_without_agent_audit() 
 fn an_external_edit_waits_for_view_new_version_before_accepting_a_verdict() {
     let mut f = fixture();
     let id = f.media.id as usize;
+    f.app.load_review_original(&f.ctx, id);
+    assert_eq!(loaded_size(&mut f), [1024, 800]);
     f.app.media_review.session.ready = Some(id);
     let changed = external_crop(&mut f);
     f.tick();
     assert_eq!(f.app.media_review.session.newer, Some(id));
+    // A zoom request must not implicitly opt into the new version.
+    f.app.load_review_original(&f.ctx, id);
+    assert_eq!(loaded_size(&mut f), [1024, 800]);
     assert_eq!(f.app.ingest.stored[&id].sha256, f.media.sha256);
     f.app.refresh_single_media(id).unwrap();
     assert!(f.app.media_review.session.newer.is_none());

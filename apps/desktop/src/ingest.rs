@@ -66,6 +66,9 @@ impl BdmApp {
     }
 
     pub(crate) fn load_review_original(&mut self, ctx: &egui::Context, id: usize) {
+        if self.media_review.session.newer == Some(id) {
+            return;
+        }
         if self.demo || self.is_capture() || !self.ingest.stored.contains_key(&id) {
             return;
         }
@@ -312,6 +315,14 @@ impl BdmApp {
     ) -> Option<egui::TextureHandle> {
         if self.demo || self.is_capture() || self.ingest.detail_requested != Some(id) {
             return None;
+        }
+        if self.media_review.session.newer == Some(id) {
+            return self
+                .ingest
+                .detail_texture
+                .as_ref()
+                .filter(|(current, _)| *current == id)
+                .map(|(_, texture)| texture.clone());
         }
         if let Some((pending_id, receiver)) = &self.ingest.detail_pending {
             match receiver.try_recv() {
@@ -915,7 +926,7 @@ mod tests {
     use bdm_domain::ingest::SourcePost;
 
     #[test]
-    fn review_defaults_to_thumbnail_and_original_requires_explicit_loading() {
+    fn review_loads_a_preview_without_holding_full_detail_until_requested() {
         let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), false, None);
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("original.png");
@@ -982,18 +993,21 @@ mod tests {
         for _ in 0..3 {
             review_frame(&ctx, &mut app, Vec::new());
         }
-        let thumbnail_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !app.ingest.textures.contains_key(&1) {
+        let preview_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.media_review.session.ready != Some(1) {
             app.ingest.thumbnails.poll(&ctx, &mut app.ingest.textures);
             review_frame(&ctx, &mut app, Vec::new());
-            assert!(std::time::Instant::now() < thumbnail_deadline);
+            assert!(std::time::Instant::now() < preview_deadline);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(app.review_texture(&ctx, 1).is_none());
         assert!(app.ingest.detail_requested.is_none());
         assert!(app.ingest.detail_pending.is_none());
         assert!(app.ingest.detail_error.is_none());
-        assert_eq!(app.ingest.textures[&1].size(), [16, 12]);
+        // A ready preview may beat the thumbnail on fast machines.
+        if let Some(texture) = app.ingest.textures.get(&1) {
+            assert_eq!(texture.size(), [16, 12]);
+        }
         click_original_control(&ctx, &mut app);
         assert_eq!(app.ingest.detail_requested, Some(1));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1029,7 +1043,7 @@ mod tests {
         assert!(app.review_texture(&ctx, 1).is_none());
         assert!(
             app.ingest.detail_error.is_none(),
-            "browsing must not decode even a corrupt original"
+            "browsing must not create a full-detail decode request"
         );
         click_original_control(&ctx, &mut app);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

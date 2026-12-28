@@ -586,6 +586,31 @@ fn regions_can_be_saved_without_rewriting_text_and_readonly_rejects_job_submissi
 }
 
 #[test]
+fn desktop_rejection_withdraws_idle_work_and_late_assessments_cannot_reverse_it() {
+    let (mut f, settings, m) = fixture();
+    let (s, item, job) = start_work(&f, m.id, "curate");
+    ok(&s, "work_view", leased_input(&item, "before", json!({})));
+    let change = f
+        .repo
+        .review_from_desktop(m.id, &m.sha256, m.keep, false, false)
+        .unwrap();
+    let late = s.execute("work_view", leased_input(&item, "after", json!({})));
+    assert_eq!(late.metadata["code"], "lease_lost");
+    let status = jobs::status(&f.repo, job).unwrap();
+    assert_eq!(status["items"][0]["stage"], "deferred");
+    assert_eq!(status["pending_review_count"], 0);
+    view(&mut f.repo, &settings, m.id);
+    assert!(tools::assess(&mut f.repo, &settings, assessment(&m, Decision::Keep)).is_err());
+    f.repo.undo_desktop_review(&change).unwrap();
+    f.repo
+        .review_from_desktop(m.id, &m.sha256, m.keep, false, true)
+        .unwrap();
+    assert!(tools::assess(&mut f.repo, &settings, assessment(&m, Decision::Reject)).is_err());
+    assert!(f.repo.media_by_id(m.id).unwrap().unwrap().keep);
+    assert_eq!(crate::editing::hash(&m.path).unwrap(), m.sha256);
+}
+
+#[test]
 fn visual_defer_shares_a_live_question_between_job_status_and_desktop() {
     let (f, _, m) = fixture();
     let (s, item, job) = start_work(&f, m.id, "curate");

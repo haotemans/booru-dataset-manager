@@ -97,6 +97,7 @@ class PortableBatchTests(unittest.TestCase):
                 db.execute(sql)
             db.execute("INSERT INTO desktop_artifact_cursor VALUES(1,99)")
             db.execute("INSERT INTO desktop_repair_cursor VALUES(1,90)")
+            db.execute("INSERT INTO desktop_edit_guard VALUES(1,'local-editor',123)")
             db.execute("INSERT INTO agent_vision_attempts VALUES("
                        "'proof',9,22,3,'final','test','caption','v1',10,0,0,0,'unconfirmed',NULL)")
         with self.assertRaisesRegex(BackupError, "unresolved visual dispatches"):
@@ -111,6 +112,7 @@ class PortableBatchTests(unittest.TestCase):
         with closing(sqlite3.connect(self.catalog)) as db:
             self.assertEqual(db.execute("SELECT state FROM agent_vision_attempts").fetchone(), ("accepted",))
             self.assertEqual(db.execute("SELECT event_id FROM desktop_artifact_cursor").fetchone(), (99,))
+            self.assertEqual(db.execute("SELECT media_id FROM desktop_edit_guard").fetchone(), (1,))
 
     def test_imitation_v3_table_does_not_gain_portable_trust(self):
         with closing(sqlite3.connect(self.catalog)) as db, db:

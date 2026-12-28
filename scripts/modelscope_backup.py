@@ -345,6 +345,8 @@ def clear_agent_sessions(db):
                           WHERE lease IS NOT NULL OR busy=1''')
         if 'agent_daemon' in tables:
             db.execute('DELETE FROM agent_daemon')
+        if 'desktop_edit_guard' in tables:
+            db.execute('DELETE FROM desktop_edit_guard')
         if 'agent_downloads' in tables:
             db.execute("UPDATE agent_downloads SET state='paused', expires=0 WHERE state IN ('running','pausing')")
     # Rebuild the snapshot so free pages cannot retain earlier lease tokens.

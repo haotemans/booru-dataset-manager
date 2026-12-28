@@ -95,6 +95,7 @@ impl SqliteCatalog {
             return Err(conflict());
         }
         if !keep {
+            super::jobs::defer_rejected(&tx, id)?;
             super::check_scope(&tx, &[id], false, true)?;
         }
         storage(tx.execute(
@@ -148,6 +149,7 @@ impl SqliteCatalog {
             return Err(conflict());
         }
         if change.before.rejected() {
+            super::jobs::defer_rejected(&tx, id)?;
             super::check_scope(&tx, &[id], false, true)?;
         }
         storage(tx.execute(

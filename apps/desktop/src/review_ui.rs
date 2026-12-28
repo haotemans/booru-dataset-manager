@@ -75,7 +75,12 @@ pub fn decision(
     primary: bool,
     danger: bool,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(116.0, 38.0), egui::Sense::click());
+    let sense = if ui.is_enabled() {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(116.0, 38.0), sense);
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
     });

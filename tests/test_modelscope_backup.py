@@ -214,7 +214,7 @@ class ModelScopeBackupTests(unittest.TestCase):
         version = self.write()
         target = self.root / 'restored-schedule'
         backup.restore(target, self.remote, version)
-        with sqlite3.connect(target / backup.DATABASE) as copied:
+        with closing(sqlite3.connect(target / backup.DATABASE)) as copied:
             self.assertEqual(copied.execute("SELECT count(*) FROM agent_refresh_subscriptions").fetchone(), (0,))
             self.assertEqual(copied.execute("SELECT state FROM agent_downloads WHERE id=5").fetchone(), ('paused',))
             self.assertEqual(copied.execute("SELECT json_extract(metadata,'$.state') FROM ingest_jobs WHERE id=5").fetchone(), ('paused',))
@@ -392,12 +392,15 @@ class ModelScopeBackupTests(unittest.TestCase):
             self.db.execute("INSERT INTO agent_claims VALUES ('1', 'print', ?)", (token,))
             self.db.execute("INSERT INTO agent_claims VALUES ('2', 'print', ?)", (deleted,))
             self.db.execute("DELETE FROM agent_claims WHERE request_id='2'")
+            self.db.execute("INSERT INTO desktop_edit_guard VALUES(1, 'local-editor-only', 999)")
         self.write()
         latest = json.loads(self.remote.files[backup.LATEST])
         manifest = json.loads(self.remote.files[f'backups/{latest["id"]}/backup.json'])
         snapshot = self.remote.files[backup.object_key(manifest['files'][backup.DATABASE])]
         self.assertNotIn(token.encode(), snapshot)
         self.assertNotIn(deleted.encode(), snapshot)
+        self.assertNotIn(b'local-editor-only', snapshot)
+        self.assertEqual(self.db.execute('SELECT media_id FROM desktop_edit_guard').fetchone(), (1,))
         self.assertEqual(self.db.execute('SELECT response FROM agent_claims').fetchone()[0], token)
 
     def test_cli_uses_bdm_config_and_saved_token(self):

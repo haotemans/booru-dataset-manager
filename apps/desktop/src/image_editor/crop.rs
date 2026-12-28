@@ -53,7 +53,7 @@ impl CropState {
     /// box, fitting it to the image before clamping its center at the edges.
     pub(super) fn choose(&mut self, ratio: usize, size: Vec2) {
         self.ratio = ratio;
-        let Some(previous) = self.selection.filter(|_| self.adjusted()) else {
+        let Some(previous) = self.selection.filter(|r| self.adjusted() && r.is_positive()) else {
             self.center(size);
             return;
         };

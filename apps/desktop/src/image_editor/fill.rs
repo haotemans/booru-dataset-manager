@@ -8,6 +8,9 @@ pub(super) struct FillState {
     pub(super) picking: bool,
     pub(super) color: Option<[u8; 4]>,
     pub(super) surface: Option<Surface>,
+    // A direct brush stroke may be painted while an older selection is still
+    // open. Only regions added *after* that stroke should undo before it.
+    selection_depths: Vec<usize>,
     pending_sample: Option<[f32; 2]>,
     loading: Option<Receiver<Result<Surface, String>>>,
 }
@@ -19,6 +22,15 @@ impl FillState {
 
     pub(super) fn busy(&self) -> bool {
         self.loading.is_some()
+    }
+
+    pub(super) fn clear_selection(&mut self) {
+        for depth in self.selection_depths.iter_mut().rev() {
+            if *depth == 0 {
+                break;
+            }
+            *depth = 0;
+        }
     }
 
     pub(super) fn swatch(&self) -> Option<egui::Color32> {
@@ -123,6 +135,7 @@ impl EditorState {
                     self.regions.clear();
                 }
                 if dirty.is_some() {
+                    self.fill.selection_depths.push(self.regions.len());
                     self.upload_fill(ctx, dirty);
                 }
                 self.error.clear();
@@ -150,10 +163,15 @@ impl EditorState {
         }
         if !self.draft.is_empty() {
             self.draft.pop();
-        } else if !self.regions.is_empty() && (self.preview.is_none() || self.fill.enabled) {
+        } else if self.regions.len() > self.fill.selection_depths.last().copied().unwrap_or(0)
+            && (self.preview.is_none() || self.fill.enabled)
+        {
             self.regions.pop();
         } else if let Some(selection) = self.fill.surface.as_mut().and_then(Surface::undo) {
-            self.regions = selection;
+            self.fill.selection_depths.pop();
+            if !selection.is_empty() {
+                self.regions = selection;
+            }
             self.upload_fill(ctx, None);
         } else if let Some(preview) = self.preview.take() {
             self.regions = preview.regions;

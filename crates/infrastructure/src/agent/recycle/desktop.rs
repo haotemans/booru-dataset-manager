@@ -101,7 +101,10 @@ pub(super) fn human_rejection(id: i64, sha: &str) -> Value {
 /// Keep the conclusion a person replaces as evidence, without nesting the
 /// evidence it had already kept.
 pub(super) fn carry_previous(report: &mut Value, previous: &Value) {
-    if human_report(previous) {
+    if human_report(previous)
+        || (previous["review_origin"] == POLICY
+            && previous["human_override"]["human_decision"] == "keep")
+    {
         if let Some(old) = previous.get("previous_review") {
             report["previous_review"] = old.clone();
         }
@@ -110,7 +113,7 @@ pub(super) fn carry_previous(report: &mut Value, previous: &Value) {
     }
 }
 
-pub(super) fn human_report(report: &Value) -> bool {
+pub(in crate::agent) fn human_report(report: &Value) -> bool {
     report["review_origin"] == POLICY
         && report["model"].is_null()
         && report["curation"].is_null()
