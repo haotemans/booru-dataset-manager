@@ -839,7 +839,7 @@ impl BdmApp {
                             ),
                         ] {
                             if label == "跳过" && value > 0 {
-                                ui.small(format!("跳过 {value} ⓘ")).on_hover_ui(|ui| {
+                                ui.small(format!("跳过 {value}")).on_hover_ui(|ui| {
                                     let counts = catalog
                                         .as_ref()
                                         .and_then(|db| db.download_skip_counts(job.id).ok());

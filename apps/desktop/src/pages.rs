@@ -118,6 +118,10 @@ impl BdmApp {
         ui.add_space(14.0);
         let gap = 24.0;
         let viewport_height = crate::window_chrome::content_rect(ui.ctx()).height();
+        // Use the viewport and the space actually occupied by the header and
+        // cards. A fixed allowance made the idle page scroll at smaller sizes.
+        let page_top = ui.min_rect().top();
+        let viewport = ui.clip_rect().height();
         let width = ui.available_width();
         let right = (width * 0.36).clamp(352.0, 460.0);
         let left = width - gap - right;
@@ -155,8 +159,9 @@ impl BdmApp {
                     } else {
                         let columns = if left >= 470.0 { 3 } else { 2 };
                         let cell = (left - 16.0 * (columns - 1) as f32) / columns as f32;
-                        let height = (cell * 0.85)
-                            .min(((viewport_height - 448.0) / 2.0).clamp(100.0, 192.0));
+                        let remaining = viewport - (ui.cursor().top() - page_top);
+                        let row_height = ((remaining - 36.0) / 2.0).clamp(76.0, 192.0);
+                        let height = (cell * 0.85).min(row_height);
                         let ids: Vec<_> = self
                             .library
                             .media
@@ -252,7 +257,7 @@ impl BdmApp {
                             egui::ScrollArea::vertical()
                                 .id_salt("dashboard-tasks")
                                 .auto_shrink([false, true])
-                                .min_scrolled_height(height)
+                                .min_scrolled_height(if empty { 64.0 } else { height })
                                 .max_height(height)
                                 .show(ui, |ui| {
                                     self.ingestion_status(ui);
