@@ -911,12 +911,10 @@ impl BdmApp {
             self.media_review.view = CanvasView::default();
             ui.ctx().request_repaint();
         }
-        let within_texture_limit =
-            !matches!(pixels, ReviewPixels::Thumbnail | ReviewPixels::Preview) || {
-                let max = ui.input(|i| i.max_texture_side);
-                media.width <= max && media.height <= max
-            };
-        let actual_pixels = ui.add_enabled(
+        let limit = crate::textures::side_limit(ui.ctx()) as f32;
+        let within_texture_limit = dimensions.x <= limit && dimensions.y <= limit;
+        let actual_pixels = crate::review_ui::add_enabled_button(
+            ui,
             within_texture_limit,
             egui::Button::new("100%").selected(self.media_review.view.actual_pixels),
         );
@@ -948,6 +946,12 @@ impl BdmApp {
                 self.media_review
                     .view
                     .zoom_at(stage, stage.center(), factor);
+                if factor > 1.0
+                    && matches!(pixels, ReviewPixels::Thumbnail | ReviewPixels::Preview)
+                    && self.ingest.detail_requested != Some(media.id)
+                {
+                    self.load_review_original(ui.ctx(), media.id);
+                }
             }
         }
         let scale = self.media_review.view.fit(stage, dimensions)
@@ -966,10 +970,13 @@ impl BdmApp {
         ui.separator();
         ui.spacing_mut().interact_size.y = 24.0;
         let requested = self.ingest.detail_requested == Some(media.id);
+        let editing = self.image_editor.visible;
         let load = ui
             .add_enabled_ui(
                 !self.demo
                     && !self.is_capture()
+                    && !editing
+                    && self.media_review.session.newer != Some(media.id)
                     && self
                         .ingest
                         .stored
@@ -978,10 +985,10 @@ impl BdmApp {
                 |ui| tool_button(ui, "image", if master { "母版" } else { "原图" }, requested),
             )
             .inner
-            .on_hover_text(if master {
-                "查看图库中的训练母版；未保存完整来源原图。"
-            } else if requested {
-                "正在查看原图 · 点击切换缩略图"
+            .on_hover_text(if requested {
+                "切换到整图预览"
+            } else if master {
+                "查看图库中的训练母版。"
             } else {
                 "加载原图以查看完整细节"
             });
@@ -992,6 +999,7 @@ impl BdmApp {
         if load.clicked() {
             if requested {
                 self.clear_review_original();
+                self.media_review.view.actual_pixels = false;
             } else {
                 self.load_review_original(ui.ctx(), media.id);
             }
@@ -1050,6 +1058,7 @@ impl BdmApp {
         {
             self.media_review.canvas = Some(stage);
         }
+        let previous_zoom = self.media_review.view.zoom;
         if response.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.0 {
@@ -1070,7 +1079,7 @@ impl BdmApp {
         }
         if preview.is_none()
             && self.ingest.detail_requested != Some(media.id)
-            && (self.media_review.view.zoom > 1.0 || self.image_editor.visible)
+            && (self.media_review.view.zoom > previous_zoom || self.image_editor.visible)
         {
             self.load_review_original(ui.ctx(), media.id);
         }

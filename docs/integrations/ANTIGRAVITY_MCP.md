@@ -208,6 +208,22 @@ review; no source file is deleted. Assessment state, keep flag and audit commit
 in one SQLite transaction. This does not implement the proposed scheduler or
 automatic best-tier/bucket optimization.
 
+## Reviewing images with the desktop open
+
+Use `bdm_job` with `job_status` to read `pending_review_count` for the job.
+Each unresolved visual question on the returned page carries
+`pending_review_reason`. Give a concrete reason when deferring an image.
+The desktop opens these images from **待复核**. Skipping leaves the question
+open. A human decision resolves it, and undo restores the prior decision
+when the image and review still match.
+
+While a desktop editor holds an image, continue other items. On
+`media_leased`, release your own work item if applicable and retry later.
+After an edit, inspect the new version before submitting any new result.
+Honor `preserve_manual_crop` in the work view by keeping the current framing
+and setting `crop_candidate` to false. A desktop rejection can end the
+outstanding lease for that item. Read job status before continuing.
+
 ## Example instruction for Antigravity
 
 > 使用 booru_dataset_manager MCP 处理 redum4 收藏，先读 bdm_policy。

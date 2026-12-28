@@ -926,6 +926,50 @@ mod tests {
     use bdm_domain::ingest::SourcePost;
 
     #[test]
+    fn wheel_zoom_loads_detail_once_and_manual_preview_keeps_the_zoom() {
+        let (_home, mut app, media) = crate::image_editor::tests::imported_app();
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let id = media.id as usize;
+        app.image_editor.visible = false;
+        assert!(!app.prefs.auto_load_review_original);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.media_review.session.ready != Some(id) {
+            review_frame(&ctx, &mut app, vec![]);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.ingest.detail_requested.is_none());
+        let pointer = app.media_review.canvas.unwrap().center();
+        review_frame(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pointer),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, 180.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let zoom = app.media_review.view.zoom;
+        assert!(zoom > 1.0);
+        assert_eq!(app.ingest.detail_requested, Some(id));
+        while app.ingest.detail_texture.is_none() {
+            review_frame(&ctx, &mut app, vec![egui::Event::PointerGone]);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.media_review.view.zoom, zoom);
+        click_original_control(&ctx, &mut app);
+        review_frame(&ctx, &mut app, vec![]);
+        assert!(app.ingest.detail_requested.is_none());
+        assert_eq!(app.media_review.view.zoom, zoom);
+        assert_eq!(app.media_review.session.ready, Some(id));
+    }
+
+    #[test]
     fn review_loads_a_preview_without_holding_full_detail_until_requested() {
         let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), false, None);
         let directory = tempfile::tempdir().unwrap();
