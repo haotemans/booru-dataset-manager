@@ -248,10 +248,12 @@ impl BdmApp {
                             section(ui, "任务", "");
                             ui.add_space(6.0);
                             self.task_cleanup_controls(ui);
+                            let height = (viewport_height - 500.0).clamp(220.0, 440.0);
                             egui::ScrollArea::vertical()
                                 .id_salt("dashboard-tasks")
                                 .auto_shrink([false, true])
-                                .max_height((viewport_height - 500.0).clamp(220.0, 440.0))
+                                .min_scrolled_height(height)
+                                .max_height(height)
                                 .show(ui, |ui| {
                                     self.ingestion_status(ui);
                                     self.workflow_status(ui);

@@ -277,7 +277,11 @@ fn full_round_freezes_three_thousand_distinct_ids_and_rechecks_eligibility() {
     let stock = full::overview(&f.repo, true).unwrap();
     assert_eq!(stock.fifty, 12);
     assert_eq!(stock.ready, [12, 120]);
-    let first = stock.artists.iter().find(|a| a.tag == "artist_100").unwrap();
+    let first = stock
+        .artists
+        .iter()
+        .find(|a| a.tag == "artist_100")
+        .unwrap();
     assert_eq!((first.total, first.kept, first.eligible), (50, 50, 50));
     assert!(!first.old);
     assert_eq!(full::overview(&f.repo, false).unwrap().ready, [0, 0]);

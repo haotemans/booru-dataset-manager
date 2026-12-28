@@ -83,7 +83,11 @@ impl Dashboard {
         let before = self.captions;
         egui::ComboBox::from_id_salt("overview-text")
             .width(92.0)
-            .selected_text(if before { "自然语言" } else { "优化标签" })
+            .selected_text(if before {
+                "自然语言"
+            } else {
+                "优化标签"
+            })
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.captions, false, "优化标签");
                 ui.selectable_value(&mut self.captions, true, "自然语言");
@@ -143,7 +147,11 @@ impl Dashboard {
                     rows.sort_by_key(|a| std::cmp::Reverse(a.eligible));
                 }
                 let count = rows.len();
-                stock_row(ui, &format!("画师 · {count} 位"), ["库存", "已保留", "可用", "配额"]);
+                stock_row(
+                    ui,
+                    &format!("画师 · {count} 位"),
+                    ["库存", "已保留", "可用", "配额"],
+                );
                 ui.separator();
                 egui::ScrollArea::vertical()
                     .max_height(ctx.screen_rect().height() * 0.45)
@@ -375,7 +383,15 @@ impl BdmApp {
                 self.ingest.dashboard.show(Filter::Fifty);
             }
             let characters = self.library.characters.len();
-            if tile(&mut cols[3], "角色收藏", "character", Some(characters), AMBER).clicked() {
+            if tile(
+                &mut cols[3],
+                "角色收藏",
+                "character",
+                Some(characters),
+                AMBER,
+            )
+            .clicked()
+            {
                 self.navigate(Page::Character);
             }
         });
@@ -384,6 +400,7 @@ impl BdmApp {
             card().inner_margin(16.0).show(&mut cols[0], |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
+                    ui.set_min_height(30.0);
                     section(ui, "图片审核", "");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !self.demo
@@ -395,10 +412,12 @@ impl BdmApp {
                     });
                 });
                 ui.horizontal(|ui| {
+                    let inset = (ui.available_width() * 0.12 - 30.0).max(0.0);
+                    ui.add_space(inset);
                     ring(ui, kept, total);
-                    ui.add_space(6.0);
+                    ui.add_space(inset + 10.0);
                     ui.vertical(|ui| {
-                        ui.add_space(5.0);
+                        ui.add_space(10.0);
                         if ui.link(format!("已保留    {kept} 张")).clicked() {
                             self.open_global_gallery(Some(1));
                         }
@@ -414,6 +433,7 @@ impl BdmApp {
             card().inner_margin(16.0).show(&mut cols[1], |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
+                    ui.set_min_height(30.0);
                     section(ui, "标注覆盖", "");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if tool_button(ui, "text", "缺描述", false).clicked() {
@@ -481,6 +501,7 @@ impl BdmApp {
                 }
             } else {
                 ui.small("正在统计画师库存…");
+                ui.add_space(30.0);
             }
         });
         if export {
