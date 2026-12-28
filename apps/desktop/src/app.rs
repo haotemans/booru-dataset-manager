@@ -481,47 +481,27 @@ impl BdmApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if !self.gallery
-                                        && matches!(
-                                            self.prefs.page,
-                                            Page::Dashboard
-                                                | Page::Artist
-                                                | Page::Character
-                                                | Page::Downloads
-                                                | Page::Api
-                                        )
-                                    {
-                                        let label = match self.prefs.page {
-                                            Page::Artist => "添加画师或标签合集",
-                                            Page::Character => "添加角色",
-                                            Page::Downloads => "添加下载查询",
-                                            Page::Api => "添加 API 配置",
-                                            _ => "添加画师",
-                                        };
-                                        if tool_icon(ui, "plus", label, false).clicked() {
-                                            if self.prefs.page == Page::Api {
-                                                self.begin_api_profile(None);
-                                            } else {
-                                                if self.prefs.page == Page::Dashboard {
-                                                    self.navigate(Page::Artist);
-                                                }
-                                                self.begin_add_collection();
-                                            }
-                                            self.form_error.clear();
-                                        }
-                                    }
-                                    if self.gallery || self.prefs.page == Page::Dashboard {
-                                        if !self.gallery
-                                            && tool_icon(ui, "spark", "Agent 工作台", false)
-                                                .clicked()
-                                            && self.can_leave_member_caption()
-                                        {
-                                            self.open_board();
-                                        }
+                                    if self.gallery {
                                         let button = tool_icon(ui, "checklist", "质量中心", false);
                                         if button.clicked() && self.can_leave_member_caption() {
                                             self.open_quality(ctx);
                                         }
+                                        return;
+                                    }
+                                    let label = match self.prefs.page {
+                                        Page::Artist => "添加画师或标签合集",
+                                        Page::Character => "添加角色",
+                                        Page::Downloads => "添加下载查询",
+                                        Page::Api => "添加 API 配置",
+                                        _ => return,
+                                    };
+                                    if tool_icon(ui, "plus", label, false).clicked() {
+                                        if self.prefs.page == Page::Api {
+                                            self.begin_api_profile(None);
+                                        } else {
+                                            self.begin_add_collection();
+                                        }
+                                        self.form_error.clear();
                                     }
                                 },
                             );

@@ -862,6 +862,7 @@ mod tests {
                     texts(&shape.shape, &mut visible);
                 }
                 for label in [
+                    "质量中心",
                     "图片下载",
                     "dashboard_download_fixture",
                     "已中断",

@@ -409,6 +409,11 @@ impl BdmApp {
                         {
                             self.open_recycle(ui.ctx());
                         }
+                        if tool_button(ui, "checklist", "质量中心", false).clicked()
+                            && self.can_leave_member_caption()
+                        {
+                            self.open_quality(ui.ctx());
+                        }
                     });
                 });
                 ui.horizontal(|ui| {
