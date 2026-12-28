@@ -27,6 +27,25 @@ impl BdmApp {
         self.open_review_order(id, order);
     }
 
+    pub(crate) fn open_agent_questions(&mut self, items: &[bdm_infrastructure::agent::monitor::Item]) {
+        let questions: std::collections::BTreeMap<_, _> = items
+            .iter()
+            .filter(|item| !item.active && !item.changed)
+            .filter_map(|item| Some((item.id, item.review_reason.clone()?)))
+            .collect();
+        let order: Vec<_> = questions.keys().copied().collect();
+        let Some(&first) = order.first() else {
+            return;
+        };
+        if let Err(error) = self.cache_rows(&[first]) {
+            self.form_error = error;
+            return;
+        }
+        self.open_review_order(first, order);
+        self.review_entry(true);
+        self.media_review.questions = questions;
+    }
+
     pub(crate) fn open_review_order(&mut self, id: usize, order: Vec<usize>) {
         crate::diagnostics::event(format!("review_open media={id}"));
         if !order.contains(&id) {
@@ -47,6 +66,8 @@ impl BdmApp {
             }
         }
         self.form_error.clear();
+        self.media_review.questions.clear();
+        self.review_entry(false);
         self.media_review.reset_canvas();
         self.review_order = order;
         self.dialog = Some(Dialog::Media(id));

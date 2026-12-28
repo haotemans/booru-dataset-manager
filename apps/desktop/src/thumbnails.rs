@@ -72,6 +72,7 @@ impl Worker {
 
 #[derive(Default)]
 pub struct Thumbnails {
+    review_edge: Option<u32>,
     worker: Option<Worker>,
     pending: BTreeMap<usize, Arc<u64>>,
     // Used only by the main desktop viewport, not other standalone preview workers.
@@ -83,6 +84,16 @@ pub struct Thumbnails {
 }
 
 impl Thumbnails {
+    pub(crate) fn for_review(edge: u32) -> Self {
+        Self {
+            review_edge: Some(edge.clamp(768, 2048)),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn failed(&self, id: usize) -> bool {
+        self.failed.contains(&id)
+    }
     pub fn begin_viewport(&mut self) {
         self.wanted = Some(BTreeSet::new());
     }
@@ -142,9 +153,14 @@ impl Thumbnails {
             let (sender, requests) = mpsc::sync_channel::<Request>(QUEUE_LIMIT);
             let (results, receiver) = mpsc::sync_channel(QUEUE_LIMIT);
             let repaint = ctx.clone();
+            let edge = self.review_edge;
             if std::thread::Builder::new()
                 .name("thumbnail-decoder".into())
-                .spawn(move || Worker::run(requests, results, &repaint, decode))
+                .spawn(move || {
+                    Worker::run(requests, results, &repaint, |path, original| {
+                        decode_at(path, original, edge.unwrap_or(THUMBNAIL_EDGE))
+                    });
+                })
                 .is_err()
             {
                 self.remember_failure(id);
@@ -227,7 +243,12 @@ impl Thumbnails {
     }
 }
 
+#[cfg(test)]
 fn decode(path: &std::path::Path, original: bool) -> Option<egui::ColorImage> {
+    decode_at(path, original, THUMBNAIL_EDGE)
+}
+
+fn decode_at(path: &std::path::Path, original: bool, edge: u32) -> Option<egui::ColorImage> {
     let mut reader = image::ImageReader::open(path).ok()?;
     let mut limits = image::Limits::default();
     let side = if original { 16_384 } else { 4096 };
@@ -236,8 +257,8 @@ fn decode(path: &std::path::Path, original: bool) -> Option<egui::ColorImage> {
     limits.max_alloc = Some(if original { 128 } else { 16 } * 1024 * 1024);
     reader.limits(limits);
     let decoded = reader.decode().ok()?;
-    let decoded = if decoded.width() > THUMBNAIL_EDGE || decoded.height() > THUMBNAIL_EDGE {
-        decoded.thumbnail(THUMBNAIL_EDGE, THUMBNAIL_EDGE)
+    let decoded = if decoded.width() > edge || decoded.height() > edge {
+        decoded.thumbnail(edge, edge)
     } else {
         decoded
     }

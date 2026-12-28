@@ -69,6 +69,7 @@ pub struct EditorState {
     pub(crate) discard_button: Option<Rect>,
     pub(crate) exit_save: exit::ExitSave,
     next_tool: Option<EditorTarget>,
+    protection: Option<bdm_infrastructure::agent::DesktopEdit>,
     fill: fill::FillState,
     pub(crate) next_order: Option<Vec<usize>>,
     session: u64,
@@ -115,6 +116,7 @@ impl Default for EditorState {
             discard_button: None,
             exit_save: Default::default(),
             next_tool: None,
+            protection: None,
             fill: Default::default(),
             next_order: None,
             session: 0,
@@ -162,6 +164,7 @@ impl EditorState {
     }
 
     pub(crate) fn close_tools(&mut self) {
+        self.protection = None;
         self.visible = false;
         self.cropping = false;
         self.crop.clear_session();
@@ -199,6 +202,7 @@ impl EditorState {
         if self.media_id == Some(id) {
             return;
         }
+        self.protection = None;
         if let Some(cancel) = &self.cancel {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -225,6 +229,11 @@ impl EditorState {
     }
     pub fn active(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub(crate) fn mark_stale(&mut self) {
+        self.stale_pixels = true;
+        self.error = "图片版本已变化，已保留草稿。请退出编辑后查看新版。".into();
     }
     fn model_name(&self) -> &'static str {
         if self.model == 0 {
@@ -560,6 +569,9 @@ impl BdmApp {
     }
 
     pub(crate) fn editor_poll(&mut self, ctx: &egui::Context) {
+        if self.image_editor.protection.as_mut().is_some_and(|g| !g.renew()) {
+            self.image_editor.mark_stale();
+        }
         self.image_editor.poll_fill(ctx);
         let event = match self.image_editor.pending.as_ref().map(|r| r.try_recv()) {
             Some(Ok(event)) => Some(event),

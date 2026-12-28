@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS agent_vision_attempts(
  started_at INTEGER NOT NULL, state TEXT NOT NULL, outcome TEXT,
  UNIQUE(job_id,work_id,stage,generation));
 CREATE TABLE IF NOT EXISTS agent_claims(request_id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,response TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS desktop_edit_guard(media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,owner TEXT NOT NULL,expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS agent_handoffs(job_id INTEGER PRIMARY KEY REFERENCES agent_jobs(id), human INTEGER NOT NULL CHECK(human IN (0,1)));
 CREATE TABLE IF NOT EXISTS agent_daemon(id INTEGER PRIMARY KEY CHECK(id=1),pid INTEGER,heartbeat INTEGER NOT NULL DEFAULT 0,stop INTEGER NOT NULL DEFAULT 0);
 ";
@@ -519,6 +520,12 @@ fn status_page(
     let mut items:Vec<Value>=storage(q.query_map(params![id,after,limit+1],|r|Ok(json!({"work_id":r.get::<_,i64>(0)?,"media_id":r.get::<_,i64>(1)?,"sha256":r.get::<_,String>(2)?,"stage":r.get::<_,String>(3)?,"owner":r.get::<_,Option<String>>(4)?,"expires":r.get::<_,i64>(5)?,"generation":r.get::<_,i64>(6)?,"error":r.get::<_,Option<String>>(7)?,"result":r.get::<_,Option<String>>(8)?.and_then(|s|serde_json::from_str::<Value>(&s).ok())}))).and_then(|r|r.collect()))?;
     let more = items.len() > limit as usize;
     items.truncate(limit as usize);
+    let questions = super::monitor::pending_reviews(&tx, id)?;
+    for item in &mut items {
+        if let Some(reason) = item["media_id"].as_u64().and_then(|v| questions.get(&(v as usize))) {
+            item["pending_review_reason"] = json!(reason);
+        }
+    }
     let next = if more {
         items.last().and_then(|i| i["work_id"].as_i64())
     } else {
@@ -541,6 +548,7 @@ fn status_page(
         }
     }
     let mut result = json!({"job_id":id,"state":state,"progress":progress,"handoff":if human_turn(&tx,id)? {"human"} else {"agent"},"plan":plan,"counts":counts,"items":items,"next_after_id":next});
+    result["pending_review_count"] = json!(questions.len());
     if include_usage {
         result["host_usage"] = super::vision::usage(&tx, id)?;
     }
@@ -898,6 +906,7 @@ pub(super) fn claim_query(job: i64) -> String {
          AND (NOT ?3 OR w.stage IN ('triage','final'))
          AND coalesce((SELECT human FROM agent_handoffs WHERE job_id=w.job_id),0)=?3
          AND w.lease IS NULL AND {scope}
+         AND NOT EXISTS(SELECT 1 FROM desktop_edit_guard g WHERE g.media_id=w.media_id AND g.expires>unixepoch())
          AND (?3 OR o.leases IS NULL OR o.leases < coalesce(json_extract(j.options,'$.vision_agent.max_in_flight'),2147483647))
          AND NOT EXISTS(SELECT 1 FROM agent_work active WHERE active.media_id=w.media_id AND active.lease IS NOT NULL)
          ORDER BY w.job_id,w.id LIMIT ?2")
@@ -1209,6 +1218,9 @@ fn work(
             "Image changed; retry only after reviewing current image",
         ));
     }
+    if matches!(action, "preview" | "apply" | "assess" | "annotate") {
+        repo.require_unedited(media_id)?;
+    }
     let settings = Settings {
         project_root: service.settings.project_root.clone(),
         library_root: service.settings.library_root.clone(),
@@ -1251,6 +1263,10 @@ fn work(
         let mut result = tools::view(repo, &settings, args)?;
         if full {
             result.metadata["vision_context"] = context.view();
+            if media.edit.as_ref().is_some_and(|e| e.protect_framing()) {
+                result.metadata["preserve_manual_crop"] = json!(true);
+                result.metadata["crop_instruction"] = json!("Preserve this framing. Set crop_candidate=false and inspect the current image.");
+            }
         }
         if stage == "triage" && plan["illustration_minimum"].is_number() {
             let score: Option<f64> = storage(repo.connection.query_row(
@@ -1439,9 +1455,16 @@ fn work(
                     ),
                 };
                 if let Some(reason) = reason {
-                    let reply = ServiceReply::success(
+                    let mut reply = ServiceReply::success(
                         json!({"decision":"defer","screening_reason":reason,"aesthetic":args.aesthetic,"files_deleted":0}),
                     );
+                    if matches!(reason, "内容待复核" | "评分待复核") {
+                        reply.metadata["review_reason"] = json!(if args.reason.trim().is_empty() {
+                            reason.to_owned()
+                        } else {
+                            format!("{reason} · {}", args.reason.trim())
+                        });
+                    }
                     return Ok((reply, "deferred".into(), sha.clone()));
                 }
             } else if screening.is_some() && !plan["illustration_minimum"].is_number() {
@@ -1474,7 +1497,11 @@ fn work(
             if let Some(pair) = &pair {
                 pair.restore(&settings, None)?;
             }
+            let review_reason = args.reason.clone();
             let mut result = tools::assess(repo, &settings, args)?;
+            if result.metadata["decision"] == "defer" && result.metadata["stage"] == "final" {
+                result.metadata["review_reason"] = json!(review_reason);
+            }
             if let Some(pair) = &pair {
                 result.metadata["selected_crop"] = json!("ORIGINAL");
                 result.metadata["crop_comparison"] = pair.comparison();
@@ -1600,7 +1627,7 @@ fn work(
                 stage: stage.clone(),
             };
             reply.metadata["checkpoint"] = json!(checkpoint);
-            let summary = json!({"stage":next,"status":reply.metadata["status"],"handoff_actor":actor,"checkpoint":checkpoint,"screening_reason":reply.metadata["screening_reason"],"aesthetic":reply.metadata["aesthetic"],"saved":reply.metadata["saved"],"preserved":reply.metadata["preserved"],"warning":reply.metadata["warning"],"bucket_plan":reply.metadata["bucket_plan"],"sha256":new_sha});
+            let summary = json!({"stage":next,"status":reply.metadata["status"],"handoff_actor":actor,"checkpoint":checkpoint,"screening_reason":reply.metadata["screening_reason"],"review_reason":reply.metadata["review_reason"],"aesthetic":reply.metadata["aesthetic"],"saved":reply.metadata["saved"],"preserved":reply.metadata["preserved"],"warning":reply.metadata["warning"],"bucket_plan":reply.metadata["bucket_plan"],"sha256":new_sha});
             let changed=storage(tx.execute("UPDATE agent_work SET stage=CASE WHEN (SELECT state FROM agent_jobs WHERE id=job_id)='cancelled' THEN 'cancelled' ELSE ?2 END,sha=?3,busy=0,viewed=CASE WHEN sha=?3 THEN viewed ELSE NULL END,preview=CASE WHEN sha=?3 THEN preview ELSE NULL END,lease=CASE WHEN ?4 OR (SELECT state FROM agent_jobs WHERE id=job_id)<>'running' THEN NULL ELSE lease END,expires=?5 WHERE id=?1 AND lease=?6 AND generation=?7 AND busy=1",params![id,next,new_sha,matches!(next.as_str(),"completed"|"review"|"deferred"),at+600,token,generation]))?;
             if changed != 1 {
                 return Err(error("recovery_required","Effect may have completed after ownership changed; inspect current artifacts before a new plan"));

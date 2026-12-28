@@ -557,6 +557,7 @@ impl BdmApp {
             let items = &board.data.items;
             let done = items.iter().filter(|i| matches_filter(i, 3)).count();
             let review = items.iter().filter(|i| i.review()).count();
+            let questions = items.iter().filter(|i| i.review_reason.is_some()).count();
             let checked = items.iter().filter(|i| i.stage != "waiting").count();
             let cached = items.iter().filter(|i| i.cached).count();
             let active = items.iter().filter(|i| i.active).count();
@@ -573,6 +574,12 @@ impl BdmApp {
                             });
                     }).response.on_disabled_hover_text("请先完成或归还当前人工审核。");
                     task_badge(ui, &batch.state);
+                    if questions > 0 && ui.add_enabled(
+                        board.manual.is_none() && board.error.is_none(),
+                        egui::Button::new(format!("待复核 {questions} 张")),
+                    ).on_hover_text("直接查看这批图片和 Agent 给出的原因").clicked() {
+                        self.open_agent_questions(items);
+                    }
                     if batch.budget > 0 {
                         ui.colored_label(MUTED, format!("Google 余 {}", batch.budget.saturating_sub(batch.uploads)))
                             .on_hover_text(format!("已预留 {} / {} 次 · 缓存命中 {cached} 张", batch.uploads, batch.budget));
@@ -654,7 +661,7 @@ impl BdmApp {
                 board.page = 0;
             }
             ui.horizontal_wrapped(|ui| {
-                for (i, title) in ["全部", "处理中", "待复核", "完成"].iter().enumerate()
+                for (i, title) in ["全部", "处理中", "需检查", "完成"].iter().enumerate()
                 {
                     let text = format!("{title}  {}", counts[i]);
                     if ui.selectable_value(&mut board.filter, i, text).changed() {
@@ -790,6 +797,9 @@ impl BdmApp {
                             self.paint_media(ui, rect, item.id);
                             let status = label(reason_key(item));
                             let mut detail = format!("#{} · {status}", item.id);
+                            if let Some(reason) = &item.review_reason {
+                                detail.push_str(&format!("\n待复核 · {reason}"));
+                            }
                             if item.cached {
                                 detail.push_str(" · 缓存命中");
                             }
@@ -825,6 +835,10 @@ impl BdmApp {
                     .map(|i| i.id)
                     .collect();
                 self.open_review_order(id, order);
+                self.media_review.questions = items
+                    .iter()
+                    .filter_map(|item| Some((item.id, item.review_reason.clone()?)))
+                    .collect();
             }
         } else {
             panel().show(ui, |ui| {

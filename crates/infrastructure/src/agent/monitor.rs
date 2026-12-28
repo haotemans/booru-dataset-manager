@@ -46,6 +46,7 @@ pub struct Item {
     pub id: usize,
     pub stage: String,
     pub reason: Option<String>,
+    pub review_reason: Option<String>,
     pub score: Option<f64>,
     pub cached: bool,
     pub active: bool,
@@ -69,6 +70,39 @@ impl Batch {
     pub fn live(&self) -> bool {
         super::contract::TaskState::from_stored(&self.state).live()
     }
+}
+
+/// Open visual questions are separate from screening exclusions, stale files,
+/// failed jobs, model annotation holds and the pending-deletion queue. Keep
+/// immutable work receipts intact so undo can reopen the original question.
+pub(super) fn pending_reviews(
+    db: &Connection,
+    job: i64,
+) -> Result<std::collections::BTreeMap<usize, String>, IngestError> {
+    let mut stmt = storage(db.prepare(
+        "SELECT w.media_id,coalesce(
+            nullif(trim(json_extract(w.result,'$.review_reason')),''),
+            CASE WHEN r.decision='defer'
+                AND json_extract(r.report,'$.stage')='final'
+                AND json_extract(r.report,'$.decision')='defer'
+                AND json_extract(w.result,'$.checkpoint.stage') IN ('triage','crop','final')
+              THEN nullif(trim(json_extract(r.report,'$.reason')),'') END,
+            CASE WHEN json_extract(w.result,'$.screening_reason') IN ('内容待复核','评分待复核')
+                 THEN json_extract(w.result,'$.screening_reason') END
+         ) AS reason
+         FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id
+         JOIN media m ON m.id=w.media_id AND json_extract(m.metadata,'$.sha256')=w.sha
+         LEFT JOIN agent_reviews r ON r.media_id=m.id AND r.image_sha256=w.sha
+         WHERE w.job_id=?1 AND json_extract(j.options,'$.mode')='curate'
+           AND w.stage='deferred' AND w.busy=0 AND w.lease IS NULL AND m.keep=0
+           AND coalesce(r.decision,'defer')='defer'
+           AND json_extract(r.report,'$.human_override') IS NULL
+           AND json_extract(r.report,'$.annotation_hold') IS NULL
+           AND json_extract(w.result,'$.handoff_actor') IS NOT 'human'
+           AND reason IS NOT NULL ORDER BY w.id",
+    ))?;
+    let rows = storage(stmt.query_map([job], |row| Ok((row.get(0)?, row.get(1)?))))?;
+    storage(rows.collect())
 }
 
 pub fn read(path: &Path, selected: Option<i64>) -> Result<Snapshot, IngestError> {
@@ -134,6 +168,7 @@ pub fn read(path: &Path, selected: Option<i64>) -> Result<Snapshot, IngestError>
     };
     let b = &mut batches[index];
     let key = b.key;
+    let mut questions = pending_reviews(&tx, b.job.unwrap_or(0))?;
     let mut q = storage(tx.prepare(
         "WITH scope(media,sha,screen) AS (
           SELECT media,sha,result FROM agent_pipeline_items WHERE run=?1
@@ -154,6 +189,7 @@ pub fn read(path: &Path, selected: Option<i64>) -> Result<Snapshot, IngestError>
         q.query_map(params![key, b.job, jobs::now()], |r| {
             Ok(Item {
                 id: r.get(0)?,
+                review_reason: questions.remove(&r.get::<_, usize>(0)?),
                 stage: r.get(1)?,
                 reason: r.get(2)?,
                 score: r.get(3)?,

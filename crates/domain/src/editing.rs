@@ -83,6 +83,10 @@ pub struct SourceArchive {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EditRecord {
     pub operation: String,
+    /// A repair preserves the origin of the current framing. The origin of
+    /// older crops is unknown, so unattended jobs leave them intact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_crop: Option<bool>,
     #[serde(default)]
     pub model: String,
     pub source_sha256: String,
@@ -107,6 +111,12 @@ pub struct EditRecord {
     pub training: Option<crate::training::TrainingCrop>,
     #[serde(default)]
     pub source_archive: Option<SourceArchive>,
+}
+
+impl EditRecord {
+    pub fn protect_framing(&self) -> bool {
+        self.manual_crop.unwrap_or(self.operation == "crop")
+    }
 }
 
 #[cfg(test)]

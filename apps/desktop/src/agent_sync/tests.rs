@@ -303,6 +303,22 @@ fn native_external_crop_refreshes_path_and_failed_texture_without_agent_audit() 
     );
 }
 #[test]
+fn an_external_edit_waits_for_view_new_version_before_accepting_a_verdict() {
+    let mut f = fixture();
+    let id = f.media.id as usize;
+    f.app.media_review.session.ready = Some(id);
+    let changed = external_crop(&mut f);
+    f.tick();
+    assert_eq!(f.app.media_review.session.newer, Some(id));
+    assert_eq!(f.app.ingest.stored[&id].sha256, f.media.sha256);
+    f.app.refresh_single_media(id).unwrap();
+    assert!(f.app.media_review.session.newer.is_none());
+    assert!(f.app.media_review.session.ready.is_none());
+    assert_eq!(f.app.ingest.stored[&id].sha256, changed.sha256);
+    assert!(changed.edit.unwrap().protect_framing());
+}
+
+#[test]
 fn retry_refreshes_stale_jpeg_path_before_decoder_and_local_edit_defers_polling() {
     let mut f = fixture();
     let id = f.media.id as usize;
@@ -367,15 +383,21 @@ fn page_coalesces_edits_and_resumes_after_editor_and_observer_disconnect() {
     f.repo
         .save_annotation_details(f.media.id, &details)
         .unwrap();
+    f.connection().execute(
+        "INSERT INTO media(id,md5,metadata) SELECT 999,'during-edit',metadata FROM media LIMIT 1",
+        [],
+    ).unwrap();
     f.tick();
-    assert_eq!(cursor, f.app.agent_sync.cursor);
+    assert_ne!(cursor, f.app.agent_sync.cursor);
+    assert!(f.app.ingest.stored.contains_key(&999));
+    assert!(f.app.agent_sync.deferred.contains(&id));
     assert!(!f.app.library.media[0].caption);
     f.app.image_editor.cropping = false;
-    f.app.agent_sync.observer = None;
     f.tick();
-    assert_eq!(f.app.agent_sync.patched, 1);
+    assert!(f.app.agent_sync.deferred.is_empty());
+    assert_eq!(f.app.agent_sync.patched, 2);
     assert_eq!(f.app.agent_sync.snapshots, 1);
-    assert_eq!(f.app.agent_sync.checks.dispatched, checks);
+    assert!(f.app.agent_sync.checks.dispatched <= checks + 1);
     assert!(f.app.library.media[0].caption);
     assert_eq!(f.app.workflows.annotation_details[&id], details);
     assert_eq!(
@@ -389,6 +411,7 @@ fn page_coalesces_edits_and_resumes_after_editor_and_observer_disconnect() {
             [],
         )
         .unwrap();
+    f.app.agent_sync.observer = None;
     f.tick();
     assert!(!f.app.library.media[0].caption);
     assert!(!f
@@ -396,7 +419,7 @@ fn page_coalesces_edits_and_resumes_after_editor_and_observer_disconnect() {
         .workflows
         .artifacts
         .contains_key(&(id, "caption".into())));
-    assert_eq!(f.app.agent_sync.patched, 2);
+    assert_eq!(f.app.agent_sync.patched, 3);
 }
 
 #[test]
@@ -1355,7 +1378,7 @@ fn paged_coverage_summary_persists_json_and_tracks_deltas() {
 }
 
 #[test]
-fn desktop_s_persists_without_opening_recycle_and_e_reverts() {
+fn unloaded_keys_are_dropped_and_s_persists_until_an_explicit_undo() {
     let mut f = fixture();
     crate::theme::setup(&f.ctx);
     let id = f.media.id as usize;
@@ -1382,12 +1405,22 @@ fn desktop_s_persists_without_opening_recycle_and_e_reverts() {
         }
     };
     press(&mut f, egui::Key::S);
-    assert!(f.app.dialog.is_none(), "{}", f.app.form_error);
+    assert!(f.app.pending_deletion.is_empty());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while f.app.media_review.session.ready != Some(id) {
+        shell_frame(&mut f, vec![]);
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(f.app.pending_deletion.is_empty(), "an early key must never replay");
+    press(&mut f, egui::Key::S);
+    assert!(matches!(f.app.dialog, Some(Dialog::Media(_))), "{}", f.app.form_error);
     f.app.reload_media().unwrap();
     assert!(f.app.pending_deletion.contains(&id));
     assert!(f.repo.recycled_media_ids().unwrap().is_empty());
-    f.app.open_media(id);
     press(&mut f, egui::Key::E);
+    assert!(f.app.pending_deletion.contains(&id));
+    press(&mut f, egui::Key::Z);
     f.app.reload_media().unwrap();
     assert!(!f.app.pending_deletion.contains(&id));
     assert!(f.media.path.exists());

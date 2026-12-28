@@ -430,6 +430,7 @@ impl BdmApp {
                         ui.add_enabled_ui(pending > 0, |ui| {
                             if primary(ui, "继续审核").clicked() {
                                 self.open_global_gallery(Some(2));
+                                self.media_review.session.start_on_gallery = self.gallery;
                             }
                         });
                     });

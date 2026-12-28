@@ -624,6 +624,7 @@ impl BdmApp {
                 .input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::A));
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("{total} / {scope_count}")).color(MUTED));
+            self.queue_button(ui);
             if icon_button(ui, "check", "选择筛选结果", false).clicked() {
                 self.select_gallery_results();
             }

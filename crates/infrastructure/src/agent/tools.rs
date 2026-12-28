@@ -94,6 +94,7 @@ pub(super) fn media(
     checked_path(&m.path, settings)?;
     if expected.is_some() {
         super::recycle::require_active(&repo.connection, id)?;
+        repo.require_unedited(id)?;
         let exists: bool = storage(repo.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='agent_work')",
             [],
@@ -694,6 +695,7 @@ pub(super) fn crop(
     provenance(&args.reason, &args.model)?;
     let m = media(repo, settings, args.media_id, Some(&args.expected_sha256))?;
     seen(settings, &m.sha256)?;
+    repo.require_agent_crop(&m)?;
     let selection = rect(args.bbox_1000_xyxy, m.dimensions())?;
     let ratio=args.ratio.as_deref().filter(|ratio|bdm_domain::training::RATIOS.iter().any(|r|r.0==*ratio))
         .ok_or_else(||guidance_error("crop_ratio_required","Choose one of the existing 17 preset ratios after viewing the image; bbox is a visual proposal, not automatic whole-image alignment.",json!({"tool":"bdm_crop","action":"choose_ratio_and_propose_crop"})))?;
@@ -1448,6 +1450,9 @@ pub(super) fn assess(
     let m = media(repo, settings, args.media_id, Some(&args.expected_sha256))?;
     seen(settings, &m.sha256)?;
     let preliminary = matches!(args.stage, AssessmentStage::Preliminary);
+    if args.crop_candidate {
+        repo.require_agent_crop(&m)?;
+    }
     if !preliminary && args.crop_candidate || preliminary && args.crop_outcome.is_some() {
         return Err(guidance_error("invalid_assessment_stage", "crop_candidate belongs to preliminary assessment; crop_outcome belongs to final assessment.",
             json!({"action":"correct_request","fields":["stage","crop_candidate","crop_outcome"]})));

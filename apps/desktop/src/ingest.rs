@@ -102,6 +102,10 @@ impl BdmApp {
     }
 
     pub(crate) fn invalidate_review_texture(&mut self, id: usize) {
+        self.media_review.previews.invalidate(id);
+        if self.media_review.session.ready == Some(id) {
+            self.media_review.session.ready = None;
+        }
         self.ingest.textures.remove(&id);
         self.ingest.thumbnails.invalidate(id);
         if self.ingest.detail_requested == Some(id) {

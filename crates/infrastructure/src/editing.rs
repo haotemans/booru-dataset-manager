@@ -970,6 +970,9 @@ impl SqliteCatalog {
         }
         let mut media = self.media_by_id(id)?.ok_or(IngestError::InvalidMedia)?;
         self.check_pixel_fence(&media, agent_fence)?;
+        if agent_fence.is_some() && preview.crop.is_some() {
+            self.require_agent_crop(&media)?;
+        }
         let parent = media.clone();
         if media.sha256 != preview.parent_sha256 || hash(&media.path)? != preview.parent_sha256 {
             return Err(IngestError::Integrity);
@@ -1052,6 +1055,11 @@ impl SqliteCatalog {
             }
         });
         media.edit = Some(EditRecord {
+            manual_crop: if preview.crop.is_some() {
+                Some(agent_fence.is_none())
+            } else {
+                parent.edit.as_ref().map(EditRecord::protect_framing)
+            },
             operation: if preview.crop.is_some() {
                 "crop"
             } else {
@@ -1696,6 +1704,7 @@ impl SqliteCatalog {
         media.source_sha256 = new_sha256.clone();
         media.flatten_transparency = flatten_transparency;
         media.edit = Some(EditRecord {
+            manual_crop: None,
             operation: "overwrite".into(),
             model: "local-overwrite-v1".into(),
             source_sha256: new_sha256.clone(),

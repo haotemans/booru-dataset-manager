@@ -10,6 +10,8 @@ use eframe::egui::{self, vec2, Rect, RichText, Sense};
 use std::sync::mpsc::Receiver;
 
 pub(crate) mod hints;
+mod previews;
+mod session;
 mod training;
 
 pub(crate) fn pressed_once(ctx: &egui::Context, target: egui::Key) -> bool {
@@ -28,6 +30,9 @@ pub struct ReviewState {
     pub(crate) order_hint: std::cell::Cell<usize>,
     pub tab: usize,
     pub auto_advance: bool,
+    pub(crate) questions: std::collections::BTreeMap<usize, String>,
+    pub(crate) session: session::Session,
+    pub(crate) previews: previews::Previews,
     pub(crate) sidebar: bool,
     pub(crate) show_annotation_boxes: bool,
     region_editor: Option<training::editor::Editor>,
@@ -78,6 +83,9 @@ impl Default for ReviewState {
             order_hint: Default::default(),
             tab: 0,
             auto_advance: true,
+            questions: Default::default(),
+            session: Default::default(),
+            previews: Default::default(),
             sidebar: false,
             show_annotation_boxes: false,
             region_editor: None,
@@ -131,6 +139,8 @@ impl ReviewState {
     pub(crate) fn reset_canvas(&mut self) {
         self.region_editor = None;
         self.canvas_id = None;
+        self.session.ready = None;
+        self.session.newer = None;
     }
 }
 
@@ -195,6 +205,7 @@ impl CanvasView {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReviewPixels {
     Detail,
+    Preview,
     Thumbnail,
     Derived,
     Sample,
@@ -297,6 +308,7 @@ impl BdmApp {
             return true;
         };
         if self.media_review.canvas_id != Some(id) {
+            self.remember_review_position(id);
             self.clear_review_original();
             self.media_review.canvas_id = Some(id);
             self.media_review.view = CanvasView::default();
@@ -346,7 +358,28 @@ impl BdmApp {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                 let inpainting = self.image_editor.visible && !self.image_editor.cropping;
-                let layout = ReviewLayout::new(rect, self.media_review.sidebar || inpainting);
+                let mut layout = ReviewLayout::new(rect, self.media_review.sidebar || inpainting);
+                if self.media_review.session.newer == Some(id) {
+                    let banner = Rect::from_min_size(layout.image.min, vec2(layout.image.width(), 28.0));
+                    if ui.put(banner, egui::Button::new("图片已更新 · 查看新版")).clicked() {
+                        if let Err(error) = self.refresh_single_media(id) {
+                            self.form_error = error;
+                        }
+                        self.media_review.view = CanvasView::default();
+                        ctx.request_repaint();
+                        return;
+                    }
+                    layout.image.min.y += 30.0;
+                }
+                if let Some(reason) = self.media_review.questions.get(&id)
+                    .filter(|_| !media.keep && !self.pending_deletion.contains(&id))
+                {
+                    let banner = Rect::from_min_size(layout.image.min, vec2(layout.image.width(), 28.0));
+                    ui.put(banner, egui::Label::new(
+                        RichText::new(format!("待复核 · {reason}")).color(AMBER),
+                    ).truncate()).on_hover_text(reason);
+                    layout.image.min.y += 30.0;
+                }
                 #[cfg(test)]
                 {
                     self.media_review.footer = Some(layout.footer);
@@ -385,12 +418,10 @@ impl BdmApp {
                         );
                         badge(
                             ui,
-                            if self.agent_sync.is_agent_rejection(id) {
-                                "已拒绝"
-                            } else if self.pending_deletion.contains(&id) {
-                                "待回收"
+                            if self.pending_deletion.contains(&id) {
+                                "待删除"
                             } else if media.keep {
-                                "已通过"
+                                "已保留"
                             } else {
                                 "未判断"
                             },
@@ -420,7 +451,7 @@ impl BdmApp {
                                     .add(
                                         egui::Button::new(
                                             RichText::new(format!(
-                                                "待回收 {}",
+                                                "待删除 {}",
                                                 self.pending_deletion.len()
                                             ))
                                             .color(DANGER),
@@ -471,47 +502,48 @@ impl BdmApp {
                     [layout.footer.left_top(), layout.footer.right_top()],
                     egui::Stroke::new(1.0_f32, LINE),
                 );
+                let showing = pixels != ReviewPixels::Thumbnail && pixels != ReviewPixels::Derived
+                    && !was_editing && !self.image_editor.visible && !self.image_editor.active()
+                    && self.image_editor.pending_exit.is_none() && !redownload_blocks_review
+                    && self.media_review.session.newer != Some(id);
+                let ready = showing && self.media_review.session.ready == Some(id);
+                self.media_review.session.ready = showing.then_some(id);
+                if showing && !ready {
+                    ctx.request_repaint();
+                }
                 let mut decision = None;
                 let mut navigation = None;
+                let mut undo = false;
                 ui.allocate_new_ui(
                     egui::UiBuilder::new().max_rect(layout.footer.shrink2(vec2(0.0, 4.0))),
                     |ui| {
                         ui.spacing_mut().item_spacing.y = 6.0;
                         ui.horizontal(|ui| {
-                            for (value, label, shortcut) in
-                                [(3, "通过", "W"), (1, "拒绝", "S"), (2, "待定", "E")]
-                            {
-                                let selected = match value {
-                                    1 => self.pending_deletion.contains(&id),
-                                    3 => media.keep && !self.pending_deletion.contains(&id),
-                                    _ => !media.keep && !self.pending_deletion.contains(&id),
-                                };
-                                let button = crate::review_ui::decision(
-                                    ui,
-                                    label,
-                                    shortcut,
-                                    selected,
-                                    value == 3,
-                                    value == 1,
-                                );
+                            for (keep, label, shortcut) in [(true, "保留", "W"), (false, "待删除", "S")] {
+                                let pending = self.pending_deletion.contains(&id);
+                                let selected = if keep { media.keep && !pending } else { pending };
+                                let button = ui.add_enabled_ui(ready, |ui| {
+                                    crate::review_ui::decision(ui, label, shortcut, selected, keep, !keep)
+                                }).inner;
                                 #[cfg(test)]
-                                if value == 3 {
+                                if keep {
                                     self.media_review.keep_button = Some(button.rect);
-                                }
-                                #[cfg(test)]
-                                if value == 1 {
+                                } else {
                                     self.media_review.reject_button = Some(button.rect);
                                 }
-                                if button.clicked() {
-                                    decision = Some(value);
+                                if ready && button.clicked() && !button.double_clicked() && !button.triple_clicked() {
+                                    decision = Some(keep);
                                 }
                             }
                             ui.add_space(10.0);
-                            ui.checkbox(&mut self.media_review.auto_advance, "自动下一张");
+                            let can_undo = !was_editing && !self.image_editor.visible
+                                && self.media_review.session.can_undo();
+                            let back = ui.add_enabled(can_undo, egui::Button::new("撤销 · Z"));
+                            undo = back.clicked() && !back.double_clicked() && !back.triple_clicked();
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    let next = icon_button(ui, "forward", "下一张 · D / →", false);
+                                    let next = icon_button(ui, "forward", "跳过，不改变判定 · D / →", false);
                                     #[cfg(test)]
                                     {
                                         self.media_review.next_button = Some(next.rect);
@@ -566,9 +598,12 @@ impl BdmApp {
                             }
                             use egui::Key;
                             match key {
-                                Key::W | Key::Num3 => decision = Some(3),
-                                Key::S | Key::Num1 | Key::Delete => decision = Some(1),
-                                Key::E => decision = Some(2),
+                                Key::W | Key::S => {
+                                    if ready && decision.is_none() {
+                                        decision = Some(*key == Key::W);
+                                    }
+                                }
+                                Key::Z => undo = self.media_review.session.can_undo(),
                                 Key::A | Key::ArrowLeft => navigation = Some(false),
                                 Key::D | Key::ArrowRight => navigation = Some(true),
                                 Key::Space => {
@@ -588,20 +623,29 @@ impl BdmApp {
                     self.selected_media
                         .extend(self.review_order.iter().copied());
                 }
-                if was_editing || self.image_editor.visible {
-                    decision = None;
+                if close || self.dialog.is_some() || self.image_editor.pending_exit.is_some() {
+                    return;
                 }
-                if let Some(value) = decision {
-                    let success = if value == 1 && (self.demo || self.is_capture()) {
-                        self.reject_media(id);
-                        true
-                    } else {
-                        self.save_review_decision(id, value)
-                    };
-                    if success && self.media_review.auto_advance {
-                        // Decisions stop at the last item instead of wrapping and silently restarting a batch.
-                        if self.review_order.last() == Some(&id) {
+                if undo && !was_editing && !self.image_editor.visible && !redownload_blocks_review {
+                    match self.undo_review(id) {
+                        Ok(target) if target != id => {
+                            self.dialog = Some(Dialog::Media(target));
                             close = true;
+                        }
+                        Ok(_) => {}
+                        Err(error) => self.form_error = error,
+                    }
+                    return;
+                }
+                if let Some(keep) = decision.filter(|_| ready) {
+                    if let Err(error) = self.save_review_decision(id, keep) {
+                        self.form_error = error;
+                        return;
+                    }
+                    navigation = None;
+                    if self.media_review.auto_advance {
+                        if self.review_order.last() == Some(&id) {
+                            self.notify(ctx, "已到最后一张，可按 Z 撤销。");
                         } else {
                             navigation = Some(true);
                         }
@@ -609,8 +653,10 @@ impl BdmApp {
                 }
                 if let Some(forward) = navigation {
                     if let Some(neighbor) = self.review_neighbor(id, forward) {
-                        self.dialog = Some(Dialog::Media(neighbor));
-                        close = true;
+                        if neighbor != id {
+                            self.dialog = Some(Dialog::Media(neighbor));
+                            close = true;
+                        }
                     }
                 }
             });
@@ -678,6 +724,13 @@ impl BdmApp {
             ui.separator();
             self.review_view_controls(ui, media, stage, pixels);
             let _more = ui.menu_button("更多", |ui| {
+                if ui.checkbox(&mut self.media_review.auto_advance, "自动下一张").changed() {
+                    if self.media_review.session.queue {
+                        self.prefs.review_auto_advance = self.media_review.auto_advance;
+                    } else {
+                        self.prefs.browse_auto_advance = self.media_review.auto_advance;
+                    }
+                }
                 if self.image_editor.visible && self.image_editor.cropping && !busy {
                     if ui.button("重新框选").clicked() {
                         self.image_editor.crop.selection = None;
@@ -811,7 +864,7 @@ impl BdmApp {
             self.media_review.view = CanvasView::default();
             ui.ctx().request_repaint();
         }
-        let within_texture_limit = pixels != ReviewPixels::Thumbnail || {
+        let within_texture_limit = !matches!(pixels, ReviewPixels::Thumbnail | ReviewPixels::Preview) || {
             let max = ui.input(|i| i.max_texture_side);
             media.width <= max && media.height <= max
         };
@@ -835,9 +888,8 @@ impl BdmApp {
                 dimensions,
                 ui.ctx().pixels_per_point(),
             );
-            // Fit and ordinary zoom can stay cheap. Actual pixels on a thumbnail
-            // explicitly opts into the existing, identity-bound local detail loader.
-            if pixels == ReviewPixels::Thumbnail && self.ingest.detail_requested != Some(media.id) {
+            if matches!(pixels, ReviewPixels::Thumbnail | ReviewPixels::Preview)
+                && self.ingest.detail_requested != Some(media.id) {
                 self.load_review_original(ui.ctx(), media.id);
             }
             ui.ctx().request_repaint();
@@ -854,7 +906,7 @@ impl BdmApp {
             * ui.ctx().pixels_per_point();
         let source = match pixels {
             ReviewPixels::Thumbnail => " · 缩略图",
-            ReviewPixels::Derived => " · 预览",
+            ReviewPixels::Derived | ReviewPixels::Preview => " · 预览",
             ReviewPixels::Detail | ReviewPixels::Sample => "",
         };
         ui.label(
@@ -921,7 +973,9 @@ impl BdmApp {
     fn review_canvas(&mut self, ui: &mut egui::Ui, media: &Media, stage: Rect) -> ReviewPixels {
         let detail = self.review_texture(ui.ctx(), media.id);
         let detail_ready = detail.is_some();
-        let texture = detail.or_else(|| {
+        let stage_preview = self.review_preview(ui.ctx(), media.id, stage, detail_ready);
+        let preview_ready = stage_preview.is_some();
+        let texture = detail.or(stage_preview).or_else(|| {
             if self.is_capture() {
                 self.ingest.textures.get(&media.id).cloned()
             } else {
@@ -989,6 +1043,8 @@ impl BdmApp {
             ReviewPixels::Derived
         } else if detail_ready {
             ReviewPixels::Detail
+        } else if preview_ready {
+            ReviewPixels::Preview
         } else if self.demo || self.is_capture() {
             ReviewPixels::Sample
         } else {
@@ -1008,6 +1064,9 @@ impl BdmApp {
             self.paint_annotation_boxes(canvas_ui.painter(), image_rect, media.id);
         }
         self.editor_canvas(&canvas_ui, &response, image_rect, dimensions);
+        if pixels == ReviewPixels::Thumbnail && self.media_review.previews.failed(media.id) {
+            self.preview_failure(ui, stage, media.id);
+        }
         pixels
     }
     fn paint_annotation_boxes(&self, painter: &egui::Painter, image: Rect, id: usize) {
@@ -1701,65 +1760,7 @@ impl BdmApp {
         )
     }
 
-    fn save_review_decision(&mut self, id: usize, value: u8) -> bool {
-        let keep = value == 3;
-        let rejected = value == 1;
-        if !self.demo && !self.is_capture() {
-            if let Err(e) = self.check_catalog_identity() {
-                self.form_error = e;
-                return false;
-            }
-            let result = self
-                .catalog
-                .path
-                .as_deref()
-                .ok_or_else(|| "本地数据库未打开。".to_owned())
-                .and_then(|p| {
-                    bdm_infrastructure::catalog::SqliteCatalog::connect_existing(p, false)
-                        .map_err(|e| e.to_string())
-                })
-                .and_then(|mut repo| {
-                    if rejected {
-                        let media = self
-                            .ingest
-                            .stored
-                            .get(&id)
-                            .ok_or("图片已变化，请刷新图库。")?;
-                        repo.reject_from_desktop(id as i64, &media.sha256)
-                    } else {
-                        repo.set_media_keep(id as i64, keep)
-                    }
-                    .map_err(|e| e.to_string())
-                });
-            if let Err(error) = result {
-                self.form_error = error;
-                return false;
-            }
-        }
-        self.ingest.dashboard.invalidate();
-        self.agent_sync.record_review(id, rejected);
-        if rejected {
-            self.pending_deletion.insert(id);
-        } else {
-            self.pending_deletion.remove(&id);
-        }
-        if let Some(stored) = self.ingest.stored.get_mut(&id) {
-            stored.keep = keep;
-        }
-        let index = if self.demo || self.is_capture() {
-            self.library.media.iter().position(|m| m.id == id)
-        } else {
-            self.library.media.binary_search_by_key(&id, |m| m.id).ok()
-        };
-        if let Some(index) = index {
-            self.library.media[index].keep = keep;
-        }
-        if let Some(pages) = &mut self.ingest.pages {
-            pages.set_keep(id, keep);
-        }
-        self.log("INFO", "已修改图片审核状态。");
-        true
-    }
+
 }
 
 fn review_tags(ui: &mut egui::Ui, tags: &[String], category: Option<usize>) {
@@ -2459,34 +2460,111 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_decisions_advance_in_snapshot_and_last_rejection_requires_confirmation() {
+    fn task_questions_open_only_unresolved_images_and_skip_preserves_the_reason() {
+        use bdm_infrastructure::agent::monitor::Item;
         let ctx = egui::Context::default();
         crate::theme::setup(&ctx);
         let mut app = sample();
-        app.review_order = vec![3, 8];
+        for item in &mut app.library.media {
+            item.keep = false;
+        }
+        app.dialog = None;
+        app.open_agent_questions(&[
+            Item { id: 3, review_reason: Some("核对签名".into()), ..Default::default() },
+            Item { id: 8, stage: "failed".into(), ..Default::default() },
+            Item { id: 11, review_reason: Some("核对构图".into()), ..Default::default() },
+        ]);
+        assert_eq!(app.review_order, vec![3, 11]);
+        let shows = |app: &mut BdmApp, reason: &str| {
+            has_painted_text(&actual_pixels_frame(&ctx, app, vec![]), |text| text.contains(reason))
+        };
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec2(1050.0, 720.0), vec![]);
+        }
+        assert!(shows(&mut app, "核对签名"));
+        key(&ctx, &mut app, egui::Key::D);
+        assert!(shows(&mut app, "核对构图"));
+        key(&ctx, &mut app, egui::Key::W);
+        assert!(!shows(&mut app, "核对构图"));
+        key(&ctx, &mut app, egui::Key::A);
+        assert!(shows(&mut app, "核对签名"));
+        assert!(!app.review_media(3).unwrap().keep);
+    }
+
+    #[test]
+    fn skip_does_not_consume_an_undo_and_the_last_verdict_is_reversible() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let mut app = sample();
+        for item in &mut app.library.media {
+            item.keep = false;
+        }
+        app.review_order = vec![3, 8, 11];
         app.media_review.auto_advance = true;
+        let original = app.library.media.clone();
         frame(&ctx, &mut app, vec2(1050.0, 720.0), Vec::new());
-        key(&ctx, &mut app, egui::Key::Num3);
-        assert!(app.library.media.iter().find(|m| m.id == 3).unwrap().keep);
-        assert!(matches!(app.dialog, Some(Dialog::Media(8))));
-        let media = app.library.media.clone();
-        key(&ctx, &mut app, egui::Key::Num1);
-        assert!(matches!(
-            app.dialog,
-            Some(Dialog::Delete {
-                return_media: Some(8)
-            })
-        ));
-        assert_eq!(app.library.media, media);
-        assert_eq!(app.pending_deletion, std::collections::BTreeSet::from([8]));
-        key(&ctx, &mut app, egui::Key::Escape);
-        assert_eq!(app.library.media, media);
+        for k in [egui::Key::E, egui::Key::Delete, egui::Key::Num1, egui::Key::Num2, egui::Key::Num3] {
+            key(&ctx, &mut app, k);
+        }
+        assert_eq!(app.library.media, original);
         assert!(app.pending_deletion.is_empty());
-        key(&ctx, &mut app, egui::Key::Num3);
-        assert!(
-            app.dialog.is_none(),
-            "last kept image completes the session"
-        );
+        assert!(matches!(app.dialog, Some(Dialog::Media(3))));
+        key(&ctx, &mut app, egui::Key::S);
+        assert!(matches!(app.dialog, Some(Dialog::Media(8))));
+        key(&ctx, &mut app, egui::Key::D);
+        assert!(matches!(app.dialog, Some(Dialog::Media(11))));
+        key(&ctx, &mut app, egui::Key::W);
+        assert!(app.review_media(11).unwrap().keep);
+        assert_eq!(app.pending_deletion, std::collections::BTreeSet::from([3]));
+        key(&ctx, &mut app, egui::Key::Z);
+        assert!(matches!(app.dialog, Some(Dialog::Media(11))));
+        assert!(!app.review_media(11).unwrap().keep);
+        key(&ctx, &mut app, egui::Key::Z);
+        assert!(matches!(app.dialog, Some(Dialog::Media(3))));
+        assert_eq!(app.library.media, original);
+        assert!(app.pending_deletion.is_empty());
+        key(&ctx, &mut app, egui::Key::W);
+        assert!(app.review_media(3).unwrap().keep);
+        assert!(matches!(app.dialog, Some(Dialog::Media(8))));
+    }
+
+    #[test]
+    fn a_double_click_and_a_held_key_never_judge_the_next_frame() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let size = vec2(1050.0, 720.0);
+        for mouse in [true, false] {
+            let mut app = sample();
+            app.review_order = vec![3, 8, 11];
+            app.media_review.auto_advance = true;
+            for _ in 0..3 {
+                frame(&ctx, &mut app, size, vec![]);
+            }
+            let pos = app.media_review.reject_button.unwrap().center();
+            for _ in 0..2 {
+                if mouse {
+                    for pressed in [true, false] {
+                        frame(&ctx, &mut app, size, vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Default::default(),
+                            },
+                        ]);
+                    }
+                } else {
+                    frame(&ctx, &mut app, size, vec![egui::Event::Key {
+                        key: egui::Key::S, physical_key: None,
+                        pressed: true, repeat: false, modifiers: Default::default(),
+                    }]);
+                }
+                frame(&ctx, &mut app, size, vec![]);
+            }
+            assert_eq!(app.pending_deletion, std::collections::BTreeSet::from([3]));
+            assert!(matches!(app.dialog, Some(Dialog::Media(8))));
+        }
     }
 
     #[test]
@@ -2541,10 +2619,11 @@ mod tests {
             assert_eq!(app.selected_media, selected);
         }
         app.image_editor.visible = false;
+        frame(&ctx, &mut app, vec2(1050.0, 720.0), vec![]);
         key(&ctx, &mut app, egui::Key::S);
         assert!(app.pending_deletion.contains(&3));
         key(&ctx, &mut app, egui::Key::E);
-        assert!(!app.review_media(3).unwrap().keep && app.pending_deletion.is_empty());
+        assert!(!app.review_media(3).unwrap().keep && app.pending_deletion.contains(&3));
         key(&ctx, &mut app, egui::Key::W);
         assert!(app.review_media(3).unwrap().keep);
     }
@@ -2606,15 +2685,22 @@ mod tests {
     fn failed_review_save_does_not_advance_or_clear_deletion_mark() {
         let ctx = egui::Context::default();
         crate::theme::setup(&ctx);
-        let mut app = sample();
-        app.demo = false;
-        app.review_order = vec![3, 8];
+        let (_dir, mut app, media) = crate::image_editor::tests::imported_app();
+        let id = media.id as usize;
+        app.image_editor.visible = false;
+        app.review_order = vec![id, 8];
         app.media_review.auto_advance = true;
-        app.reject_media(3);
-        frame(&ctx, &mut app, vec2(1050.0, 720.0), Vec::new());
-        key(&ctx, &mut app, egui::Key::Num3);
-        assert!(matches!(app.dialog, Some(Dialog::Media(3))));
-        assert!(app.pending_deletion.contains(&3));
+        app.reject_media(id);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.media_review.session.ready != Some(id) {
+            frame(&ctx, &mut app, vec2(1050.0, 720.0), Vec::new());
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.catalog.path = None;
+        key(&ctx, &mut app, egui::Key::W);
+        assert!(matches!(app.dialog, Some(Dialog::Media(open)) if open == id));
+        assert!(app.pending_deletion.contains(&id));
         assert!(!app.form_error.is_empty());
     }
 
@@ -2692,10 +2778,12 @@ mod tests {
         let selection = Rect::from_min_size(egui::pos2(96.0, 128.0), vec2(320.0, 224.0));
         app.image_editor.crop.selection = Some(selection);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        app.ingest.thumbnails.request(&ctx, id, media.thumbnail.clone());
         let thumbnail = loop {
             app.ingest.thumbnails.poll(&ctx, &mut app.ingest.textures);
-            let frame = actual_pixels_frame(&ctx, &mut app, vec![]);
-            if let Some(texture) = app.ingest.textures.get(&id) {
+            if app.ingest.textures.contains_key(&id) {
+                let frame = actual_pixels_frame(&ctx, &mut app, vec![]);
+                let texture = &app.ingest.textures[&id];
                 assert_eq!(frame.pixels_per_point, 1.5);
                 assert!(has_painted_text(&frame, |text| text.ends_with("% · 缩略图")));
                 assert!(painted_size(&ctx, frame, texture.id()).is_some());
@@ -2711,7 +2799,7 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
-        assert!(app.ingest.detail_requested.is_none());
+        assert_eq!(app.ingest.detail_requested, Some(id), "crop loads local detail");
         activate_actual_pixels(&ctx, &mut app);
         assert_eq!(
             app.ingest.detail_requested,

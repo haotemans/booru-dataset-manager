@@ -10,6 +10,9 @@ impl BdmApp {
     pub(crate) fn finish_media_exit(&mut self, id: usize) {
         self.clear_review_original();
         self.media_review.reset_canvas();
+        if !matches!(self.dialog, Some(Dialog::Media(_))) {
+            self.media_review.previews = Default::default();
+        }
         self.image_editor.discard();
         if self.dialog.is_none()
             && (self.demo || self.is_capture())

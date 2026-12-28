@@ -68,6 +68,7 @@ impl SqliteCatalog {
     /// Pixel-changing Agent writes invalidate the whole bundle. Check once
     /// before preparation and again under the catalog's process-wide media lock.
     pub(crate) fn agent_pixel_fence(&self, m: &StoredMedia) -> Result<String, IngestError> {
+        self.require_unedited(m.id)?;
         let d = annotation_details(self, m.id)?;
         if d.image_sha256.as_ref() == Some(&m.sha256) && !d.locked_instances.is_empty() {
             return Err(guidance_error(

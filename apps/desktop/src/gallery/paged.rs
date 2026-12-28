@@ -302,6 +302,10 @@ impl Pages {
         self.pending_total
     }
 
+    pub(crate) fn unreviewed(&self, id: usize) -> bool {
+        self.active.binary_search(&id).is_ok_and(|i| self.flags[i] & KEEP_BIT == 0)
+    }
+
     fn add_flag(&mut self, f: u8) {
         if f & KEEP_BIT == 0 {
             self.pending_total += 1;
