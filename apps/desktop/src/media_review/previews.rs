@@ -2,13 +2,13 @@
 //! not a frame on which W/S are allowed. The worker retires invalidated tickets.
 use super::*;
 use crate::thumbnails::Thumbnails;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub(crate) struct Previews {
     decoder: Option<Thumbnails>,
     textures: BTreeMap<usize, egui::TextureHandle>,
-    window: BTreeSet<usize>,
+    window: Vec<usize>,
     current: Option<usize>,
     edge: u32,
 }
@@ -19,11 +19,15 @@ impl Previews {
         if let Some(worker) = &mut self.decoder {
             worker.invalidate(id);
         }
-        self.current = None;
+        if self.window.contains(&id) {
+            self.current = None;
+        }
     }
 
     pub(super) fn failed(&self, id: usize) -> bool {
-        self.decoder.as_ref().is_some_and(|worker| worker.failed(id))
+        self.decoder
+            .as_ref()
+            .is_some_and(|worker| worker.failed(id))
     }
 }
 
@@ -64,7 +68,8 @@ impl BdmApp {
                     cache.invalidate(old);
                 }
             }
-            cache.window.extend(ids);
+            // Keep the actual review order so the next frame decodes first.
+            cache.window = ids;
             cache.current = Some(id);
         }
         let cache = &mut self.media_review.previews;
@@ -80,7 +85,7 @@ impl BdmApp {
         if !detail_ready && self.ingest.detail_requested != Some(id) {
             request(id);
         }
-        for &key in cache.window.iter().filter(|&&key| key != id) {
+        for &key in cache.window.iter().skip(1) {
             request(key);
         }
         cache.textures.get(&id).cloned()
@@ -88,7 +93,10 @@ impl BdmApp {
 
     pub(super) fn preview_failure(&mut self, ui: &mut egui::Ui, stage: Rect, id: usize) {
         let area = Rect::from_center_size(stage.center(), vec2(270.0, 42.0));
-        if ui.put(area, egui::Button::new("预览加载失败 · 重试或按 D 跳过")).clicked() {
+        if ui
+            .put(area, egui::Button::new("预览加载失败 · 重试或按 D 跳过"))
+            .clicked()
+        {
             self.media_review.previews.invalidate(id);
             self.load_review_original(ui.ctx(), id);
         }

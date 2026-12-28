@@ -22,7 +22,9 @@ struct Evidence {
 
 impl Evidence {
     fn rejected(&self) -> bool {
-        self.report.as_ref().is_some_and(|r| r.sha == self.sha && r.decision == "reject")
+        self.report
+            .as_ref()
+            .is_some_and(|r| r.sha == self.sha && r.decision == "reject")
     }
 }
 
@@ -33,7 +35,11 @@ pub struct DesktopDecision {
 }
 
 fn conflict() -> bdm_ports::IngestError {
-    feedback("stale_image", "图片版本或审核结果已变化，请刷新后重新核对。", None)
+    feedback(
+        "stale_image",
+        "图片版本或审核结果已变化，请刷新后重新核对。",
+        None,
+    )
 }
 
 fn read(db: &Connection, id: i64) -> Result<Evidence> {
@@ -55,7 +61,11 @@ fn read(db: &Connection, id: i64) -> Result<Evidence> {
             } else {
                 None
             };
-            Ok(Evidence { sha: row.get(0)?, keep: row.get(1)?, report })
+            Ok(Evidence {
+                sha: row.get(0)?,
+                keep: row.get(1)?,
+                report,
+            })
         },
     ))
 }
@@ -69,19 +79,33 @@ impl SqliteCatalog {
         was_rejected: bool,
         keep: bool,
     ) -> Result<DesktopDecision> {
-        let _guard = self.media_lock.lock().map_err(|_| bdm_ports::IngestError::Storage)?;
-        let tx = storage(Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate))?;
+        let _guard = self
+            .media_lock
+            .lock()
+            .map_err(|_| bdm_ports::IngestError::Storage)?;
+        let tx = storage(Transaction::new_unchecked(
+            &self.connection,
+            TransactionBehavior::Immediate,
+        ))?;
         let before = read(&tx, id)?;
-        if before.sha != displayed_sha || before.keep != was_kept || before.rejected() != was_rejected {
+        if before.sha != displayed_sha
+            || before.keep != was_kept
+            || before.rejected() != was_rejected
+        {
             return Err(conflict());
         }
         if !keep {
             super::check_scope(&tx, &[id], false, true)?;
         }
-        storage(tx.execute("UPDATE media SET keep=?2 WHERE id=?1 AND keep<>?2", params![id, keep]))?;
+        storage(tx.execute(
+            "UPDATE media SET keep=?2 WHERE id=?1 AND keep<>?2",
+            params![id, keep],
+        ))?;
         if keep {
             if !Self::record_curation_override(&tx, id, "keep")? {
-                let mut report = before.report.as_ref()
+                let mut report = before
+                    .report
+                    .as_ref()
                     .filter(|r| r.sha == displayed_sha)
                     .map(|r| storage(serde_json::from_str::<serde_json::Value>(&r.body)))
                     .transpose()?
@@ -111,8 +135,14 @@ impl SqliteCatalog {
     }
 
     pub fn undo_desktop_review(&self, change: &DesktopDecision) -> Result<()> {
-        let _guard = self.media_lock.lock().map_err(|_| bdm_ports::IngestError::Storage)?;
-        let tx = storage(Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate))?;
+        let _guard = self
+            .media_lock
+            .lock()
+            .map_err(|_| bdm_ports::IngestError::Storage)?;
+        let tx = storage(Transaction::new_unchecked(
+            &self.connection,
+            TransactionBehavior::Immediate,
+        ))?;
         let id = change.id;
         if read(&tx, id)? != change.after {
             return Err(conflict());
@@ -120,12 +150,15 @@ impl SqliteCatalog {
         if change.before.rejected() {
             super::check_scope(&tx, &[id], false, true)?;
         }
-        storage(tx.execute("UPDATE media SET keep=?2 WHERE id=?1 AND keep<>?2", params![id,change.before.keep]))?;
+        storage(tx.execute(
+            "UPDATE media SET keep=?2 WHERE id=?1 AND keep<>?2",
+            params![id, change.before.keep],
+        ))?;
         if let Some(r) = &change.before.report {
             storage(tx.execute(
                 "UPDATE agent_reviews SET image_sha256=?2,decision=?3,report=?4,
                  survivor_id=?5,survivor_sha256=?6 WHERE media_id=?1",
-                params![id,r.sha,r.decision,r.body,r.survivor,r.survivor_sha],
+                params![id, r.sha, r.decision, r.body, r.survivor, r.survivor_sha],
             ))?;
         } else {
             storage(tx.execute("DELETE FROM agent_reviews WHERE media_id=?1", [id]))?;
@@ -147,24 +180,36 @@ mod tests {
         let reason = json!({"stage":"final","decision":"defer","reason":"Check the corner"});
         crate::agent::state::save_review(repo, m.id, &m.sha256, "defer", &reason, None).unwrap();
         let before = read(&repo.connection, m.id).unwrap();
-        let reject = repo.review_from_desktop(m.id, &m.sha256, m.keep, false, false).unwrap();
-        let keep = repo.review_from_desktop(m.id, &m.sha256, false, true, true).unwrap();
+        let reject = repo
+            .review_from_desktop(m.id, &m.sha256, m.keep, false, false)
+            .unwrap();
+        let keep = repo
+            .review_from_desktop(m.id, &m.sha256, false, true, true)
+            .unwrap();
         assert!(repo.undo_desktop_review(&reject).is_err());
         repo.undo_desktop_review(&keep).unwrap();
         assert!(read(&repo.connection, m.id).unwrap().rejected());
         repo.undo_desktop_review(&reject).unwrap();
         assert!(read(&repo.connection, m.id).unwrap() == before);
         assert_eq!(crate::editing::hash(&m.path).unwrap(), m.sha256);
-        assert!(repo.review_from_desktop(m.id, "old", m.keep, false, true).is_err());
+        assert!(repo
+            .review_from_desktop(m.id, "old", m.keep, false, true)
+            .is_err());
     }
 
     #[test]
     fn human_undo_never_overwrites_a_new_report_on_the_same_pixels() {
         let (f, _, m) = fixture();
-        let change = f.repo.review_from_desktop(m.id, &m.sha256, m.keep, false, true).unwrap();
+        let change = f
+            .repo
+            .review_from_desktop(m.id, &m.sha256, m.keep, false, true)
+            .unwrap();
         let edited = json!({"reason":"Changed by another reviewer"});
         crate::agent::state::save_review(&f.repo, m.id, &m.sha256, "keep", &edited, None).unwrap();
         assert!(f.repo.undo_desktop_review(&change).is_err());
-        assert_eq!(f.repo.agent_review_value(m.id).unwrap().unwrap()["report"], edited);
+        assert_eq!(
+            f.repo.agent_review_value(m.id).unwrap().unwrap()["report"],
+            edited
+        );
     }
 }

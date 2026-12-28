@@ -27,7 +27,10 @@ impl BdmApp {
         self.open_review_order(id, order);
     }
 
-    pub(crate) fn open_agent_questions(&mut self, items: &[bdm_infrastructure::agent::monitor::Item]) {
+    pub(crate) fn open_agent_questions(
+        &mut self,
+        items: &[bdm_infrastructure::agent::monitor::Item],
+    ) {
         let questions: std::collections::BTreeMap<_, _> = items
             .iter()
             .filter(|item| !item.active && !item.changed)

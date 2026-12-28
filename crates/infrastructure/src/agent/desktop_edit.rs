@@ -17,24 +17,28 @@ pub struct DesktopEdit {
 
 impl DesktopEdit {
     pub fn acquire(path: &Path, id: i64, sha: &str) -> Result<Self, String> {
-        let mut repo = SqliteCatalog::connect_existing_metadata(path, false)
-            .map_err(|e| e.to_string())?;
+        let mut repo =
+            SqliteCatalog::connect_existing_metadata(path, false).map_err(|e| e.to_string())?;
         // Serialize only the handoff with an Agent already publishing pixels.
         let _lock = repo.media_lock.lock().map_err(|_| "图片暂时不可用。")?;
         let db = &mut repo.connection;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| "正在更新图片，请稍后重试。")?;
         recycle::require_active(&tx, id).map_err(|e| e.to_string())?;
-        let owner: String = tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))
+        let owner: String = tx
+            .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))
             .map_err(|_| "无法启动编辑保护。")?;
-        let inserted = tx.execute(
-            "INSERT INTO desktop_edit_guard(media_id,owner,expires)
+        let inserted = tx
+            .execute(
+                "INSERT INTO desktop_edit_guard(media_id,owner,expires)
              SELECT id,?2,unixepoch()+90 FROM media
              WHERE id=?1 AND json_extract(metadata,'$.sha256')=?3
              ON CONFLICT(media_id) DO UPDATE SET owner=excluded.owner,expires=excluded.expires
              WHERE desktop_edit_guard.expires<=unixepoch()",
-            params![id, owner, sha],
-        ).map_err(|_| "无法保护当前图片，请稍后重试。")?;
+                params![id, owner, sha],
+            )
+            .map_err(|_| "无法保护当前图片，请稍后重试。")?;
         if inserted != 1 {
             return Err("图片版本已变化或正在另一窗口中编辑。请刷新后重试。".into());
         }
@@ -99,7 +103,12 @@ impl SqliteCatalog {
             params![media.id, media.sha256],
             |row| row.get(0),
         ))?;
-        if rejected || media.edit.as_ref().is_some_and(|edit| edit.protect_framing()) {
+        if rejected
+            || media
+                .edit
+                .as_ref()
+                .is_some_and(|edit| edit.protect_framing())
+        {
             return Err(guidance_error(
                 "human_review_required",
                 "Preserve a hand-framed or rejected image. Do not crop it automatically.",
@@ -113,16 +122,30 @@ impl SqliteCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::{jobs, tests::{fixture, ok, service}};
+    use crate::agent::{
+        jobs,
+        tests::{fixture, ok, service},
+    };
 
     #[test]
     fn a_desktop_edit_blocks_new_claims_and_old_pixel_writes_until_release() {
         let (f, _, m) = fixture();
         let s = service(&f, true);
-        let job = ok(&s, "job_submit", json!({"mode":"curate","media_ids":[m.id],"request_id":"guard"}))["job_id"].clone();
+        let job = ok(
+            &s,
+            "job_submit",
+            json!({"mode":"curate","media_ids":[m.id],"request_id":"guard"}),
+        )["job_id"]
+            .clone();
         ok(&s, "jobs_tick", json!({}));
         let fence = f.repo.agent_pixel_fence(&m).unwrap();
-        let claim = || ok(&s, "work_claim", json!({"job_id":job,"owner":"editor-test"}));
+        let claim = || {
+            ok(
+                &s,
+                "work_claim",
+                json!({"job_id":job,"owner":"editor-test"}),
+            )
+        };
         let mut guard = DesktopEdit::acquire(&s.catalog, m.id, &m.sha256).unwrap();
         assert!(guard.renew());
         assert!(DesktopEdit::acquire(&s.catalog, m.id, &m.sha256).is_err());

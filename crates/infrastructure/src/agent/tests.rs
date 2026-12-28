@@ -597,13 +597,27 @@ fn visual_defer_shares_a_live_question_between_job_status_and_desktop() {
     ok(&s, "work_assess", leased_input(&item, "question", payload));
     let status = super::jobs::status(&f.repo, job).unwrap();
     assert_eq!(status["pending_review_count"], 1);
-    assert_eq!(status["items"][0]["pending_review_reason"], "Signature overlaps the face");
-    let read = || super::monitor::read(&s.catalog, Some(-job)).unwrap().items.remove(0);
-    assert_eq!(read().review_reason.as_deref(), Some("Signature overlaps the face"));
+    assert_eq!(
+        status["items"][0]["pending_review_reason"],
+        "Signature overlaps the face"
+    );
+    let read = || {
+        super::monitor::read(&s.catalog, Some(-job))
+            .unwrap()
+            .items
+            .remove(0)
+    };
+    assert_eq!(
+        read().review_reason.as_deref(),
+        Some("Signature overlaps the face")
+    );
     assert!(!read().active);
     f.repo.reject_from_desktop(m.id, &m.sha256).unwrap();
     assert!(read().review_reason.is_none());
-    assert_eq!(super::jobs::status(&f.repo, job).unwrap()["pending_review_count"], 0);
+    assert_eq!(
+        super::jobs::status(&f.repo, job).unwrap()["pending_review_count"],
+        0
+    );
     assert!(m.path.is_file());
 }
 

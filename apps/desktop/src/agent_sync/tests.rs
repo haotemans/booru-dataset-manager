@@ -1412,9 +1412,16 @@ fn unloaded_keys_are_dropped_and_s_persists_until_an_explicit_undo() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(f.app.pending_deletion.is_empty(), "an early key must never replay");
+    assert!(
+        f.app.pending_deletion.is_empty(),
+        "an early key must never replay"
+    );
     press(&mut f, egui::Key::S);
-    assert!(matches!(f.app.dialog, Some(Dialog::Media(_))), "{}", f.app.form_error);
+    assert!(
+        matches!(f.app.dialog, Some(Dialog::Media(_))),
+        "{}",
+        f.app.form_error
+    );
     f.app.reload_media().unwrap();
     assert!(f.app.pending_deletion.contains(&id));
     assert!(f.repo.recycled_media_ids().unwrap().is_empty());

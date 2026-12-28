@@ -303,7 +303,9 @@ impl Pages {
     }
 
     pub(crate) fn unreviewed(&self, id: usize) -> bool {
-        self.active.binary_search(&id).is_ok_and(|i| self.flags[i] & KEEP_BIT == 0)
+        self.active
+            .binary_search(&id)
+            .is_ok_and(|i| self.flags[i] & KEEP_BIT == 0)
     }
 
     fn add_flag(&mut self, f: u8) {

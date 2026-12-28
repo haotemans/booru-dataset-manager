@@ -219,12 +219,15 @@ impl BdmApp {
             || self.image_editor.has_draft(*id)
             || self.media_review.session.newer == Some(*id)
             || self.media_review.region_editor_open())
-            .then_some(*id)
+        .then_some(*id)
     }
 
     fn has_released_rows(&self) -> bool {
         let editing = self.editing_media();
-        self.agent_sync.deferred.iter().any(|id| Some(*id) != editing)
+        self.agent_sync
+            .deferred
+            .iter()
+            .any(|id| Some(*id) != editing)
     }
 
     pub(crate) fn poll_agent_changes(&mut self, ctx: &egui::Context) {
@@ -235,7 +238,8 @@ impl BdmApp {
         self.agent_sync.checks.poll(ctx, &self.ingest.stored);
         self.ingest.missing_originals = self.agent_sync.checks.count();
         let released = self.has_released_rows();
-        if !released && !self.agent_sync.backlog
+        if !released
+            && !self.agent_sync.backlog
             && self
                 .agent_sync
                 .last_poll
@@ -307,9 +311,16 @@ impl BdmApp {
         self.check_catalog_identity()?;
         if let Some(Dialog::Media(id)) = &self.dialog {
             if self.media_review.session.ready == Some(*id)
-                && delta.media.get(id).and_then(Option::as_ref).is_some_and(|row| {
-                    self.ingest.stored.get(id).is_some_and(|old| old.sha256 != row.stored.sha256)
-                })
+                && delta
+                    .media
+                    .get(id)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|row| {
+                        self.ingest
+                            .stored
+                            .get(id)
+                            .is_some_and(|old| old.sha256 != row.stored.sha256)
+                    })
             {
                 // Keep the displayed pixels stable until the user opts into
                 // the new version. Decisions are disabled for this frame.
@@ -319,19 +330,29 @@ impl BdmApp {
         let editing = self.editing_media();
         if let Some(id) = editing {
             if let Some(row) = delta.media.remove(&id) {
-                if self.image_editor.visible && !self.image_editor.active() && self.ingest.stored.get(&id).is_some_and(|old| {
-                    row.as_ref().is_none_or(|r| r.stored.sha256 != old.sha256)
-                }) {
+                if self.image_editor.visible
+                    && !self.image_editor.active()
+                    && self.ingest.stored.get(&id).is_some_and(|old| {
+                        row.as_ref().is_none_or(|r| r.stored.sha256 != old.sha256)
+                    })
+                {
                     self.image_editor.mark_stale();
                 }
                 self.agent_sync.deferred.insert(id);
             }
         }
         // Refetch on release. A cached patch might predate a successful local save.
-        let released: Vec<_> = self.agent_sync.deferred.iter().copied()
-            .filter(|id| Some(*id) != editing).collect();
+        let released: Vec<_> = self
+            .agent_sync
+            .deferred
+            .iter()
+            .copied()
+            .filter(|id| Some(*id) != editing)
+            .collect();
         for &id in &released {
-            delta.media.insert(id, repo.desktop_media(id).map_err(|e| e.to_string())?);
+            delta
+                .media
+                .insert(id, repo.desktop_media(id).map_err(|e| e.to_string())?);
         }
         let next = delta.next;
         let more = delta.more;

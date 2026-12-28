@@ -522,7 +522,10 @@ fn status_page(
     items.truncate(limit as usize);
     let questions = super::monitor::pending_reviews(&tx, id)?;
     for item in &mut items {
-        if let Some(reason) = item["media_id"].as_u64().and_then(|v| questions.get(&(v as usize))) {
+        if let Some(reason) = item["media_id"]
+            .as_u64()
+            .and_then(|v| questions.get(&(v as usize)))
+        {
             item["pending_review_reason"] = json!(reason);
         }
     }

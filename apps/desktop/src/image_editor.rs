@@ -569,7 +569,12 @@ impl BdmApp {
     }
 
     pub(crate) fn editor_poll(&mut self, ctx: &egui::Context) {
-        if self.image_editor.protection.as_mut().is_some_and(|g| !g.renew()) {
+        if self
+            .image_editor
+            .protection
+            .as_mut()
+            .is_some_and(|g| !g.renew())
+        {
             self.image_editor.mark_stale();
         }
         self.image_editor.poll_fill(ctx);

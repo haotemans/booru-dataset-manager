@@ -34,15 +34,23 @@ impl BdmApp {
             self.prefs.page.title(),
             self.context,
             self.query.trim(),
-            if self.review_filter == 2 { 0 } else { self.review_filter },
+            if self.review_filter == 2 {
+                0
+            } else {
+                self.review_filter
+            },
             self.source_filter,
             self.minimum_only,
             self.sort,
-        )).value()
+        ))
+        .value()
     }
 
     pub(crate) fn review_entry(&mut self, queue: bool) {
-        self.media_review.session = Session { queue, ..Default::default() };
+        self.media_review.session = Session {
+            queue,
+            ..Default::default()
+        };
         self.media_review.auto_advance = if queue {
             self.prefs.review_auto_advance
         } else {
@@ -52,11 +60,24 @@ impl BdmApp {
 
     pub(crate) fn queue_button(&mut self, ui: &mut egui::Ui) {
         let scope = self.queue_scope();
-        let bookmark = self.prefs.review_positions.iter()
-            .find(|(key, _)| *key == scope).map(|&(_, id)| id);
-        let label = if bookmark.is_some() { "继续审核" } else { "开始审核" };
+        let bookmark = self
+            .prefs
+            .review_positions
+            .iter()
+            .find(|(key, _)| *key == scope)
+            .map(|&(_, id)| id);
+        let label = if bookmark.is_some() {
+            "继续审核"
+        } else {
+            "开始审核"
+        };
         let requested = std::mem::take(&mut self.media_review.session.start_on_gallery);
-        if ui.button(label).on_hover_text("按当前筛选和排序审核尚未判定的图片").clicked() || requested {
+        if ui
+            .button(label)
+            .on_hover_text("按当前筛选和排序审核尚未判定的图片")
+            .clicked()
+            || requested
+        {
             self.start_review_queue(ui.ctx(), scope, bookmark);
         }
     }
@@ -137,20 +158,38 @@ impl BdmApp {
         }
         let receipt = if real {
             let repo = self.decision_repo()?;
-            let media = self.ingest.stored.get(&id).ok_or("图片已变化，请刷新图库。")?;
-            Some(repo.review_from_desktop(id as i64, &media.sha256, kept, queued, keep)
-                .map_err(|error| error.to_string())?)
+            let media = self
+                .ingest
+                .stored
+                .get(&id)
+                .ok_or("图片已变化，请刷新图库。")?;
+            Some(
+                repo.review_from_desktop(id as i64, &media.sha256, kept, queued, keep)
+                    .map_err(|error| error.to_string())?,
+            )
         } else {
             None
         };
-        self.media_review.session.undo.push(Change { id, kept, pending, queued, receipt });
+        self.media_review.session.undo.push(Change {
+            id,
+            kept,
+            pending,
+            queued,
+            receipt,
+        });
         self.project_decision(id, keep, !keep, real && !keep);
         self.log("INFO", "已保存审核判定。");
         Ok(())
     }
 
     pub(super) fn undo_review(&mut self, current: usize) -> Result<usize, String> {
-        let id = self.media_review.session.undo.last().ok_or("本轮还没有判定。")?.id;
+        let id = self
+            .media_review
+            .session
+            .undo
+            .last()
+            .ok_or("本轮还没有判定。")?
+            .id;
         if !self.review_order.contains(&id) {
             return Err("图片已不在本轮范围，未撤销。".into());
         }
@@ -160,7 +199,12 @@ impl BdmApp {
         }
         if !self.demo && !self.is_capture() {
             let repo = self.decision_repo()?;
-            let receipt = self.media_review.session.undo.last().and_then(|c| c.receipt.as_ref())
+            let receipt = self
+                .media_review
+                .session
+                .undo
+                .last()
+                .and_then(|c| c.receipt.as_ref())
                 .ok_or("审核记录不可用。")?;
             if let Err(error) = repo.undo_desktop_review(receipt) {
                 self.refresh_single_media(id)?;

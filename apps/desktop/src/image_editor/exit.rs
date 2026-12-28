@@ -26,8 +26,10 @@ impl BdmApp {
         id: usize,
         next: EditorTarget,
     ) {
-        if self.image_editor.active() || self.image_editor.pending_exit.is_some()
-            || self.media_review.session.newer == Some(id) {
+        if self.image_editor.active()
+            || self.image_editor.pending_exit.is_some()
+            || self.media_review.session.newer == Some(id)
+        {
             return;
         }
         self.image_editor.reset(id);
@@ -52,10 +54,12 @@ impl BdmApp {
         self.image_editor.reset(id);
         if matches!(next, EditorTarget::Crop(_) | EditorTarget::Repair)
             && self.image_editor.protection.is_none()
-            && !self.demo && !self.is_capture()
+            && !self.demo
+            && !self.is_capture()
         {
             if let (Some(path), Some(media)) = (&self.catalog.path, self.ingest.stored.get(&id)) {
-                match bdm_infrastructure::agent::DesktopEdit::acquire(path, media.id, &media.sha256) {
+                match bdm_infrastructure::agent::DesktopEdit::acquire(path, media.id, &media.sha256)
+                {
                     Ok(guard) => self.image_editor.protection = Some(guard),
                     Err(error) => {
                         self.form_error = error;
