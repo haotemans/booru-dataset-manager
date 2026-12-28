@@ -736,8 +736,13 @@ pub(super) fn crop(
                 json!({"tool":"bdm_crop","action":"preview_exact_ratio_and_bbox"}),
             ));
         }
-        let saved =
-            repo.commit_repair_checked(m.id, &preview, &AtomicBool::new(false), Some(&fence))?;
+        let saved = repo.commit_repair_checked(
+            m.id,
+            &preview,
+            &AtomicBool::new(false),
+            Some(&fence),
+            false,
+        )?;
         let saved = if args.overwrite_original {
             repo.commit_current_edit_overwrite(saved.id, &saved.sha256)?
         } else {

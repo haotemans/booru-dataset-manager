@@ -17,6 +17,7 @@ pub(crate) struct Session {
     pub(crate) newer: Option<usize>,
     pub(crate) start_on_gallery: bool,
     pub(super) queue: bool,
+    pub(super) last_verdict_click: Option<bool>,
     scope: Option<u64>,
     undo: Vec<Change>,
 }
@@ -122,6 +123,19 @@ impl BdmApp {
         positions.truncate(128);
     }
 
+    pub(crate) fn end_review_session(&mut self) {
+        let session = std::mem::take(&mut self.media_review.session);
+        self.media_review.questions.clear();
+        self.media_review.previews = Default::default();
+        if let Some(scope) = session.scope {
+            // Check once on exit, not on every keystroke. A skipped image
+            // stays in this queue even after judging the final item.
+            if !self.review_order.iter().any(|&id| self.pending_review(id)) {
+                self.prefs.review_positions.retain(|(key, _)| *key != scope);
+            }
+        }
+    }
+
     fn decision_repo(&mut self) -> Result<SqliteCatalog, String> {
         self.check_catalog_identity()?;
         let path = self.catalog.path.as_deref().ok_or("本地数据库未打开。")?;
@@ -191,6 +205,7 @@ impl BdmApp {
             .ok_or("本轮还没有判定。")?
             .id;
         if !self.review_order.contains(&id) {
+            self.media_review.session.undo.pop();
             return Err("图片已不在本轮范围，未撤销。".into());
         }
         self.cache_rows(&[current, id])?;
@@ -208,6 +223,17 @@ impl BdmApp {
                 .ok_or("审核记录不可用。")?;
             if let Err(error) = repo.undo_desktop_review(receipt) {
                 self.refresh_single_media(id)?;
+                if matches!(
+                    error,
+                    bdm_ports::IngestError::Feedback {
+                        code: "stale_image",
+                        ..
+                    }
+                ) {
+                    // Only retire a proven stale receipt. A transient write
+                    // failure still permits retrying the very same verdict.
+                    self.media_review.session.undo.pop();
+                }
                 return Err(format!("未撤销，已刷新图片。{error}"));
             }
         }
@@ -248,6 +274,14 @@ mod tests {
         app.start_review_queue(&ctx, scope, Some(11));
         assert!(matches!(app.dialog, Some(Dialog::Media(11))));
         assert!(!app.media_review.auto_advance);
+        app.end_review_session();
+        assert_eq!(app.prefs.review_positions, vec![(scope, 11)]);
+        app.dialog = None;
+        app.start_review_queue(&ctx, scope, Some(11));
+        app.project_decision(11, true, false, false);
+        app.project_decision(3, false, true, true);
+        app.end_review_session();
+        assert!(app.prefs.review_positions.is_empty());
         app.context = Some(10);
         assert_ne!(scope, app.queue_scope());
     }

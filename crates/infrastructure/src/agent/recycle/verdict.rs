@@ -71,6 +71,40 @@ fn read(db: &Connection, id: i64) -> Result<Evidence> {
 }
 
 impl SqliteCatalog {
+    /// Preserve intent, never copy pixel-specific AI scores, region coordinates,
+    /// survivor links or an authorization to delete to a new image version.
+    pub(crate) fn carry_desktop_verdict(
+        tx: &Transaction<'_>,
+        id: i64,
+        parent: &str,
+        current: &str,
+    ) -> Result<()> {
+        let state = read(tx, id)?;
+        let Some(prior) = state.report.filter(|r| r.sha == parent) else {
+            return Ok(());
+        };
+        let old: serde_json::Value = storage(serde_json::from_str(&prior.body))?;
+        let report = if !state.keep && prior.decision == "reject" && desktop::human_report(&old) {
+            desktop::human_rejection(id, current)
+        } else if state.keep
+            && prior.decision == "keep"
+            && old["human_override"]["human_decision"] == "keep"
+        {
+            json!({
+                "media_id":id,"expected_sha256":current,"stage":"final","decision":"keep",
+                "human_override":{"human_decision":"keep","at":super::jobs::now(),"revision":1}
+            })
+        } else {
+            return Ok(());
+        };
+        storage(tx.execute(
+            "UPDATE agent_reviews SET image_sha256=?3,report=?4,survivor_id=NULL,survivor_sha256=NULL
+             WHERE media_id=?1 AND image_sha256=?2",
+            params![id, parent, current, report.to_string()],
+        ))?;
+        Ok(())
+    }
+
     pub fn review_from_desktop(
         &self,
         id: i64,

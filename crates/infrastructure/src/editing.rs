@@ -382,6 +382,8 @@ fn repair_quality_ok(
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Journal {
     media: StoredMedia,
+    #[serde(default)]
+    desktop_review: bool,
     image: PathBuf,
     thumbnail: PathBuf,
     mask: PathBuf,
@@ -951,7 +953,18 @@ impl SqliteCatalog {
         preview: &RepairPreview,
         cancel: &AtomicBool,
     ) -> Result<StoredMedia, IngestError> {
-        self.commit_repair_checked(id, preview, cancel, None)
+        self.commit_repair_checked(id, preview, cancel, None, false)
+    }
+
+    /// An explicit save in the review editor keeps that person's verdict.
+    /// Batch rebuilds, external edits and Agent crops never inherit it.
+    pub fn commit_review_edit(
+        &mut self,
+        id: i64,
+        preview: &RepairPreview,
+        cancel: &AtomicBool,
+    ) -> Result<StoredMedia, IngestError> {
+        self.commit_repair_checked(id, preview, cancel, None, true)
     }
 
     pub(crate) fn commit_repair_checked(
@@ -960,6 +973,7 @@ impl SqliteCatalog {
         preview: &RepairPreview,
         cancel: &AtomicBool,
         agent_fence: Option<&str>,
+        desktop_review: bool,
     ) -> Result<StoredMedia, IngestError> {
         let lock = self.media_lock.clone();
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
@@ -1093,6 +1107,7 @@ impl SqliteCatalog {
         validate_png_destination(&media, &parent)?;
         let journal = Journal {
             media,
+            desktop_review,
             image: pending,
             thumbnail,
             mask,
@@ -1207,6 +1222,9 @@ impl SqliteCatalog {
             "UPDATE media SET metadata=?2 WHERE id=?1",
             params![media.id, storage(serde_json::to_string(media))?],
         ))?;
+        if journal.desktop_review && input.sha256 != media.sha256 {
+            Self::carry_desktop_verdict(&tx, media.id, &input.sha256, &media.sha256)?;
+        }
         for table in ["visual_features", "visual_buckets", "media_quality"] {
             storage(tx.execute(
                 &format!("DELETE FROM {table} WHERE media_id=?1"),

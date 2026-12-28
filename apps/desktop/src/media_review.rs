@@ -527,6 +527,12 @@ impl BdmApp {
                     ctx.request_repaint();
                 }
                 let mut decision = None;
+                // egui counts rapid clicks across different controls as a
+                // double click too. Moving from Reject to Keep is a correction.
+                let previous_click = self.media_review.session.last_verdict_click;
+                if ctx.input(|i| i.pointer.any_click()) {
+                    self.media_review.session.last_verdict_click = None;
+                }
                 let mut navigation = None;
                 let mut undo = false;
                 ui.allocate_new_ui(
@@ -556,12 +562,13 @@ impl BdmApp {
                                 } else {
                                     self.media_review.reject_button = Some(button.rect);
                                 }
-                                if ready
-                                    && button.clicked()
-                                    && !button.double_clicked()
-                                    && !button.triple_clicked()
-                                {
-                                    decision = Some(keep);
+                                if ready && button.clicked() {
+                                    let repeated =
+                                        button.double_clicked() || button.triple_clicked();
+                                    if !repeated || previous_click == Some(!keep) {
+                                        decision = Some(keep);
+                                    }
+                                    self.media_review.session.last_verdict_click = Some(keep);
                                 }
                             }
                             ui.add_space(10.0);

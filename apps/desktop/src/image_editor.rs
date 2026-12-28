@@ -27,6 +27,11 @@ pub enum Tool {
     Polygon,
 }
 
+enum SaveInput {
+    Preview(RepairPreview),
+    Fill(editing::fill::Snapshot),
+}
+
 enum ResultEvent {
     Installed(Result<(), String>),
     Preview(Result<RepairPreview, String>),
@@ -758,14 +763,17 @@ impl BdmApp {
             .as_ref()
             .filter(|s| s.changed())
         {
-            Some(surface) => Err(surface
-                .snapshot(self.image_editor.preview.as_ref())
-                .map_err(|e| e.to_string())?),
-            None => Ok(self
-                .image_editor
-                .preview
-                .take()
-                .ok_or("没有可保存的编辑结果。")?),
+            Some(surface) => SaveInput::Fill(
+                surface
+                    .snapshot(self.image_editor.preview.as_ref())
+                    .map_err(|e| e.to_string())?,
+            ),
+            None => SaveInput::Preview(
+                self.image_editor
+                    .preview
+                    .take()
+                    .ok_or("没有可保存的编辑结果。")?,
+            ),
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
@@ -777,8 +785,8 @@ impl BdmApp {
         let session = self.image_editor.session;
         std::thread::spawn(move || {
             let preview = match prepared {
-                Ok(preview) => preview,
-                Err(snapshot) => match snapshot.prepare(&worker_cancel) {
+                SaveInput::Preview(preview) => preview,
+                SaveInput::Fill(snapshot) => match snapshot.prepare(&worker_cancel) {
                     Ok(preview) => preview,
                     Err(error) => {
                         let _ = sender.send(ResultEvent::FillFailed(session, error.to_string()));
@@ -790,7 +798,7 @@ impl BdmApp {
             let media = bdm_infrastructure::catalog::SqliteCatalog::open(&path)
                 .map_err(|e| e.to_string())
                 .and_then(|mut repo| {
-                    repo.commit_repair_cancellable(id as i64, &preview, &worker_cancel)
+                    repo.commit_review_edit(id as i64, &preview, &worker_cancel)
                         .map_err(|e| e.to_string())
                 });
             let _ = sender.send(ResultEvent::Saved(Box::new(SaveResult {
@@ -1620,6 +1628,35 @@ pub(crate) mod tests {
         app.image_editor.auto_commit = auto_commit;
         app.image_editor.cancel = Some(Arc::new(AtomicBool::new(cancelled)));
         sender.send(ResultEvent::Preview(Ok(result))).unwrap();
+    }
+
+    #[test]
+    fn explicit_editor_save_preserves_a_pending_mark_without_moving_the_file_to_recycle() {
+        let (_home, mut app, media) = imported_app();
+        let ctx = egui::Context::default();
+        let id = media.id as usize;
+        let path = app.catalog.path.clone().unwrap();
+        let repo = bdm_infrastructure::catalog::SqliteCatalog::open(&path).unwrap();
+        let old = repo
+            .review_from_desktop(media.id, &media.sha256, media.keep, false, false)
+            .unwrap();
+        let result = repair_result(&media);
+        deliver(&mut app, result, true, false);
+        finish(&mut app, &ctx);
+        assert!(app.image_editor.error.is_empty());
+        app.reload_media().unwrap();
+        assert!(app.pending_deletion.contains(&id));
+        let committed = &app.ingest.stored[&id];
+        assert_ne!(committed.sha256, media.sha256);
+        assert!(committed.path.is_file());
+        assert!(!committed.keep);
+        assert!(repo.undo_desktop_review(&old).is_err());
+        assert!(repo.recycled_media_ids().unwrap().is_empty());
+        repo.review_from_desktop(media.id, &committed.sha256, false, true, true)
+            .unwrap();
+        app.reload_media().unwrap();
+        assert!(app.ingest.stored[&id].keep);
+        assert!(app.pending_deletion.is_empty());
     }
 
     #[test]
