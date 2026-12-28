@@ -278,7 +278,7 @@ impl BdmApp {
         self.action_selected = false;
         self.workflows.optimize_hint.clear();
         self.action_snapshot = if let Some(pages) = &self.ingest.pages {
-            let scope = if self.gallery {
+            let scope = if self.gallery || self.prefs.page == Page::Dashboard {
                 self.context.map(|id| self.artist_scope(id))
             } else if !self.selected.is_empty() {
                 Some(self.library.gallery_scope(self.prefs.page, &self.selected))
@@ -302,7 +302,7 @@ impl BdmApp {
             } else {
                 pages.active.as_ref().clone()
             }
-        } else if self.gallery {
+        } else if self.gallery || self.prefs.page == Page::Dashboard {
             self.scope_media().iter().map(|m| m.id).collect()
         } else if !self.selected.is_empty() {
             self.associated_media(

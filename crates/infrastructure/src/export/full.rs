@@ -3,11 +3,11 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-const NEW: usize = 12;
-const OLD: usize = 120;
-const NEW_SIZE: usize = 50;
-const OLD_SIZE: usize = 20;
-const TOTAL: usize = NEW * NEW_SIZE + OLD * OLD_SIZE;
+pub const NEW: usize = 12;
+pub const OLD: usize = 120;
+pub const NEW_SIZE: usize = 50;
+pub const OLD_SIZE: usize = 20;
+pub const TOTAL: usize = NEW * NEW_SIZE + OLD * OLD_SIZE;
 
 #[derive(Default)]
 struct Pool {
@@ -73,6 +73,7 @@ pub struct Selection {
     pub ids: Vec<i64>,
     pub artists: Vec<String>,
     reused: usize,
+    ready: [usize; 2],
 }
 
 fn choose(
@@ -132,16 +133,11 @@ fn choose(
             }
         }
     }
-    if ids.len() != TOTAL {
-        let [new, old] = ready;
-        return Err(IngestError::StorageDetails(format!(
-            "Full 配额不足：新画师 {new}/{NEW} 位，老画师 {old}/{OLD} 位。每位分别需 {NEW_SIZE}、{OLD_SIZE} 张已保留且文本可用的图片。未写入文件。"
-        )));
-    }
     Ok(Selection {
         ids,
         artists,
         reused,
+        ready,
     })
 }
 
@@ -165,6 +161,12 @@ pub fn preview(repo: &SqliteCatalog, job: &WorkflowJob) -> Result<Preview, Inges
         let (text, _) = report::requested_text(repo, &media, &job.mode, &rules)?;
         Ok(media.keep && media.path.is_file() && !text.trim().is_empty())
     })?;
+    if selection.ids.len() != TOTAL {
+        let [new, old] = selection.ready;
+        return Err(IngestError::StorageDetails(format!(
+            "Full 配额不足：新画师 {new}/{NEW} 位，老画师 {old}/{OLD} 位。每位分别需 {NEW_SIZE}、{OLD_SIZE} 张已保留且文本可用的图片。未写入文件。"
+        )));
+    }
     let selected = WorkflowJob {
         ids: selection.ids.clone(),
         full_artists: selection.artists.clone(),
@@ -215,4 +217,69 @@ pub(super) fn validate(
         }
     }
     Ok(())
+}
+
+pub struct ArtistStock {
+    pub collection: usize,
+    pub tag: String,
+    pub total: usize,
+    pub kept: usize,
+    pub eligible: usize,
+    pub old: bool,
+}
+
+#[derive(Default)]
+pub struct Overview {
+    pub artists: Vec<ArtistStock>,
+    pub ready: [usize; 2],
+    pub fifty: usize,
+}
+
+/// Inventory and Full estimates come from one read snapshot. Never touch image
+/// files here. The export preview still verifies files and filtered text.
+pub fn overview(repo: &SqliteCatalog, captions: bool) -> Result<Overview, IngestError> {
+    let tx = storage(repo.connection.unchecked_transaction())?;
+    let job = WorkflowJob {
+        ids: repo
+            .gallery_directory()?
+            .into_iter()
+            .map(|id| id as i64)
+            .collect(),
+        mode: if captions { "caption" } else { "tags" }.into(),
+        ..Default::default()
+    };
+    let pools = pools(repo, &job)?;
+    let ready = choose(&pools, |_| Ok(true))?.ready;
+    let mut query = storage(tx.prepare(
+        "WITH inventory AS (
+             SELECT CASE WHEN c.provider='pixiv' THEN 'pixiv:' ELSE 'booru:' END || c.tag AS artist,
+                    c.tag, min(c.id) AS collection_id, m.id, m.keep
+             FROM collections c JOIN collection_media cm ON cm.collection_id=c.id
+             JOIN media m ON m.id=cm.media_id
+             WHERE c.category=1 AND NOT EXISTS (
+                 SELECT 1 FROM agent_reviews r WHERE r.media_id=m.id AND r.decision='recycled')
+             GROUP BY artist,m.id
+         )
+         SELECT artist,tag,min(collection_id),count(*),sum(keep)
+         FROM inventory GROUP BY artist ORDER BY count(*) DESC,artist",
+    ))?;
+    let mut rows = storage(query.query([]))?;
+    let mut artists = Vec::new();
+    while let Some(row) = storage(rows.next())? {
+        let key: String = storage(row.get(0))?;
+        let pool = pools.get(&key);
+        artists.push(ArtistStock {
+            collection: storage(row.get(2))?,
+            tag: storage(row.get(1))?,
+            total: storage(row.get(3))?,
+            kept: storage(row.get(4))?,
+            eligible: pool.map_or(0, |p| p.images.len()),
+            old: pool.is_some_and(|p| p.last_export > 0),
+        });
+    }
+    Ok(Overview {
+        fifty: artists.iter().filter(|a| a.total >= NEW_SIZE).count(),
+        artists,
+        ready,
+    })
 }

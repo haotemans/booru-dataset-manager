@@ -150,6 +150,7 @@ impl BdmApp {
         cursor: DesktopCursor,
         rejected: BTreeSet<usize>,
     ) {
+        self.ingest.dashboard.invalidate();
         self.browse.snapshot_reloaded();
         for id in &self.agent_sync.queued {
             self.pending_deletion.remove(id);
@@ -327,11 +328,19 @@ impl BdmApp {
         self.check_catalog_identity()?;
         let rows = BTreeMap::from([(id, row)]);
         let covers = self.refresh_covers(&repo, &rows)?;
+        self.ingest.dashboard.invalidate();
         self.apply_rows(rows, covers);
         Ok(())
     }
 
     fn apply_delta(&mut self, repo: &SqliteCatalog, delta: DesktopDelta) -> Result<(), String> {
+        if delta.links_changed
+            || !delta.media.is_empty()
+            || !delta.collections.is_empty()
+            || delta.jobs.values().flatten().any(|j| j.kind == "export")
+        {
+            self.ingest.dashboard.invalidate();
+        }
         // Validate every fallible projection before mutating local state.
         let mut records = Vec::new();
         for (id, record) in delta.collections {

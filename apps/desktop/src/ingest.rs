@@ -33,6 +33,7 @@ fn download_action(managed: bool, local_active: bool, state: &str) -> Option<&'s
 
 #[derive(Default)]
 pub struct IngestSettings {
+    pub(crate) dashboard: crate::pages::dashboard::Dashboard,
     pub(crate) pages: Option<crate::gallery::paged::Pages>,
     #[cfg(test)]
     pub(crate) reveal_original_setting: bool,

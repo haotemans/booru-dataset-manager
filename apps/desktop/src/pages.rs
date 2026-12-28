@@ -1,3 +1,4 @@
+pub(crate) mod dashboard;
 pub(crate) mod remote;
 pub(crate) mod storage;
 use crate::{
@@ -91,11 +92,11 @@ fn settings_nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Re
 
 impl BdmApp {
     pub fn dashboard(&mut self, ui: &mut egui::Ui) {
-        let count = self
+        let counts = self
             .ingest
             .pages
             .as_ref()
-            .map_or(self.library.media.len(), |p| p.active.len());
+            .map_or_else(|| self.library.coverage(), |p| p.coverage());
         if let Some(pages) = &self.ingest.pages {
             let recent = pages
                 .active
@@ -113,40 +114,12 @@ impl BdmApp {
             || self.library.media.iter().filter(|m| !m.keep).count(),
             |p| p.pending_count(),
         );
-        ui.columns(4, |cols| {
-            let values = [
-                count,
-                self.library.artists.len(),
-                self.library.characters.len(),
-                pending,
-            ];
-            for (i, (title, kind)) in [
-                ("图片", "image"),
-                ("画师", "artist"),
-                ("角色", "character"),
-                ("待审核", "logs"),
-            ]
-            .iter()
-            .enumerate()
-            {
-                if count_card(&mut cols[i], values[i], title, kind)
-                    .on_hover_text(*title)
-                    .clicked()
-                {
-                    match i {
-                        1 => self.navigate(Page::Artist),
-                        2 => self.navigate(Page::Character),
-                        3 => self.open_global_gallery(Some(2)),
-                        _ => self.open_global_gallery(None),
-                    }
-                }
-            }
-        });
-        ui.add_space(28.0);
-        let gap = 28.0;
+        self.overview(ui, counts, pending);
+        ui.add_space(14.0);
+        let gap = 24.0;
         let viewport_height = crate::window_chrome::content_rect(ui.ctx()).height();
         let width = ui.available_width();
-        let right = (width * 0.32).clamp(342.0, 380.0);
+        let right = (width * 0.36).clamp(352.0, 460.0);
         let left = width - gap - right;
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
@@ -158,12 +131,6 @@ impl BdmApp {
                     ui.horizontal(|ui| {
                         section(ui, "最近入库", "");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if !self.demo
-                                && !self.is_capture()
-                                && tool_icon(ui, "trash", "回收站", false).clicked()
-                            {
-                                self.open_recycle(ui.ctx());
-                            }
                             if tool_icon(ui, "forward", "查看全部图片", false).clicked() {
                                 self.open_global_gallery(None);
                             }
@@ -186,10 +153,10 @@ impl BdmApp {
                                 });
                             });
                     } else {
-                        let columns = if left >= 560.0 { 3 } else { 2 };
+                        let columns = if left >= 470.0 { 3 } else { 2 };
                         let cell = (left - 16.0 * (columns - 1) as f32) / columns as f32;
                         let height = (cell * 0.85)
-                            .min(((viewport_height - 320.0) / 2.0).clamp(120.0, 210.0));
+                            .min(((viewport_height - 448.0) / 2.0).clamp(100.0, 192.0));
                         let ids: Vec<_> = self
                             .library
                             .media
@@ -249,7 +216,7 @@ impl BdmApp {
                 },
             );
             ui.allocate_ui_with_layout(
-                vec2(right, (viewport_height - 250.0).max(320.0)),
+                vec2(right, 0.0),
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     ui.set_width(right);
@@ -263,9 +230,6 @@ impl BdmApp {
                         })
                         .show(ui, |ui| {
                             ui.set_width(right - 20.0);
-                            section(ui, "任务", "");
-                            ui.add_space(14.0);
-                            self.task_cleanup_controls(ui);
                             let empty = !self
                                 .ingest
                                 .jobs
@@ -277,6 +241,13 @@ impl BdmApp {
                                 && self.pending_similarity_pairs().is_empty()
                                 && !self.workflows.metadata_active
                                 && !self.workflow_active();
+                            if empty {
+                                self.full_card(ui);
+                                ui.add_space(12.0);
+                            }
+                            section(ui, "任务", "");
+                            ui.add_space(6.0);
+                            self.task_cleanup_controls(ui);
                             egui::ScrollArea::vertical()
                                 .id_salt("dashboard-tasks")
                                 .auto_shrink([false, true])
@@ -289,35 +260,9 @@ impl BdmApp {
                                         ui.add_space(16.0);
                                     }
                                 });
-                            ui.add_space(24.0);
-                            section(ui, "标注覆盖", "");
-                            ui.add_space(16.0);
-                            let counts = self
-                                .ingest
-                                .pages
-                                .as_ref()
-                                .map_or_else(|| self.library.coverage(), |p| p.coverage());
-                            let total = counts[0];
-                            for i in 0..4 {
-                                let label = ["原始标签", "优化标签", "自然语言", "三份齐全"][i];
-                                let hint = [
-                                    "原始标签",
-                                    "优化标签（含待确认结果）",
-                                    "自然语言描述（含待确认结果）",
-                                    "三份文本齐全（含待确认结果）",
-                                ][i];
-                                if coverage_bar(
-                                    ui,
-                                    counts[i],
-                                    total,
-                                    label,
-                                    hint,
-                                    ui.available_width(),
-                                )
-                                .clicked()
-                                {
-                                    self.open_global_gallery(Some([0, 5, 6, 7][i]));
-                                }
+                            if !empty {
+                                ui.add_space(12.0);
+                                self.full_card(ui);
                             }
                         });
                     ui.painter().vline(

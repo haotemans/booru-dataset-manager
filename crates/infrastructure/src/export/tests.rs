@@ -274,6 +274,13 @@ fn full_round_freezes_three_thousand_distinct_ids_and_rechecks_eligibility() {
     )
     .unwrap();
     job.ids = (1001..=4000).collect();
+    let stock = full::overview(&f.repo, true).unwrap();
+    assert_eq!(stock.fifty, 12);
+    assert_eq!(stock.ready, [12, 120]);
+    let first = stock.artists.iter().find(|a| a.tag == "artist_100").unwrap();
+    assert_eq!((first.total, first.kept, first.eligible), (50, 50, 50));
+    assert!(!first.old);
+    assert_eq!(full::overview(&f.repo, false).unwrap().ready, [0, 0]);
     let checked = full::preview(&f.repo, &job).unwrap();
     assert!(checked.summary.contains("新图 1200 张，旧图 1200 张"));
     let selected = checked.full.unwrap();
@@ -290,6 +297,9 @@ fn full_round_freezes_three_thousand_distinct_ids_and_rechecks_eligibility() {
 
     db.execute("UPDATE media SET keep=0 WHERE id=1001", [])
         .unwrap();
+    let stock = full::overview(&f.repo, true).unwrap();
+    assert_eq!(stock.fifty, 12);
+    assert_eq!(stock.ready, [11, 120]);
     assert!(full::preview(&f.repo, &job).is_err());
     let cancel = AtomicBool::new(false);
     assert!(run(&mut f.repo, &mut job, &root, &cancel, |_| {}).is_err());

@@ -1715,6 +1715,7 @@ impl BdmApp {
                 return false;
             }
         }
+        self.ingest.dashboard.invalidate();
         self.agent_sync.record_review(id, rejected);
         if rejected {
             self.pending_deletion.insert(id);
