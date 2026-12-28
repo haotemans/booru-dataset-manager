@@ -1586,11 +1586,18 @@ mod tests {
         app.prefs.similar_image_review = false;
         app.prefs.confirm_image_edits = false;
         app.prefs.auto_load_review_original = true;
+        app.prefs.repair_tool = crate::image_editor::Tool::Brush;
+        app.prefs.review_auto_advance = false;
+        app.prefs.review_positions.push((u64::MAX, 37));
         app.save(&mut storage);
         let saved: Preferences = eframe::get_value(&storage, eframe::APP_KEY).unwrap();
         let restarted = BdmApp::from_preferences(saved, false, None);
         assert!(!restarted.prefs.confirm_image_edits);
         assert!(restarted.prefs.auto_load_review_original);
+        assert_eq!(restarted.prefs.repair_tool, crate::image_editor::Tool::Brush);
+        assert!(restarted.prefs.browse_auto_advance);
+        assert!(!restarted.prefs.review_auto_advance);
+        assert_eq!(restarted.prefs.review_positions, vec![(u64::MAX, 37)]);
         assert_eq!(restarted.prefs.review_similarity, 0.999);
         assert!(!restarted.prefs.similar_image_review);
         assert_eq!(
@@ -1609,6 +1616,8 @@ mod tests {
         assert_eq!(legacy.root, "D:\\legacy");
         assert_eq!(legacy.minimum_short_side, 800);
         assert!(legacy.confirm_image_edits);
+        assert!(legacy.browse_auto_advance && legacy.review_auto_advance);
+        assert!(legacy.review_positions.is_empty());
         assert!(!legacy.auto_load_review_original);
         assert!(legacy.similar_image_review);
         assert_eq!(legacy.review_similarity, 0.95);
