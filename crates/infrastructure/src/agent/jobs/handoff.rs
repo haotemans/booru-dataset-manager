@@ -28,6 +28,52 @@ pub(in crate::agent) fn target(db: &Connection, id: i64) -> Result<Option<bool>,
     )
 }
 
+/// A handoff stops new work. An already dispatched bridge response still owns
+/// its original lease until the receipt is saved. In particular both children
+/// of a joint response must be allowed to finish under that same dispatch.
+pub(super) fn allows_work(
+    db: &Connection,
+    job: i64,
+    work: i64,
+    generation: i64,
+    action: &str,
+    request: Option<&str>,
+) -> Result<bool, IngestError> {
+    if target(db, job)?.is_none() {
+        return Ok(true);
+    }
+    let sent: Option<(String, String, bool)> = storage(
+        db.query_row(
+            "SELECT a.request_id,a.stage,EXISTS(SELECT 1 FROM agent_receipts r
+               WHERE r.work_id=w.id AND r.request_id=a.request_id AND r.state='bundle')
+             FROM agent_work w JOIN agent_vision_attempts a
+             ON a.job_id=w.job_id AND a.work_id=w.id AND a.generation=w.generation
+             WHERE w.job_id=?1 AND w.id=?2 AND w.generation=?3
+             AND w.owner='bdm-vision-run' AND a.state='sent'",
+            params![job, work, generation],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional(),
+    )?;
+    let Some((id, stage, bundle)) = sent else {
+        return Ok(false);
+    };
+    if action == "release" {
+        return Ok(true);
+    }
+    let phase = match action {
+        "assess" if stage != "annotation" => "assessment",
+        "annotate" if bundle || stage == "annotation" => "annotation",
+        _ => return Ok(false),
+    };
+    if !bundle {
+        return Ok(request == Some(id.as_str()));
+    }
+    let parent = json!({"work_id":work,"request_id":id});
+    let child = super::super::composite::child_id(&parent, phase);
+    Ok(request == Some(child.as_str()))
+}
+
 fn event(tx: &Transaction<'_>, id: i64, human: bool, action: &str) -> Result<(), IngestError> {
     let entry = json!({"job_id":id,"handoff":if human {"human"} else {"agent"},"at":now()});
     storage(tx.execute(
@@ -161,6 +207,34 @@ mod tests {
         assert_eq!(claim["items"], json!([]));
         assert!(human_turn(&f.repo.connection, id).unwrap());
         assert_eq!(target(&f.repo.connection, id).unwrap(), None);
+    }
+
+    #[test]
+    fn pending_handoff_only_accepts_the_dispatched_bridge_request() {
+        let (f, _, media) = fixture();
+        let (s, item, job) = start_work(&f, media.id, "curate");
+        let db = &f.repo.connection;
+        let work = item["work_id"].as_i64().unwrap();
+        let generation = item["generation"].as_i64().unwrap();
+        db.execute("UPDATE agent_work SET owner='bdm-vision-run'", [])
+            .unwrap();
+        db.execute(
+            "INSERT INTO agent_vision_attempts VALUES(
+                'original',?1,?2,?3,'triage','host','curate','1',1,1,1,1,'sent',NULL)",
+            params![job, work, generation],
+        )
+        .unwrap();
+        let action = json!({"job_id":job,"action":"handoff_human"});
+        ok(&s, "job_control", action);
+        assert_eq!(target(db, job).unwrap(), Some(true));
+        let allowed = |action, request| {
+            allows_work(db, job, work, generation, action, Some(request)).unwrap()
+        };
+        assert!(allowed("assess", "original"));
+        assert!(!allowed("assess", "other"));
+        assert!(!allowed("apply", "original"));
+        assert!(!allowed("annotate", "original"));
+        assert!(!allowed("heartbeat", "original"));
     }
 
     #[test]

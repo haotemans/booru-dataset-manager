@@ -76,6 +76,30 @@ class HostRuntime(unittest.TestCase):
         usage = self.cli("job_status", dict(job_id=self.config["job_id"], include_usage=True))["host_usage"]
         self.assertEqual(usage["dispatches"]["metrics"]["cost_microusd"], 38)
 
+    def test_handoff_during_inference_drains_the_original_joint_response_once(self):
+        job = dict(job_id=self.config["job_id"])
+
+        def infer(policy, frame, image):
+            result = self.cli("job_control", dict(job, action="handoff_human"))
+            self.assertEqual(result["handoff_pending"], "human")
+            during = self.cli("job_status", job)
+            self.assertEqual((during["handoff"], during["handoff_pending"]), ("agent", "human"))
+            self.assertFalse(self.cli("work_claim", dict(job, owner="other", limit=1))["items"])
+            return dict(request_id=frame["request_id"], model="fixture-host",
+                        model_version="synthetic", cost_microusd=38,
+                        inspected_preview_sha256=hashlib.sha256(image).hexdigest(),
+                        payload=dict(decision="keep", style="flat", retained_elements=[],
+                                     reason="test fixture"),
+                        annotation=dict(caption="A solid square with a flat fill.", reason="test"))
+
+        summary = host.run(**self.config, approve=lambda _: True, infer=infer)
+        self.assertEqual((summary["dispatched"], summary["completed_items"]), (1, 1))
+        self.assertEqual(summary["accepted_receipts"], 1)
+        after = self.cli("job_status", dict(job, include_usage=True))
+        self.assertEqual(after["state"], "completed")
+        self.assertNotIn("handoff_pending", after)
+        self.assertEqual(after["host_usage"]["dispatches"]["metrics"]["cost_microusd"], 38)
+
     def test_denial_does_not_claim_then_authorized_joint_step_records_once(self):
         def infer(policy, frame, image):
             self.assertEqual(policy["schema"], "bdm-vision-host-v1")

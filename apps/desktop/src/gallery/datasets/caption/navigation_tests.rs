@@ -175,9 +175,10 @@ fn caption_outer_paths_keep_draft_until_explicit_discard() {
     assert_eq!(outer.f.app.prefs.page, Page::Artist);
     outer.press("继续编辑");
 
-    // The Agent workbench would hide the editor.
+    // The task center would hide the editor.
     outer.press_rail("spark");
     assert!(outer.f.app.board.is_none());
+    assert!(!outer.f.app.surface.show_tasks);
     assert_eq!(outer.f.app.prefs.page, Page::Artist);
     assert_eq!(
         outer.editor().draft.as_ref().unwrap().text,
@@ -190,10 +191,11 @@ fn caption_outer_paths_keep_draft_until_explicit_discard() {
     outer.label("刷新成员");
     outer.press_rail("spark");
     assert!(
-        outer.f.app.board.is_some(),
+        outer.f.app.surface.show_tasks && outer.f.app.board.is_none(),
         "same shell entry is usable after explicit discard"
     );
     outer.press_rail("dashboard");
+    assert!(!outer.f.app.surface.show_tasks);
     assert_eq!(outer.f.app.prefs.page, Page::Dashboard);
     assert!(outer.f.app.dataset_panel.is_none());
 }

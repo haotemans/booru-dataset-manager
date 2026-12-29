@@ -30,13 +30,16 @@ fn digest(value: &Value) -> String {
 fn lease(input: &Value) -> Value {
     json!({"work_id":input["work_id"],"lease_token":input["lease_token"],"generation":input["generation"]})
 }
+pub(super) fn child_id(input: &Value, phase: &str) -> String {
+    format!(
+        "finish:{}",
+        digest(&json!([input["work_id"], input["request_id"], phase]))
+    )
+}
 fn child(input: &Value, phase: &str, payload: Value) -> Value {
     let mut call = lease(input);
     call["expected_sha256"] = input["expected_sha256"].clone();
-    call["request_id"] = json!(format!(
-        "finish:{}",
-        digest(&json!([input["work_id"], input["request_id"], phase]))
-    ));
+    call["request_id"] = json!(child_id(input, phase));
     call["payload"] = payload;
     call
 }

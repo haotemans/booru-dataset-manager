@@ -11,7 +11,7 @@ use std::{
 
 const MAX_RECIPE_BYTES: usize = 4096;
 
-const REFRESH_CATALOG: &str = "图库已更换或无法核验，请返回工作台刷新任务后重试。";
+pub(super) const REFRESH_CATALOG: &str = "图库已更换或无法核验，请刷新任务后重试。";
 
 #[derive(Clone)]
 pub(super) struct CatalogBinding {

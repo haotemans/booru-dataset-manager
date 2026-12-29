@@ -164,7 +164,7 @@ impl BdmApp {
         self.open_board();
         if let Some(board) = self.board.as_mut() {
             board.pinned = Some(key);
-            board.return_to_list = true;
+            board.open_issues = self.surface.tasks_tab == 1;
         }
     }
 

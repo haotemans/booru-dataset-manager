@@ -184,6 +184,9 @@ impl Records {
                 for item in rows {
                     let id = item.id;
                     let selected = self.expanded == Some(id);
+                    let checkpoint = item.checkpoint.as_ref();
+                    let human = checkpoint.filter(|m| m.actor == "human");
+                    let agent = checkpoint.filter(|m| m.actor != "human");
                     let status = label(reason_key(item));
                     let color = if item.review() {
                         AMBER
@@ -222,6 +225,10 @@ impl Records {
                             } else if item.active {
                                 ui.colored_label(MUTED, "处理中");
                             }
+                            if let Some(mark) = human {
+                                let stage = label(&mark.stage);
+                                ui.colored_label(MUTED, format!("已登记：人工 · {stage}"));
+                            }
                             if let Some(reason) = &item.review_reason {
                                 ui.add(
                                     egui::Label::new(RichText::new(reason).color(AMBER)).truncate(),
@@ -231,16 +238,9 @@ impl Records {
                         });
                         if selected {
                             ui.indent("detail", |ui| {
-                                if let Some(mark) = &item.checkpoint {
-                                    let actor = if mark.actor == "human" {
-                                        "人工"
-                                    } else {
-                                        "Agent"
-                                    };
-                                    ui.label(format!(
-                                        "最近已保存 · {actor} · {}",
-                                        label(&mark.stage)
-                                    ));
+                                if let Some(mark) = agent {
+                                    let stage = label(&mark.stage);
+                                    ui.label(format!("最近已保存 · Agent · {stage}"));
                                 }
                                 if item.cached {
                                     ui.colored_label(MUTED, "已复用原结果");

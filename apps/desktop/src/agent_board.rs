@@ -30,6 +30,7 @@ type BoardRead = Result<(Snapshot, Option<recipe::CatalogBinding>), String>;
 #[derive(Default)]
 pub(crate) struct Board {
     return_to_list: bool,
+    open_issues: bool,
     records: records::Records,
     data: Snapshot,
     data_catalog: Option<recipe::CatalogBinding>,
@@ -367,13 +368,13 @@ impl Board {
                         manual.observe(&data);
                     }
                     if self.data.selected != data.selected {
-                        let opening = self.return_to_list && self.data.selected.is_none();
+                        let opening = self.open_issues && self.data.selected.is_none();
                         self.page = 0;
                         self.reason = None;
                         self.filter = 0;
                         self.records.reset();
                         if opening {
-                            self.return_to_list = false;
+                            self.open_issues = false;
                             if let Some(batch) =
                                 data.batches.iter().find(|b| Some(b.key) == data.selected)
                             {
@@ -567,11 +568,15 @@ impl BdmApp {
                     .clicked()
             {
                 let download = board.data.selected.filter(|id| *id > 0);
-                let observed = board
-                    .data_catalog
-                    .as_ref()
-                    .filter(|_| board.error.is_none());
-                match recipe::Panel::open(self, ui.ctx(), download, observed) {
+                // Resetting a stale snapshot also clears the download ID. Do not
+                // reinterpret that as permission to open a new catalog's recipe.
+                let panel = if board.bound_to(self.catalog.path.as_deref()) {
+                    let observed = board.data_catalog.as_ref();
+                    recipe::Panel::open(self, ui.ctx(), download, observed)
+                } else {
+                    Err(recipe::REFRESH_CATALOG)
+                };
+                match panel {
                     Ok(recipe) => board.recipe = Some(recipe),
                     Err(message) => {
                         board.control_error = Some(message.into());

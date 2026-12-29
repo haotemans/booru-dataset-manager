@@ -1193,7 +1193,7 @@ fn work(
         || expires <= at
         || busy != 0
         || job_state != "running"
-        || handoff::target(&repo.connection, job_id)?.is_some()
+        || !handoff::allows_work(&repo.connection, job_id, id, generation, action, request)?
     {
         return Err(error(
             "lease_lost",
@@ -1393,11 +1393,13 @@ fn work(
     let usage = context.take_usage(&mut payload)?;
     let request = text(&input, "request_id")?;
     let tx = scoped_tx(repo, &plan, media_id, id, token, generation)?;
+    if !handoff::allows_work(&tx, job_id, id, generation, action, Some(request))? {
+        return Err(error("lease_lost", "Handoff started before commit"));
+    }
     let claimed = storage(tx.execute(
         "UPDATE agent_work SET busy=1,expires=?4
          WHERE id=?1 AND lease=?2 AND generation=?3 AND busy=0 AND expires>?5
-         AND stage=?6 AND sha=?7 AND viewed=?7 AND preview IS ?8
-         AND NOT EXISTS(SELECT 1 FROM agent_handoff_wait h WHERE h.job_id=agent_work.job_id)",
+         AND stage=?6 AND sha=?7 AND viewed=?7 AND preview IS ?8",
         params![id, token, generation, at + 300, at, stage, sha, preview],
     ))?;
     if claimed != 1 {

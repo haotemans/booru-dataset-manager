@@ -4,17 +4,36 @@ use bdm_infrastructure::agent::monitor::TaskSummary;
 
 type SummaryRow = (usize, String, String, Option<i64>);
 
+fn needs_attention(row: &TaskSummary) -> bool {
+    (row.batch.unconfirmed.is_some() && row.batch.state != "screen")
+        || row.uncertain > 0
+        || row.questions > 0
+}
+
 fn agent_tab(row: &TaskSummary) -> usize {
     if row.batch.state == "paused" {
         3
-    } else if (row.batch.unconfirmed.is_some() && row.batch.state != "screen")
-        || row.uncertain > 0
-        || (row.questions > 0 && row.active == 0)
-    {
+    } else if needs_attention(row) && !(row.active > 0 && row.batch.live()) {
         1
     } else {
         tab(&row.batch.state)
     }
+}
+
+#[test]
+fn mixed_review_is_visible_in_both_tabs_but_once_on_the_dashboard() {
+    let mut app = BdmApp::from_preferences(Default::default(), false, None);
+    app.surface.agent_index.capture_sample();
+    app.surface.agent_index.rows[0].questions = 1;
+    let (counts, rows) = app.current_tasks();
+    assert_eq!(counts, [2, 1, 0]);
+    assert_eq!(rows.len(), 2);
+    app.surface.agent_index.rows[0].active = 0;
+    assert_eq!(app.current_tasks().0, [1, 1, 0]);
+    app.surface.agent_index.rows[0].batch.state = "completed".into();
+    assert_eq!(app.current_tasks().0, [1, 1, 0]);
+    app.surface.agent_index.rows[0].questions = 0;
+    assert_eq!(app.current_tasks().0, [1, 0, 0]);
 }
 
 fn agent_owner(row: &TaskSummary) -> &'static str {
@@ -37,12 +56,12 @@ fn tab(state: &str) -> usize {
     }
 }
 
-fn agent_task_row(ui: &mut Ui, row: &TaskSummary, title: &str) -> bool {
+fn agent_task_row(ui: &mut Ui, row: &TaskSummary, title: &str, pending: bool) -> bool {
     let batch = &row.batch;
-    let verify = (batch.unconfirmed.is_some() && batch.state != "screen") || row.uncertain > 0;
+    let verify = pending && (batch.unconfirmed.is_some() || row.uncertain > 0);
     let action = if verify {
         "核对请求"
-    } else if row.questions > 0 {
+    } else if pending && row.questions > 0 {
         "去复核"
     } else {
         "查看"
@@ -66,7 +85,7 @@ fn agent_task_row(ui: &mut Ui, row: &TaskSummary, title: &str) -> bool {
         if verify {
             let n = row.uncertain + usize::from(batch.unconfirmed.is_some());
             ui.colored_label(AMBER, format!("需核对 {n} 张"));
-        } else if row.questions > 0 {
+        } else if pending && row.questions > 0 {
             ui.colored_label(AMBER, format!("待复核 {} 张", row.questions));
         } else if let Some(problem) = &batch.problem {
             ui.add(egui::Label::new(RichText::new(problem).color(DANGER)).truncate())
@@ -102,13 +121,21 @@ fn agent_task_row(ui: &mut Ui, row: &TaskSummary, title: &str) -> bool {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let layout = egui::Layout::left_to_right(egui::Align::Center);
-            ui.allocate_ui_with_layout(vec2(label_width, 34.0), layout, &mut identity);
+            ui.allocate_ui_with_layout(vec2(label_width, 34.0), layout, |ui| {
+                ui.set_width(label_width);
+                identity(ui);
+            });
             ui.allocate_ui_with_layout(vec2(68.0, 34.0), layout, |ui| {
+                ui.set_width(68.0);
                 ui.colored_label(MUTED, owner);
             });
             let remaining = (width - label_width - 68.0 - 94.0 - 78.0 - 32.0).max(1.0);
-            ui.allocate_ui_with_layout(vec2(remaining, 34.0), layout, progress);
+            ui.allocate_ui_with_layout(vec2(remaining, 34.0), layout, |ui| {
+                ui.set_width(remaining);
+                progress(ui);
+            });
             ui.allocate_ui_with_layout(vec2(94.0, 34.0), layout, |ui| {
+                ui.set_width(94.0);
                 task_badge(ui, &batch.state);
             });
             ui.add_sized([78.0, 29.0], egui::Button::new(action))
@@ -116,7 +143,7 @@ fn agent_task_row(ui: &mut Ui, row: &TaskSummary, title: &str) -> bool {
         })
         .inner
     } else {
-        ui.horizontal(&mut identity);
+        ui.horizontal(identity);
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(MUTED, owner);
             task_badge(ui, &batch.state);
@@ -261,6 +288,9 @@ impl BdmApp {
             let t = agent_tab(row);
             if t < 2 {
                 counts[t] += 1;
+                if t == 0 && needs_attention(row) {
+                    counts[1] += 1;
+                }
                 rows.push((
                     t,
                     task_name(row),
@@ -421,7 +451,8 @@ impl BdmApp {
         for row in &index.rows {
             let batch = &row.batch;
             let section = agent_tab(row);
-            if section != tab && !(tab == 0 && section == 3) {
+            let mixed = tab == 1 && section == 0 && needs_attention(row);
+            if section != tab && !(tab == 0 && section == 3) && !mixed {
                 continue;
             }
             let title = task_name(row);
@@ -482,7 +513,7 @@ impl BdmApp {
                 let clicked = ui
                     .push_id(batch.key, |ui| {
                         ui.add_enabled_ui(index.error.is_none(), |ui| {
-                            agent_task_row(ui, row, &title)
+                            agent_task_row(ui, row, &title, tab == 1)
                         })
                         .inner
                     })
@@ -529,7 +560,9 @@ impl BdmApp {
             {
                 ui.selectable_value(&mut self.surface.tasks_tab, i, label);
             }
-            ui.separator();
+            let filtered = self.surface.task_type != 0 || !self.surface.task_query.is_empty();
+            let space = if filtered { 368.0 } else { 304.0 };
+            ui.add_space((ui.available_width() - space).max(0.0));
             let categories = ["全部任务", "下载", "标注", "去重", "导出", "Agent", "画风"];
             egui::ComboBox::from_id_salt("task_type")
                 .width(88.)
@@ -544,7 +577,7 @@ impl BdmApp {
                     .hint_text("搜索任务、画师或角色")
                     .desired_width(180.),
             );
-            if ui.small_button("重置").clicked() {
+            if filtered && ui.small_button("重置").clicked() {
                 self.surface.task_type = 0;
                 self.surface.task_query.clear();
             }
