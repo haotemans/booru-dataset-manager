@@ -623,6 +623,7 @@ impl BdmApp {
             "standby",
             "receipts",
             "rollback",
+            "api-standby",
         ];
         if board && self.capture_step == 0 && self.capture_frames == 0 {
             self.library = crate::model::Library::demo();
@@ -1003,7 +1004,10 @@ impl BdmApp {
                     continue;
                 }
                 if board {
-                    if details && self.capture_step >= 2 {
+                    if details && self.capture_step == 5 {
+                        self.navigate(Page::Api);
+                        self.capture_standby_settings();
+                    } else if details && self.capture_step >= 2 {
                         self.capture_batch_details(ctx, self.capture_step);
                     } else {
                         self.capture_review_filter();

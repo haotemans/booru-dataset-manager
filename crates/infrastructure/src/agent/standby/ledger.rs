@@ -21,6 +21,7 @@ impl Receipt {
     pub fn label(&self) -> &'static str {
         match self.status.as_str() {
             "sent" => "请求处理中",
+            "pending" if self.paid.is_some() => "已结算，结果待找回",
             "pending" => "扣费待核对",
             "checking" => "正在查账",
             "retrieving" => "核验成图与版本",
@@ -181,7 +182,8 @@ fn pending(service: &AgentService, id: &str, again: bool) -> Result<()> {
         due=CASE WHEN NOT ?3 OR checks>=3 THEN 0 ELSE ?2+CASE checks WHEN 0 THEN 15 WHEN 1 THEN 60 ELSE 300 END END
         WHERE request_id=?1 AND status IN ('checking','retrieving','sent')",params![id,jobs::now(),again]))?;
     storage(tx.execute(
-        "UPDATE agent_vision_attempts SET state='unconfirmed' WHERE request_id=?1 AND state='sent'",
+        "UPDATE agent_vision_attempts SET state='unconfirmed' WHERE request_id=?1 AND state IN ('sent','settled')
+         AND EXISTS(SELECT 1 FROM agent_provider_receipts WHERE request_id=?1 AND status='pending')",
         [id],
     ))?;
     storage(tx.commit())
@@ -203,7 +205,8 @@ pub(super) fn finish(
     let expected = if lease.is_some() { "sent" } else { "checking" };
     let row=storage(tx.query_row(
         "SELECT a.work_id,a.stage,json_extract(a.outcome,'$.usage.cost_microusd'),
-         EXISTS(SELECT 1 FROM agent_receipts r WHERE r.work_id=a.work_id AND r.request_id=a.request_id AND r.state='complete'),
+         EXISTS(SELECT 1 FROM agent_receipts r WHERE r.work_id=a.work_id AND r.request_id=a.request_id AND r.state='complete'
+            AND json_valid(r.response) AND json_extract(r.response,'$.error') IS NULL AND coalesce(json_extract(r.response,'$.status'),'')<>'error'),
          json_extract(a.outcome,'$.proposal') IS NOT NULL
          FROM agent_vision_attempts a JOIN agent_provider_receipts p ON p.request_id=a.request_id
          WHERE a.request_id=?1 AND a.job_id=?2 AND p.binding=?3 AND p.status=?4",
@@ -244,8 +247,8 @@ pub(super) fn finish(
             "UPDATE agent_vision_attempts SET state='settled',outcome=json_patch(coalesce(outcome,'{}'),?2) WHERE request_id=?1",
             params![id,json!({"usage":{"cost_microusd":paid},"source":if lease.is_some(){"response"}else{"lookup"}}).to_string()]))?;
     }
-    if answer.payload.is_none() && cost.is_none() {
-        drop(tx);
+    if answer.payload.is_none() && (answer.cost.is_none() || (lease.is_some() && !p.ledger_path.is_empty())) {
+        storage(tx.commit())?;
         return pending(service, id, !p.ledger_path.is_empty());
     }
     storage(tx.execute("UPDATE agent_provider_receipts SET status='retrieving',due=?2+180,updated=?2 WHERE request_id=?1",params![id,now]))?;

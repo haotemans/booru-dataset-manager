@@ -758,8 +758,25 @@ impl BdmApp {
                             });
                     }).response.on_disabled_hover_text("请先完成或归还当前人工审核。");
                     task_badge(ui, &batch.state);
-                    if batch.standby.policy.is_some(){
-                        detail::chip(ui,batch.standby.label(),StatusTone::Active);
+                    let delegated = batch.standby.policy.is_some() || batch.standby.phase.starts_with("to_");
+                    if delegated && batch.handoff_pending.is_none() && !board.data.human_turn && batch.live() {
+                        let phase = batch.standby.phase.as_str();
+                        if phase.starts_with("to_") {
+                            let count=items.iter().filter(|i| i.writing || i.active).count();
+                            detail::chip(ui,&format!("交接中 · 等待 {count} 张"),StatusTone::Active);
+                        } else {
+                            let tone=match phase {
+                                "standby"|"cooperate"=>StatusTone::Success,
+                                "waiting"=>StatusTone::Attention,
+                                _=>StatusTone::Quiet,
+                            };
+                            detail::chip(ui,batch.standby.label(),tone);
+                        }
+                        if matches!(phase,"standby"|"cooperate") && batch.state=="running"
+                            && ui.add_enabled(live && board.error.is_none() && board.manual.is_none(),egui::Button::new("交还原 Agent"))
+                                .on_hover_text("停止派新图，已发出的请求收尾后交还。").clicked() {
+                            action=Some((batch.job,batch.key,"return_agent"));
+                        }
                     }
                     if questions > 0 && ui.add_enabled(
                         board.manual.is_none() && board.error.is_none(),
@@ -790,7 +807,9 @@ impl BdmApp {
                                     manual_open = Some((batch.key, job));
                                 }
                             } else {
-                                ui.colored_label(MUTED, "当前：Agent");
+                                if !delegated {
+                                    ui.colored_label(MUTED, "当前执行方  Agent");
+                                }
                                 if batch.billing.in_flight > 0 && live && board.manual.is_none() {
                                     ui.menu_button("我来继续", |ui| {
                                         ui.weak(format!("还有 {} 个请求在等回执", batch.billing.in_flight));
@@ -1129,6 +1148,14 @@ impl BdmApp {
                 if verb == "cancel_handoff" {
                     jobs::handoff::cancel(&mut repo, job.ok_or("缺少任务编号")?)
                         .map_err(|_| "取消交接失败，请刷新任务")?;
+                    return Ok(false);
+                }
+                if verb == "return_agent" {
+                    use bdm_infrastructure::agent::standby::{self, Action, Command};
+                    let batch = board.data.batches.iter().find(|b| b.key==id).ok_or("任务已变化")?;
+                    let mut c = Command::new(job.ok_or("缺少任务编号")?, Action::Return, batch.standby.revision);
+                    c.confirm = true;
+                    standby::change(&mut repo, &crate::paths::project_root(), &c).map_err(|_|"执行方已变化，请刷新后重试。")?;
                     return Ok(false);
                 }
                 let outcome = if let Some(job) = job {

@@ -135,13 +135,16 @@ impl Lease {
            AND w.expires>unixepoch() AND j.state='running' AND w.media_id=?9
            AND NOT EXISTS(SELECT 1 FROM desktop_edit_guard g WHERE g.media_id=m.id AND g.expires>unixepoch())
            AND NOT EXISTS(SELECT 1 FROM agent_handoffs h WHERE h.job_id=w.job_id AND h.human=1)
-           AND NOT EXISTS(SELECT 1 FROM agent_handoff_wait h WHERE h.job_id=w.job_id)",
+           AND NOT EXISTS(SELECT 1 FROM agent_handoff_wait h WHERE h.job_id=w.job_id AND (h.human=0 OR h.finish_inflight=0))",
           params![self.item["work_id"].as_i64(),self.job,self.item["generation"].as_i64(),self.item["lease_token"].as_str(),OWNER,self.stage,self.revision,self.item["expected_sha256"].as_str(),self.media()],
           |r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?))).optional())? else{return Ok(false);};
         let plan: Value = storage(serde_json::from_str(&raw))?;
         // Only an already dispatched request may drain across the return fence.
         // reserve() always requires the exact grant revision.
-        let draining = matches!(s.phase.as_str(), "to_agent" | "to_cooperate")
+        let to_human = s.phase == "agent" && s.cause=="interrupted" && storage(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_handoff_wait WHERE job_id=?1 AND human=1 AND finish_inflight=1)",
+            [self.job],|r|r.get::<_,bool>(0)))?;
+        let draining = (to_human || matches!(s.phase.as_str(), "to_agent" | "to_cooperate"))
             && self.policy_revision.checked_add(1) == Some(s.revision);
         Ok(eligible
             && (draining || self.policy_revision == s.revision)
@@ -188,6 +191,7 @@ impl Lease {
                 .transaction_with_behavior(TransactionBehavior::Immediate),
         )?;
         settle(&tx, self.job)?;
+        jobs::handoff::settle(&tx,self.job)?;
         storage(tx.commit())
     }
 }

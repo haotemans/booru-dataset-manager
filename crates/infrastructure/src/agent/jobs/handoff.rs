@@ -41,6 +41,24 @@ pub(super) fn allows_work(
     if target(db, job)?.is_none() {
         return Ok(true);
     }
+    // For a delegated call the charge may have been settled before the
+    // payload is validated. Drain only that exact response on explicit opt-in.
+    if let Some(id) = request {
+        let standby: bool = storage(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_work w JOIN agent_vision_attempts a
+                ON a.work_id=w.id AND a.job_id=w.job_id AND a.generation=w.generation
+             JOIN agent_provider_receipts p ON p.request_id=a.request_id
+             JOIN agent_handoff_wait h ON h.job_id=w.job_id AND h.finish_inflight=1 AND h.human=1
+             WHERE w.job_id=?1 AND w.id=?2 AND w.generation=?3 AND w.owner='bdm-standby'
+               AND a.request_id=?4 AND p.status='retrieving' AND a.stage=w.stage
+               AND ((p.operation='work_annotate' AND ?5='annotate')
+                 OR (p.operation='work_assess' AND ?5='assess')
+                 OR (p.operation='work_compare' AND ?5='apply')))",
+            params![job,work,generation,id,action], |r|r.get(0)))?;
+        if standby {
+            return Ok(true);
+        }
+    }
     let sent: Option<(String, String, bool)> = storage(
         db.query_row(
             "SELECT a.request_id,a.stage,EXISTS(SELECT 1 FROM agent_receipts r
@@ -137,9 +155,9 @@ pub(in crate::agent) fn settle(tx: &Transaction<'_>, id: i64) -> Result<(), Inge
     storage(tx.execute(
         "UPDATE agent_work SET lease=NULL,owner=NULL,expires=0,generation=generation+1,viewed=NULL,preview=NULL
          WHERE job_id=?1 AND busy=0 AND lease IS NOT NULL AND NOT EXISTS(
-            SELECT 1 FROM agent_vision_attempts a WHERE a.job_id=agent_work.job_id
+            SELECT 1 FROM agent_vision_attempts a LEFT JOIN agent_provider_receipts p ON p.request_id=a.request_id WHERE a.job_id=agent_work.job_id
             AND a.work_id=agent_work.id AND a.generation=agent_work.generation
-            AND a.state IN ('prepared','sent') AND agent_work.expires>?2)",
+            AND (a.state IN ('prepared','sent') OR p.status='retrieving') AND agent_work.expires>?2)",
         params![id, now()],
     ))?;
     let waiting: bool = storage(tx.query_row(

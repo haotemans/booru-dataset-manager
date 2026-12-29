@@ -240,11 +240,13 @@ impl Pane {
                 detail::chip(ui, &label, StatusTone::Active);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.selection.artist)
+                        .margin(egui::vec2(8.0, 6.0))
                         .hint_text("画师名，可留空")
                         .desired_width(160.0),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut self.input)
+                        .margin(egui::vec2(8.0, 6.0))
                         .hint_text("图片编号，用逗号分隔")
                         .desired_width(220.0),
                 );
@@ -397,6 +399,7 @@ impl Pane {
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut self.query)
+                            .margin(egui::vec2(8.0, 6.0))
                             .hint_text("图片编号、批次或执行方")
                             .desired_width(200.0),
                     )

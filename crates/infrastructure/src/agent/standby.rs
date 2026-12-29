@@ -259,6 +259,7 @@ pub fn change(repo: &mut SqliteCatalog, root: &Path, c: &Command) -> Result<()> 
             .transaction_with_behavior(TransactionBehavior::Immediate),
     )?;
     storage(tx.execute_batch(jobs::SCHEMA))?;
+    storage(tx.execute_batch(super::history::SCHEMA))?;
     let current = state(&tx, job)?;
     if c.revision != Some(current.revision) {
         return Err(fail("stale_policy", "Policy changed. Refresh the batch."));

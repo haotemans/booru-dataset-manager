@@ -48,6 +48,12 @@ fn trigger(service: &AgentService, job: i64, action: &str, revision: u64) -> Val
     )
 }
 fn mock(responses: Vec<Value>) -> (Profile, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
+    mock_with(responses, || {})
+}
+fn mock_with(
+    responses: Vec<Value>,
+    before_reply: impl Fn() + Send + 'static,
+) -> (Profile, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -113,6 +119,7 @@ fn mock(responses: Vec<Value>) -> (Profile, Arc<Mutex<Vec<String>>>, thread::Joi
                 .lock()
                 .unwrap()
                 .push(header.lines().next().unwrap().to_owned());
+            before_reply();
             let content = response.to_string().replace("ORIGINAL_ID", id);
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",content.len(),content).unwrap();
         }
@@ -458,4 +465,70 @@ fn expired_lease_starts_wait_read_only_and_re_registered_hosts_cannot_send() {
     server.join().unwrap();
     assert_eq!(log.lock().unwrap().len(), 1);
     assert!(jobs::output_complete(&f.repo, &m, "caption").unwrap());
+}
+
+#[test]
+fn only_authorized_inflight_results_drain_before_handoff() {
+    for destination in ["agent", "human", "discard"] {
+        let (f, _, m) = fixture();
+        let (s, _, job) = start_work(&f, m.id, "curate");
+        let controller = s.clone();
+        let assessment = json!({"decision":"keep","style":"synthetic","retained_elements":[],"reason":"Observed a full flat square"});
+        let (mut p, _, server) = mock_with(
+            vec![json!({"usage":{"cost_microusd":18},"choices":[{"message":{"content":assessment.to_string()}}]})],
+            move || {
+                if destination == "agent" {
+                    let revision = ok(&controller,"job_standby",json!({"job_id":job,"action":"show"}))["standby"]["revision"].as_u64().unwrap();
+                    let hand = trigger(&controller,job,"return",revision);
+                    assert_eq!(hand["standby"]["phase"],"to_agent");
+                } else {
+                    let v = ok(&controller,"job_control",json!({"job_id":job,"action":"handoff_human","finish_inflight":destination=="human"}));
+                    assert_eq!(v["handoff_pending"],"human");
+                }
+            },
+        );
+        p.review = true;
+        save_profile(f.directory.path(), &p).unwrap();
+        ok(&s,"job_standby",json!({"action":"configure","job_id":job,"revision":0,"budget_revision":0,"confirm":true,
+            "calls":2,"microusd":190,"policy":{"profile":p.id,"binding":p.binding(),"review":true}}));
+        trigger(&s,job,"handoff",1);
+        assert!(run_once(&s).unwrap());
+        server.join().unwrap();
+        let bill=receipts(&f.repo,job).unwrap();
+        assert_eq!(bill.len(),1);
+        assert_eq!(bill[0].paid,Some(18));
+        assert_eq!(bill[0].status,if destination=="discard"{"stale"}else{"saved"},"{destination}");
+        assert_eq!(read(&f.repo,job).unwrap().phase,"agent");
+        assert_eq!(jobs::human_turn(&f.repo.connection,job).unwrap(),destination!="agent");
+    }
+}
+
+#[test]
+fn reconcile_partial_responses_without_duplicate_billing_or_versions() {
+    for cost_only in [true,false] {
+        let (f, _, m) = fixture();
+        f.repo.review_from_desktop(m.id,&m.sha256,m.keep,false,true).unwrap();
+        let (s, _, job) = start_work(&f,m.id,"annotate");
+        let first = if cost_only { json!({"usage":{"cost_microusd":35}}) } else { json!({"choices":[{"message":{"content":PAYLOAD}}]}) };
+        let (p,log,server) = mock(vec![first,
+            json!({"request_id":"ORIGINAL_ID","status":"processing"}),
+            json!({"request_id":"ORIGINAL_ID","status":"charged_result","cost_microusd":35,"result":serde_json::from_str::<Value>(PAYLOAD).unwrap()})]);
+        allow(&f,&s,job,&p,0);
+        trigger(&s,job,"handoff",1);
+        assert!(run_once(&s).unwrap());
+        let bill=receipts(&f.repo,job).unwrap();
+        assert_eq!(bill[0].status,"pending");
+        let id=&bill[0].request_id;
+        ledger::check(&s,job,id,false).unwrap();
+        let b=budget::read(&f.repo.connection,job).unwrap();
+        assert_eq!(b.pending_microusd,if cost_only{0}else{75});
+        assert_eq!(b.microusd,if cost_only{35}else{0});
+        assert_eq!(jobs::output_complete(&f.repo,&m,"caption").unwrap(),!cost_only);
+        ledger::check(&s,job,id,false).unwrap();
+        assert_eq!(receipts(&f.repo,job).unwrap()[0].status,"saved");
+        assert_eq!(budget::read(&f.repo.connection,job).unwrap().microusd,35);
+        assert_eq!(crate::agent::history::timeline(&f.repo,m.id).unwrap().changes.iter().filter(|v|v.job==Some(job)&&v.field==crate::agent::history::Field::Caption).count(),1);
+        server.join().unwrap();
+        assert_eq!(log.lock().unwrap().len(),3);
+    }
 }

@@ -215,8 +215,9 @@ impl Records {
                                 {
                                     self.expanded = (!selected).then_some(id);
                                 }
+                                let width = if ui.available_rect_before_wrap().width() > 400.0 {86.0} else {60.0};
                                 if ui
-                                    .selectable_label(preview == Some(id), format!("#{id}"))
+                                    .add_sized([width,26.0],egui::SelectableLabel::new(preview == Some(id), format!("#{id}")))
                                     .clicked()
                                 {
                                     if self.preview && !item.changed && app.can_display(id) {
@@ -227,7 +228,8 @@ impl Records {
                                 }
                                 super::detail::chip(ui, status, tone);
                                 if let Some(score) = item.score {
-                                    ui.colored_label(MUTED, format!("美学  {score:.1}"))
+                                    ui.colored_label(MUTED, "美学");
+                                    ui.label(format!("{score:.1}"))
                                         .on_hover_text("美学评分 / 10");
                                 }
                                 if item.writing {

@@ -136,6 +136,6 @@ pub(super) fn chip(ui: &mut egui::Ui, label: &str, tone: StatusTone) {
         .rounding(12.0)
         .inner_margin(egui::vec2(9.0, 3.0))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(label).size(12.0).color(ink));
+            ui.label(egui::RichText::new(label).color(ink));
         });
 }

@@ -63,7 +63,7 @@ fn task_filters_and_actions_stay_in_the_viewport() {
 }
 
 fn agent_owner(row: &TaskSummary) -> &'static str {
-    if row.batch.handoff_pending.is_some() {
+    if row.batch.handoff_pending.is_some() || row.batch.standby.phase.starts_with("to_") {
         "交接中"
     } else if row.human {
         "人工"

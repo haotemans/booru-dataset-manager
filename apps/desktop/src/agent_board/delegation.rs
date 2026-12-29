@@ -32,7 +32,7 @@ impl Snapshot {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Form {
     policy: Policy,
     calls: String,
@@ -94,6 +94,15 @@ impl Form {
         }
         c.policy = Some(p.clone());
         Ok(c)
+    }
+
+    fn summary(&self, c: &Command, data: &Snapshot) -> String {
+        let model=data.profiles.iter().find(|m|m.binding()==self.policy.binding).map_or("", |m| m.model.as_str());
+        let mut caps=Vec::new();
+        if let Some(limit)=c.calls {caps.push(format!("{limit} 次"));}
+        if let Some(limit)=c.microusd {caps.push(format!("共 ${}",usd(limit)));}
+        let limits=if caps.is_empty(){"本地调用不限额".to_owned()}else{format!("本批上限 {}",caps.join(" · "))};
+        format!("仅授权批次 #{} 使用 {model}，{limits}。触发后会发送当前图片和标注所需信息。",c.job_id)
     }
 }
 
@@ -304,8 +313,11 @@ impl Pane {
                                 if s.phase=="standby"{
                                     button(ui,Action::Cooperate,"开启协同","原 Agent 负责审核与裁剪，备用模型只接手获准的标注。");
                                 }
-                                if active||s.phase=="waiting"{
-                                    button(ui,Action::Return,"交还原 Agent","停止派新图，核对在途请求后交还。");
+                                if matches!(s.phase.as_str(),"standby"|"cooperate"|"waiting"){
+                                    let text=if s.phase=="waiting"{"取消等待"}else{"交还原 Agent"};
+                                    if ui.button(text).on_hover_text("停止派新图，核对在途请求后交还。").clicked(){
+                                        send=Some(Command::new(job,Action::Return,s.revision));
+                                    }
                                 }
                                 button(ui,Action::Disable,"关闭接管","撤销本批备用授权，已发生的费用和待核对项目会保留。");
                             });
@@ -321,7 +333,7 @@ impl Pane {
                     }else if !active{
                         if options(ui,&mut self.form,data,self.curate){
                             match self.form.command(job,data) {
-                                Ok(c)=>self.confirm=Some(("仅授权本批。触发时会向选定模型发送当前图片和标注所需信息，并按上限计费。".into(),c)),
+                                Ok(c)=>self.confirm=Some((self.form.summary(&c,data),c)),
                                 Err(err)=>self.error=Some(err.into()),
                             }
                         }
@@ -333,14 +345,15 @@ impl Pane {
                                     if checked{detail::chip(ui,label,StatusTone::Active);}
                                 }
                             });
-                            ui.colored_label(MUTED,"交还后可更改模型和步骤。增补预算可从任务详情的「费用与限额」进入。");
+                            ui.colored_label(MUTED,"交还后可更改模型和步骤。在任务详情的「费用与限额」中可追加预算。");
                         });
                     }
                 });
             });
             if self.ledger || active || data.state.phase=="waiting" {
                 ui.ctx().request_repaint_after(Duration::from_secs(1));
-                if self.refresh.elapsed()>Duration::from_secs(5) && !busy && self.pending.is_none() && self.confirm.is_none() && self.error.is_none(){
+                if self.refresh.elapsed()>Duration::from_secs(5) && !busy && self.pending.is_none() && self.confirm.is_none() && self.error.is_none()
+                    && (active || self.form==Form::load(data)) && self.scope.live(app){
                     self.pending=Some(Task::new(&self.scope,ui.ctx(),Snapshot::read));
                 }
             }
@@ -365,7 +378,8 @@ fn summary(ui: &mut egui::Ui, b: &Billing) {
             .map(|n| format!(" / {n}"))
             .unwrap_or_default();
         ui.label(format!("调用  {}{calls}", b.attempts));
-        ui.label(format!("已用  ${}", usd(b.microusd)));
+        let limit=b.limits.microusd.map(|v|format!(" / ${}",usd(v))).unwrap_or_default();
+        ui.label(format!("已用  ${}{limit}", usd(b.microusd)));
         if b.reserved_microusd > 0 {
             ui.colored_label(MUTED, format!("处理中  ${}", usd(b.reserved_microusd)));
         }
@@ -473,19 +487,24 @@ fn options(ui: &mut egui::Ui, f: &mut Form, data: &Snapshot, curate: bool) -> bo
             ui.label("调用次数");
             ui.add(
                 egui::TextEdit::singleline(&mut f.calls)
+                    .margin(egui::vec2(8.0, 6.0))
                     .desired_width(84.0)
                     .hint_text("不限"),
             );
             ui.label("金额  USD");
             ui.add(
                 egui::TextEdit::singleline(&mut f.dollars)
+                    .margin(egui::vec2(8.0, 6.0))
                     .desired_width(110.0)
                     .hint_text("不限"),
             );
             if let Some(n) = model.max_cost_microusd {
-                ui.colored_label(MUTED, format!("单次上界  ${}", usd(u64::from(n))));
+                ui.colored_label(MUTED, format!("每次最多  ${}", usd(u64::from(n))));
             }
         });
+        if p.crop {
+            ui.colored_label(MUTED, "裁剪提案和双图复核分别计入调用次数，复核通过后才会应用。");
+        }
         ui.add_space(5.0);
         clicked = primary(
             ui,
@@ -516,7 +535,7 @@ fn ledger(
     let list: Vec<_> = data
         .receipts
         .iter()
-        .filter(|r| *all || !matches!(r.status.as_str(), "saved" | "released"))
+        .filter(|r| *all || matches!(r.status.as_str(), "pending" | "checking" | "lost" | "stale" | "invalid" | "stopped" | "declined" | "partial"))
         .collect();
     if list.is_empty() {
         ui.colored_label(
@@ -538,8 +557,8 @@ fn ledger(
                         ui,
                         r.label(),
                         match r.status.as_str() {
-                            "saved" => StatusTone::Success,
-                            "sent" | "checking" => StatusTone::Active,
+                            "saved" | "released" => StatusTone::Success,
+                            "sent" | "checking" | "proposed" | "retrieving" | "reapproved" => StatusTone::Active,
                             _ => StatusTone::Attention,
                         },
                     );

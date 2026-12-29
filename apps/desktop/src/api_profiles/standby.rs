@@ -16,6 +16,21 @@ pub(crate) struct Editor {
 }
 
 impl BdmApp {
+    pub(crate) fn capture_standby_settings(&mut self) {
+        if !self.is_capture() {
+            return;
+        }
+        let api=ApiProfile{
+            id:"sample".into(),name:"本机视觉服务".into(),model:"Vision".into(),endpoint:"http://127.0.0.1:8000/v1".into(),
+            concurrency:1,request:bdm_config::AiRequestSettings{send_images:true,..Default::default()},..Default::default()
+        };
+        self.api_profiles.standby=Some(Editor{
+            profile:Profile{id:api.id.clone(), no_auth:true, ledger_path:"receipts/{request_id}".into(),..Default::default()},
+            price:"0".into(),installed:false,invalid:None,
+        });
+        self.prefs.profiles=vec![api];
+    }
+
     pub(super) fn forget_standby(id: &str) -> Result<(), String> {
         standby::remove_profile(&crate::paths::project_root(), id)
             .map_err(|_| "无法撤销原模型绑定，请检查本机配置目录。".to_string())
@@ -75,9 +90,10 @@ impl BdmApp {
             ui.colored_label(MUTED, "只保存模型能力。调用前需在任务中心单独授权本批。");
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("单次费用上界  USD");
+            ui.label("单次费用上限  USD");
             ui.add(
                 egui::TextEdit::singleline(&mut editor.price)
+                    .margin(egui::vec2(8.0, 6.0))
                     .desired_width(112.0)
                     .hint_text("如 0.025"),
             );
@@ -101,6 +117,7 @@ impl BdmApp {
             let w = (ui.available_width() - 10.0).clamp(160.0, 420.0);
             ui.add(
                 egui::TextEdit::singleline(&mut p.ledger_path)
+                    .margin(egui::vec2(8.0, 6.0))
                     .desired_width(w)
                     .hint_text("可选，例如 receipts/{request_id}"),
             );
