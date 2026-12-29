@@ -9,6 +9,9 @@ use bdm_infrastructure::agent::history::{
 use eframe::egui;
 use std::collections::BTreeSet;
 
+#[cfg(test)]
+mod tests;
+
 enum Output {
     Timeline(Timeline),
     Preview(Plan),
