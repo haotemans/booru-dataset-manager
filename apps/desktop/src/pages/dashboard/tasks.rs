@@ -40,7 +40,13 @@ fn tab(state: &str) -> usize {
 fn agent_task_row(ui: &mut Ui, row: &TaskSummary, title: &str) -> bool {
     let batch = &row.batch;
     let verify = (batch.unconfirmed.is_some() && batch.state != "screen") || row.uncertain > 0;
-    let action = if verify { "核对请求" } else if row.questions > 0 { "去复核" } else { "查看" };
+    let action = if verify {
+        "核对请求"
+    } else if row.questions > 0 {
+        "去复核"
+    } else {
+        "查看"
+    };
     let wide = ui.available_width() >= 590.0;
     let mut clicked = false;
     let mut identity = |ui: &mut Ui| {
@@ -50,8 +56,11 @@ fn agent_task_row(ui: &mut Ui, row: &TaskSummary, title: &str) -> bool {
             .selectable(false)
             .sense(Sense::click())
             .truncate();
-        clicked |= ui.add(text).on_hover_text(title)
-            .on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+        clicked |= ui
+            .add(text)
+            .on_hover_text(title)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked();
     };
     let progress = |ui: &mut Ui| {
         if verify {
@@ -72,11 +81,18 @@ fn agent_task_row(ui: &mut Ui, row: &TaskSummary, title: &str) -> bool {
             ui.colored_label(INK, count).on_hover_text(tip);
             if batch.live() && row.completed > 0 && ui.available_width() > 60.0 {
                 let ratio = row.completed as f32 / row.total as f32;
-                ui.add(egui::ProgressBar::new(ratio).desired_height(5.0)
-                    .desired_width(ui.available_width().min(180.0)).fill(ACCENT));
+                ui.add(
+                    egui::ProgressBar::new(ratio)
+                        .desired_height(5.0)
+                        .desired_width(ui.available_width().min(180.0))
+                        .fill(ACCENT),
+                );
             }
         } else if batch.key > 0 {
-            ui.colored_label(MUTED, format!("检查 {} · 入库 {}", batch.examined, batch.imported));
+            ui.colored_label(
+                MUTED,
+                format!("检查 {} · 入库 {}", batch.examined, batch.imported),
+            );
         }
     };
     let owner = agent_owner(row);
@@ -86,13 +102,19 @@ fn agent_task_row(ui: &mut Ui, row: &TaskSummary, title: &str) -> bool {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let layout = egui::Layout::left_to_right(egui::Align::Center);
-            ui.allocate_ui_with_layout(vec2(label_width, 34.0),layout, &mut identity);
-            ui.allocate_ui_with_layout(vec2(68.0,34.0),layout,|ui| { ui.colored_label(MUTED,owner); });
-            let remaining = (width-label_width-68.0-94.0-78.0-32.0).max(1.0);
-            ui.allocate_ui_with_layout(vec2(remaining,34.0),layout,progress);
-            ui.allocate_ui_with_layout(vec2(94.0,34.0),layout,|ui| { task_badge(ui,&batch.state); });
-            ui.add_sized([78.0, 29.0], egui::Button::new(action)).clicked()
-        }).inner
+            ui.allocate_ui_with_layout(vec2(label_width, 34.0), layout, &mut identity);
+            ui.allocate_ui_with_layout(vec2(68.0, 34.0), layout, |ui| {
+                ui.colored_label(MUTED, owner);
+            });
+            let remaining = (width - label_width - 68.0 - 94.0 - 78.0 - 32.0).max(1.0);
+            ui.allocate_ui_with_layout(vec2(remaining, 34.0), layout, progress);
+            ui.allocate_ui_with_layout(vec2(94.0, 34.0), layout, |ui| {
+                task_badge(ui, &batch.state);
+            });
+            ui.add_sized([78.0, 29.0], egui::Button::new(action))
+                .clicked()
+        })
+        .inner
     } else {
         ui.horizontal(&mut identity);
         ui.horizontal_wrapped(|ui| {
@@ -101,7 +123,8 @@ fn agent_task_row(ui: &mut Ui, row: &TaskSummary, title: &str) -> bool {
             let open = ui.button(action).clicked();
             progress(ui);
             open
-        }).inner
+        })
+        .inner
     };
     ui.add(egui::Separator::default().spacing(5.0));
     open || clicked
@@ -271,7 +294,12 @@ impl BdmApp {
                 if !submissions.insert((key, tab(&j.state))) {
                     continue;
                 }
-                let size = self.ingest.jobs.iter().filter(|k| k.submission == Some(key)).count();
+                let size = self
+                    .ingest
+                    .jobs
+                    .iter()
+                    .filter(|k| k.submission == Some(key))
+                    .count();
                 format!("下载 · {} 等 {size} 项", j.tag)
             } else {
                 format!("下载 · {}", j.tag)
@@ -279,12 +307,9 @@ impl BdmApp {
             counts[tab(&j.state)] += 1;
             rows.push((tab(&j.state), name, j.state.clone(), None));
         }
-        for j in self
-            .workflows
-            .jobs
-            .iter()
-            .filter(|j| !j.dismissed && j.state != "paused" && tab(&j.state) != 2 && !index.has_workflow(j.id))
-        {
+        for j in self.workflows.jobs.iter().filter(|j| {
+            !j.dismissed && j.state != "paused" && tab(&j.state) != 2 && !index.has_workflow(j.id)
+        }) {
             counts[tab(&j.state)] += 1;
             rows.push((
                 tab(&j.state),
@@ -454,9 +479,14 @@ impl BdmApp {
             }
             for (row, title) in group {
                 let batch = &row.batch;
-                let clicked = ui.push_id(batch.key, |ui| {
-                    ui.add_enabled_ui(index.error.is_none(), |ui| agent_task_row(ui, row, &title)).inner
-                }).inner;
+                let clicked = ui
+                    .push_id(batch.key, |ui| {
+                        ui.add_enabled_ui(index.error.is_none(), |ui| {
+                            agent_task_row(ui, row, &title)
+                        })
+                        .inner
+                    })
+                    .inner;
                 if clicked {
                     open = Some(batch.key);
                 }
@@ -489,7 +519,14 @@ impl BdmApp {
         ui.add_space(10.);
         ui.horizontal_wrapped(|ui| {
             let (counts, _) = self.current_tasks();
-            for (i, label) in [format!("进行中  {}",counts[0]), format!("待处理  {}",counts[1]), "历史任务".to_owned()].into_iter().enumerate() {
+            for (i, label) in [
+                format!("进行中  {}", counts[0]),
+                format!("待处理  {}", counts[1]),
+                "历史任务".to_owned(),
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 ui.selectable_value(&mut self.surface.tasks_tab, i, label);
             }
             ui.separator();

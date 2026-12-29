@@ -208,9 +208,12 @@ impl BdmApp {
         if !self.download_owned(id) {
             return Ok(());
         }
-        if self.ingest.downloads.get(&id).is_some_and(|worker| {
-            worker.cancel.load(Ordering::Acquire)
-        }) {
+        if self
+            .ingest
+            .downloads
+            .get(&id)
+            .is_some_and(|worker| worker.cancel.load(Ordering::Acquire))
+        {
             return Ok(());
         }
         if id > 0 {

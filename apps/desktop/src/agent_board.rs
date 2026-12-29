@@ -374,11 +374,15 @@ impl Board {
                         self.records.reset();
                         if opening {
                             self.return_to_list = false;
-                            if let Some(batch) = data.batches.iter().find(|b| Some(b.key) == data.selected) {
+                            if let Some(batch) =
+                                data.batches.iter().find(|b| Some(b.key) == data.selected)
+                            {
                                 self.records.pending_only = !batch.billing.uncertain.is_empty();
                                 self.records.fees = self.records.pending_only
                                     || (batch.unconfirmed.is_some() && batch.state != "screen");
-                                if !self.records.fees && data.items.iter().any(|i| i.review_reason.is_some()) {
+                                if !self.records.fees
+                                    && data.items.iter().any(|i| i.review_reason.is_some())
+                                {
                                     self.filter = 2;
                                 }
                             }

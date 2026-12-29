@@ -878,7 +878,6 @@ impl BdmApp {
         }
     }
 
-
     pub fn ingestion_status(&mut self, ui: &mut egui::Ui) {
         let (checking, interrupted) = self.original_check_status();
         if !self.ingest.stored.is_empty() {
@@ -920,7 +919,11 @@ impl BdmApp {
                     && self.task_matches(
                         "download",
                         &format!("{} {} {}", job.id, job.tag, job.source_label()),
-                        if job.state == "paused" { "running" } else { &job.state },
+                        if job.state == "paused" {
+                            "running"
+                        } else {
+                            &job.state
+                        },
                     )
             })
             .cloned()
@@ -929,7 +932,10 @@ impl BdmApp {
         if self.surface.show_tasks && paused > 0 {
             let expanded = &mut self.ingest.groups.waiting;
             let arrow = if *expanded { "−" } else { "›" };
-            if ui.selectable_label(*expanded, format!("{arrow}  等待继续 · 下载 {paused}")).clicked() {
+            if ui
+                .selectable_label(*expanded, format!("{arrow}  等待继续 · 下载 {paused}"))
+                .clicked()
+            {
                 *expanded = !*expanded;
             }
             if !*expanded && self.surface.task_query.trim().is_empty() {
@@ -1042,10 +1048,8 @@ impl BdmApp {
                 let result = (|| {
                     let path = self.catalog.path.as_deref().ok_or("本地数据库未打开")?;
                     let mut repo =
-                        bdm_infrastructure::catalog::SqliteCatalog::connect_existing(
-                            path, false,
-                        )
-                        .map_err(|e| e.to_string())?;
+                        bdm_infrastructure::catalog::SqliteCatalog::connect_existing(path, false)
+                            .map_err(|e| e.to_string())?;
                     bdm_infrastructure::agent::jobs::control_download(
                         &mut repo,
                         job.id,

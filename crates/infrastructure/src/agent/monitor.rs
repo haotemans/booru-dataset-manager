@@ -138,11 +138,7 @@ fn installed(tx: &Connection) -> Result<bool, IngestError> {
     ))
 }
 
-fn batches(
-    tx: &Connection,
-    selected: Option<i64>,
-    limit: i64,
-) -> Result<Vec<Batch>, IngestError> {
+fn batches(tx: &Connection, selected: Option<i64>, limit: i64) -> Result<Vec<Batch>, IngestError> {
     let mut pending = std::collections::BTreeMap::<i64, bool>::new();
     if jobs::handoff::installed(tx)? {
         let mut waiting = storage(tx.prepare("SELECT job_id,human FROM agent_handoff_wait"))?;
@@ -240,11 +236,13 @@ pub fn task_index(path: &Path, history: bool) -> Result<Vec<TaskSummary>, Ingest
         let mut unresolved = 0;
         if let Some(job) = batch.job {
             unresolved = uncertain.get(&job).copied().unwrap_or_default();
-            if batch.state != "cancelled" && storage(tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM agent_work WHERE job_id=?1 AND stage='deferred')",
-                [job],
-                |row| row.get::<_, bool>(0),
-            ))? {
+            if batch.state != "cancelled"
+                && storage(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agent_work WHERE job_id=?1 AND stage='deferred')",
+                    [job],
+                    |row| row.get::<_, bool>(0),
+                ))?
+            {
                 questions = pending_reviews(&tx, job)?.len();
             }
         }
@@ -412,7 +410,15 @@ mod tests {
         .unwrap();
         let bill = billing(db, job).unwrap();
         assert!(bill.uncertain.contains(&item.id));
-        assert_eq!(task_index(path, false).unwrap().iter().find(|r| r.batch.job == Some(job)).unwrap().uncertain, 1);
+        assert_eq!(
+            task_index(path, false)
+                .unwrap()
+                .iter()
+                .find(|r| r.batch.job == Some(job))
+                .unwrap()
+                .uncertain,
+            1
+        );
         assert_eq!((bill.reported, bill.in_flight), (0, 0));
         db.execute(
             "UPDATE agent_vision_attempts SET state='accepted',outcome=?1 WHERE request_id='abc'",
