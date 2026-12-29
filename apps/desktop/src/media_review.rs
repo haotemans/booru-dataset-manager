@@ -2371,7 +2371,10 @@ mod tests {
         let shell_frame = |app: &mut BdmApp, input: Option<(egui::Key, bool)>| {
             ctx.run(
                 egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1050.0, if app.dialog.is_some(){720.0}else{352.0}))),
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(1050.0, if app.dialog.is_some() { 720.0 } else { 352.0 }),
+                    )),
                     events: input
                         .map(|(key, pressed)| egui::Event::Key {
                             key,
@@ -2391,10 +2394,10 @@ mod tests {
             shell_frame(app, Some((key, true)));
             shell_frame(app, Some((key, false)))
         };
-        let deadline=Instant::now()+Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(5);
         while app.surface.visible.is_empty() {
             shell_frame(&mut app, None);
-            assert!(Instant::now()<deadline, "gallery index timed out");
+            assert!(Instant::now() < deadline, "gallery index timed out");
             std::thread::sleep(Duration::from_millis(3));
         }
         shell_frame(&mut app, None);

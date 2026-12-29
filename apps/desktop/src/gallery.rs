@@ -1042,7 +1042,10 @@ mod tests {
                 |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "已保留 500")
             ));
             assert_eq!(app.page_number, 24);
-            assert_eq!(app.surface.page, (1..=20).rev().map(|i|i*2).collect::<Vec<_>>());
+            assert_eq!(
+                app.surface.page,
+                (1..=20).rev().map(|i| i * 2).collect::<Vec<_>>()
+            );
         }
         app.open_media(40);
         assert_eq!(app.review_order.len(), 500);

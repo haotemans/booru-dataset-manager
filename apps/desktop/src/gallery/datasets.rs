@@ -640,7 +640,7 @@ impl BdmApp {
         {
             self.dataset_panel = None;
         }
-        ui.push_id(("training-tabs",menu), |ui| {
+        ui.push_id(("training-tabs", menu), |ui| {
             let exporting = self.dataset_panel.as_ref().is_some_and(|p| p.recipe.open);
             let busy = self.dataset_panel.as_ref().is_some_and(|p| {
                 p.recipe.busy()
@@ -648,16 +648,24 @@ impl BdmApp {
                     || p.intake.as_ref().is_some_and(intake::Editor::busy)
             });
             ui.add_enabled_ui(!busy, |ui| {
-                let layout=if menu { egui::Layout::top_down(egui::Align::Min) }else{egui::Layout::left_to_right(egui::Align::Center)};
+                let layout = if menu {
+                    egui::Layout::top_down(egui::Align::Min)
+                } else {
+                    egui::Layout::left_to_right(egui::Align::Center)
+                };
                 ui.with_layout(layout, |ui| {
-                    if !menu { ui.set_max_height(34.); }
+                    if !menu {
+                        ui.set_max_height(34.);
+                    }
                     if ui
                         .selectable_label(self.dataset_panel.is_some() && !exporting, "虚拟训练集")
                         .on_hover_text("管理图片引用，不复制原图")
                         .clicked()
                         && self.can_leave_member_caption()
                     {
-                        if menu {ui.close_menu()}
+                        if menu {
+                            ui.close_menu()
+                        }
                         if self.dataset_panel.is_some() && !exporting {
                             self.dataset_panel = None;
                         } else {
@@ -671,7 +679,9 @@ impl BdmApp {
                             .clicked()
                         && self.can_leave_member_caption()
                     {
-                        if menu {ui.close_menu()}
+                        if menu {
+                            ui.close_menu()
+                        }
                         if exporting {
                             self.dataset_panel = None;
                         } else {

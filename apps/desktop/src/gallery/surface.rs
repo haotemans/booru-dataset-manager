@@ -120,7 +120,7 @@ pub(crate) struct Surface {
 
     pub artist_detail: bool,
     pub style_members: Option<BTreeSet<usize>>,
-    pub finished_review:BTreeSet<usize>,
+    pub finished_review: BTreeSet<usize>,
     insights: artists::Insights,
 }
 pub(crate) struct Batch {
@@ -143,7 +143,7 @@ impl Surface {
         self.desired = None;
         self.previous = None;
         self.artist_detail = false;
-        self.style_members=None;
+        self.style_members = None;
         self.finished_review.clear();
         self.insights = Default::default();
     }
@@ -249,7 +249,11 @@ impl BdmApp {
                 return;
             }
             counts.add(p);
-            if self.surface.style_members.as_ref().is_some_and(|ids|!ids.contains(&p.id))
+            if self
+                .surface
+                .style_members
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(&p.id))
                 || !matches_review(self.review_filter, p)
                 || !self.surface.extra.matches(p, &index.data.used)
                 || self.source_filter != 0 && p.sources & (1 << (self.source_filter - 1)) == 0
@@ -359,8 +363,9 @@ impl BdmApp {
         if self.surface.artist_detail {
             self.artist_insights(ui);
             self.timeline_panel(ui);
-        }else if self.surface.style_members.is_some()&&ui.link("已筛选画风组 ×").clicked(){
-            self.surface.style_members=None;
+        } else if self.surface.style_members.is_some() && ui.link("已筛选画风组 ×").clicked()
+        {
+            self.surface.style_members = None;
             self.surface.reset_scope();
         }
         self.gallery_toolbar(ui, counts, total, &mut zoom);

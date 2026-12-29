@@ -32,7 +32,7 @@ pub struct BdmApp {
     pub(crate) selected_media: crate::gallery::selection::MediaSelection,
     pub(crate) dataset_panel: Option<crate::gallery::datasets::Panel>,
     pub(crate) artist_style: crate::artist_style::Panel,
-    pub(crate) timelines:crate::artist_style::timeline::Timelines,
+    pub(crate) timelines: crate::artist_style::timeline::Timelines,
     pub pending_deletion: BTreeSet<usize>,
     pub review_order: Vec<usize>,
     pub media_review: crate::media_review::ReviewState,
@@ -149,7 +149,7 @@ impl BdmApp {
             selected_media: Default::default(),
             dataset_panel: None,
             artist_style: Default::default(),
-            timelines:Default::default(),
+            timelines: Default::default(),
             pending_deletion: BTreeSet::new(),
             review_order: Vec::new(),
             media_review: crate::media_review::ReviewState::default(),
@@ -1547,8 +1547,11 @@ mod tests {
         crate::theme::setup(&ctx);
         let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
         // Ensure a five-column wall still has multiple viewports of matches.
-        let samples=app.library.media.clone();
-        for mut m in samples { m.id+=24; app.library.media.push(m); }
+        let samples = app.library.media.clone();
+        for mut m in samples {
+            m.id += 24;
+            app.library.media.push(m);
+        }
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1050.0, 720.0));
         let frame = |app: &mut BdmApp, key| {
             let mut bounds = egui::Rect::NOTHING;

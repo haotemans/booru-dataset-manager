@@ -10,14 +10,14 @@ pub const OLD_SIZE: usize = 20;
 pub const TOTAL: usize = NEW * NEW_SIZE + OLD * OLD_SIZE;
 
 mod sampling;
-use sampling::{Candidate, select_new, select_old};
+use sampling::{select_new, select_old, Candidate};
 
 #[derive(Default)]
 struct Pool {
     last_export: i64,
     last_full: i64,
     previous: BTreeSet<i64>,
-    images: BTreeMap<i64,Candidate>,
+    images: BTreeMap<i64, Candidate>,
 }
 
 type Pools = BTreeMap<String, Pool>;
@@ -33,29 +33,35 @@ fn pools(repo: &SqliteCatalog, job: &WorkflowJob) -> Result<Pools, IngestError> 
            AND json_array_length(metadata,'$.ids')=?2 AND json_array_length(metadata,'$.accepted')=?2
          ORDER BY id DESC",
     ))?;
-    let mut previous = storage(history.query([NEW+OLD,TOTAL]))?;
-    while let Some(row)=storage(previous.next())?{
-        let id:i64=storage(row.get(0))?;
-        let names:Vec<String>=storage(serde_json::from_str(&storage(row.get::<_,String>(1))?))?;
-        let ids:Vec<i64>=storage(serde_json::from_str(&storage(row.get::<_,String>(2))?))?;
-        let mut items=ids.into_iter();
-        for (index,name) in names.into_iter().enumerate(){
-            let group=items.by_ref().take(if index<NEW{NEW_SIZE}else{OLD_SIZE}).collect::<BTreeSet<_>>();
-            let pool=pools.entry(name).or_default();
-            if pool.last_full==0{
-                pool.last_full=id;
-                pool.last_export=id;
-                pool.previous=group;
+    let mut previous = storage(history.query([NEW + OLD, TOTAL]))?;
+    while let Some(row) = storage(previous.next())? {
+        let id: i64 = storage(row.get(0))?;
+        let names: Vec<String> = storage(serde_json::from_str(&storage(row.get::<_, String>(1))?))?;
+        let ids: Vec<i64> = storage(serde_json::from_str(&storage(row.get::<_, String>(2))?))?;
+        let mut items = ids.into_iter();
+        for (index, name) in names.into_iter().enumerate() {
+            let group = items
+                .by_ref()
+                .take(if index < NEW { NEW_SIZE } else { OLD_SIZE })
+                .collect::<BTreeSet<_>>();
+            let pool = pools.entry(name).or_default();
+            if pool.last_full == 0 {
+                pool.last_full = id;
+                pool.last_export = id;
+                pool.previous = group;
             }
         }
     }
-    let mut eras=BTreeMap::new();
-    if let Some(db)=repo.connection.path().filter(|name|!name.is_empty()){
-        let reports=crate::catalog::style::all(Path::new(db)).map_err(IngestError::StorageDetails)?;
-        for (name,report) in reports{
-            let index=eras.entry(name).or_insert_with(BTreeMap::new);
-            for (k,group) in report.groups.into_iter().enumerate(){
-                for (id,sha) in group.members{index.insert(id as i64,(sha,group.year.unwrap_or_default(),k+1));}
+    let mut eras = BTreeMap::new();
+    if let Some(db) = repo.connection.path().filter(|name| !name.is_empty()) {
+        let reports =
+            crate::catalog::style::all(Path::new(db)).map_err(IngestError::StorageDetails)?;
+        for (name, report) in reports {
+            let index = eras.entry(name).or_insert_with(BTreeMap::new);
+            for (k, group) in report.groups.into_iter().enumerate() {
+                for (id, sha) in group.members {
+                    index.insert(id as i64, (sha, group.year.unwrap_or_default(), k + 1));
+                }
             }
         }
     }
@@ -99,19 +105,31 @@ fn pools(repo: &SqliteCatalog, job: &WorkflowJob) -> Result<Pools, IngestError> 
         let pool = pools.entry(name.clone()).or_default();
         pool.last_export = pool.last_export.max(last);
         if storage(row.get::<_, bool>(3))? {
-            let id:i64=storage(row.get(1))?;
-            let sha:String=storage(row.get(5))?;
-            let date:String=storage(row.get(6))?;
-            let fallback=date.get(..4).and_then(|v|v.parse::<u16>().ok()).filter(|y|(1800..=2200).contains(y)).unwrap_or_default();
-            let (year,group)=eras.get(&name).and_then(|m|m.get(&id)).filter(|(h,_,_)|h==&sha).map_or((fallback,0),|(_,yr,k)|(*yr,*k));
-            pool.images.insert(id,Candidate{
-                last,
-                frequency:storage(row.get(4))?,
-                year,
-                group,
-                date,
-                score:storage(row.get::<_,Option<f64>>(7))?.filter(|s|(0.0..=10.0).contains(s))
-            });
+            let id: i64 = storage(row.get(1))?;
+            let sha: String = storage(row.get(5))?;
+            let date: String = storage(row.get(6))?;
+            let fallback = date
+                .get(..4)
+                .and_then(|v| v.parse::<u16>().ok())
+                .filter(|y| (1800..=2200).contains(y))
+                .unwrap_or_default();
+            let (year, group) = eras
+                .get(&name)
+                .and_then(|m| m.get(&id))
+                .filter(|(h, _, _)| h == &sha)
+                .map_or((fallback, 0), |(_, yr, k)| (*yr, *k));
+            pool.images.insert(
+                id,
+                Candidate {
+                    last,
+                    frequency: storage(row.get(4))?,
+                    year,
+                    group,
+                    date,
+                    score: storage(row.get::<_, Option<f64>>(7))?
+                        .filter(|s| (0.0..=10.0).contains(s)),
+                },
+            );
         }
     }
     Ok(pools)
@@ -141,8 +159,12 @@ fn choose(
         // Rotate old artists, then give scarce pools first access to shared media.
         groups.sort_by_key(|(_, p)| (p.last_export, p.images.len()));
         for (name, pool) in groups {
-            let group=if index==0{select_new(pool,&used,size,&mut usable)?}else{select_old(pool,&used,size,&mut usable)?};
-            let repeats=group.iter().filter(|id|pool.images[id].last>0).count();
+            let group = if index == 0 {
+                select_new(pool, &used, size, &mut usable)?
+            } else {
+                select_old(pool, &used, size, &mut usable)?
+            };
+            let repeats = group.iter().filter(|id| pool.images[id].last > 0).count();
             if group.len() == size {
                 used.extend(group.iter().copied());
                 ids.extend(group);

@@ -228,7 +228,7 @@ impl BdmApp {
         }
         self.reset_catalog_projection();
         self.schedule = None;
-        self.timelines=Default::default();
+        self.timelines = Default::default();
         self.catalog.path = Some(path.to_owned());
         let mut detail = None;
         fn map_step<E: std::fmt::Display>(

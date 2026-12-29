@@ -172,7 +172,7 @@ impl Preferences {
             self.layout = GalleryLayout::Masonry;
             self.layout_version = 1;
         }
-        self.style_slots=self.style_slots.clamp(1,4);
+        self.style_slots = self.style_slots.clamp(1, 4);
         for limit in &mut self.task_slots {
             *limit = (*limit).clamp(1, 8);
         }

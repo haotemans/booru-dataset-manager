@@ -688,7 +688,7 @@ mod tests {
                     page == Page::Dashboard
                 );
                 if page == Page::Dashboard {
-                    assert!(visible.iter().any(|s|s=="自然语言"));
+                    assert!(visible.iter().any(|s| s == "自然语言"));
                 }
                 if summary {
                     assert!(visible.iter().any(|s| s.contains("需处理")));

@@ -69,10 +69,12 @@ impl BdmApp {
         for t in tickets {
             // Positive IDs address SQLite workflow rows. Negative IDs identify
             // a local artist timeline by its collection, never an Agent job.
-            if !t.download && t.id<0 {
-                let id=t.id.unsigned_abs() as usize;
-                if matches!(t.intent,Intent::Run|Intent::Pause)&&self.library.artists.iter().any(|c|c.id==id){
-                    self.timelines.restore(id,t.intent==Intent::Pause);
+            if !t.download && t.id < 0 {
+                let id = t.id.unsigned_abs() as usize;
+                if matches!(t.intent, Intent::Run | Intent::Pause)
+                    && self.library.artists.iter().any(|c| c.id == id)
+                {
+                    self.timelines.restore(id, t.intent == Intent::Pause);
                     continue;
                 }
             }

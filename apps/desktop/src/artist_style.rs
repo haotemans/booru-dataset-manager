@@ -179,9 +179,16 @@ impl BdmApp {
         let Some(item) = self.library.artists.iter().find(|item| item.id == id) else {
             return;
         };
-        if self.library.is_query(item.id){return}
-        if ui.button("画风时间轴").clicked(){self.surface.artist_detail=true;ui.close_menu();}
-        if item.provider != SourceProvider::Danbooru {return;}
+        if self.library.is_query(item.id) {
+            return;
+        }
+        if ui.button("画风时间轴").clicked() {
+            self.surface.artist_detail = true;
+            ui.close_menu();
+        }
+        if item.provider != SourceProvider::Danbooru {
+            return;
+        }
         let panel = &mut self.artist_style;
         if tool_button(ui, "spark", "画风聚类", panel.visible).clicked() {
             panel.visible = !panel.visible;
