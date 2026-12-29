@@ -275,46 +275,39 @@ impl BdmApp {
         }
     }
 
-    pub(crate) fn confirm_review_strip(&mut self, ui: &mut egui::Ui) {
-        if self.surface.finished_review.is_empty() {
-            return;
-        }
-        let members = &self.surface.finished_review;
-        let mut ready = Vec::new();
-        let index = &self.ingest.dashboard.index;
+    /// Inspect the updated image decisions once on exit. The background
+    /// inventory totals can still represent the previous frame at this point.
+    pub(crate) fn completed_artists(&self, changed: &BTreeSet<usize>) -> BTreeSet<usize> {
+        use bdm_infrastructure::catalog::projection::inventory::{KEPT, PENDING};
+        let mut ready = BTreeSet::new();
+        let data = &self.ingest.dashboard.index.data;
         for c in self.library.gallery_cards(Page::Artist, "") {
             if self.library.is_query(c.id) {
                 continue;
             }
-            let stock = index.stock(Page::Artist, c.id);
-            if stock.kept() > 0
-                && stock.review[2] == 0
-                && self
-                    .library
-                    .gallery_scope(Page::Artist, &BTreeSet::from([c.id]))
-                    .iter()
-                    .any(|key| {
-                        index
-                            .data
-                            .links
-                            .get(key)
-                            .is_some_and(|ids| ids.iter().any(|id| members.contains(id)))
-                    })
+            let scope = self.library.gallery_scope(Page::Artist, &BTreeSet::from([c.id]));
+            let mut ids = scope.iter().filter_map(|key| data.links.get(key)).flatten();
+            if ids.clone().any(|id| changed.contains(id))
+                && ids.clone().any(|id| data.get(*id).is_some_and(|p| p.review == KEPT))
+                && ids.all(|id| data.get(*id).is_some_and(|p| p.review != PENDING))
             {
-                ready.push(c.id);
+                ready.insert(c.id);
             }
         }
+        ready
+    }
+    pub(crate) fn confirm_review_strip(&mut self, ui: &mut egui::Ui) {
+        if self.surface.finished_review.is_empty() {
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
-            ui.strong("本轮审核已结束");
-            if !ready.is_empty() {
-                ui.weak(format!("{} 位画师已审完", ready.len()));
-            }
+            ui.strong(format!("{} 位画师已审完", self.surface.finished_review.len()));
             if ui
                 .button("完成审核")
                 .on_hover_text("保存本轮结果，为已审完的画师自动聚类。待删除清单单独确认。")
                 .clicked()
             {
-                for id in ready {
+                for id in self.surface.finished_review.clone() {
                     if let Err(e) = self.timeline_queue(id) {
                         self.notify(ui.ctx(), &e);
                         return;

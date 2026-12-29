@@ -75,7 +75,7 @@ impl Entry {
             prior["sha256"].as_str()
         };
         if matches
-            && matches!(prior["text_kind"].as_str(), Some("tags" | "caption"))
+            && prior["text_kind"].as_str().and_then(full::Text::from_key).is_some()
             && source != self.source_sha256.as_deref()
             && self.requested_sha256.as_ref() != Some(&hash)
         {
@@ -168,6 +168,32 @@ pub(super) fn requested_text(
     mode: &str,
     rules: &TagRules,
 ) -> Result<(String, bool), IngestError> {
+    let kind = full::Text::from_key(mode).ok_or(IngestError::Storage)?;
+    if !matches!(kind, full::Text::Caption | full::Text::Tags) {
+        let Some(training) = annotations::checked_details(repo, m, rules)?.and_then(|d| d.training)
+        else {
+            return Ok((String::new(), false));
+        };
+        let body = match kind {
+            full::Text::Short => training.short_caption.as_deref(),
+            full::Text::Long => training.long_caption.as_deref(),
+            full::Text::Bbox if !training.instances.is_empty() => training.short_caption.as_deref(),
+            _ => None,
+        };
+        let Some(body) = body else {
+            return Ok((String::new(), false));
+        };
+        let mut names = bdm_domain::tags::normalize_media_tags(m, rules);
+        if let Some(crop) = &training.cropped_out {
+            crop.project(&mut names);
+        }
+        let mut text = crate::ai::format_caption(body, &names, "at", "plain");
+        if kind == full::Text::Bbox {
+            text.push('\n');
+            text.push_str(&training.inline_bbox_caption());
+        }
+        return Ok((text, false));
+    }
     let mut query = storage(repo.connection.prepare_cached(
         "SELECT content,state FROM text_artifacts WHERE media_id=?1 AND kind=?2 AND is_current=1",
     ))?;

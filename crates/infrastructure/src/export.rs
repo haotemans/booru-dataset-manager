@@ -67,7 +67,10 @@ pub fn run(
     cancel: &AtomicBool,
     mut report: impl FnMut(&WorkflowJob),
 ) -> Result<(), IngestError> {
-    if !destination.is_absolute() || !matches!(job.mode.as_str(), "tags" | "caption") {
+    let kind = full::Text::from_key(&job.mode).ok_or(IngestError::Storage)?;
+    if !destination.is_absolute()
+        || (job.full_artists.is_empty() && !matches!(kind, full::Text::Tags | full::Text::Caption))
+    {
         return Err(IngestError::Storage);
     }
     job.state = "running".into();

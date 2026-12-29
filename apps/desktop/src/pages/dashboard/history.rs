@@ -107,12 +107,10 @@ impl BdmApp {
             .unwrap_or(&hits[0]);
         let r = &rounds[*number];
         self.surface.round = Some(r.job);
-        let mode = if r.mode == "caption" {
-            "自然语言"
-        } else {
-            "标签"
-        };
-        let job = r.job;
+        let mode = full::Text::from_key(&r.mode)
+                    .map(full::Text::label)
+                    .unwrap_or("未知文本");
+                let job = r.job;
         let versions = r.versions.clone();
         let names: Vec<_> = found.iter().map(|&i| (i, r.artists[i].clone())).collect();
         let ids: Vec<_> = found
@@ -185,12 +183,11 @@ impl BdmApp {
                                     let (rect, _) =
                                         ui.allocate_exact_size(vec2(110., 104.), Sense::hover());
                                     let present = self.ingest.dashboard.index.data.get(n).is_some();
-                                    let known = present
-                                        && self
-                                            .ingest
-                                            .stored
-                                            .get(&n)
-                                            .is_some_and(|m| versions.get(&n) == Some(&m.sha256));
+                                    let known =
+                                        present
+                                            && self.ingest.stored.get(&n).is_some_and(|m| {
+                                                versions.get(&n) == Some(&m.sha256)
+                                            });
                                     if known && self.can_display(n) {
                                         self.paint_media(ui, rect, n)
                                     } else {

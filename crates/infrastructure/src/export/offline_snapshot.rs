@@ -70,7 +70,7 @@ impl IndexRow {
             || self.media_id <= 0
             || !valid_image_name(&format!("media_{}", self.media_id), &self.image)
             || self.image_sha256 != self.source_current_sha256
-            || !matches!(self.exported_text_kind.as_str(), "tags" | "caption")
+            || super::full::Text::from_key(&self.exported_text_kind).is_none()
         {
             return Err(problem(
                 "only final flat exports with known current text are supported",

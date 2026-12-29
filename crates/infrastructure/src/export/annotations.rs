@@ -1,5 +1,5 @@
 //! One dataset-level annotation index. No extra per-image TXT or image copies.
-use super::{atomic_write, file_sha, guard, report};
+use super::{atomic_write, file_sha, full, guard, report};
 use crate::{
     ai::AnnotationDetails, catalog::SqliteCatalog, ingest::storage, workflows::WorkflowJob,
 };
@@ -283,7 +283,7 @@ fn stage_current(
             };
             let preserved_other_kind = manifest["text_kind"]
                 .as_str()
-                .is_some_and(|kind| matches!(kind, "tags" | "caption") && kind != job.mode);
+                .is_some_and(|kind| full::Text::from_key(kind).is_some() && kind != job.mode);
             if (pending && !preserved_other_kind)
                 || source.as_str() != Some(&media.sha256)
                 || manifest

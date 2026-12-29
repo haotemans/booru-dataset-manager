@@ -854,6 +854,63 @@ fn incremental_index_replaces_changed_extensions_and_preserves_other_layouts() {
 }
 
 #[test]
+fn full_descriptions_count_only_current_text_and_preserve_identities_and_whole_boxes() {
+    use full::Text;
+    let (mut f, job, _) = export_fixture();
+    let media = f.repo.media_by_id(job.ids[0]).unwrap().unwrap();
+    let rules = f.repo.tag_rules().unwrap();
+    f.repo
+        .connection
+        .execute_batch(
+            "INSERT INTO collections(id,category,tag) VALUES(100,1,'artist');
+             INSERT INTO collection_media SELECT 100,id FROM media;",
+        )
+        .unwrap();
+    let eligible = |repo: &SqliteCatalog, kind| {
+        full::overview_for(repo, kind).unwrap().artists[0].eligible
+    };
+    let text = |repo: &SqliteCatalog, kind: Text| {
+        report::requested_text(repo, &media, kind.key(), &rules)
+            .unwrap()
+            .0
+    };
+    assert_eq!(eligible(&f.repo, Text::Caption), 1);
+    assert_eq!(eligible(&f.repo, Text::Short), 0);
+    assert!(text(&f.repo, Text::Long).is_empty());
+    let mut details = crate::ai::AnnotationDetails {
+        image_sha256: Some(media.sha256.clone()),
+        training: Some(serde_json::from_value(serde_json::json!({
+            "short_caption":"At sunset.",
+            "long_caption":"A person stands in a field at sunset.",
+            "instances":[
+                {"instance_id":"left","bbox_1000_xyxy":[0,20,450,950],"caption":"Wearing a coat."}
+            ]
+        })).unwrap()),
+        ..Default::default()
+    };
+    f.repo.save_annotation_details(media.id, &details).unwrap();
+    for kind in [Text::Short, Text::Long, Text::Bbox] {
+        assert_eq!(eligible(&f.repo, kind), 1);
+    }
+    let short = text(&f.repo, Text::Short);
+    assert!(short.contains("@artist") && short.contains("character"));
+    assert!(short.ends_with("At sunset."));
+    assert!(text(&f.repo, Text::Long).ends_with("stands in a field at sunset."));
+    assert_eq!(
+        text(&f.repo, Text::Bbox),
+        format!("{short}\n<box>0,20,450,950</box> Wearing a coat.")
+    );
+    details.training.as_mut().unwrap().instances.clear();
+    f.repo.save_annotation_details(media.id, &details).unwrap();
+    assert_eq!(eligible(&f.repo, Text::Bbox), 0);
+    assert!(text(&f.repo, Text::Bbox).is_empty());
+    details.image_sha256 = Some("0".repeat(64));
+    f.repo.save_annotation_details(media.id, &details).unwrap();
+    assert_eq!(eligible(&f.repo, Text::Short), 0);
+    assert!(report::requested_text(&f.repo, &media, "long", &rules).is_err());
+}
+
+#[test]
 fn structured_training_export_requires_current_image_and_valid_instances() {
     let (mut f, mut job, root) = export_fixture();
     let media = f.repo.media_by_id(job.ids[0]).unwrap().unwrap();

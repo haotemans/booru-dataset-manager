@@ -19,7 +19,7 @@ pub(crate) struct Dashboard {
     worker: Option<Receiver<Result<Overview, String>>>,
     dirty: bool,
     failed: bool,
-    captions: bool,
+    text: full::Text,
     footprint: bool,
 }
 
@@ -32,7 +32,7 @@ impl Dashboard {
 
     fn poll(&mut self, ctx: &egui::Context, path: Option<&Path>, library: &Library) {
         let Some(path) = path else {
-            self.data = Some(sample(library, self.captions));
+            self.data = Some(sample(library, self.text));
             return;
         };
         if let Some(rx) = &self.worker {
@@ -49,14 +49,14 @@ impl Dashboard {
         self.dirty = false;
         let (tx, rx) = mpsc::channel();
         let path = path.to_path_buf();
-        let captions = self.captions;
+        let text = self.text;
         let repaint = ctx.clone();
         let thread = std::thread::Builder::new()
             .name("dashboard-stock".into())
             .spawn(move || {
                 let result = SqliteCatalog::connect_existing(&path, true)
                     .map_err(|e| e.to_string())
-                    .and_then(|repo| full::overview(&repo, captions).map_err(|e| e.to_string()));
+                    .and_then(|repo| full::overview_for(&repo, text).map_err(|e| e.to_string()));
                 let _ = tx.send(result);
                 repaint.request_repaint();
             });
@@ -68,19 +68,16 @@ impl Dashboard {
     }
 
     fn mode(&mut self, ui: &mut Ui) {
-        let before = self.captions;
+        let before = self.text;
         egui::ComboBox::from_id_salt("overview-text")
-            .width(92.0)
-            .selected_text(if before {
-                "自然语言"
-            } else {
-                "优化标签"
-            })
+            .width(110.0)
+            .selected_text(before.label())
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.captions, false, "优化标签");
-                ui.selectable_value(&mut self.captions, true, "自然语言");
+                for text in full::Text::ALL {
+                    ui.selectable_value(&mut self.text, text, text.label());
+                }
             });
-        if before != self.captions {
+        if before != self.text {
             self.data = None;
             self.invalidate();
             ui.ctx().request_repaint();
@@ -98,7 +95,7 @@ impl Dashboard {
         })
     }
 }
-fn sample(library: &Library, captions: bool) -> Overview {
+fn sample(library: &Library, mode: full::Text) -> Overview {
     let mut overview = Overview::default();
     for a in &library.artists {
         let mut stock = ArtistStock {
@@ -112,7 +109,11 @@ fn sample(library: &Library, captions: bool) -> Overview {
         for m in library.media.iter().filter(|m| m.artist == Some(a.id)) {
             stock.total += 1;
             stock.kept += usize::from(m.keep);
-            let text = if captions { m.caption } else { m.optimized };
+            let text = match mode {
+                full::Text::Caption => m.caption,
+                full::Text::Tags => m.optimized,
+                _ => false,
+            };
             stock.eligible += usize::from(m.keep && text);
         }
         if stock.total > 0 {
@@ -623,7 +624,7 @@ impl BdmApp {
 
     fn open_full_export(&mut self) {
         self.open_action("导出");
-        self.action_mode = usize::from(!self.ingest.dashboard.captions);
+        self.action_mode = self.ingest.dashboard.text as usize;
         self.workflows.export_full = true;
         self.workflows.export_multires = false;
         self.workflows.export_folders = false;
@@ -640,11 +641,11 @@ mod tests {
         app.library.media[0].artist = None;
         app.library.media[0].character = None;
         app.workflows.export_multires = true;
-        for captions in [false, true] {
-            app.ingest.dashboard.captions = captions;
+        for (index, text) in full::Text::ALL.into_iter().enumerate() {
+            app.ingest.dashboard.text = text;
             app.open_full_export();
             assert_eq!(app.action_snapshot.len(), app.library.media.len());
-            assert_eq!(app.action_mode, usize::from(!captions));
+            assert_eq!(app.action_mode, index);
             assert!(app.workflows.export_full);
             assert!(!app.workflows.export_multires);
             assert!(app.workflows.jobs.is_empty());
@@ -660,11 +661,11 @@ mod tests {
         media.optimized = true;
         media.caption = false;
         library.media = vec![media; NEW_SIZE];
-        let stock = sample(&library, false);
+        let stock = sample(&library, full::Text::Tags);
         assert_eq!((stock.fifty, stock.ready), (1, [1, 0]));
-        assert_eq!(sample(&library, true).ready, [0, 0]);
+        assert_eq!(sample(&library, full::Text::Caption).ready, [0, 0]);
         library.media[0].keep = false;
-        let stock = sample(&library, false);
+        let stock = sample(&library, full::Text::Tags);
         assert_eq!((stock.fifty, stock.ready), (0, [0, 0]));
         assert_eq!(stock.artists[0].kept, 49);
     }

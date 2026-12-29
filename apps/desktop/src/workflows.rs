@@ -136,12 +136,13 @@ pub struct WorkflowSettings {
 
 impl BdmApp {
     fn configure_export(&self, job: &mut WorkflowJob) -> Result<(), String> {
-        job.mode = if self.action_mode == 0 {
-            "caption"
-        } else {
-            "tags"
+        let text = bdm_infrastructure::export::full::Text::ALL
+            .get(self.action_mode)
+            .ok_or("请选择有效的导出文本。")?;
+        if !self.workflows.export_full && self.action_mode > 1 {
+            return Err("该描述类型仅用于 Full 导出。".into());
         }
-        .into();
+        job.mode = text.key().into();
         let destination = std::path::Path::new(self.workflows.export_root.trim());
         if !destination.is_absolute() {
             return Err("请输入导出目录的绝对路径。".into());

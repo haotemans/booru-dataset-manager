@@ -138,9 +138,10 @@ impl BdmApp {
             if !self.review_order.iter().any(|&id| self.pending_review(id)) {
                 self.prefs.review_positions.retain(|(key, _)| *key != scope);
                 self.prefs.review_routes.retain(|r| r.scope != scope);
-                if !self.demo && !self.is_capture() && !session.undo.is_empty() {
-                    self.surface.finished_review = self.review_order.iter().copied().collect();
-                }
+            }
+            if !self.demo && !self.is_capture() && !session.undo.is_empty() {
+                let changed = session.undo.iter().map(|change| change.id).collect();
+                self.surface.finished_review = self.completed_artists(&changed);
             }
         }
     }

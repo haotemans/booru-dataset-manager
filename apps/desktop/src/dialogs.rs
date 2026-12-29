@@ -743,34 +743,48 @@ impl BdmApp {
             if kind == "导出" {
                 section(ui, "文本", "");
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    let width = (ui.available_width() - 12.0) / 2.0;
-                    if choice_card(
-                        ui,
-                        "text",
-                        "自然语言",
-                        "画面描述",
-                        self.action_mode == 0,
-                        width,
-                    )
-                    .clicked()
-                    {
-                        self.action_mode = 0;
+                if self.workflows.export_full {
+                    use bdm_infrastructure::export::full::Text;
+                    ui.horizontal_wrapped(|ui| {
+                        for kind in Text::ALL {
+                            ui.selectable_value(&mut self.action_mode, kind as usize, kind.label());
+                        }
+                    });
+                    if self.action_mode == Text::Bbox as usize {
+                        ui.weak("短描述和完整区域框一并写入 TXT，缺一项即跳过。");
+                    } else if self.action_mode > 1 {
+                        ui.weak("仅使用对应的已核验训练描述，不用普通描述补缺。");
                     }
-                    if choice_card(
-                        ui,
-                        "tag",
-                        "优化标签",
-                        "Danbooru",
-                        self.action_mode == 1,
-                        width,
-                    )
-                    .clicked()
-                    {
-                        self.action_mode = 1;
-                    }
-                });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        let width = (ui.available_width() - 12.0) / 2.0;
+                        if choice_card(
+                            ui,
+                            "text",
+                            "自然语言",
+                            "画面描述",
+                            self.action_mode == 0,
+                            width,
+                        )
+                        .clicked()
+                        {
+                            self.action_mode = 0;
+                        }
+                        if choice_card(
+                            ui,
+                            "tag",
+                            "优化标签",
+                            "Danbooru",
+                            self.action_mode == 1,
+                            width,
+                        )
+                        .clicked()
+                        {
+                            self.action_mode = 1;
+                        }
+                    });
+                }
                 ui.add_space(16.0);
             }
             if kind == "优化" {
@@ -838,6 +852,9 @@ impl BdmApp {
                     self.workflows.export_full = true;
                     self.workflows.export_multires = false;
                     self.workflows.export_folders = false;
+                }
+                if !self.workflows.export_full && self.action_mode > 1 {
+                    self.action_mode = 0;
                 }
                 if self.workflows.export_full {
                     ui.add_space(6.0);

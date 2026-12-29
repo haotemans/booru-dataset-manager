@@ -9,6 +9,51 @@ pub const NEW_SIZE: usize = 50;
 pub const OLD_SIZE: usize = 20;
 pub const TOTAL: usize = NEW * NEW_SIZE + OLD * OLD_SIZE;
 
+/// The first two choices also serve the existing regular export dialog.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Text {
+    Caption,
+    #[default]
+    Tags,
+    Short,
+    Long,
+    Bbox,
+}
+
+impl Text {
+    pub const ALL: [Self; 5] = [
+        Self::Caption,
+        Self::Tags,
+        Self::Short,
+        Self::Long,
+        Self::Bbox,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Caption => "caption",
+            Self::Tags => "tags",
+            Self::Short => "short",
+            Self::Long => "long",
+            Self::Bbox => "bbox",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Caption => "自然语言",
+            Self::Tags => "优化标签",
+            Self::Short => "短自然语言",
+            Self::Long => "长自然语言",
+            Self::Bbox => "BBox 描述",
+        }
+    }
+
+    pub fn from_key(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.key() == value)
+    }
+}
+
 mod sampling;
 use sampling::{select_new, select_old, Candidate};
 
@@ -79,11 +124,21 @@ fn pools(repo: &SqliteCatalog, job: &WorkflowJob) -> Result<Pools, IngestError> 
                AND NOT EXISTS (SELECT 1 FROM agent_reviews r
                                WHERE r.media_id=m.id AND (r.decision='recycled' OR
                                      (r.decision='reject' AND r.image_sha256=json_extract(m.metadata,'$.sha256'))))
-               AND EXISTS (SELECT 1 FROM text_artifacts t WHERE t.media_id=m.id
+               AND ((?2 IN ('tags','caption') AND EXISTS (
+                  SELECT 1 FROM text_artifacts t WHERE t.media_id=m.id
                            AND t.kind=?2 AND t.is_current=1 AND t.state='complete'
                            AND t.provenance NOT IN ('','local-normalization-v1')
-                           AND trim(t.content,char(9,10,11,12,13,32))!='')
-               AND NOT EXISTS(SELECT 1 FROM media_quality version WHERE version.media_id=m.id
+                           AND trim(t.content,char(9,10,11,12,13,32))!=''))
+               OR (?2 IN ('short','long','bbox') AND EXISTS (
+                SELECT 1 FROM media_quality q WHERE q.media_id=m.id
+                AND CASE WHEN json_valid(q.provenance) THEN
+                    json_extract(q.provenance,'$.image_sha256')=json_extract(m.metadata,'$.sha256')
+                    AND coalesce(json_array_length(q.provenance,'$.review_reasons'),0)=0
+                    AND trim(json_extract(q.provenance,CASE WHEN ?2='long' THEN '$.training.long_caption'
+                        ELSE '$.training.short_caption' END),char(9,10,11,12,13,32))<>''
+                    AND (?2<>'bbox' OR json_array_length(q.provenance,'$.training.instances')>0)
+                ELSE 0 END)))
+           AND NOT EXISTS(SELECT 1 FROM media_quality version WHERE version.media_id=m.id
                          AND json_extract(CASE WHEN json_valid(version.provenance) THEN version.provenance ELSE '{}' END,
                                   CASE WHEN ?2='tags' THEN '$.tags_image_sha256' ELSE '$.image_sha256' END)
                              <> json_extract(m.metadata,'$.sha256'))
@@ -291,6 +346,10 @@ pub struct Overview {
 /// Inventory and Full estimates come from one read snapshot. Never touch image
 /// files here. The export preview still verifies files and filtered text.
 pub fn overview(repo: &SqliteCatalog, captions: bool) -> Result<Overview, IngestError> {
+    overview_for(repo, if captions { Text::Caption } else { Text::Tags })
+}
+
+pub fn overview_for(repo: &SqliteCatalog, text: Text) -> Result<Overview, IngestError> {
     let tx = storage(repo.connection.unchecked_transaction())?;
     let job = WorkflowJob {
         ids: repo
@@ -298,7 +357,7 @@ pub fn overview(repo: &SqliteCatalog, captions: bool) -> Result<Overview, Ingest
             .into_iter()
             .map(|id| id as i64)
             .collect(),
-        mode: if captions { "caption" } else { "tags" }.into(),
+        mode: text.key().into(),
         ..Default::default()
     };
     let pools = pools(repo, &job)?;

@@ -338,6 +338,33 @@ mod tests {
     }
 
     #[test]
+    fn review_offers_only_finished_artists_before_stock_refresh() {
+        let mut app = BdmApp::from_preferences(Default::default(), false, None);
+        app.library = Library::demo();
+        app.library.queries.clear();
+        let mut raw = Inventory::default();
+        for id in 1..=5 {
+            raw.photos.push(Photo {
+                id,
+                review: if id == 5 { KEPT } else { PENDING },
+                ..Default::default()
+            });
+        }
+        raw.links.insert(1, vec![1, 2]);
+        raw.links.insert(2, vec![3, 4]);
+        raw.links.insert(3, vec![5]);
+        app.ingest.dashboard.index.install(raw, &app.library, false);
+        let changed = BTreeSet::from([1, 2, 3]);
+        app.ingest.dashboard.index.update_review(1, true, false);
+        app.ingest.dashboard.index.update_review(3, true, false);
+        assert!(app.completed_artists(&changed).is_empty());
+        app.ingest.dashboard.index.update_review(2, false, true);
+        assert_eq!(app.completed_artists(&changed), BTreeSet::from([1]));
+        app.ingest.dashboard.index.update_review(1, false, true);
+        assert!(app.completed_artists(&changed).is_empty());
+    }
+
+    #[test]
     fn thresholds_count_kept_distinct_members_for_both_pages() {
         let mut lib = Library::demo();
         lib.artists[1].tag = lib.artists[0].tag.clone();
