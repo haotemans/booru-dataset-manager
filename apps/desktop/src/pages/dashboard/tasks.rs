@@ -36,6 +36,32 @@ fn mixed_review_is_visible_in_both_tabs_but_once_on_the_dashboard() {
     assert_eq!(app.current_tasks().0, [1, 0, 0]);
 }
 
+#[test]
+fn task_filters_and_actions_stay_in_the_viewport() {
+    let ctx = egui::Context::default();
+    crate::theme::setup(&ctx);
+    let mut app = BdmApp::from_preferences(Default::default(), true, None);
+    app.open_tasks(0);
+    app.surface.agent_index.capture_sample();
+    app.surface.agent_index.rows[0].batch.label = "blue_archive".repeat(20);
+    for width in [440.0, 590.0, 820.0, 1176.0] {
+        for query in ["", "blue_archive"] {
+            app.surface.task_query = query.into();
+            let output = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(width);
+                    let right = ui.max_rect().right();
+                    app.tasks_page(ui);
+                    assert!(ui.min_rect().right() <= right + 1.0, "{width} {query}");
+                });
+            });
+            assert!(output.shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "查看")
+            }));
+        }
+    }
+}
+
 fn agent_owner(row: &TaskSummary) -> &'static str {
     if row.batch.handoff_pending.is_some() {
         "交接中"
@@ -98,12 +124,13 @@ fn agent_task_row(ui: &mut Ui, row: &TaskSummary, title: &str, pending: bool) ->
             let count = format!("{} / {}", row.completed, row.total);
             let tip = format!("处理中 {} 张，需检查 {} 张", row.active, row.review);
             ui.colored_label(INK, count).on_hover_text(tip);
-            if batch.live() && row.completed > 0 && ui.available_width() > 60.0 {
+            let free = ui.available_rect_before_wrap().width();
+            if batch.live() && row.completed > 0 && free > 60.0 {
                 let ratio = row.completed as f32 / row.total as f32;
                 ui.add(
                     egui::ProgressBar::new(ratio)
                         .desired_height(5.0)
-                        .desired_width(ui.available_width().min(180.0))
+                        .desired_width(free.min(180.0))
                         .fill(ACCENT),
                 );
             }
@@ -539,7 +566,7 @@ impl BdmApp {
                 self.surface.agent_index.refresh();
                 ui.ctx().request_repaint();
             }
-            if ui.available_width() > 240.0 {
+            if ui.available_rect_before_wrap().width() > 240.0 {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     self.task_tools(ui);
                 });
@@ -561,8 +588,10 @@ impl BdmApp {
                 ui.selectable_value(&mut self.surface.tasks_tab, i, label);
             }
             let filtered = self.surface.task_type != 0 || !self.surface.task_query.is_empty();
-            let space = if filtered { 368.0 } else { 304.0 };
-            ui.add_space((ui.available_width() - space).max(0.0));
+            // A wrapping row reports its full width even after the tabs were drawn.
+            // Using it for the spacer widens the parent and clips all row actions.
+            let space = if filtered { 376.0 } else { 312.0 };
+            ui.add_space((ui.available_rect_before_wrap().width() - space).max(0.0));
             let categories = ["全部任务", "下载", "标注", "去重", "导出", "Agent", "画风"];
             egui::ComboBox::from_id_salt("task_type")
                 .width(88.)
