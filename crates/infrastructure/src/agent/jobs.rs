@@ -52,7 +52,9 @@ CREATE TABLE IF NOT EXISTS agent_vision_reservations(
 CREATE TABLE IF NOT EXISTS agent_claims(request_id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,response TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS desktop_edit_guard(media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,owner TEXT NOT NULL,expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS agent_handoffs(job_id INTEGER PRIMARY KEY REFERENCES agent_jobs(id), human INTEGER NOT NULL CHECK(human IN (0,1)));
-CREATE TABLE IF NOT EXISTS agent_handoff_wait(job_id INTEGER PRIMARY KEY REFERENCES agent_jobs(id), human INTEGER NOT NULL CHECK(human IN (0,1)));
+CREATE TABLE IF NOT EXISTS agent_handoff_wait(
+ job_id INTEGER PRIMARY KEY REFERENCES agent_jobs(id), human INTEGER NOT NULL CHECK(human IN (0,1)),
+ finish_inflight INTEGER NOT NULL DEFAULT 0 CHECK(finish_inflight IN (0,1)));
 CREATE TABLE IF NOT EXISTS agent_daemon(id INTEGER PRIMARY KEY CHECK(id=1),pid INTEGER,heartbeat INTEGER NOT NULL DEFAULT 0,stop INTEGER NOT NULL DEFAULT 0);
 ";
 pub(super) fn now() -> i64 {
@@ -731,6 +733,13 @@ pub fn control(
     ))?;
     let control: JobAction = serde_json::from_value(json!(action))
         .map_err(|_| error("invalid_action", "pause, resume, cancel or retry"))?;
+    let finish = input["finish_inflight"] == true;
+    if finish && action != "handoff_human" {
+        return Err(error(
+            "invalid_arguments",
+            "finish_inflight requires an explicit human handoff",
+        ));
+    }
     if matches!(control, JobAction::Resume | JobAction::Retry) {
         let raw: Option<String> = storage(tx.query_row(
             "SELECT json_extract(options,'$.dataset') FROM agent_jobs WHERE id=?1",
@@ -771,7 +780,7 @@ pub fn control(
                     "Handoff currently supports curation jobs only",
                 ));
             }
-            handoff::request(&tx, id, action == "handoff_human")?;
+            handoff::request(&tx, id, action == "handoff_human", finish)?;
         }
 
         JobAction::Pause | JobAction::Cancel => {

@@ -28,9 +28,8 @@ pub(in crate::agent) fn target(db: &Connection, id: i64) -> Result<Option<bool>,
     )
 }
 
-/// A handoff stops new work. An already dispatched bridge response still owns
-/// its original lease until the receipt is saved. In particular both children
-/// of a joint response must be allowed to finish under that same dispatch.
+/// Manual handoff fences automatic writes by default. An explicit opt-in may
+/// drain the original reply, including both children of a joint assessment.
 pub(super) fn allows_work(
     db: &Connection,
     job: i64,
@@ -48,6 +47,7 @@ pub(super) fn allows_work(
                WHERE r.work_id=w.id AND r.request_id=a.request_id AND r.state='bundle')
              FROM agent_work w JOIN agent_vision_attempts a
              ON a.job_id=w.job_id AND a.work_id=w.id AND a.generation=w.generation
+             JOIN agent_handoff_wait h ON h.job_id=w.job_id AND h.finish_inflight=1 AND h.human=1
              WHERE w.job_id=?1 AND w.id=?2 AND w.generation=?3
              AND w.owner='bdm-vision-run' AND a.state='sent'",
             params![job, work, generation],
@@ -88,15 +88,20 @@ fn clear(tx: &Transaction<'_>, id: i64) -> Result<(), IngestError> {
     Ok(())
 }
 
-pub(super) fn request(tx: &Transaction<'_>, id: i64, human: bool) -> Result<(), IngestError> {
+pub(super) fn request(
+    tx: &Transaction<'_>,
+    id: i64,
+    human: bool,
+    finish: bool,
+) -> Result<(), IngestError> {
     // Desktop controls may open an older catalog without starting the daemon.
     storage(tx.execute_batch(super::SCHEMA))?;
     if human_turn(tx, id)? == human || target(tx, id)?.is_some() {
         return Ok(());
     }
     storage(tx.execute(
-        "INSERT INTO agent_handoff_wait(job_id,human) VALUES(?1,?2)",
-        params![id, human],
+        "INSERT INTO agent_handoff_wait(job_id,human,finish_inflight) VALUES(?1,?2,?3)",
+        params![id, human, finish],
     ))?;
     event(tx, id, human, "agent_handoff_requested")?;
     settle(tx, id)
@@ -224,7 +229,7 @@ mod tests {
             params![job, work, generation],
         )
         .unwrap();
-        let action = json!({"job_id":job,"action":"handoff_human"});
+        let action = json!({"job_id":job,"action":"handoff_human","finish_inflight":true});
         ok(&s, "job_control", action);
         assert_eq!(target(db, job).unwrap(), Some(true));
         let allowed = |action, request| {

@@ -118,7 +118,7 @@ class PortableBatchTests(unittest.TestCase):
         with closing(sqlite3.connect(self.catalog)) as db, db:
             for sql in V3_LOCAL_TABLES.values():
                 db.execute(sql)
-            db.execute("INSERT INTO agent_handoff_wait VALUES (9, 0)")
+            db.execute("INSERT INTO agent_handoff_wait VALUES (9, 0, 0)")
             db.execute("INSERT INTO agent_vision_limits VALUES (9,2,4,100),(10,3,7,900)")
             db.execute("INSERT INTO agent_vision_attempts VALUES("
                        "'proof',9,22,3,'final','test','caption','v1',10,0,0,0,'accepted',?)",

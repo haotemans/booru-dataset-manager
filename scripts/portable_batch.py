@@ -56,7 +56,8 @@ V3_LOCAL_TABLES = {
     "desktop_repair_cursor": """CREATE TABLE desktop_repair_cursor (
         id INTEGER PRIMARY KEY CHECK(id=1), audit_id INTEGER NOT NULL CHECK(audit_id>=0))""",
     "agent_handoff_wait": """CREATE TABLE agent_handoff_wait(
-        job_id INTEGER PRIMARY KEY REFERENCES agent_jobs(id), human INTEGER NOT NULL CHECK(human IN (0,1)))""",
+        job_id INTEGER PRIMARY KEY REFERENCES agent_jobs(id), human INTEGER NOT NULL CHECK(human IN (0,1)),
+        finish_inflight INTEGER NOT NULL DEFAULT 0 CHECK(finish_inflight IN (0,1)))""",
     "agent_vision_limits": """CREATE TABLE agent_vision_limits(
         job_id INTEGER PRIMARY KEY REFERENCES agent_jobs(id), revision INTEGER NOT NULL,
         calls INTEGER CHECK(calls>=0), microusd INTEGER CHECK(microusd>=0))""",

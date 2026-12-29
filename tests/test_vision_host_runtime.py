@@ -80,7 +80,7 @@ class HostRuntime(unittest.TestCase):
         job = dict(job_id=self.config["job_id"])
 
         def infer(policy, frame, image):
-            result = self.cli("job_control", dict(job, action="handoff_human"))
+            result = self.cli("job_control", dict(job, action="handoff_human", finish_inflight=True))
             self.assertEqual(result["handoff_pending"], "human")
             during = self.cli("job_status", job)
             self.assertEqual((during["handoff"], during["handoff_pending"]), ("agent", "human"))

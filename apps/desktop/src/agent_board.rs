@@ -609,6 +609,7 @@ impl BdmApp {
         }
         ui.add_space(6.0);
         let mut action = None;
+        let mut finish_inflight = false;
         let mut budget_update = None;
         let mut manual_open = None;
         let mut selection = board.pinned;
@@ -693,7 +694,20 @@ impl BdmApp {
                                 }
                             } else {
                                 ui.colored_label(MUTED, "当前：Agent");
-                                if ui.add_enabled(live && board.manual.is_none(), egui::Button::new("我来继续")).on_disabled_hover_text("请先归还当前人工审核。").clicked() {
+                                if batch.billing.in_flight > 0 && live && board.manual.is_none() {
+                                    ui.menu_button("我来继续", |ui| {
+                                        ui.weak(format!("还有 {} 个请求在等回执", batch.billing.in_flight));
+                                        if ui.button("接手，不自动保存返回结果").clicked() {
+                                            action = Some((Some(job), batch.key, "handoff_human"));
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("等已发出的结果保存后接手").clicked() {
+                                            finish_inflight = true;
+                                            action = Some((Some(job), batch.key, "handoff_human"));
+                                            ui.close_menu();
+                                        }
+                                    });
+                                } else if ui.add_enabled(live && board.manual.is_none(), egui::Button::new("我来继续")).on_disabled_hover_text("请先归还当前人工审核。").clicked() {
                                     action = Some((Some(job), batch.key, "handoff_human"));
                                 }
                             }
@@ -985,7 +999,8 @@ impl BdmApp {
                     return Ok(false);
                 }
                 let outcome = if let Some(job) = job {
-                    jobs::control_id(&mut repo, verb, job)
+                    let args = serde_json::json!({"job_id":job,"finish_inflight":finish_inflight});
+                    jobs::control(&mut repo, verb, &args)
                 } else {
                     jobs::control_download(&mut repo, id, verb)
                 }

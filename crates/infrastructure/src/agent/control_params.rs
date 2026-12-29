@@ -314,6 +314,10 @@ pub enum JobAction {
 pub struct JobControlArgs {
     pub job_id: i64,
     pub action: JobAction,
+    /// Only for handoff_human. Allow existing vision-run replies to finish
+    /// before transferring the turn. Never issues a new request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub finish_inflight: bool,
 }
 #[derive(Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
