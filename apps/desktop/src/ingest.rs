@@ -269,7 +269,10 @@ impl BdmApp {
     }
 
     pub fn paint_media(&mut self, ui: &egui::Ui, rect: egui::Rect, id: usize) {
-        if !self.can_display(id) { ui.painter().rect_filled(rect,7.0,BG);return; }
+        if !self.can_display(id) {
+            ui.painter().rect_filled(rect, 7.0, BG);
+            return;
+        }
         if !ui.is_rect_visible(rect) {
             return;
         }
@@ -735,8 +738,12 @@ impl BdmApp {
     }
 
     /// `master_only` runs this one download without keeping the full originals.
-    pub(crate) fn download_label(&self)->&'static str{
-        if self.ingest_active() {"加入队列"}else{"下载"}
+    pub(crate) fn download_label(&self) -> &'static str {
+        if self.ingest_active() {
+            "加入队列"
+        } else {
+            "下载"
+        }
     }
 
     pub(crate) fn start_download(&mut self, ctx: &egui::Context, master_only: bool, minimum: u32) {
@@ -749,25 +756,25 @@ impl BdmApp {
         }
     }
 
-    pub(crate) fn cancel_batch_button(&self,ui:&mut egui::Ui){
-                if let Some(cancel) = &self.ingest.cancel {
-                    let requested = cancel.load(Ordering::Relaxed);
-                    let label = if requested {
-                        "取消中"
-                    } else {
-                        "取消本批"
-                    };
-                    if ui
-                        .add_enabled(
-                            !requested && !self.demo && !self.is_capture(),
-                            egui::Button::new(label).small(),
-                        )
-                        .on_hover_text("停止本批桌面下载，保留已入库的图片；不影响 Agent 任务。")
-                        .clicked()
-                    {
-                        cancel.store(true, Ordering::Relaxed);
-                    }
-                }
+    pub(crate) fn cancel_batch_button(&self, ui: &mut egui::Ui) {
+        if let Some(cancel) = &self.ingest.cancel {
+            let requested = cancel.load(Ordering::Relaxed);
+            let label = if requested {
+                "取消中"
+            } else {
+                "取消本批"
+            };
+            if ui
+                .add_enabled(
+                    !requested && !self.demo && !self.is_capture(),
+                    egui::Button::new(label).small(),
+                )
+                .on_hover_text("停止本批桌面下载，保留已入库的图片；不影响 Agent 任务。")
+                .clicked()
+            {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
     }
 
     pub fn ingestion_status(&mut self, ui: &mut egui::Ui) {
@@ -804,10 +811,16 @@ impl BdmApp {
             .ingest
             .jobs
             .iter()
-            .filter(|job| !job.dismissed && job.state != "completed" && self.task_matches("download",&job.tag,&job.state))
+            .filter(|job| {
+                !job.dismissed
+                    && job.state != "completed"
+                    && self.task_matches("download", &job.tag, &job.state)
+            })
             .cloned()
             .collect();
-        if jobs.is_empty() && (!self.ingest_active() || !self.task_matches("download","","running")) {
+        if jobs.is_empty()
+            && (!self.ingest_active() || !self.task_matches("download", "", "running"))
+        {
             return;
         }
         egui::Frame::none().show(ui, |ui| {

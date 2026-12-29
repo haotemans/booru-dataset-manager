@@ -49,10 +49,11 @@ impl Filter {
         app.source_filter = self.source;
         app.minimum_only = self.minimum;
         app.sort = self.sort;
-        app.surface.extra=self.extra;
+        app.surface.extra = self.extra;
     }
     pub(crate) fn valid(&self) -> bool {
-        self.extra.valid() && self.review < STATES.len()
+        self.extra.valid()
+            && self.review < STATES.len()
             && self.source < SOURCES.len()
             && self.sort < SORTS.len()
             && self.query.len() <= 512
@@ -74,8 +75,10 @@ impl Filter {
         if self.sort != 0 || parts.is_empty() {
             parts.push(SORTS[self.sort]);
         }
-        let mut result=parts.join(" · ");
-        if self.extra.count()>0 { result.push_str(&format!(" · {} 条件",self.extra.count())); }
+        let mut result = parts.join(" · ");
+        if self.extra.count() > 0 {
+            result.push_str(&format!(" · {} 条件", self.extra.count()));
+        }
         result
     }
 }
@@ -141,8 +144,10 @@ impl Browse {
         }
     }
     pub(crate) fn clear_selections(&mut self) {
-        self.range=None;
-        for view in &mut self.parked {view.selection.clear();}
+        self.range = None;
+        for view in &mut self.parked {
+            view.selection.clear();
+        }
     }
 
     pub(crate) fn clear_range(&mut self) {
@@ -167,24 +172,32 @@ impl BdmApp {
         }
     }
 
-    fn artist_filter_key(&self)->Option<u64>{
-        if self.prefs.page!=Page::Artist || self.demo || self.is_capture() {return None}
-        let c=self.library.artists.iter().find(|a|Some(a.id)==self.context)?;
-        Some(egui::Id::new((&self.catalog.path,c.provider.key()=="pixiv",&c.tag)).value())
+    fn artist_filter_key(&self) -> Option<u64> {
+        if self.prefs.page != Page::Artist || self.demo || self.is_capture() {
+            return None;
+        }
+        let c = self
+            .library
+            .artists
+            .iter()
+            .find(|a| Some(a.id) == self.context)?;
+        Some(egui::Id::new((&self.catalog.path, c.provider.key() == "pixiv", &c.tag)).value())
     }
 
-    pub(crate) fn remember_artist_filter(&mut self){
+    pub(crate) fn remember_artist_filter(&mut self) {
         if self.gallery && !self.browse.transient {
-            if let Some(key)=self.artist_filter_key(){
-                let filter=Filter::current(self);
-                if filter.valid() {self.prefs.artist_filters.insert(key,filter);}
+            if let Some(key) = self.artist_filter_key() {
+                let filter = Filter::current(self);
+                if filter.valid() {
+                    self.prefs.artist_filters.insert(key, filter);
+                }
             }
         }
     }
 
     pub(crate) fn park_browse(&mut self) {
         self.remember_artist_filter();
-        let filter=Filter::current(self);
+        let filter = Filter::current(self);
         self.surface.leave_gallery();
         self.browse.clear_range();
         let transient = std::mem::take(&mut self.browse.transient);
@@ -210,8 +223,8 @@ impl BdmApp {
     pub(crate) fn resume_browse(&mut self) {
         self.browse.transient = false;
         self.surface.leave_gallery();
-        self.sort=0;
-        self.surface.extra=Default::default();
+        self.sort = 0;
+        self.surface.extra = Default::default();
         let scope = (self.prefs.page, self.context);
         self.browse.scroll = 0.0;
         self.browse.restore_scroll = Some(0.0);
@@ -221,7 +234,10 @@ impl BdmApp {
             self.page_number = view.page;
             self.selected_media = view.selection;
             self.browse.restore_scroll = Some(view.scroll);
-        }else if let Some(saved)=self.artist_filter_key().and_then(|key|self.prefs.artist_filters.get(&key).cloned()){
+        } else if let Some(saved) = self
+            .artist_filter_key()
+            .and_then(|key| self.prefs.artist_filters.get(&key).cloned())
+        {
             saved.apply(self);
         }
     }

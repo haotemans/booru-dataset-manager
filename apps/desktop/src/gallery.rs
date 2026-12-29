@@ -3,11 +3,11 @@ use eframe::egui::{self, vec2, RichText, Sense, Stroke};
 use std::collections::BTreeSet;
 
 pub(crate) mod browse;
-pub(crate) mod inventory;
-pub(crate) mod surface;
 pub(crate) mod datasets;
+pub(crate) mod inventory;
 pub(crate) mod paged;
 pub(crate) mod selection;
+pub(crate) mod surface;
 mod thumbnail_zoom;
 
 // A repaint needs geometry, an ID and a review mark, not owned tag strings.
@@ -112,24 +112,36 @@ impl BdmApp {
         {
             self.cancel_collection_selection();
         }
-        if matches!(self.prefs.page,Page::Artist|Page::Character){
+        if matches!(self.prefs.page, Page::Artist | Page::Character) {
             self.stock_toolbar(ui);
-        }else{
-            ui.horizontal_wrapped(|ui|{
-                if search(ui,&mut self.query,"搜索标签合集",240.).changed(){self.page_number=0;}
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                if search(ui, &mut self.query, "搜索标签合集", 240.).changed() {
+                    self.page_number = 0;
+                }
                 self.action_buttons(ui);
             });
         }
         self.training_panel(ui);
-        let query=collection_search_key(&self.query);
-        let collections=self.stock_cards(&query);
+        let query = collection_search_key(&self.query);
+        let collections = self.stock_cards(&query);
         let total = collections.len();
         let pages = total.div_ceil(self.prefs.page_size).max(1);
         self.page_number = self.page_number.min(pages - 1);
         ui.horizontal(|ui| {
-            ui.colored_label(MUTED, format!("{total} 个{}",self.prefs.page.title()));
-            if self.surface.threshold!=0 && ui.link(format!("已保留 ≥{} 张 ×",self.surface.threshold)).clicked(){self.surface.threshold=0;self.page_number=0;}
-            if self.surface.stock_filter!=0 && ui.link("清除筛选 ×").clicked(){self.surface.stock_filter=0;self.page_number=0;}
+            ui.colored_label(MUTED, format!("{total} 个{}", self.prefs.page.title()));
+            if self.surface.threshold != 0
+                && ui
+                    .link(format!("已保留 ≥{} 张 ×", self.surface.threshold))
+                    .clicked()
+            {
+                self.surface.threshold = 0;
+                self.page_number = 0;
+            }
+            if self.surface.stock_filter != 0 && ui.link("清除筛选 ×").clicked() {
+                self.surface.stock_filter = 0;
+                self.page_number = 0;
+            }
             if !self.selected.is_empty() {
                 ui.colored_label(ACCENT, format!("已选 {}", self.selected.len()));
                 if !self.collection_delete_mode
@@ -180,21 +192,40 @@ impl BdmApp {
                 });
             });
         } else {
-            let gap=12.0;
-            let cols=((ui.available_width()+gap)/((ui.available_width()/5.).clamp(164.,218.))).floor().max(1.) as usize;
+            let gap = 12.0;
+            let cols = ((ui.available_width() + gap)
+                / ((ui.available_width() / 5.).clamp(164., 218.)))
+            .floor()
+            .max(1.) as usize;
             let width = (ui.available_width() - gap * (cols - 1) as f32) / cols as f32;
             let visible: Vec<_> = collections
                 .into_iter()
                 .skip(self.page_number * self.prefs.page_size)
                 .take(self.prefs.page_size)
                 .collect();
-            let ready=self.ingest.dashboard.index.ready;
-            let covers=visible.iter().filter_map(|c| {
-                let stock=self.ingest.dashboard.index.stock(self.prefs.page,c.id);
-                if self.sfw {stock.safe_cover}else{stock.cover}
-            }).collect::<Vec<_>>();
-            let load=if ready {self.cache_rows(&covers)}else if self.sfw{Ok(())}else{self.collection_window(&visible.iter().map(|c|c.id).collect::<Vec<_>>())};
-            if let Err(error)=load{ ui.colored_label(DANGER,error);return; }
+            let ready = self.ingest.dashboard.index.ready;
+            let covers = visible
+                .iter()
+                .filter_map(|c| {
+                    let stock = self.ingest.dashboard.index.stock(self.prefs.page, c.id);
+                    if self.sfw {
+                        stock.safe_cover
+                    } else {
+                        stock.cover
+                    }
+                })
+                .collect::<Vec<_>>();
+            let load = if ready {
+                self.cache_rows(&covers)
+            } else if self.sfw {
+                Ok(())
+            } else {
+                self.collection_window(&visible.iter().map(|c| c.id).collect::<Vec<_>>())
+            };
+            if let Err(error) = load {
+                ui.colored_label(DANGER, error);
+                return;
+            }
             for row in visible.chunks(cols) {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
@@ -443,8 +474,8 @@ impl BdmApp {
     }
 
     pub fn filtered_media(&self) -> Vec<&Media> {
-        if let Some(ids)=self.installed_gallery_ids(){
-            return ids.iter().filter_map(|&id|self.review_media(id)).collect()
+        if let Some(ids) = self.installed_gallery_ids() {
+            return ids.iter().filter_map(|&id| self.review_media(id)).collect();
         }
         self.filtered_media_with_scope().1
     }
@@ -548,12 +579,11 @@ impl BdmApp {
     }
 
     #[cfg(test)]
-    fn media_card(&mut self,ui:&mut egui::Ui,m:&GalleryCard,width:f32,height:f32)->bool{
-        let (rect,_)=ui.allocate_exact_size(vec2(width,height),Sense::hover());
-        self.thumbnail_card(ui,m,rect);
+    fn media_card(&mut self, ui: &mut egui::Ui, m: &GalleryCard, width: f32, height: f32) -> bool {
+        let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        self.thumbnail_card(ui, m, rect);
         ui.is_rect_visible(rect)
     }
-
 }
 
 #[cfg(test)]

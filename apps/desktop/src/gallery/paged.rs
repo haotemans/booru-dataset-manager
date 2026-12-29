@@ -290,6 +290,7 @@ impl Pages {
         Ok(pages)
     }
 
+    #[cfg(test)]
     pub(crate) fn coverage(&self) -> [usize; 4] {
         [
             self.active.len(),
@@ -299,6 +300,7 @@ impl Pages {
         ]
     }
 
+    #[cfg(test)]
     pub(crate) fn pending_count(&self) -> usize {
         self.pending_total
     }
@@ -602,7 +604,11 @@ impl BdmApp {
                 .split_whitespace()
                 .map(str::to_lowercase)
                 .collect(),
-            review: if self.review_filter<=7{self.review_filter}else{0},
+            review: if self.review_filter <= 7 {
+                self.review_filter
+            } else {
+                0
+            },
             minimum: self.minimum_only,
             area: self.sort == 2,
             rating: self.sort == 3,
@@ -676,8 +682,12 @@ impl BdmApp {
     /// Never let an incidental extra cached page expand a quality review.
     pub(crate) fn displayed_ids(&self) -> Option<Vec<usize>> {
         let p = self.ingest.pages.as_ref()?;
-        if self.installed_gallery_ids().is_some(){
-            return Some(if self.prefs.gallery_paged {self.surface.page.clone()}else{self.surface.visible.clone()});
+        if self.installed_gallery_ids().is_some() {
+            return Some(if self.prefs.gallery_paged {
+                self.surface.page.clone()
+            } else {
+                self.surface.visible.clone()
+            });
         }
         let size = self.prefs.page_size.clamp(1, 100);
         if !self.gallery {
@@ -700,8 +710,8 @@ impl BdmApp {
     /// The toolbar adds the exact installed result to the current selection.
     /// Never resolve a pending filter against the unfiltered directory.
     pub(super) fn select_gallery_results(&mut self) {
-        if let Some(results)=self.installed_gallery_ids(){
-            let mut sorted=results.to_vec();
+        if let Some(results) = self.installed_gallery_ids() {
+            let mut sorted = results.to_vec();
             sorted.sort_unstable();
             self.selected_media.include_directory(Arc::new(sorted));
             return;
@@ -730,7 +740,9 @@ impl BdmApp {
     }
 
     pub(crate) fn ordered_gallery_ids(&self) -> Vec<usize> {
-        if let Some(ids)=self.installed_gallery_ids(){return ids.to_vec()}
+        if let Some(ids) = self.installed_gallery_ids() {
+            return ids.to_vec();
+        }
         if let Some(pages) = &self.ingest.pages {
             if self.gallery {
                 pages.ordered(self.sort == 1)
@@ -764,10 +776,11 @@ impl BdmApp {
         if ui.button("定位").clicked()
             || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
         {
-            let id=p.jump.trim().parse::<usize>().ok();
-            if let Some(id)=id.filter(|v|self.surface.ids().is_some_and(|ids|ids.contains(v))){
-                self.surface.desired=Some(id);
-                ui.close_menu(); ui.ctx().request_repaint();
+            let id = p.jump.trim().parse::<usize>().ok();
+            if let Some(id) = id.filter(|v| self.surface.ids().is_some_and(|ids| ids.contains(v))) {
+                self.surface.desired = Some(id);
+                ui.close_menu();
+                ui.ctx().request_repaint();
             } else {
                 self.notify(ui.ctx(), "当前结果中没有该 ID。");
             }

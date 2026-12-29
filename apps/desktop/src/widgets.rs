@@ -500,6 +500,14 @@ pub fn icon(ui: &Ui, rect: Rect, kind: &str, color: Color32) {
         p.line_segment([at(a.0, a.1), at(b.0, b.1)], Stroke::new(1.6_f32, color));
     };
     match kind {
+        "folder" => {
+            line((0.08, 0.24), (0.40, 0.24));
+            line((0.40, 0.24), (0.51, 0.36));
+            line((0.51, 0.36), (0.92, 0.36));
+            line((0.92, 0.36), (0.92, 0.83));
+            line((0.92, 0.83), (0.08, 0.83));
+            line((0.08, 0.83), (0.08, 0.24));
+        }
         "info" => {
             p.circle_stroke(
                 at(0.5, 0.5),

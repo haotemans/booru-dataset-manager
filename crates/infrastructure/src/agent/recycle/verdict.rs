@@ -121,26 +121,59 @@ impl SqliteCatalog {
             &self.connection,
             TransactionBehavior::Immediate,
         ))?;
-        let result=self.review_in_transaction(&tx,id,displayed_sha,was_kept,was_rejected,Some(keep))?;
+        let result =
+            self.review_in_transaction(&tx, id, displayed_sha, was_kept, was_rejected, Some(keep))?;
         storage(tx.commit())?;
         Ok(result)
     }
 
     /// One atomic verdict and one receipt set. No image is moved or unlinked.
-    pub fn batch_desktop_review(&self, ids:&[(usize,u64,bool,bool)], decision:Option<bool>) ->Result<Vec<DesktopDecision>>{
-        let _guard=self.media_lock.lock().map_err(|_|bdm_ports::IngestError::Storage)?;
-        let tx=storage(Transaction::new_unchecked(&self.connection,TransactionBehavior::Immediate))?;
-        let mut receipts=Vec::with_capacity(ids.len());
-        for &(key,stamp,keep,rejected) in ids{
-            let id=key as i64;
-            let current=read(&tx,id)?;
-            if current.sha.get(..16).and_then(|s|u64::from_str_radix(s,16).ok())!=Some(stamp) {return Err(conflict())}
-            receipts.push(self.review_in_transaction(&tx,id,&current.sha,keep,rejected,decision)?);
+    pub fn batch_desktop_review(
+        &self,
+        ids: &[(usize, u64, bool, bool)],
+        decision: Option<bool>,
+    ) -> Result<Vec<DesktopDecision>> {
+        let _guard = self
+            .media_lock
+            .lock()
+            .map_err(|_| bdm_ports::IngestError::Storage)?;
+        let tx = storage(Transaction::new_unchecked(
+            &self.connection,
+            TransactionBehavior::Immediate,
+        ))?;
+        let mut receipts = Vec::with_capacity(ids.len());
+        for &(key, stamp, keep, rejected) in ids {
+            let id = key as i64;
+            let current = read(&tx, id)?;
+            if current
+                .sha
+                .get(..16)
+                .and_then(|s| u64::from_str_radix(s, 16).ok())
+                != Some(stamp)
+            {
+                return Err(conflict());
+            }
+            receipts.push(self.review_in_transaction(
+                &tx,
+                id,
+                &current.sha,
+                keep,
+                rejected,
+                decision,
+            )?);
         }
         storage(tx.commit())?;
         Ok(receipts)
     }
-    fn review_in_transaction(&self,tx:&Transaction<'_>,id:i64,displayed_sha:&str,was_kept:bool,was_rejected:bool,decision:Option<bool>)->Result<DesktopDecision>{
+    fn review_in_transaction(
+        &self,
+        tx: &Transaction<'_>,
+        id: i64,
+        displayed_sha: &str,
+        was_kept: bool,
+        was_rejected: bool,
+        decision: Option<bool>,
+    ) -> Result<DesktopDecision> {
         let before = read(tx, id)?;
         if before.sha != displayed_sha
             || before.keep != was_kept
@@ -148,12 +181,16 @@ impl SqliteCatalog {
         {
             return Err(conflict());
         }
-        let Some(keep)=decision else{
-            super::check_scope(tx,&[id],false,true)?;
-            storage(tx.execute("UPDATE media SET keep=0 WHERE id=?1",[id]))?;
+        let Some(keep) = decision else {
+            super::check_scope(tx, &[id], false, true)?;
+            storage(tx.execute("UPDATE media SET keep=0 WHERE id=?1", [id]))?;
             storage(tx.execute("DELETE FROM agent_reviews WHERE media_id=?1 AND image_sha256=?2 AND decision IN ('keep','reject')",params![id,displayed_sha]))?;
-            self.audit("desktop_review_reset",&id.to_string())?;
-            return Ok(DesktopDecision{id,before,after:read(tx,id)?});
+            self.audit("desktop_review_reset", &id.to_string())?;
+            return Ok(DesktopDecision {
+                id,
+                before,
+                after: read(tx, id)?,
+            });
         };
         if !keep {
             super::jobs::defer_rejected(tx, id)?;
@@ -204,18 +241,26 @@ impl SqliteCatalog {
             &self.connection,
             TransactionBehavior::Immediate,
         ))?;
-        self.restore_receipt(&tx,change)?;
+        self.restore_receipt(&tx, change)?;
         storage(tx.commit())
     }
 
-    pub fn undo_desktop_batch(&self,changes:&[DesktopDecision])->Result<()>{
-        let _guard=self.media_lock.lock().map_err(|_|bdm_ports::IngestError::Storage)?;
-        let tx=storage(Transaction::new_unchecked(&self.connection,TransactionBehavior::Immediate))?;
-        for change in changes.iter().rev(){self.restore_receipt(&tx,change)?;}
+    pub fn undo_desktop_batch(&self, changes: &[DesktopDecision]) -> Result<()> {
+        let _guard = self
+            .media_lock
+            .lock()
+            .map_err(|_| bdm_ports::IngestError::Storage)?;
+        let tx = storage(Transaction::new_unchecked(
+            &self.connection,
+            TransactionBehavior::Immediate,
+        ))?;
+        for change in changes.iter().rev() {
+            self.restore_receipt(&tx, change)?;
+        }
         storage(tx.commit())
     }
 
-    fn restore_receipt(&self,tx:&Transaction<'_>,change:&DesktopDecision)->Result<()>{
+    fn restore_receipt(&self, tx: &Transaction<'_>, change: &DesktopDecision) -> Result<()> {
         let id = change.id;
         if read(tx, id)? != change.after {
             return Err(conflict());

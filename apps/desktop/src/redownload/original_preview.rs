@@ -135,7 +135,10 @@ impl BdmApp {
         id: usize,
         binding: Option<PreviewBinding>,
     ) {
-        if self.sfw {self.notify(ctx,"来源原图尚未单独核验分级，已隐藏预览。");return;}
+        if self.sfw {
+            self.notify(ctx, "来源原图尚未单独核验分级，已隐藏预览。");
+            return;
+        }
         if self
             .original_preview
             .as_ref()
@@ -306,7 +309,9 @@ impl BdmApp {
     }
 
     pub(crate) fn show_original_preview(&mut self, ctx: &egui::Context) {
-        if self.sfw{return}
+        if self.sfw {
+            return;
+        }
         let Some(preview) = self.original_preview.as_ref().filter(|p| p.visible) else {
             return;
         };

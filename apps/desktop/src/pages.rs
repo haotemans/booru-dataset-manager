@@ -636,9 +636,9 @@ mod tests {
         let source = app.library.media.clone();
         for page in [Page::Dashboard, Page::Artist, Page::Character] {
             for expanded in [false, true] {
-                let gallery=expanded && page!=Page::Dashboard;
-                app.surface.show_tasks=expanded&&page==Page::Dashboard;
-                app.surface.tasks_tab=1;
+                let gallery = expanded && page != Page::Dashboard;
+                app.surface.show_tasks = expanded && page == Page::Dashboard;
+                app.surface.tasks_tab = 1;
                 app.prefs.page = page;
                 app.gallery = gallery;
                 app.context = if gallery {
@@ -670,17 +670,30 @@ mod tests {
                 for shape in output.shapes {
                     texts(&shape.shape, &mut visible);
                 }
-                let summary=page==Page::Dashboard&&!expanded;
-                assert_eq!(visible.iter().any(|t|t.contains("全部任务")),page==Page::Dashboard);
+                let summary = page == Page::Dashboard && !expanded;
+                assert_eq!(
+                    visible.iter().any(|t| t.contains("全部任务")),
+                    page == Page::Dashboard
+                );
                 if summary {
-                    assert!(visible.iter().any(|s|s.contains("需处理")));
-                    for absent in ["质量中心","最近入库","回收站","成功 0 / 2"]{
-                        assert!(!visible.iter().any(|s|s.contains(absent)),"{absent}");
+                    assert!(visible.iter().any(|s| s.contains("需处理")));
+                    for absent in ["质量中心", "最近入库", "回收站", "成功 0 / 2"] {
+                        assert!(!visible.iter().any(|s| s.contains(absent)), "{absent}");
                     }
                 }
-                for label in ["图片下载","dashboard_download_fixture","自然语言","成功 0 / 2","待重试 2","最近失败：API content_filter：未生成成功"] {
-                    assert_eq!(visible.iter().any(|text| text == label),app.surface.show_tasks,
-                        "detailed task label {label} on {page:?} gallery={gallery}");
+                for label in [
+                    "图片下载",
+                    "dashboard_download_fixture",
+                    "自然语言",
+                    "成功 0 / 2",
+                    "待重试 2",
+                    "最近失败：API content_filter：未生成成功",
+                ] {
+                    assert_eq!(
+                        visible.iter().any(|text| text == label),
+                        app.surface.show_tasks,
+                        "detailed task label {label} on {page:?} gallery={gallery}"
+                    );
                 }
                 assert_eq!(app.ingest.jobs.len(), 1);
                 assert_eq!(app.workflows.jobs.len(), 3);

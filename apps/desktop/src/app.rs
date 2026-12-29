@@ -20,8 +20,8 @@ pub struct BdmApp {
     pub library: Library,
     pub demo: bool,
     pub gallery: bool,
-    pub(crate) sfw:bool,
-    pub(crate) surface:crate::gallery::surface::Surface,
+    pub(crate) sfw: bool,
+    pub(crate) surface: crate::gallery::surface::Surface,
     pub(crate) browse: crate::gallery::browse::Browse,
     pub(crate) board: Option<crate::agent_board::Board>,
     pub(crate) quality: Option<crate::quality::Center>,
@@ -99,7 +99,7 @@ impl BdmApp {
         let preview = args.iter().any(|a| a == "--preview");
         let mut app = Self::from_preferences(prefs, preview, capture_dir);
         // The visibility switch is deliberately session-only, including a crash restart.
-        app.sfw=true;
+        app.sfw = true;
         if app.capture_dir.is_none() && !app.demo {
             app.load_danbooru_settings();
             app.load_gelbooru_settings();
@@ -135,8 +135,8 @@ impl BdmApp {
             },
             demo,
             gallery: false,
-            sfw:false,
-            surface:Default::default(),
+            sfw: false,
+            surface: Default::default(),
             browse: Default::default(),
             board: None,
             quality: None,
@@ -334,14 +334,18 @@ impl BdmApp {
             .collect()
         };
         if self.gallery {
-            if let Some(ids)=self.installed_gallery_ids(){
-                self.action_snapshot=ids.iter().copied().filter(|id|self.selected_media.is_empty()||self.selected_media.contains(id)).collect();
-                self.action_selected=!self.selected_media.is_empty();
+            if let Some(ids) = self.installed_gallery_ids() {
+                self.action_snapshot = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| self.selected_media.is_empty() || self.selected_media.contains(id))
+                    .collect();
+                self.action_selected = !self.selected_media.is_empty();
             }
         }
-        if self.sfw && self.prefs.page!=Page::Dashboard {
-            let ids=std::mem::take(&mut self.action_snapshot);
-            self.action_snapshot=ids.into_iter().filter(|id|self.can_display(*id)).collect();
+        if self.sfw && self.prefs.page != Page::Dashboard {
+            let ids = std::mem::take(&mut self.action_snapshot);
+            self.action_snapshot = ids.into_iter().filter(|id| self.can_display(*id)).collect();
         }
         self.dialog = Some(Dialog::Action(kind.to_owned()));
     }
@@ -459,8 +463,16 @@ impl BdmApp {
             return;
         }
         self.workspace_navigation(ctx);
-        let page_margin = if self.gallery||matches!(self.prefs.page,Page::Dashboard|Page::Artist|Page::Character){
-            if ctx.screen_rect().width()<1200. {16.0}else{22.0}
+        let page_margin = if self.gallery
+            || matches!(
+                self.prefs.page,
+                Page::Dashboard | Page::Artist | Page::Character
+            ) {
+            if ctx.screen_rect().width() < 1200. {
+                16.0
+            } else {
+                22.0
+            }
         } else if ctx.screen_rect().width() < 1200.0 {
             24.0
         } else {
@@ -482,7 +494,8 @@ impl BdmApp {
                         self.gallery,
                         self.board.is_some(),
                         self.quality.is_some(),
-                        self.surface.show_tasks,self.surface.show_rounds,
+                        self.surface.show_tasks,
+                        self.surface.show_rounds,
                     ))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -494,11 +507,11 @@ impl BdmApp {
                             self.quality_page(ui);
                             return;
                         }
-                        if self.prefs.page==Page::Dashboard {
+                        if self.prefs.page == Page::Dashboard {
                             self.dashboard(ui);
                             return;
                         }
-                        if matches!(self.prefs.page,Page::Artist|Page::Character){
+                        if matches!(self.prefs.page, Page::Artist | Page::Character) {
                             self.collections_page(ui);
                             return;
                         }
@@ -525,8 +538,8 @@ impl BdmApp {
                         });
                         ui.add_space(20.0);
                         match self.prefs.page {
-                            Page::Dashboard|Page::Artist|Page::Character=>unreachable!(),
-                            Page::Downloads=>self.collections_page(ui),
+                            Page::Dashboard | Page::Artist | Page::Character => unreachable!(),
+                            Page::Downloads => self.collections_page(ui),
                             Page::Tags => self.tags_page(ui),
                             Page::Api => self.api_page(ui),
                             Page::Logs => self.logs_page(ui),
@@ -562,6 +575,11 @@ impl BdmApp {
         let Some(dir) = self.capture_dir.clone() else {
             return;
         };
+        let library = std::env::args().any(|arg| arg == "--capture-library");
+        if library && self.capture_step == 0 && self.capture_frames == 0 {
+            self.library = crate::model::Library::demo();
+            self.navigate(Page::Dashboard);
+        }
         let collections = std::env::args().any(|arg| arg == "--capture-collections");
         if collections && self.capture_step == 0 && self.capture_frames == 0 {
             self.library = crate::model::Library::demo();
@@ -738,7 +756,9 @@ impl BdmApp {
             }
         }
         if self.capture_step
-            >= if modelscope_upload || collections {
+            >= if library {
+                7
+            } else if modelscope_upload || collections {
                 3
             } else if board || download_queries {
                 2
@@ -829,7 +849,17 @@ impl BdmApp {
                     image::save_buffer(
                         dir.join(format!(
                             "{}.png",
-                            if collections {
+                            if library {
+                                match self.capture_step {
+                                    0 => "overview",
+                                    1 => "gallery",
+                                    2 => "selection",
+                                    3 => "artists",
+                                    4 => "artist",
+                                    5 => "details",
+                                    _ => "tasks",
+                                }
+                            } else if collections {
                                 ["artists", "characters", "artist-style"][self.capture_step]
                             } else if groups {
                                 "group-review"
@@ -914,6 +944,22 @@ impl BdmApp {
                         self.gallery = true;
                         self.context = Some(self.library.artists[0].id);
                         self.artist_style.visible = true;
+                    }
+                    continue;
+                }
+                if library {
+                    match self.capture_step {
+                        1 => self.open_global_gallery(Some(0)),
+                        2 => self.selected_media.extend([0, 1, 2]),
+                        3 => self.navigate(Page::Artist),
+                        4 => {
+                            self.gallery = true;
+                            self.context = self.library.artists.first().map(|c| c.id);
+                            self.resume_browse();
+                        }
+                        5 => self.surface.artist_detail = true,
+                        6 => self.open_tasks(0),
+                        _ => {}
                     }
                     continue;
                 }
@@ -1411,21 +1457,24 @@ impl eframe::App for BdmApp {
             // Native snapshots represent idle pages, without accidental cursor hover/tooltips.
             ctx.input_mut(|input| input.pointer = Default::default());
         }
-        let previous=self.sfw;
-        crate::window_chrome::show(ctx,&mut self.sfw);
-        if previous!=self.sfw{
+        let previous = self.sfw;
+        crate::window_chrome::show(ctx, &mut self.sfw);
+        if previous != self.sfw {
             self.surface.reset_scope();
-            self.surface.previous=None;
+            self.surface.previous = None;
             self.browse.clear_selections();
             self.selected_media.clear();
             self.selected.clear();
-            self.page_number=0;
-            self.browse.restore_scroll=Some(0.);
-            if self.sfw{
+            self.page_number = 0;
+            self.browse.restore_scroll = Some(0.);
+            if self.sfw {
                 self.close_original_preview();
                 self.clear_review_original();
-                if matches!(self.dialog,Some(Dialog::Action(_)|Dialog::ImageUpload(_))){
-                    self.dialog=None;
+                if matches!(
+                    self.dialog,
+                    Some(Dialog::Action(_) | Dialog::ImageUpload(_))
+                ) {
+                    self.dialog = None;
                     self.action_snapshot.clear();
                 }
             }

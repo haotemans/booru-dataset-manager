@@ -14,24 +14,40 @@ pub fn content_rect(ctx: &egui::Context) -> Rect {
     rect
 }
 
-pub fn show(ctx: &egui::Context,sfw:&mut bool) {
+pub fn show(ctx: &egui::Context, sfw: &mut bool) {
     if cfg!(target_os = "windows") {
-        windows_bar(ctx,sfw);
-    }else{
-        egui::TopBottomPanel::top("visibility").exact_height(32.).show(ctx,|ui|{
-            pill(ui,ui.max_rect().right()-30.,sfw);
-        });
+        windows_bar(ctx, sfw);
+    } else {
+        egui::TopBottomPanel::top("visibility")
+            .exact_height(32.)
+            .show(ctx, |ui| {
+                pill(ui, ui.max_rect().right() - 30., sfw);
+            });
     }
 }
 
-fn pill(ui:&egui::Ui,x:f32,sfw:&mut bool){
-    let rect=Rect::from_center_size(pos2(x,ui.max_rect().center().y),vec2(40.,22.));
-    let mut response=ui.interact(rect.expand(4.),ui.id().with("sfw"),Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    if response.clicked(){*sfw=!*sfw;response.mark_changed();}
-    response.widget_info(||egui::WidgetInfo::selected(egui::WidgetType::Checkbox,true,*sfw,"SFW"));
-    ui.painter().rect_filled(rect,11.,if *sfw{ACCENT}else{MUTED});
-    ui.painter().circle_filled(rect.center()+vec2(if *sfw{9.}else{-9.},0.),8.,egui::Color32::WHITE);
-    if response.has_focus(){ui.painter().rect_stroke(rect.expand(2.),13.,Stroke::new(1.,ACCENT));}
+fn pill(ui: &egui::Ui, x: f32, sfw: &mut bool) {
+    let rect = Rect::from_center_size(pos2(x, ui.max_rect().center().y), vec2(40., 22.));
+    let mut response = ui
+        .interact(rect.expand(4.), ui.id().with("sfw"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.clicked() {
+        *sfw = !*sfw;
+        response.mark_changed();
+    }
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *sfw, "SFW"));
+    ui.painter()
+        .rect_filled(rect, 11., if *sfw { ACCENT } else { MUTED });
+    ui.painter().circle_filled(
+        rect.center() + vec2(if *sfw { 9. } else { -9. }, 0.),
+        8.,
+        egui::Color32::WHITE,
+    );
+    if response.has_focus() {
+        ui.painter()
+            .rect_stroke(rect.expand(2.), 13., Stroke::new(1.0_f32, ACCENT));
+    }
 }
 
 #[cfg(bdm_brand_icon)]
@@ -80,12 +96,12 @@ fn paint_brand(ui: &egui::Ui, rect: Rect) {
 }
 
 #[cfg(test)]
-fn show_windows(ctx:&egui::Context){
-    let mut sfw=true;
-    windows_bar(ctx,&mut sfw);
+fn show_windows(ctx: &egui::Context) {
+    let mut sfw = true;
+    windows_bar(ctx, &mut sfw);
 }
 
-fn windows_bar(ctx: &egui::Context,sfw:&mut bool) {
+fn windows_bar(ctx: &egui::Context, sfw: &mut bool) {
     let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
     egui::TopBottomPanel::top("window_titlebar")
         .exact_height(TITLE_HEIGHT)
@@ -93,7 +109,7 @@ fn windows_bar(ctx: &egui::Context,sfw:&mut bool) {
         .show(ctx, |ui| {
             let rect = ui.max_rect();
             let controls_left = rect.right() - BUTTON_WIDTH * 3.0 - 6.0;
-            pill(ui,controls_left-32.,sfw);
+            pill(ui, controls_left - 32., sfw);
             let drag_rect = Rect::from_min_max(
                 rect.min + vec2(6.0, 4.0),
                 pos2(controls_left - 60.0, rect.bottom()),

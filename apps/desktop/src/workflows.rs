@@ -1001,11 +1001,21 @@ impl BdmApp {
             ui.add(egui::Label::new(RichText::new(error).color(AMBER)).wrap());
         }
         let mut jobs = self.actionable_workflows();
-        jobs.retain(|j| self.task_matches(&j.kind,&format!("{} {}",j.id,j.full_artists.join(" ")),&j.state));
+        jobs.retain(|j| {
+            self.task_matches(
+                &j.kind,
+                &format!("{} {}", j.id, j.full_artists.join(" ")),
+                &j.state,
+            )
+        });
         let has_active_row = jobs.iter().any(|job| {
             job.state == "running" && self.workflows.active_kind.as_deref() == Some(&job.kind)
         });
-        let pairs = if self.task_matches("dedup","","awaiting_approval"){self.pending_similarity_pairs()}else{Vec::new()};
+        let pairs = if self.task_matches("dedup", "", "awaiting_approval") {
+            self.pending_similarity_pairs()
+        } else {
+            Vec::new()
+        };
         if jobs.is_empty()
             && pairs.is_empty()
             && !self.workflows.metadata_active
@@ -1146,7 +1156,7 @@ impl BdmApp {
                     }
                 }
             }
-            if self.workflow_active() && !has_active_row && self.task_matches("","","running") {
+            if self.workflow_active() && !has_active_row && self.task_matches("", "", "running") {
                 let clicked = task_row(
                     ui,
                     TaskRow {

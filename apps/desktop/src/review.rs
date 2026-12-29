@@ -51,8 +51,8 @@ impl BdmApp {
 
     pub(crate) fn open_review_order(&mut self, id: usize, order: Vec<usize>) {
         crate::diagnostics::event(format!("review_open media={id}"));
-        let mut order=order;
-        order.retain(|&candidate|self.can_display(candidate));
+        let mut order = order;
+        order.retain(|&candidate| self.can_display(candidate));
         if !order.contains(&id) {
             return;
         }
@@ -112,7 +112,9 @@ impl BdmApp {
                 position - 1
             };
             let candidate = self.review_order[position];
-            if !self.can_display(candidate){continue;}
+            if !self.can_display(candidate) {
+                continue;
+            }
             if self.ingest.pages.as_ref().is_some_and(|p| p.has(candidate)) {
                 if let Err(e) = self.cache_rows(&[id, candidate]) {
                     self.form_error = e;
@@ -196,35 +198,6 @@ impl BdmApp {
         }
         self.dialog = next.map(Dialog::Media);
         Ok(count)
-    }
-
-    pub fn deletion_queue_button(
-        &mut self,
-        ui: &mut egui::Ui,
-        return_media: Option<usize>,
-    ) -> bool {
-        if self.pending_deletion.is_empty() {
-            return false;
-        }
-        let clicked = ui
-            .horizontal(|ui| {
-                let clicked = icon_button(ui, "trash", "移入回收站或永久删除", false).clicked();
-                if ui
-                    .link(
-                        RichText::new(format!("待回收 {}", self.pending_deletion.len()))
-                            .color(DANGER),
-                    )
-                    .clicked()
-                {
-                    return true;
-                }
-                clicked
-            })
-            .inner;
-        if clicked {
-            self.open_deletion_review(return_media);
-        }
-        clicked
     }
 
     pub fn deletion_dialog(&mut self, ui: &mut egui::Ui, return_media: Option<usize>) -> bool {
