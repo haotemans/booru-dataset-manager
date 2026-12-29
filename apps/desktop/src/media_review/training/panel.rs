@@ -269,6 +269,9 @@ impl BdmApp {
                                 prose(ui, sentence);
                             }
                         }
+                    } else if mode == Text::Core {
+                        let tags = txt.split(", ").map(String::from).collect::<Vec<_>>();
+                        super::super::review_tags(ui, &tags, None);
                     } else {
                         review_ui::section().show(ui, |ui| {
                             ui.set_width(ui.available_width());

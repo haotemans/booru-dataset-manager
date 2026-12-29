@@ -36,7 +36,7 @@ impl BdmApp {
         cards.retain(|c| {
             let s = stats(c);
             if page == Page::Artist && self.library.is_query(c.id) {
-                return self.surface.stock_filter == 4;
+                return false;
             }
             // Count real inventory, even when SFW hides the cover.
             if matches!(page, Page::Artist | Page::Character)
@@ -57,7 +57,6 @@ impl BdmApp {
                         s.total > 0
                     }
                 }
-                4 => false,
                 5 | 6 if page == Page::Artist => self
                     .ingest
                     .dashboard
@@ -109,7 +108,6 @@ impl BdmApp {
         let artist_only = [
             (0, 5, "Full 新画师缺口"),
             (0, 6, "Full 老画师缺口"),
-            (0, 4, "标签合集"),
         ];
         let extra = if self.prefs.page == Page::Artist {
             &artist_only[..]

@@ -43,7 +43,7 @@ impl BdmApp {
             self.source_filter,
             self.sfw,
             self.surface.extra,
-            &self.surface.style_members,
+            self.surface.style_members.as_ref().or_else(|| self.surface.tag_result.as_ref().map(|(_, ids)| ids)),
             self.minimum_only,
             self.sort,
         ))

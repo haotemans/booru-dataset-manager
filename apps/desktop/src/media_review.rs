@@ -1788,6 +1788,9 @@ fn tag_chips(ui: &mut egui::Ui, tags: &[String], category: Option<usize>, raw: b
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         ui.spacing_mut().interact_size.y = 26.0;
         let max_width = (ui.available_width() - 14.0).max(1.0);
+        let feedback = egui::Id::new("review-tag-copied");
+        let now = ui.input(|input| input.time);
+        let mut last = ui.data(|data| data.get_temp::<(egui::Id, f64)>(feedback));
         ui.horizontal_wrapped(|ui| {
             for tag in tags {
                 // Decoration is display-only; copy/export keep the original artifact.
@@ -1801,22 +1804,38 @@ fn tag_chips(ui: &mut egui::Ui, tags: &[String], category: Option<usize>, raw: b
                 let galley =
                     ui.painter()
                         .layout(label, egui::FontId::proportional(13.0), color, max_width);
-                let (rect, _) =
-                    ui.allocate_exact_size(galley.size() + vec2(14.0, 8.0), Sense::hover());
+                let (rect, response) =
+                    ui.allocate_exact_size(galley.size() + vec2(14.0, 8.0), Sense::click());
+                response.widget_info(|| egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button, ui.is_enabled(), tag,
+                ));
+                let chip = response.id.with(tag);
+                if response.clicked() {
+                    ui.output_mut(|out| out.copied_text = tag.clone());
+                    last = Some((chip, now));
+                    ui.data_mut(|data| data.insert_temp(feedback, (chip, now)));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(900));
+                }
+                let copied = last.is_some_and(|(id, time)| chip == id && now - time < 0.9);
+                let hover = response.hovered() || response.has_focus();
+                let (fill, stroke) = if copied {
+                    (SOFT, ACCENT)
+                } else if hover {
+                    (SOFT, HOVER_LINE)
+                } else {
+                    (if category.is_some() { PANEL } else { NAV }, LINE)
+                };
                 ui.painter().rect(
                     rect,
                     4.0,
-                    if category.is_some() { PANEL } else { NAV },
-                    egui::Stroke::new(1.0_f32, LINE),
+                    fill,
+                    egui::Stroke::new(1.0_f32, stroke),
                 );
-                let mut label_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(rect.shrink2(vec2(7.0, 4.0)))
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                );
-                label_ui
-                    .add(egui::Label::new(galley).selectable(true))
-                    .on_hover_text(tag);
+                ui.painter().galley(rect.min + vec2(7.0, 4.0), galley, color);
+                let hint = if copied { "已复制" } else { "点击复制" };
+                response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("{hint}  {tag}"));
             }
         });
     });
@@ -2149,7 +2168,7 @@ mod tests {
             },
         );
         for (tab, mode, body) in [
-            (5, Text::Core, "character, solo"),
+            (5, Text::Core, "solo"),
             (5, Text::MixedShort, "solo. She turns."),
             (5, Text::MixedLong, "solo. She turns towards the window."),
             (6, Text::Style, "The contours taper."),
@@ -3767,6 +3786,61 @@ mod tests {
             },
         );
         app
+    }
+
+    #[test]
+    fn inspector_click_copies_just_one_tag_with_original_spelling_and_keeps_copy_all() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let mut app = sample_with_source();
+        let post = &mut app.ingest.stored.get_mut(&3).unwrap().post;
+        post.tag_string = "solo blue_hair artist_name subject_(series) work highres".into();
+        post.tag_string_artist = "artist_name".into();
+        post.tag_string_character = "subject_(series)".into();
+        let raw = post.tag_string.clone();
+        let optimized = "soft_edges, blue hair, solo";
+        app.workflows.artifacts.get_mut(&(3, "tags".into())).unwrap().content = optimized.into();
+        let media = app.library.media.iter().find(|m| m.id == 3).unwrap().clone();
+        let draw = |app: &mut BdmApp, events| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(350., 930.))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.review_info(ui, &media, 900.));
+            })
+        };
+        for (tab, label, expected) in [
+            (0, "artist_name", "artist_name"),
+            (0, "subject_(series)", "subject_(series)"),
+            (0, "blue_hair", "blue_hair"),
+            (0, "work", "work"),
+            (0, "复制", raw.as_str()),
+            (1, "soft edges", "soft_edges"),
+            (1, "blue hair", "blue hair"),
+            (1, "复制", optimized),
+        ] {
+            app.media_review.tab = tab;
+            let _ = draw(&mut app, vec![]);
+            let output = draw(&mut app, vec![]);
+            let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    let center = t.pos + t.galley.size() * 0.5;
+                    // The chip's padding is also part of the hit target.
+                    Some(if label == "work" { egui::pos2(t.pos.x - 3., center.y) } else { center })
+                }
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing tag {label}"));
+            let button = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+            };
+            let down = draw(&mut app, vec![egui::Event::PointerMoved(pos), button(true)]);
+            assert!(down.platform_output.copied_text.is_empty());
+            let up = draw(&mut app, vec![button(false)]);
+            assert_eq!(up.platform_output.copied_text, expected, "{label}");
+        }
+        assert_eq!(app.ingest.stored[&3].post.tag_string, raw);
+        assert_eq!(app.workflows.artifacts[&(3, "tags".into())].content, optimized);
     }
 
     #[test]

@@ -1,7 +1,9 @@
 mod private_import;
 mod standard;
+mod statistics;
+use bdm_infrastructure::catalog::projection::tag_counts::Samples;
 use crate::{app::BdmApp, model::*, theme::*, widgets::*};
-use eframe::egui::{self, vec2, RichText, Sense};
+use eframe::egui::{self, vec2, RichText};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -19,91 +21,72 @@ struct TagRow {
 #[derive(Default)]
 struct TagSummary {
     rows: Vec<TagRow>,
-    warnings: Vec<(usize, String)>,
 }
 
 impl TagSummary {
+    #[cfg(test)]
     fn build(app: &BdmApp) -> Self {
-        let mut counts = BTreeMap::<String, usize>::new();
-        let mut associations = BTreeMap::<usize, usize>::new();
-        for media in &app.library.media {
-            let unique: BTreeSet<_> = media.tags.iter().collect();
-            for tag in unique {
-                *counts.entry(tag.clone()).or_default() += 1;
-            }
-            if let Some(stored) = app.ingest.stored.get(&media.id) {
-                for id in &stored.collections {
-                    *associations.entry(*id as usize).or_default() += 1;
-                }
+        let index = statistics::sample(app, None);
+        Self::from_samples(app, &index.raw, true)
+    }
+
+    fn from_samples(app: &BdmApp, samples: &Samples, dictionary: bool) -> Self {
+        let rules = &app.workflows.rules;
+        let mut names = BTreeMap::new();
+        for (collections, kind) in [
+            (&app.library.artists, "画师"),
+            (&app.library.characters, "角色"),
+        ] {
+            for c in collections {
+                names.insert(c.tag.to_lowercase(), kind);
             }
         }
-        let mut rows: BTreeMap<String, TagRow> = counts
+        let mut counts: BTreeMap<_, _> = samples
+            .words
+            .iter()
+            .map(|(tag, ids)| (tag.clone(), ids.len()))
+            .collect();
+        if dictionary {
+            for tag in &rules.private_visual {
+                if rules.allows_private_visual(tag) {
+                    counts.entry(tag.clone()).or_default();
+                }
+            }
+            for name in names.keys() {
+                counts.entry(name.clone()).or_default();
+            }
+        }
+        let mut rows: Vec<_> = counts
             .into_iter()
             .map(|(tag, count)| {
-                let kind = match app.workflows.rules.categories.get(&tag) {
+                let kind = match rules.categories.get(&tag) {
                     Some(1) => "画师",
                     Some(4) => "角色",
                     Some(3) => "作品",
                     Some(5) => "元数据",
                     Some(0) => "通用",
-                    _ if app.workflows.rules.allows_private_visual(&tag) => "私人视觉词",
-                    _ if app.demo => "通用",
+                    _ if rules.allows_private_visual(&tag) => "私人视觉词",
+                    _ if names.contains_key(&tag) => names[&tag],
+                    _ if app.demo || app.is_capture() => "通用",
                     _ => "未解析",
                 };
-                (
-                    tag.clone(),
-                    TagRow {
-                        search: tag.to_lowercase(),
-                        tag,
-                        count,
-                        kind,
-                    },
-                )
-            })
-            .collect();
-        for tag in &app.workflows.rules.private_visual {
-            if app.workflows.rules.allows_private_visual(tag) {
-                rows.entry(tag.clone()).or_insert_with(|| TagRow {
-                    tag: tag.clone(),
-                    count: 0,
-                    kind: "私人视觉词",
+                TagRow {
                     search: tag.to_lowercase(),
-                });
-            }
-        }
-        for (collections, kind) in [
-            (&app.library.artists, "画师"),
-            (&app.library.characters, "角色"),
-        ] {
-            for collection in collections {
-                rows.entry(collection.tag.clone()).or_insert_with(|| TagRow {
-                    tag: collection.tag.clone(), search: collection.tag.to_lowercase(), kind,
-                    count: if app.demo {
-                        app.library.media.iter().filter(|m| if kind == "画师" {m.artist} else {m.character} == Some(collection.id)).count()
-                    } else { associations.get(&collection.id).copied().unwrap_or(0) },
-                });
-            }
-        }
-        let warnings = app
-            .ingest
-            .stored
-            .values()
-            .flat_map(|media| {
-                bdm_domain::tags::normalize_media_tags(media, &app.workflows.rules)
-                    .warnings
-                    .into_iter()
-                    .map(move |warning| (media.id as usize, warning))
+                    tag,
+                    count,
+                    kind,
+                }
             })
             .collect();
-        Self {
-            rows: rows.into_values().collect(),
-            warnings,
-        }
+        rows.sort_by_key(|row| std::cmp::Reverse(row.count));
+        Self { rows }
     }
 }
 
 #[derive(Default)]
 pub struct TagPageState {
+    pub(crate) rules_view: bool,
+    stats: statistics::State,
     standard: standard::State,
     private_input: String,
     private_import: Option<private_import::Draft>,
@@ -122,11 +105,19 @@ pub struct TagPageState {
 
 impl TagPageState {
     pub fn invalidate(&mut self) {
+        self.stats.invalidate();
+        self.reset_rows();
+    }
+
+    fn reset_rows(&mut self) {
         self.summary = None;
+        self.filtered_summary = None;
+        self.filtered.clear();
+        self.reset_scroll = true;
     }
 
     fn filter(&mut self, summary: &Arc<TagSummary>, query: &str, tab: usize) -> bool {
-        let query = query.trim().to_lowercase();
+        let query = query.trim().to_lowercase().replace(' ', "_");
         let new_summary = self
             .filtered_summary
             .as_ref()
@@ -204,13 +195,6 @@ fn tag_pagination(ui: &mut egui::Ui, total: usize, size: usize, page: &mut usize
 
 impl BdmApp {
     pub fn tags_page(&mut self, ui: &mut egui::Ui) {
-        if self.ingest.pages.is_some() {
-            ui.label("标签频次仅统计已加载的图片窗口。");
-        }
-        #[cfg(test)]
-        {
-            self.tags.rendered_rows = 0;
-        }
         if !self.demo && !self.is_capture() {
             if private_import::action(
                 ui,
@@ -268,255 +252,55 @@ impl BdmApp {
                 ui.label("正在解析标签并发现角色关系…");
             });
         }
-        if self.tags.summary.is_none() {
-            self.tags.summary = Some(Arc::new(TagSummary::build(self)));
+    }
+
+    pub(crate) fn open_tag_statistics(&mut self) {
+        self.navigate(Page::Tags);
+        if self.prefs.page == Page::Tags && self.tags.rules_view {
+            self.tags.rules_view = false;
+            self.tags.invalidate();
         }
-        let summary = self.tags.summary.as_ref().unwrap().clone();
-        ui.columns(3, |cols| {
-            count_card(&mut cols[0], summary.rows.len(), "标签", "tag");
-            count_card(
-                &mut cols[1],
-                summary.warnings.len(),
-                "待解析 / 冲突",
-                "logs",
-            );
-            count_card(
-                &mut cols[2],
-                self.library.artists.len() + self.library.characters.len(),
-                "受保护名称",
-                "character",
-            );
-        });
-        ui.add_space(18.0);
-        if !summary.warnings.is_empty() {
-            egui::CollapsingHeader::new("待解析与角色冲突")
-                .default_open(self.tag_tab == 3)
-                .show(ui, |ui| {
-                    let warning_total = summary.warnings.len();
-                    tag_pagination(
-                        ui,
-                        warning_total,
-                        self.prefs.page_size,
-                        &mut self.tags.warning_page,
-                        "tag_warnings",
-                    );
-                    let range = page_range(
-                        warning_total,
-                        self.prefs.page_size,
-                        &mut self.tags.warning_page,
-                    );
-                    for (id, warning) in &summary.warnings[range] {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.colored_label(AMBER, warning);
-                            if ui.link(self.media_name(*id)).clicked() {
-                                self.open_media(*id);
-                            }
-                        });
+    }
+
+    pub(crate) fn tag_workspace(&mut self, ui: &mut egui::Ui) {
+        let section = match self.prefs.page {
+            Page::Downloads => 1,
+            _ if self.tags.rules_view => 2,
+            _ => 0,
+        };
+        let mut next = section;
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("标签");
+            ui.add_space(12.0);
+            for (i, label) in ["统计", "合集", "词库与规则"].into_iter().enumerate() {
+                ui.selectable_value(&mut next, i, label);
+            }
+            if section == 1 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if primary(ui, "添加合集").clicked() {
+                        self.begin_add_collection();
                     }
                 });
-        }
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                for (i, label) in ["全部", "通用", "名称", "冲突"].iter().enumerate() {
-                    ui.selectable_value(&mut self.tag_tab, i, *label);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    search(ui, &mut self.query, "搜索标签…", 220.0);
-                });
-            });
-            ui.add_space(14.0);
-            ui.separator();
-            let filter_changed = self.tags.filter(&summary, &self.query, self.tag_tab);
-            let total = self.tags.filtered.len();
-            let old_page = self.tags.page;
-            let old_size = self.prefs.page_size;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!("共 {total} 个标签 · 每页"));
-                egui::ComboBox::from_id_salt("tag_page_size")
-                    .selected_text(self.prefs.page_size.to_string())
-                    .show_ui(ui, |ui| {
-                        for size in [20, 50, 100] {
-                            if ui
-                                .selectable_value(&mut self.prefs.page_size, size, size.to_string())
-                                .changed()
-                            {
-                                self.tags.page = 0;
-                            }
-                        }
-                    });
-            });
-            tag_pagination(
-                ui,
-                total,
-                self.prefs.page_size,
-                &mut self.tags.page,
-                "tags_top",
-            );
-            let range = page_range(total, self.prefs.page_size, &mut self.tags.page);
-            let rows: Vec<_> = self.tags.filtered[range]
-                .iter()
-                .map(|&index| summary.rows[index].clone())
-                .collect();
-            let pending_reset = std::mem::take(&mut self.tags.reset_scroll);
-            let reset_scroll = filter_changed
-                || old_page != self.tags.page
-                || old_size != self.prefs.page_size
-                || pending_reset;
-            ui.horizontal(|ui| {
-                let width = ui.available_width();
-                table_cell(ui, "标签", width * 0.40, MUTED);
-                table_cell(ui, "来源分类", width * 0.18, MUTED);
-                table_cell(ui, "关联图片", width * 0.16, MUTED);
-                ui.label(RichText::new("状态").color(MUTED).size(13.0));
-            });
-            ui.separator();
-            if rows.is_empty() {
-                empty(ui, "暂无标签", "", "tag");
             }
-            let mut scroll = egui::ScrollArea::vertical()
-                .id_salt("tag_rows")
-                .max_height(420.0)
-                .auto_shrink([false, false]);
-            if reset_scroll {
-                scroll = scroll.vertical_scroll_offset(0.0);
-            }
-            scroll.show_rows(ui, 42.0, rows.len(), |ui, visible| {
-                #[cfg(test)]
-                {
-                    self.tags.rendered_rows = visible.len();
-                }
-                for index in visible {
-                    let TagRow {
-                        tag, count, kind, ..
-                    } = rows[index].clone();
-                    let row = ui.push_id(&tag, |ui| {
-                        ui.allocate_ui_with_layout(
-                            vec2(ui.available_width(), 42.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                let width = ui.available_width();
-                                ui.allocate_ui_with_layout(
-                                    vec2(width * 0.40, 34.0),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.set_min_width(width * 0.40);
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(&tag).color(ACCENT).size(13.0),
-                                                )
-                                                .truncate()
-                                                .frame(false),
-                                            )
-                                            .on_hover_text(&tag)
-                                            .clicked()
-                                        {
-                                            self.navigate(Page::Artist);
-                                            if self.dataset_panel.is_some() {
-                                                return;
-                                            }
-                                            self.gallery = true;
-                                            self.browse.start_transient();
-                                            self.query = if kind == "通用" {
-                                                tag.clone()
-                                            } else {
-                                                String::new()
-                                            };
-                                            if kind != "通用" {
-                                                let page = if kind == "画师" {
-                                                    Page::Artist
-                                                } else {
-                                                    Page::Character
-                                                };
-                                                self.prefs.page = page;
-                                                self.context = self
-                                                    .library
-                                                    .collections(page)
-                                                    .iter()
-                                                    .find(|c| c.tag == tag)
-                                                    .map(|c| c.id);
-                                            }
-                                        }
-                                    },
-                                );
-                                ui.allocate_ui(vec2(width * 0.18, 34.0), |ui| {
-                                    ui.set_min_width(width * 0.18);
-                                    ui.label(RichText::new(kind).size(13.0));
-                                });
-                                ui.allocate_ui(vec2(width * 0.16, 34.0), |ui| {
-                                    ui.set_min_width(width * 0.16);
-                                    ui.label(RichText::new(count.to_string()).size(13.0));
-                                });
-                                if kind == "通用" && !self.demo && !self.is_capture() {
-                                    let mut protected =
-                                        self.workflows.rules.protected.contains(&tag);
-                                    if ui
-                                        .add_enabled(
-                                            !self.workflow_active() && !self.ingest_active(),
-                                            egui::Checkbox::new(&mut protected, "保护"),
-                                        )
-                                        .on_hover_text("保留精确术语，不发送给 AI 改写")
-                                        .changed()
-                                    {
-                                        if protected {
-                                            self.workflows.rules.protected.insert(tag.clone());
-                                        } else {
-                                            self.workflows.rules.protected.remove(&tag);
-                                        }
-                                        self.save_relationships(ui.ctx());
-                                    }
-                                } else {
-                                    let (r, response) =
-                                        ui.allocate_exact_size(vec2(20.0, 34.0), Sense::hover());
-                                    let icon_rect =
-                                        egui::Rect::from_center_size(r.center(), vec2(20.0, 20.0));
-                                    icon(
-                                        ui,
-                                        icon_rect,
-                                        if matches!(kind, "通用" | "私人视觉词") {
-                                            "tag"
-                                        } else {
-                                            "lock"
-                                        },
-                                        MUTED,
-                                    );
-                                    response.on_hover_text(if kind == "私人视觉词" {
-                                        "本图库人工确认的视觉词"
-                                    } else if kind == "通用" {
-                                        "通用标签"
-                                    } else {
-                                        "名称与术语本地保留"
-                                    });
-                                }
-                            },
-                        )
-                    });
-                    let rect = row.inner.response.rect;
-                    ui.painter().hline(
-                        rect.x_range(),
-                        rect.bottom(),
-                        egui::Stroke::new(1.0_f32, LINE),
-                    );
-                }
-            });
-            let old_page = self.tags.page;
-            tag_pagination(
-                ui,
-                total,
-                self.prefs.page_size,
-                &mut self.tags.page,
-                "tags_bottom",
-            );
-            self.tags.reset_scroll |= old_page != self.tags.page;
         });
+        if next != section && self.can_leave_member_caption() {
+            self.navigate(if next == 1 { Page::Downloads } else { Page::Tags });
+            self.tags.rules_view = next == 2;
+            self.tags.page = 0;
+            self.tag_tab = 0;
+            self.tags.invalidate();
+        }
+        ui.add_space(14.0);
+        if self.prefs.page == Page::Downloads {
+            self.collections_page(ui);
+            return;
+        }
+        if self.tags.rules_view {
+            self.tags_page(ui);
+            ui.add_space(12.0);
+        }
+        self.tag_statistics(ui);
     }
-}
-fn table_cell(ui: &mut egui::Ui, text: &str, width: f32, color: egui::Color32) {
-    ui.allocate_ui(vec2(width, 30.0), |ui| {
-        ui.set_min_width(width);
-        ui.label(RichText::new(text).color(color).size(13.0));
-    });
 }
 
 #[cfg(test)]
@@ -565,6 +349,7 @@ mod tests {
         app.library.artists.clear();
         app.library.characters.clear();
         app.library.media.truncate(1);
+        app.library.media[0].keep = true;
         app.library.media[0].tags = (0..793).map(|i| format!("tag_{i:04}")).collect();
         app.navigate(Page::Tags);
         app

@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod gallery;
 pub mod inventory;
+pub mod tag_counts;
 pub use gallery::{GalleryActivity, GalleryQuery};
 const PAGE: usize = 256;
 

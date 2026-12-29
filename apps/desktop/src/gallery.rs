@@ -224,7 +224,9 @@ impl BdmApp {
                 ui.set_width(ui.available_width());
                 empty(
                     ui,
-                    if self.query.is_empty() {
+                    if self.query.is_empty() && self.prefs.page == Page::Downloads {
+                        "还没有保存的标签合集"
+                    } else if self.query.is_empty() {
                         "还没有收藏"
                     } else {
                         "没有匹配的 Tag"

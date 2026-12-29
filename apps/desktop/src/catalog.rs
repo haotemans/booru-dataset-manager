@@ -352,8 +352,7 @@ impl BdmApp {
             repo.attach_known_collections().map_err(|e| e.to_string())?;
             self.reload_media()?;
         }
-        self.navigate(Page::Artist);
-        self.surface.stock_filter = 4;
+        self.navigate(Page::Downloads);
         self.selected.insert(id);
         self.log("INFO", &format!("已保存标签下载查询：{query}"));
         Ok(id)
@@ -763,7 +762,7 @@ mod tests {
         app.catalog.kind = Some(CollectionKind::Query);
         app.input_tag = " Reverse:1999  Official_Art ".into();
         let id = app.save_download_query().unwrap();
-        assert_eq!(app.prefs.page, Page::Artist);
+        assert_eq!(app.prefs.page, Page::Downloads);
         assert_eq!(app.selected, BTreeSet::from([id]));
         assert!(app.library.artists.is_empty());
         assert!(app.library.characters.is_empty());

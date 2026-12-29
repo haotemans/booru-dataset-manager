@@ -71,14 +71,7 @@ fn section(ui: &mut egui::Ui, data: &TrainingAnnotation) {
                     }
                 }
                 if !subject.tags.is_empty() {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(subject.tags.join(", "))
-                                .size(12.0)
-                                .color(MUTED),
-                        )
-                        .wrap(),
-                    );
+                    super::review_tags(ui, &subject.tags, None);
                 }
                 copyable(ui, "区域描述", &subject.caption);
                 ui.add_space(4.0);

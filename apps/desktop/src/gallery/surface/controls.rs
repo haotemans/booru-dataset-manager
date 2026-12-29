@@ -24,7 +24,11 @@ impl BdmApp {
         if !self.can_leave_member_caption() {
             return;
         }
-        if self.surface.back_home {
+        if self.surface.tag_result.is_some() {
+            let (query, _) = self.surface.list_position.take().unwrap_or_default();
+            self.navigate(Page::Tags);
+            self.query = query;
+        } else if self.surface.back_home {
             self.navigate(Page::Dashboard);
         } else {
             self.park_browse();
@@ -46,6 +50,7 @@ impl BdmApp {
             .context
             .and_then(|id| self.library.collection(self.prefs.page, id))
             .map(|c| c.tag.clone())
+            .or_else(|| self.surface.tag_result.as_ref().map(|(tag, _)| tag.clone()))
             .unwrap_or_else(|| "图库".into());
         let has_artist = self.prefs.page == Page::Artist
             && self.context.is_some_and(|id| !self.library.is_query(id));

@@ -15,11 +15,11 @@ pub enum Page {
     Settings,
 }
 impl Page {
-    pub const ALL: [Self; 9] = [
+    // Downloads remains a valid saved route for the collection tab inside Tags.
+    pub const ALL: [Self; 8] = [
         Self::Dashboard,
         Self::Artist,
         Self::Character,
-        Self::Downloads,
         Self::Tags,
         Self::Api,
         Self::Logs,
@@ -32,7 +32,7 @@ impl Page {
             Self::Artist => "画师",
             Self::Character => "角色",
             Self::Downloads => "标签合集",
-            Self::Tags => "标签管理",
+            Self::Tags => "标签",
             Self::Api => "API 配置",
             Self::Logs => "运行日志",
             Self::Backup => "备份与同步",

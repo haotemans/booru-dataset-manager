@@ -141,6 +141,8 @@ pub(crate) struct Surface {
 
     pub stock_detail: bool,
     pub style_members: Option<BTreeSet<usize>>,
+    // The exact posting list from the selected statistics source and scope.
+    pub tag_result: Option<(String, BTreeSet<usize>)>,
     pub finished_review: BTreeSet<usize>,
     insights: stock::Insights,
 }
@@ -165,6 +167,7 @@ impl Surface {
         self.previous = None;
         self.stock_detail = false;
         self.style_members = None;
+        self.tag_result = None;
         self.finished_review.clear();
         self.insights = Default::default();
     }
@@ -297,8 +300,8 @@ impl BdmApp {
             }
             filtered.push(p.id);
         };
-        if let Some(members) = members {
-            for id in members {
+        if let Some(members) = members.as_ref().or_else(|| self.surface.tag_result.as_ref().map(|(_, ids)| ids)) {
+            for &id in members {
                 if let Some(p) = index.data.get(id) {
                     accept(p)
                 }

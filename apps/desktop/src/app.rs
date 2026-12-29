@@ -300,6 +300,7 @@ impl BdmApp {
         } else if self.gallery
             && (self.ingest.dashboard.index.ready
                 || self.surface.extra.count() > 0
+                || self.surface.tag_result.is_some()
                 || self.surface.style_members.is_some())
         {
             self.form_error = "图库范围正在更新，请稍后重试。".into();
@@ -410,15 +411,21 @@ impl BdmApp {
                             && self.context.is_none()
                             && self.board.is_none()
                             && self.quality.is_none();
-                        for page in Page::ALL.into_iter().take(5) {
+                        let (primary, secondary) = Page::ALL.split_at(4);
+                        for &page in primary {
                             let selected = self.board.is_none()
                                 && self.quality.is_none()
-                                && self.prefs.page == page
+                                && (self.prefs.page == page
+                                    || (page == Page::Tags && self.prefs.page == Page::Downloads))
                                 && !global_gallery;
                             if nav_button(ui, page.icon(), page.title(), selected, expanded)
                                 .clicked()
                             {
-                                self.navigate(page);
+                                if page == Page::Tags {
+                                    self.open_tag_statistics();
+                                } else {
+                                    self.navigate(page);
+                                }
                             }
                             if page == Page::Dashboard
                                 && nav_button(ui, "image", "图库", global_gallery, expanded)
@@ -438,7 +445,6 @@ impl BdmApp {
 
                         // Keep settings at the foot of a tall rail. With a short logical
                         // viewport the whole rail scrolls instead of overlapping controls.
-                        let secondary = &Page::ALL[5..];
                         let gap = height
                             - (ui.cursor().top() - top)
                             - secondary.len() as f32 * 41.0
@@ -525,22 +531,19 @@ impl BdmApp {
                             self.collections_page(ui);
                             return;
                         }
+                        if matches!(self.prefs.page, Page::Tags | Page::Downloads) {
+                            self.tag_workspace(ui);
+                            return;
+                        }
                         ui.horizontal(|ui| {
                             ui.heading(self.prefs.page.title());
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    let label = match self.prefs.page {
-                                        Page::Downloads => "添加下载查询",
-                                        Page::Api => "添加 API 配置",
-                                        _ => return,
-                                    };
-                                    if tool_icon(ui, "plus", label, false).clicked() {
-                                        if self.prefs.page == Page::Api {
-                                            self.begin_api_profile(None);
-                                        } else {
-                                            self.begin_add_collection();
-                                        }
+                                    if self.prefs.page == Page::Api
+                                        && tool_icon(ui, "plus", "添加 API 配置", false).clicked()
+                                    {
+                                        self.begin_api_profile(None);
                                         self.form_error.clear();
                                     }
                                 },
@@ -548,9 +551,11 @@ impl BdmApp {
                         });
                         ui.add_space(20.0);
                         match self.prefs.page {
-                            Page::Dashboard | Page::Artist | Page::Character => unreachable!(),
-                            Page::Downloads => self.collections_page(ui),
-                            Page::Tags => self.tags_page(ui),
+                            Page::Dashboard
+                            | Page::Artist
+                            | Page::Character
+                            | Page::Downloads
+                            | Page::Tags => unreachable!(),
                             Page::Api => self.api_page(ui),
                             Page::Logs => self.logs_page(ui),
                             Page::Backup => self.backup_sync_page(ui),
@@ -644,7 +649,7 @@ impl BdmApp {
                 tag: "official_art zenless_zone_zero".into(),
                 api_count: None,
             });
-            self.navigate(Page::Artist);
+            self.navigate(Page::Downloads);
         }
         if task_status && self.capture_step == 0 && self.capture_frames == 0 {
             self.prefs.page = Page::Dashboard;
@@ -1016,6 +1021,7 @@ impl BdmApp {
                     5 => {
                         self.navigate(Page::Tags);
                         if std::env::args().any(|arg| arg == "--capture-large-tags") {
+                            self.library.media[0].keep = true;
                             self.library.media[0]
                                 .tags
                                 .extend((0..793).map(|i| format!("tag_{i:04}")));
