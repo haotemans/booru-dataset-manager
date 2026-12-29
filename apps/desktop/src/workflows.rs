@@ -2070,6 +2070,9 @@ mod tests {
     }
     impl Drop for PipelineFixture {
         fn drop(&mut self) {
+            // Drop runs before the fields. Release the exclusive queue database
+            // handle before Windows tries to remove the fixture directory.
+            self.app.schedule = None;
             std::fs::remove_dir_all(&self.path).unwrap();
         }
     }
