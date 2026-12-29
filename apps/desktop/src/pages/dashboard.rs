@@ -442,8 +442,7 @@ impl BdmApp {
                     )
                     .clicked()
                 {
-                    self.dashboard_gallery(2, Extra::default());
-                    self.media_review.session.start_on_gallery = true;
+                    self.continue_dashboard_review();
                 }
             });
         });

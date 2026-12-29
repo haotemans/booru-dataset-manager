@@ -121,6 +121,7 @@ pub struct Preferences {
     pub browse_auto_advance: bool,
     pub review_auto_advance: bool,
     pub(crate) review_positions: Vec<(u64, usize)>,
+    pub(crate) review_routes:Vec<crate::gallery::browse::ReviewRoute>,
     pub auto_load_review_original: bool,
     pub similar_image_review: bool,
     pub review_similarity: f32,
@@ -158,6 +159,7 @@ impl Default for Preferences {
             browse_auto_advance: true,
             review_auto_advance: true,
             review_positions: Vec::new(),
+            review_routes:Vec::new(),
             auto_load_review_original: false,
             similar_image_review: true,
             review_similarity: 0.95,
@@ -177,6 +179,8 @@ impl Preferences {
             *limit = (*limit).clamp(1, 8);
         }
         self.artist_filters.retain(|_, f| f.valid());
+        self.review_routes.truncate(128);
+        self.review_positions.truncate(128);
         crate::gallery::browse::normalize_bookmarks(&mut self.gallery_bookmarks);
         if !self.review_similarity.is_finite() {
             self.review_similarity = 0.95;

@@ -88,6 +88,17 @@ pub(crate) fn normalize_bookmarks(filters: &mut Vec<Filter>) {
     filters.truncate(MAX_BOOKMARKS);
 }
 
+/// Resolves an existing queue cursor without changing ordinary browsing filters.
+/// The catalog and visibility mode are part of the key, never restored as settings.
+#[derive(Clone,Serialize,Deserialize)]
+pub(crate) struct ReviewRoute {
+    key:u64,
+    pub(crate) scope:u64,
+    page:Page,
+    collection:Option<usize>,
+    filter:Filter,
+}
+
 type Scope = (Page, Option<usize>);
 struct Parked {
     scope: Scope,
@@ -170,6 +181,49 @@ impl BdmApp {
         } else {
             self.resume_browse();
         }
+    }
+
+    fn route_identity(&self,page:Page,collection:Option<usize>)->Option<u64>{
+        let path=self.catalog.path.as_ref()?;
+        let tag=match collection {
+            Some(id)=>{let c=self.library.collection(page,id)?;Some((c.provider.key(),&c.tag))},
+            None=>None,
+        };
+        Some(egui::Id::new((path,self.sfw,page.title(),tag)).value())
+    }
+
+    pub(crate) fn remember_review_route(&mut self,scope:u64){
+        if self.surface.style_members.is_some() || !self.gallery{return;}
+        let page=self.prefs.page;
+        let collection=self.context;
+        let Some(key)=self.route_identity(page,collection)else{return;};
+        let filter=Filter::current(self);
+        if !filter.valid() {return;}
+        let routes=&mut self.prefs.review_routes;
+        routes.retain(|r|r.scope!=scope);
+        routes.insert(0,ReviewRoute{key,scope,page,collection,filter});
+        routes.truncate(128);
+    }
+
+    pub(crate) fn continue_dashboard_review(&mut self){
+        let route=self.prefs.review_routes.iter().find(|r|{
+            !self.demo&&!self.is_capture() && matches!(r.page,Page::Artist|Page::Character|Page::Downloads)
+                && r.filter.valid()
+                && self.route_identity(r.page,r.collection)==Some(r.key)
+                && self.prefs.review_positions.iter().any(|(key,id)|*key==r.scope && self.can_display(*id)
+                && self.ingest.dashboard.index.data.get(*id).is_some_and(|p|p.review==bdm_infrastructure::catalog::projection::inventory::PENDING))
+        }).cloned();
+        if let Some(r)=route {
+            self.navigate(r.page);
+            self.gallery=true;
+            self.context=r.collection;
+            self.browse.start_transient();
+            r.filter.apply(self);
+        }else{
+            self.open_global_gallery(Some(2));
+        }
+        self.surface.back_home=true;
+        self.media_review.session.start_on_gallery=true;
     }
 
     fn artist_filter_key(&self) -> Option<u64> {
@@ -471,6 +525,40 @@ mod tests {
         next.browse = Default::default();
         next.enter_collection_gallery(1);
         assert_eq!(Filter::current(&next), Filter::default());
+    }
+
+    #[test]
+    fn dashboard_continue_follows_the_last_review_not_the_last_gallery() {
+        use bdm_infrastructure::catalog::projection::inventory::{Photo,PENDING};
+        let mut app=BdmApp::from_preferences(Default::default(),false,None);
+        app.library=crate::model::Library::demo();
+        app.catalog.path=Some("route-test.sqlite3".into());
+        app.navigate(Page::Artist);
+        app.enter_collection_gallery(0);
+        app.query="mountain".into();
+        app.surface.extra.caption=3;
+        app.sort=1;
+        app.prefs.review_positions.push((123,12));
+        app.remember_review_route(123);
+        app.navigate(Page::Dashboard);
+        app.open_global_gallery(Some(1));
+        app.navigate(Page::Dashboard);
+        let saved=serde_json::to_string(&app.prefs).unwrap();
+        let mut app=BdmApp::from_preferences(serde_json::from_str(&saved).unwrap(),false,None);
+        app.library=crate::model::Library::demo();
+        app.catalog.path=Some("route-test.sqlite3".into());
+        app.ingest.dashboard.index.data.photos.push(Photo{id:12,review:PENDING,..Default::default()});
+        app.continue_dashboard_review();
+        assert_eq!(app.context,Some(0));
+        assert_eq!(app.query,"mountain");
+        assert_eq!((app.surface.extra.caption,app.sort),(3,1));
+        assert!(app.surface.back_home && app.media_review.session.start_on_gallery);
+        app.navigate(Page::Dashboard);
+        app.sfw=true;
+        app.continue_dashboard_review();
+        assert_eq!(app.context,None);
+        assert_eq!(app.review_filter,2);
+        assert!(app.sfw);
     }
 
     #[test]

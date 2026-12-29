@@ -139,7 +139,10 @@ impl BdmApp {
                 self.surface.threshold = 0;
                 self.page_number = 0;
             }
-            if self.surface.stock_filter != 0 && ui.link("清除筛选 ×").clicked() {
+            let label=match self.surface.stock_filter {
+                1=>"不足 20 张",2=>"有待审核",3=>"尚未入库",4=>"标签合集",5=>"新画师缺口",6=>"老画师缺口",7=>"缺自然语言",8=>"有本地图片",9=>"有可见封面",_=>"清除筛选"
+            };
+            if self.surface.stock_filter != 0 && ui.link(format!("{label} ×")).clicked() {
                 self.surface.stock_filter = 0;
                 self.page_number = 0;
             }
@@ -294,8 +297,19 @@ impl BdmApp {
                             } else {
                                 self.ingest.collection_summaries.get(&c.id).copied().unwrap_or_default()
                             };
-                            if let Some(id) = latest {
+                            if let Some(id) = latest.filter(|id|self.can_display(*id)) {
                                 self.paint_media(ui, rect, id);
+                            } else if self.sfw && image_count>0 {
+                                let (tint,ink)=match egui::Id::new(&c.tag).value()%4{
+                                    0=>(egui::Color32::from_rgb(234,241,254),ACCENT),
+                                    1=>(egui::Color32::from_rgb(228,244,241),egui::Color32::from_rgb(34,123,103)),
+                                    2=>(egui::Color32::from_rgb(240,237,252),egui::Color32::from_rgb(115,91,170)),
+                                    _=>(egui::Color32::from_rgb(249,242,232),egui::Color32::from_rgb(151,101,44)),
+                                };
+                                ui.painter().rect_filled(rect,7.0,tint);
+                                let initials=c.tag.split(['_',' ','-']).filter_map(|s|s.chars().next()).take(2).collect::<String>().to_uppercase();
+                                ui.painter().text(rect.center(),egui::Align2::CENTER_CENTER,initials,egui::FontId::proportional((width*0.21).clamp(18.,42.)),ink);
+                                icon(ui,egui::Rect::from_center_size(rect.right_bottom()-vec2(17.,17.),vec2(16.,16.)),"lock",ink);
                             } else {
                                 ui.painter().rect_filled(rect, 7.0, BG);
                                 icon(
@@ -328,7 +342,9 @@ impl BdmApp {
                                     self.enter_collection_gallery(c.id);
                                 }
                             }
-                            response.on_hover_text(&c.tag);
+                            response.on_hover_text(if self.sfw && image_count>0 && latest.is_none() {
+                                format!("{} · 本地 {image_count} 张，当前无可见封面",c.tag)
+                            }else{c.tag.clone()});
                             let check_rect = egui::Rect::from_min_size(
                                 rect.left_top() + vec2(7.0, 7.0),
                                 vec2(28.0, 28.0),
@@ -354,8 +370,9 @@ impl BdmApp {
                             ui.add(title.truncate()).on_hover_text(&c.tag);
                             if self.ingest.dashboard.index.ready && !is_query{
                                 ui.horizontal(|ui|{
-                                    ui.colored_label(ACCENT,format!("保留 {}",stock.kept()));
-                                    ui.colored_label(MUTED,format!("待审 {}",stock.review[2]));
+                                    ui.spacing_mut().item_spacing.x=5.;
+                                    ui.label(RichText::new(format!("保留 {}",stock.kept())).color(ACCENT).size(12.));
+                                    ui.label(RichText::new(format!("待审 {}",stock.review[2])).color(MUTED).size(12.));
                                     if self.prefs.page==Page::Artist {
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                                             if ui.link("详情").clicked(){self.enter_collection_gallery(c.id);self.surface.artist_detail=true;}

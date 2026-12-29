@@ -39,6 +39,8 @@ impl BdmApp {
                 1 => s.kept() < 20,
                 2 => s.review[PENDING as usize] > 0,
                 3 => s.total == 0,
+                8 => s.total>0,
+                9 => if self.sfw{s.safe>0}else{s.total>0},
                 4 => false,
                 5 | 6 => self
                     .ingest
@@ -130,13 +132,15 @@ impl BdmApp {
             }
             ui.menu_button("筛选 ▼", |ui| {
                 for (i, label) in [
+                    (8,"有本地图片"),
+                    (9,"有可见封面"),
                     (3, "尚未入库"),
                     (7, "缺自然语言"),
                     (4, "标签合集"),
                     (5, "Full 新画师缺口"),
                     (6, "Full 老画师缺口"),
                 ] {
-                    if (artist || i == 3 || i == 7)
+                    if (artist || matches!(i,3|7|8|9))
                         && ui
                             .selectable_label(self.surface.stock_filter == i, label)
                             .clicked()
