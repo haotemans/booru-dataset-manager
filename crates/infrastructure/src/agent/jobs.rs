@@ -1418,7 +1418,13 @@ fn work(
         "INSERT INTO agent_receipts VALUES(?1,?2,?3,NULL,'intent',?4)",
         params![id, request, fingerprint, proof],
     ))?;
+    let human = human_turn(&tx, job_id)?;
+    let actor: String = storage(tx.query_row("SELECT coalesce(owner,'Agent') FROM agent_work WHERE id=?1",[id],|r|r.get(0)))?;
     storage(tx.commit())?;
+    let previous_source = std::mem::replace(
+        &mut repo.annotation_source,
+        super::history::Source::job(job_id, if human { "人工" } else { &actor }, !human),
+    );
     let outcome: Result<(ServiceReply, String, String), IngestError> = (|| match action {
         "apply" => {
             let pair = pair
@@ -1608,6 +1614,7 @@ fn work(
         }
         _ => unreachable!(),
     })();
+    repo.annotation_source = previous_source;
     match outcome {
         Ok((mut reply, next, new_sha)) => {
             let operation = match next.as_str() {

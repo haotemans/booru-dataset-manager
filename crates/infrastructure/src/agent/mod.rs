@@ -12,6 +12,7 @@ pub(crate) mod downloads;
 mod edit_pair;
 mod gallery_recipe;
 mod health;
+pub mod history;
 pub mod jobs;
 pub mod monitor;
 mod params;

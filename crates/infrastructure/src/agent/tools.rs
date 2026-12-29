@@ -850,6 +850,7 @@ fn commit_training(
     }
     super::recycle::require_active(&tx, m.id)?;
     let rules = repo.tag_rules()?;
+    let before = super::history::Snapshot::read(&tx, m.id)?;
     let mut staged = Vec::new();
     details.projected_caption_sha256 = None;
     for (kind, content) in outputs {
@@ -877,7 +878,8 @@ fn commit_training(
             &tx, m, kind, &text, source, "complete", false,
         )?);
     }
-    repo.save_annotation_details(m.id, details)?;
+    repo.save_annotation_details_raw(m.id, details)?;
+    before.record(&tx, &repo.annotation_source)?;
     storage(tx.commit())?;
     for (temp, path) in staged {
         storage(temp.persist(path))?;
@@ -1609,7 +1611,9 @@ pub(super) fn assess(
     }
     state::save_review(repo, m.id, &m.sha256, decision, &report, None)?;
     if !preliminary {
+        let before = super::history::Snapshot::read(&transaction, m.id)?;
         storage(repo.connection.execute("INSERT INTO media_quality(media_id,aesthetic,watermark_free,provenance) VALUES(?1,?2,?3,'{}') ON CONFLICT(media_id) DO UPDATE SET aesthetic=excluded.aesthetic,watermark_free=excluded.watermark_free",params![m.id,args.aesthetic,args.watermark_present.map(|v|!v)]))?;
+        before.record(&transaction, &repo.annotation_source)?;
     }
     storage(repo.connection.execute(
         "UPDATE media SET keep=?2 WHERE id=?1",

@@ -33,6 +33,7 @@ MEDIA_TABLES = {
     "analysis_jobs": "media_id", "text_artifacts": "media_id",
     "visual_features": "media_id", "visual_buckets": "media_id",
     "media_quality": "media_id", "agent_reviews": "media_id",
+    "annotation_locks": "media_id",
 }
 OTHER_TABLES = {
     "schema_migrations", "collections", "media", "ingest_jobs",
@@ -40,6 +41,7 @@ OTHER_TABLES = {
     "workflow_jobs", "api_rate_state", "deletion_journal", "audit_log",
     "agent_jobs", "agent_work", "agent_receipts", "agent_claims", "agent_handoffs",
     "agent_daemon", "agent_downloads", "agent_pipelines", "agent_pipeline_items",
+    "annotation_versions",
     "agent_upload_intent", "agent_screen_cache",
 }
 SAFE_TABLES = OTHER_TABLES | MEDIA_TABLES.keys()
@@ -48,6 +50,9 @@ SAFE_TABLES = OTHER_TABLES | MEDIA_TABLES.keys()
 # shipped table definitions. A portable job must not carry another machine's
 # recovery cursor or dispatch history.
 V3_LOCAL_TABLES = {
+    "annotation_rollbacks": """CREATE TABLE annotation_rollbacks(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, request TEXT UNIQUE NOT NULL,
+        target TEXT NOT NULL, report TEXT, at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""",
     "desktop_edit_guard": """CREATE TABLE desktop_edit_guard(
         media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
         owner TEXT NOT NULL, expires INTEGER NOT NULL)""",
@@ -225,7 +230,7 @@ def prune_snapshot(db, job, present, state):
         if table in present:
             db.execute(f"DELETE FROM {table} WHERE NOT ({condition})", args)
 
-    for table in (REFRESH_SCHEDULE_TABLE, "agent_claims", "agent_daemon", "agent_screen_cache",
+    for table in (REFRESH_SCHEDULE_TABLE, "annotation_versions", "agent_claims", "agent_daemon", "agent_screen_cache",
                   "agent_upload_intent", "api_rate_state", "agent_receipts", *V3_LOCAL_TABLES):
         if table != "agent_vision_limits":
             keep(table, "0")

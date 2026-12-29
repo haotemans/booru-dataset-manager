@@ -13,6 +13,7 @@ pub use changes::{CatalogChange, CatalogChanges};
 pub(crate) use migration::SCHEMA_VERSION;
 
 pub struct SqliteCatalog {
+    pub(crate) annotation_source: crate::agent::history::Source,
     pub(crate) connection: Connection,
     pub(crate) media_lock: std::sync::Arc<crate::coordination::MediaLock>,
     pub(crate) style_notes: std::cell::OnceCell<crate::export::StyleNotes>,
@@ -65,6 +66,7 @@ impl SqliteCatalog {
                 .map_err(|_| CatalogError::Storage)?;
         }
         let catalog = Self {
+            annotation_source: Default::default(),
             connection,
             media_lock: crate::coordination::media_lock(path),
             style_notes: Default::default(),
@@ -121,6 +123,8 @@ impl SqliteCatalog {
         tx.execute_batch("CREATE INDEX IF NOT EXISTS collection_tag_page ON collections(tag,id); CREATE INDEX IF NOT EXISTS media_collections_page ON collection_media(media_id,collection_id);").map_err(|_|CatalogError::Schema)?;
         tx.execute_batch(crate::agent::jobs::SCHEMA)
             .map_err(|_| CatalogError::Schema)?;
+        tx.execute_batch(crate::agent::history::SCHEMA)
+            .map_err(|_| CatalogError::Schema)?;
         tx.execute_batch(crate::agent::downloads::SCHEMA)
             .map_err(|_| CatalogError::Schema)?;
         if install_changes {
@@ -144,6 +148,7 @@ impl SqliteCatalog {
             .pragma_update(None, "foreign_keys", true)
             .map_err(|_| CatalogError::Storage)?;
         Ok(Self {
+            annotation_source: Default::default(),
             connection,
             media_lock: Default::default(),
             style_notes: Default::default(),

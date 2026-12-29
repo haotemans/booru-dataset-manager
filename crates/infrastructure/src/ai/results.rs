@@ -208,6 +208,7 @@ impl Guard {
             return Ok(());
         }
         let rules = repo.tag_rules()?;
+        let before = crate::agent::history::Snapshot::read(&tx, id)?;
         let mut staged = Vec::new();
         let mut versions = Vec::new();
         for (kind, value) in [("caption", output.caption), ("tags", output.tags)] {
@@ -262,6 +263,7 @@ impl Guard {
                 params![caption, tags, json],
             ))?;
         }
+        before.record(&tx, &crate::agent::history::Source::job(job.id, "BDM 标注", true))?;
         storage(tx.commit())?;
         for (temp, path) in staged {
             storage(temp.persist(path))?;

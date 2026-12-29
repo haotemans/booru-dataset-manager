@@ -415,6 +415,25 @@ impl SqliteCatalog {
         media_id: i64,
         details: &crate::ai::AnnotationDetails,
     ) -> Result<(), IngestError> {
+        let tx = if self.connection.is_autocommit() {
+            Some(storage(self.connection.unchecked_transaction())?)
+        } else {
+            None
+        };
+        let before = crate::agent::history::Snapshot::read(&self.connection, media_id)?;
+        self.save_annotation_details_raw(media_id, details)?;
+        before.record(&self.connection, &self.annotation_source)?;
+        if let Some(tx) = tx {
+            storage(tx.commit())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save_annotation_details_raw(
+        &self,
+        media_id: i64,
+        details: &crate::ai::AnnotationDetails,
+    ) -> Result<(), IngestError> {
         let json = storage(serde_json::to_string(details))?;
         storage(self.connection.execute(
             "INSERT INTO media_quality(media_id,aesthetic,watermark_free,provenance) VALUES(?1,NULL,NULL,?2)
@@ -492,6 +511,7 @@ impl SqliteCatalog {
         if reviewed == Some(true) && !replace_reviewed {
             return Ok(());
         }
+        let before = crate::agent::history::Snapshot::read(&tx, media.id)?;
         let (temporary, target) = Self::stage_text(
             &tx,
             media,
@@ -501,6 +521,7 @@ impl SqliteCatalog {
             state,
             preserved_reviewed.unwrap_or(false),
         )?;
+        before.record(&tx, &self.annotation_source)?;
         storage(tx.commit())?;
         // Database content is authoritative; startup materializes interrupted sidecar writes.
         storage(temporary.persist(&target))?;
