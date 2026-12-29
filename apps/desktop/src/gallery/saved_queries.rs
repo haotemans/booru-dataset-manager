@@ -41,7 +41,12 @@ impl BdmApp {
         self.page_number = self.page_number.min(total.div_ceil(size) - 1);
         card().show(ui, |ui| {
             let width = ui.available_width();
-            for (n, row) in rows.iter().skip(self.page_number * size).take(size).enumerate() {
+            for (n, row) in rows
+                .iter()
+                .skip(self.page_number * size)
+                .take(size)
+                .enumerate()
+            {
                 if n > 0 {
                     ui.separator();
                 }
@@ -62,19 +67,28 @@ impl BdmApp {
                 ui.set_min_height(46.);
                 ui.set_width(width);
                 let mut selected = self.selected.contains(&c.id);
-                let toggle = ui.checkbox(&mut selected, "").on_hover_text("选择合集").changed();
+                let toggle = ui
+                    .checkbox(&mut selected, "")
+                    .on_hover_text("选择合集")
+                    .changed();
                 // The raw spelling keeps multi-word tags distinct from the
                 // spaces separating two different terms of a saved query.
                 let size = vec2((width - 392.).max(192.), 44.);
-                let title = ui.allocate_ui_with_layout(
-                    size,
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.set_min_size(size);
-                        ui.add(egui::Label::new(RichText::new(&c.tag).color(ACCENT))
-                            .selectable(false).truncate());
-                    },
-                ).response.interact(Sense::click())
+                let title = ui
+                    .allocate_ui_with_layout(
+                        size,
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_size(size);
+                            ui.add(
+                                egui::Label::new(RichText::new(&c.tag).color(ACCENT))
+                                    .selectable(false)
+                                    .truncate(),
+                            );
+                        },
+                    )
+                    .response
+                    .interact(Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(&c.tag);
                 if toggle || (self.collection_delete_mode && title.clicked()) {
@@ -100,7 +114,8 @@ impl BdmApp {
                     let minimum = self.prefs.minimum_short_side;
                     let enabled = !self.demo && !self.is_capture() && !self.image_editor.active();
                     let label = self.download_label_for(Some(c.id));
-                    if ui.add_enabled(enabled, egui::Button::new(label))
+                    if ui
+                        .add_enabled(enabled, egui::Button::new(label))
                         .on_disabled_hover_text("预览或编辑期间不启动下载")
                         .on_hover_text(format!("仅下载这个合集 · 短边 ≥ {minimum} px"))
                         .clicked()
@@ -112,7 +127,11 @@ impl BdmApp {
                     if ui.link("查看图片").clicked() {
                         self.enter_collection_gallery(c.id);
                     }
-                    if ui.link("统计").on_hover_text("按这个合集查看标签分布").clicked() {
+                    if ui
+                        .link("统计")
+                        .on_hover_text("按这个合集查看标签分布")
+                        .clicked()
+                    {
                         self.show_query_statistics(c.id);
                     }
                 });

@@ -116,7 +116,11 @@ fn scope_defaults_are_distinct_and_a_late_worker_cannot_replace_a_new_selection(
     query.id = 500;
     query.tag = "scenery ocean".into();
     app.library.queries.push(query);
-    app.select_tag_scope(Some((Page::Downloads, 500)));
+    app.navigate(Page::Downloads);
+    app.query = "ocean".into();
+    app.show_query_statistics(500);
+    assert_eq!(app.prefs.page, Page::Tags);
+    assert!(app.query.is_empty());
     assert!(!app.tags.stats.optimized);
     let query = app.load_tag_index(&ctx).unwrap();
     assert_eq!(query.kept, 12);

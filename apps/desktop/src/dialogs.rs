@@ -257,10 +257,7 @@ impl BdmApp {
                 Ok(_) => {
                     if download {
                         if let Err(error) = self.start_ingest(ui.ctx(), None) {
-                            self.notify(
-                                ui.ctx(),
-                                &format!("合集已保存，下载未启动 · {error}"),
-                            );
+                            self.notify(ui.ctx(), &format!("合集已保存，下载未启动 · {error}"));
                             return true;
                         }
                         self.notify(ui.ctx(), "合集已保存，下载进度在总览查看");
