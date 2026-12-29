@@ -941,6 +941,7 @@ impl BdmApp {
             .filter(|job| {
                 !job.dismissed
                     && job.state != "completed"
+                    && !(self.surface.show_tasks && self.surface.agent_index.has_download(job.id))
                     && self.task_matches(
                         "download",
                         &format!("{} {} {}", job.id, job.tag, job.source_label()),

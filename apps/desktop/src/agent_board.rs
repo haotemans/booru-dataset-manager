@@ -14,9 +14,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod center;
 mod gallery_handoff;
 mod recipe;
+mod records;
 pub(crate) mod subscriptions;
+
+pub(crate) use center::{task_name, TaskIndex};
 
 const PAGE_SIZE: usize = 24;
 
@@ -28,6 +32,8 @@ type BoardRead = Result<(Snapshot, Option<recipe::CatalogBinding>), String>;
 
 #[derive(Default)]
 pub(crate) struct Board {
+    return_to_list: bool,
+    records: records::Records,
     data: Snapshot,
     data_catalog: Option<recipe::CatalogBinding>,
     subscriptions: Option<subscriptions::Panel>,
@@ -338,21 +344,39 @@ fn panel() -> egui::Frame {
 }
 
 impl Board {
+    fn bound_to(&self, path: Option<&std::path::Path>) -> bool {
+        self.error.is_none()
+            && self.data_catalog.as_ref().is_some_and(|binding| {
+                path.is_some_and(|path| binding.matches_path(path))
+            })
+    }
+
     fn poll(&mut self, ctx: &egui::Context, path: Option<PathBuf>) {
         let Some(path) = path else { return };
         ctx.request_repaint_after(Duration::from_secs(1));
         if let Some(receiver) = &self.pending {
             match receiver.try_recv() {
                 Ok(Ok((data, catalog))) => {
+                    if !catalog.as_ref().is_some_and(|c| c.matches_path(&path)) {
+                        self.data = Snapshot::default();
+                        self.data_catalog = None;
+                        self.records.reset();
+                        self.pending = None;
+                        self.error = Some("图库已更换，请重新打开任务。".into());
+                        return;
+                    }
                     if let Some(manual) = &mut self.manual {
                         manual.observe(&data);
                     }
                     if self.data.selected != data.selected {
                         self.page = 0;
                         self.reason = None;
+                        self.filter = 0;
+                        self.records.reset();
                         self.manual_status = None;
                         self.control_error = None;
                     }
+                    self.records.observe(&self.data.items, &data.items);
                     self.data = data;
                     self.data_catalog = catalog;
                     self.error = None;
@@ -392,6 +416,95 @@ impl Board {
 }
 
 impl BdmApp {
+    fn board_grid(&mut self, ui: &mut egui::Ui, rows: &[&Item]) -> Option<usize> {
+        let columns = board_columns(ui.available_width());
+        let mut open = None;
+        let board_ids = rows
+            .iter()
+            .map(|item| item.id)
+            .filter(|id| self.can_display(*id))
+            .filter(|id| self.ingest.pages.as_ref().is_some_and(|p| p.has(*id)))
+            .collect::<Vec<_>>();
+        if let Err(e) = self.cache_rows(&board_ids) {
+            ui.colored_label(DANGER, e);
+        }
+        for chunk in rows.chunks(columns) {
+            ui.columns(columns, |cols| {
+                for (col, item) in cols.iter_mut().zip(chunk) {
+                    let color = if item.active {
+                        ACCENT
+                    } else if item.review() {
+                        AMBER
+                    } else {
+                        INK
+                    };
+                    let frame = egui::Frame::none()
+                        .inner_margin(5.0)
+                        .rounding(10.0)
+                        .fill(if item.active {
+                            SOFT
+                        } else if item.review() {
+                            egui::Color32::from_rgb(255, 249, 238)
+                        } else {
+                            PANEL
+                        })
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            if item.active { ACCENT } else { LINE },
+                        ));
+                    frame.show(col, |ui| {
+                        let w = ui.available_width().max(48.0);
+                        let can_open = !item.active
+                            && !item.writing
+                            && self.can_display(item.id)
+                            && !item.changed
+                            && (item.review() || item.stage == "completed")
+                            && self.ingest.stored.contains_key(&item.id);
+                        let (rect, response) = ui.allocate_exact_size(
+                            vec2(w, (w * 0.72).clamp(76.0, 150.0)),
+                            if can_open {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            },
+                        );
+                        self.paint_media(ui, rect, item.id);
+                        let status = label(reason_key(item));
+                        let mut detail = format!("#{} · {status}", item.id);
+                        if let Some(reason) = &item.review_reason {
+                            detail.push_str(&format!("\n待复核 · {reason}"));
+                        }
+                        if item.cached {
+                            detail.push_str(" · 缓存命中");
+                        }
+                        if can_open && response.clicked() {
+                            open = Some(item.id);
+                        }
+                        response.on_hover_text(detail.as_str());
+                        ui.horizontal(|ui| {
+                            ui.colored_label(color, status)
+                                .on_hover_text(detail.as_str());
+                            if let Some(score) = item.score {
+                                ui.colored_label(INK, format!("{score:.1}"))
+                                    .on_hover_text("美学评分 / 10");
+                            }
+                        });
+                        if let Some(mark) = &item.checkpoint {
+                            let actor = if mark.actor == "human" { "人工" } else { "Agent" };
+                            ui.small(format!("已登记：{actor} · {}", label(&mark.stage)))
+                                .on_hover_text(format!(
+                                    "最近一次成功回执：工作 #{}，第 {} 代。不代表整项任务已完成。",
+                                    mark.work_id, mark.generation
+                                ));
+                        }
+                    });
+                }
+            });
+            ui.add_space(6.0);
+        }
+        open
+    }
+
     pub(crate) fn capture_board(&mut self) {
         let items = (0..24)
             .map(|id| {
@@ -474,6 +587,9 @@ impl BdmApp {
         }
         if let Some(panel) = &mut board.recipe {
             if !live || panel.show(self, ui) {
+                if board.return_to_list {
+                    return;
+                }
                 board.recipe = None;
                 ui.ctx().request_repaint();
             }
@@ -482,6 +598,9 @@ impl BdmApp {
         }
         if let Some(panel) = &mut board.subscriptions {
             if !live || panel.show(self, ui) {
+                if board.return_to_list {
+                    return;
+                }
                 board.subscriptions = None;
                 board.reset();
             }
@@ -490,12 +609,20 @@ impl BdmApp {
         }
         if live {
             board.poll(ui.ctx(), self.catalog.path.clone());
+            if board.data_catalog.is_some() && !board.bound_to(self.catalog.path.as_deref())
+                && board.error.is_none()
+            {
+                board.error = Some("图库已更换，请重新打开任务。".into());
+                board.data = Snapshot::default();
+                board.records.reset();
+                board.data_catalog = None;
+            }
         }
         let mut close = false;
         let mut refresh = false;
         ui.horizontal_wrapped(|ui| {
             close = icon_button(ui, "back", "返回", false).clicked();
-            ui.heading("Agent 工作台");
+            ui.heading("任务监控");
             if board.data.daemon {
                 ui.colored_label(ACCENT, "●").on_hover_text("守护进程在线");
             } else if live {
@@ -535,8 +662,12 @@ impl BdmApp {
                 board.subscriptions = Some(subscriptions::Panel::new(self));
             }
         });
-        if close {
+        if close && board.manual.is_none() {
+            self.surface.agent_index.refresh();
             return;
+        }
+        if close {
+            board.control_error = Some("请先保存或归还当前人工审核。".into());
         }
         if let Some(error) = &board.error {
             ui.colored_label(DANGER, error);
@@ -605,9 +736,13 @@ impl BdmApp {
                     ).on_hover_text("直接查看这批图片和 Agent 给出的原因").clicked() {
                         self.open_agent_questions(items);
                     }
-                    if batch.budget > 0 {
-                        ui.colored_label(MUTED, format!("Google 余 {}", batch.budget.saturating_sub(batch.uploads)))
-                            .on_hover_text(format!("已预留 {} / {} 次 · 缓存命中 {cached} 张", batch.uploads, batch.budget));
+                    if batch.budget > 0 || batch.billing.attempts > 0 || batch.unconfirmed.is_some() {
+                        let budget = if batch.budget > 0 {
+                            format!("Google 余 {} 次",batch.budget.saturating_sub(batch.uploads))
+                        } else {
+                            format!("视觉调用 {} 次",batch.billing.attempts)
+                        };
+                        ui.toggle_value(&mut board.records.fees,budget).on_hover_text("查看本批调用与费用记录");
                     }
                     if let Some(job) = curation_job(batch) {
                         if ui.button(format!("任务 #{job}")).on_hover_text("复制审图任务 ID，用于批次导出").clicked() {
@@ -617,6 +752,7 @@ impl BdmApp {
                     if ui.button("复制接手").on_hover_text("复制接手指令，粘贴给 Agent 接着当前进度处理").clicked(){
                         let scope=if batch.key>0{format!("download_id={}",batch.key)}else{format!("job_id={}",-batch.key)};
                         ui.ctx().copy_text(format!("接手 BDM {scope}，先查状态，沿用原任务和预算继续。不要重复下载或重试未确认的付费请求，遇到暂停或待复核项先告诉我。"));
+                        self.notify(ui.ctx(),"接手指令已复制，执行方未改变。");
                     }
                     if live && board.error.is_none() && batch.phase == "curate" && batch.state == "running" {
                         if let Some(job) = curation_job(batch) {
@@ -670,6 +806,21 @@ impl BdmApp {
                     });
                 }
                 if let Some(message)=&batch.problem{ui.colored_label(DANGER,message);}
+                if board.records.fees {
+                    records::billing(ui,batch,cached);
+                }
+                if !batch.billing.uncertain.is_empty() {
+                    let count=batch.billing.uncertain.len();
+                    if ui.selectable_label(board.records.pending_only,format!("需核对 {count} 张")).clicked() {
+                        board.records.pending_only = !board.records.pending_only;
+                        board.filter=0;
+                        board.reason=None;
+                        board.records.search.clear();
+                        board.page=0;
+                    }
+                } else {
+                    board.records.pending_only=false;
+                }
                 if batch.state=="failed" && batch.unconfirmed.is_some(){
                     ui.colored_label(AMBER,"有未确认的 Google 请求，重试前请先核实计费。");
                 }
@@ -689,10 +840,15 @@ impl BdmApp {
                 for (i, title) in ["全部", "处理中", "需检查", "完成"].iter().enumerate()
                 {
                     let text = format!("{title}  {}", counts[i]);
-                    if ui.selectable_value(&mut board.filter, i, text).changed() {
+                    if ui.selectable_value(&mut board.filter, i, text).clicked() {
                         board.page = 0;
                         board.reason = None;
+                        board.records.pending_only = false;
                     }
+                }
+                ui.separator();
+                if board.records.controls(ui) {
+                    board.page = 0;
                 }
                 if board.filter == 2 && !reasons.is_empty() {
                     let selected = board.reason.as_deref().map_or("原因", label);
@@ -721,13 +877,22 @@ impl BdmApp {
                             }
                         });
                 }
-                let n = board
-                    .reason
-                    .as_deref()
-                    .and_then(|key| reasons.get(key))
-                    .copied()
-                    .unwrap_or(counts[board.filter]);
-                let pages = n.div_ceil(PAGE_SIZE).max(1);
+            });
+            let query = board.records.search.trim().trim_start_matches('#');
+            let mut rows: Vec<_> = items
+                .iter()
+                .filter(|item| matches_filter(item, board.filter))
+                .filter(|item| query.is_empty() || item.id.to_string().contains(query))
+                .filter(|item| !board.records.pending_only || batch.billing.uncertain.contains(&item.id))
+                .filter(|item| {
+                    board
+                        .reason
+                        .as_deref()
+                        .is_none_or(|key| reason_key(item) == key)
+                })
+                .collect();
+            let pages = rows.len().div_ceil(PAGE_SIZE).max(1);
+            ui.horizontal(|ui| {
                 board.page = board.page.min(pages - 1);
                 if pages > 1 {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -741,16 +906,6 @@ impl BdmApp {
                     });
                 }
             });
-            let mut rows: Vec<_> = items
-                .iter()
-                .filter(|item| matches_filter(item, board.filter))
-                .filter(|item| {
-                    board
-                        .reason
-                        .as_deref()
-                        .is_none_or(|key| reason_key(item) == key)
-                })
-                .collect();
             rows.sort_by_key(|i| (!i.active, !i.review()));
             ui.add_space(6.0);
             if rows.is_empty() {
@@ -763,107 +918,29 @@ impl BdmApp {
                     },
                 );
             }
-            let columns = board_columns(ui.available_width());
-            let mut open = None;
-            let board_ids = rows
-                .chunks(PAGE_SIZE)
-                .nth(board.page)
-                .unwrap_or_default()
-                .iter()
-                .map(|item| item.id)
-                .filter(|id| self.ingest.pages.as_ref().is_some_and(|p| p.has(*id)))
-                .collect::<Vec<_>>();
-            if let Err(e) = self.cache_rows(&board_ids) {
-                ui.colored_label(DANGER, e);
-            }
-            for chunk in rows
-                .chunks(PAGE_SIZE)
-                .nth(board.page)
-                .unwrap_or_default()
-                .chunks(columns)
-            {
-                ui.columns(columns, |cols| {
-                    for (col, item) in cols.iter_mut().zip(chunk) {
-                        let color = if item.active {
-                            ACCENT
-                        } else if item.review() {
-                            AMBER
-                        } else {
-                            INK
-                        };
-                        let frame = egui::Frame::none()
-                            .inner_margin(5.0)
-                            .rounding(10.0)
-                            .fill(if item.active {
-                                SOFT
-                            } else if item.review() {
-                                egui::Color32::from_rgb(255, 249, 238)
-                            } else {
-                                PANEL
-                            })
-                            .stroke(egui::Stroke::new(
-                                1.0_f32,
-                                if item.active { ACCENT } else { LINE },
-                            ));
-                        frame.show(col, |ui| {
-                            let w = ui.available_width().max(48.0);
-                            let can_open = !item.active
-                                && !item.changed
-                                && (item.review() || item.stage == "completed")
-                                && self.ingest.stored.contains_key(&item.id);
-                            let (rect, response) = ui.allocate_exact_size(
-                                vec2(w, (w * 0.72).clamp(76.0, 150.0)),
-                                if can_open {
-                                    Sense::click()
-                                } else {
-                                    Sense::hover()
-                                },
-                            );
-                            self.paint_media(ui, rect, item.id);
-                            let status = label(reason_key(item));
-                            let mut detail = format!("#{} · {status}", item.id);
-                            if let Some(reason) = &item.review_reason {
-                                detail.push_str(&format!("\n待复核 · {reason}"));
-                            }
-                            if item.cached {
-                                detail.push_str(" · 缓存命中");
-                            }
-                            if can_open && response.clicked() {
-                                open = Some(item.id);
-                            }
-                            response.on_hover_text(detail.as_str());
-                            ui.horizontal(|ui| {
-                                ui.colored_label(color, status)
-                                    .on_hover_text(detail.as_str());
-                                if let Some(score) = item.score {
-                                    ui.colored_label(INK, format!("{score:.1}"))
-                                        .on_hover_text("美学评分 / 10");
-                                }
-                            });
-                            if let Some(mark) = &item.checkpoint {
-                                let actor = if mark.actor == "human" { "人工" } else { "Agent" };
-                                ui.small(format!("已登记：{actor} · {}", label(&mark.stage)))
-                                    .on_hover_text(format!(
-                                        "最近一次成功回执：工作 #{}，第 {} 代。不代表整项任务已完成。",
-                                        mark.work_id, mark.generation
-                                    ));
-                            }
-                        });
-                    }
-                });
-                ui.add_space(6.0);
-            }
+            let current = rows.chunks(PAGE_SIZE).nth(board.page).unwrap_or_default();
+            let open = if board.records.grid {
+                self.board_grid(ui, current)
+            } else {
+                board.records.show(self, ui, current, items)
+            };
             if let Some(id) = open {
                 let order = rows
                     .iter()
-                    .filter(|i| !i.active && !i.changed && (i.review() || i.stage == "completed"))
+                    .filter(|i| {
+                        !i.active && !i.writing && !i.changed && (i.review() || i.stage == "completed")
+                    })
                     .map(|i| i.id)
                     .collect();
-                self.open_review_order(id, order);
-                self.media_review.questions = items
-                    .iter()
-                    .filter_map(|item| Some((item.id, item.review_reason.clone()?)))
-                    .collect();
+                if let Err(error) = self.cache_rows(&[id]) {
+                    board.control_error = Some(error);
+                } else if self.can_display(id) && self.ingest.stored.contains_key(&id) {
+                    self.open_review_order(id, order);
+                    self.media_review.questions = items
+                        .iter()
+                        .filter_map(|item| Some((item.id, item.review_reason.clone()?)))
+                        .collect();
+                }
             }
         } else {
             panel().show(ui, |ui| {
@@ -883,6 +960,14 @@ impl BdmApp {
                 }
             });
         }
+        if (manual_open.is_some() || action.is_some())
+            && (selection != board.pinned || !board.bound_to(self.catalog.path.as_deref()))
+        {
+            board.control_error = Some("任务已变化，请刷新后重试。".into());
+            manual_open = None;
+            action = None;
+            refresh = true;
+        }
         if let Some((key, job)) = manual_open {
             match open_manual(self, ui.ctx(), key, job) {
                 Ok(manual) => {
@@ -900,6 +985,9 @@ impl BdmApp {
                 let path = self.catalog.path.as_deref().ok_or("未打开图库")?;
                 let mut repo =
                     SqliteCatalog::connect_existing(path, false).map_err(|_| "无法打开任务库")?;
+                if !board.bound_to(Some(path)) || board.data.selected != Some(id) {
+                    return Err("任务已变化，请刷新后重试。");
+                }
                 if let Some(job) = job {
                     jobs::control_id(&mut repo, verb, job)
                 } else {
@@ -930,6 +1018,9 @@ impl BdmApp {
         if refresh || selection != board.pinned {
             if selection != board.pinned {
                 board.control_error = None;
+                board.data = Snapshot::default();
+                board.data_catalog = None;
+                board.records.reset();
             }
             board.pinned = selection;
             board.reset();

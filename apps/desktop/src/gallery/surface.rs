@@ -116,6 +116,8 @@ pub(crate) struct Surface {
     pub stock_sort: usize,
     pub stock_filter: usize,
     pub show_tasks: bool,
+    pub agent_index: crate::agent_board::TaskIndex,
+    pub show_waiting: bool,
     pub show_rounds: bool,
     pub back_home: bool,
     pub stock_home: bool,

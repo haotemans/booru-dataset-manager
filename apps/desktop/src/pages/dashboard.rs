@@ -254,6 +254,11 @@ impl BdmApp {
             self.catalog.path.as_deref()
         };
         self.ingest.dashboard.poll(ui.ctx(), path, &self.library);
+        self.surface.agent_index.poll(
+            ui.ctx(),
+            path,
+            self.surface.show_tasks && self.surface.tasks_tab == 2,
+        );
         if self.surface.show_tasks {
             self.tasks_page(ui);
             return;

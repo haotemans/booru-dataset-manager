@@ -421,6 +421,7 @@ impl BdmApp {
                         let (primary, secondary) = Page::ALL.split_at(4);
                         for &page in primary {
                             let selected = self.board.is_none()
+                                && !self.surface.show_tasks
                                 && self.quality.is_none()
                                 && destination == page
                                 && !global_gallery;
@@ -442,11 +443,17 @@ impl BdmApp {
                                 self.open_global_gallery(None);
                             }
                         }
-                        if nav_button(ui, "spark", "Agent 工作台", self.board.is_some(), expanded)
-                            .clicked()
+                        if nav_button(
+                            ui,
+                            "spark",
+                            "任务中心",
+                            self.board.is_some() || self.surface.show_tasks,
+                            expanded,
+                        )
+                        .clicked()
                             && self.can_leave_member_caption()
                         {
-                            self.open_board();
+                            self.open_task_center();
                         }
 
                         // Keep settings at the foot of a tall rail. With a short logical

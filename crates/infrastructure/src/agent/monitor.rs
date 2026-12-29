@@ -14,7 +14,7 @@ pub struct Snapshot {
     pub human_turn: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Batch {
     /// Positive for a pipeline download, negative for an independent work job.
     pub key: i64,
@@ -29,6 +29,26 @@ pub struct Batch {
     pub unconfirmed: Option<i64>,
     pub minimum: Option<f64>,
     pub problem: Option<String>,
+    pub billing: Billing,
+}
+
+#[derive(Clone, Default)]
+pub struct Billing {
+    pub attempts: usize,
+    pub reported: usize,
+    pub microusd: u64,
+    pub in_flight: usize,
+    pub uncertain: std::collections::BTreeSet<usize>,
+}
+
+#[derive(Clone, Default)]
+pub struct TaskSummary {
+    pub batch: Batch,
+    pub total: usize,
+    pub completed: usize,
+    pub active: usize,
+    pub review: usize,
+    pub human: bool,
 }
 
 /// Non-secret marker for the latest successfully recorded step, not a lease,
@@ -50,6 +70,7 @@ pub struct Item {
     pub score: Option<f64>,
     pub cached: bool,
     pub active: bool,
+    pub writing: bool,
     pub changed: bool,
     pub work_id: Option<i64>,
     pub generation: Option<i64>,
@@ -105,21 +126,28 @@ pub(super) fn pending_reviews(
     storage(rows.collect())
 }
 
-pub fn read(path: &Path, selected: Option<i64>) -> Result<Snapshot, IngestError> {
-    let mut db = storage(Connection::open_with_flags(
+fn open(path: &Path) -> Result<Connection, IngestError> {
+    let db = storage(Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     ))?;
     storage(db.busy_timeout(Duration::from_millis(150)))?;
-    let tx = storage(db.transaction())?;
-    let installed: bool = storage(tx.query_row(
+    Ok(db)
+}
+
+fn installed(tx: &Connection) -> Result<bool, IngestError> {
+    storage(tx.query_row(
         "SELECT count(*)=3 FROM sqlite_master WHERE type='table' AND name IN ('agent_jobs','agent_pipelines','agent_upload_intent')",
         [], |r|r.get(0),
-    ))?;
-    if !installed {
-        return Ok(Snapshot::default());
-    }
-    let daemon = jobs::daemon_status(&tx, path)?.is_some_and(|status| status.alive);
+    ))
+}
+
+fn batches(
+    tx: &Connection,
+    selected: Option<i64>,
+    limit: i64,
+    history: bool,
+) -> Result<Vec<Batch>, IngestError> {
     let mut stmt=storage(tx.prepare(
         "SELECT * FROM (
          SELECT p.download_id AS k, json_extract(i.metadata,'$.tag') AS label,p.stage AS phase,p.job_id,
@@ -134,10 +162,11 @@ pub fn read(path: &Path, selected: Option<i64>) -> Result<Snapshot, IngestError>
          UNION ALL
          SELECT -j.id,coalesce(json_extract(j.options,'$.mode'),'curate'),'curate',j.id,j.state,0,0,0,0,NULL,json_extract(j.options,'$.illustration_minimum'),NULL
          FROM agent_jobs j WHERE NOT EXISTS(SELECT 1 FROM agent_pipelines p WHERE p.job_id=j.id)
-        ) ORDER BY state IN ('running','queued','prepare','screen','pausing') DESC, abs(k) DESC LIMIT 40"
+        ) WHERE ?3 OR state NOT IN ('completed','cancelled','empty')
+        ORDER BY k IS ?1 DESC, state IN ('running','queued','prepare','screen','pausing') DESC, abs(k) DESC LIMIT ?2"
     ))?;
-    let mut batches: Vec<Batch> = storage(
-        stmt.query_map([], |r| {
+    storage(
+        stmt.query_map(params![selected, limit, history], |r| {
             Ok(Batch {
                 key: r.get(0)?,
                 label: r.get(1)?,
@@ -151,23 +180,113 @@ pub fn read(path: &Path, selected: Option<i64>) -> Result<Snapshot, IngestError>
                 unconfirmed: r.get(9)?,
                 minimum: r.get(10)?,
                 problem: r.get(11)?,
+                billing: Billing::default(),
             })
         })
         .and_then(|rows| rows.collect()),
-    )?;
-    drop(stmt);
+    )
+}
+
+/// A catalog snapshot for the home and task lists. No media, payloads or leases
+/// leave the database. Opening an older row pins it ahead of the selector limit.
+pub fn task_index(path: &Path, history: bool) -> Result<Vec<TaskSummary>, IngestError> {
+    let mut db = open(path)?;
+    let tx = storage(db.transaction())?;
+    if !installed(&tx)? {
+        return Ok(Vec::new());
+    }
+    let mut counts = storage(tx.prepare(
+        "SELECT count(*),count(*) FILTER (WHERE stage='completed'),
+                count(*) FILTER (WHERE busy=1 OR (lease IS NOT NULL AND expires>?2)),
+                count(*) FILTER (WHERE stage IN ('held','review','deferred','failed','recovery_required'))
+         FROM agent_work WHERE job_id=?1",
+    ))?;
+    let mut result = Vec::new();
+    let at = jobs::now();
+    for batch in batches(&tx, None, -1, history)? {
+        let mut summary = TaskSummary {
+            batch,
+            ..Default::default()
+        };
+        if let Some(job) = summary.batch.job {
+            storage(counts.query_row(params![job, at], |r| {
+                summary.total = r.get(0)?;
+                summary.completed = r.get(1)?;
+                summary.active = r.get(2)?;
+                summary.review = r.get(3)?;
+                Ok(())
+            }))?;
+            summary.human = jobs::human_turn(&tx, job)?;
+        }
+        result.push(summary);
+    }
+    Ok(result)
+}
+
+fn billing(db: &Connection, job: i64) -> Result<Billing, IngestError> {
+    let mut bill = Billing::default();
+    let present: bool = storage(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_vision_attempts')",
+        [],
+        |r| r.get(0),
+    ))?;
+    if !present {
+        return Ok(bill);
+    }
+    let mut stmt = storage(db.prepare(
+        "SELECT w.media_id,a.state,json_extract(a.outcome,'$.usage.cost_microusd'),
+                w.lease IS NOT NULL AND w.expires>?2 AND w.generation=a.generation,
+                NOT EXISTS(SELECT 1 FROM agent_vision_attempts b WHERE b.job_id=a.job_id
+                    AND b.work_id=a.work_id AND b.stage=a.stage AND b.generation>a.generation)
+         FROM agent_vision_attempts a LEFT JOIN agent_work w ON w.id=a.work_id AND w.job_id=a.job_id
+         WHERE a.job_id=?1",
+    ))?;
+    let mut rows = storage(stmt.query(params![job, jobs::now()]))?;
+    while let Some(row) = storage(rows.next())? {
+        bill.attempts += 1;
+        if let Some(cost) = storage(row.get::<_, Option<u64>>(2))? {
+            bill.reported += 1;
+            bill.microusd = bill.microusd.saturating_add(cost);
+        }
+        let state: String = storage(row.get(1))?;
+        let sending = matches!(state.as_str(), "prepared" | "sent");
+        if sending && storage(row.get::<_, bool>(3))? {
+            bill.in_flight += 1;
+        } else if (sending || matches!(state.as_str(), "unconfirmed" | "host_timeout"))
+            && storage(row.get::<_, bool>(4))?
+        {
+            if let Some(media) = storage(row.get(0))? {
+                bill.uncertain.insert(media);
+            }
+        }
+    }
+    Ok(bill)
+}
+
+pub fn read(path: &Path, selected: Option<i64>) -> Result<Snapshot, IngestError> {
+    let mut db = open(path)?;
+    let tx = storage(db.transaction())?;
+    if !installed(&tx)? {
+        return Ok(Snapshot::default());
+    }
+    let daemon = jobs::daemon_status(&tx, path)?.is_some_and(|status| status.alive);
+    let mut batches = batches(&tx, selected, 40, true)?;
     let Some(index) = batches
         .iter()
         .position(|b| Some(b.key) == selected)
-        .or_else(|| (!batches.is_empty()).then_some(0))
+        .or_else(|| (selected.is_none() && !batches.is_empty()).then_some(0))
     else {
         return Ok(Snapshot {
             daemon,
+            batches,
             ..Default::default()
         });
     };
     let b = &mut batches[index];
     let key = b.key;
+    if let Some(job) = b.job {
+        b.billing = billing(&tx, job)?;
+    }
     let mut questions = pending_reviews(&tx, b.job.unwrap_or(0))?;
     let mut q = storage(tx.prepare(
         "WITH scope(media,sha,screen) AS (
@@ -181,7 +300,7 @@ pub fn read(path: &Path, selected: Option<i64>) -> Result<Snapshot, IngestError>
             coalesce(json_extract(s.screen,'$.cached'),0),
             coalesce(w.lease IS NOT NULL AND w.expires>?3,0),
             m.id IS NULL OR json_extract(m.metadata,'$.sha256') IS NOT coalesce(w.sha,s.sha),
-            w.id,w.generation,json_extract(w.result,'$.checkpoint')
+            w.id,w.generation,json_extract(w.result,'$.checkpoint'),coalesce(w.busy,0)
         FROM scope s LEFT JOIN agent_work w ON w.job_id=?2 AND w.media_id=s.media
         LEFT JOIN media m ON m.id=s.media ORDER BY s.media",
     ))?;
@@ -195,6 +314,7 @@ pub fn read(path: &Path, selected: Option<i64>) -> Result<Snapshot, IngestError>
                 score: r.get(3)?,
                 cached: r.get(4)?,
                 active: r.get(5)?,
+                writing: r.get(10)?,
                 changed: r.get(6)?,
                 work_id: r.get(7)?,
                 generation: r.get(8)?,
@@ -242,6 +362,8 @@ mod tests {
         assert_eq!(view.selected, Some(run));
         assert_eq!(view.batches[0].label, "blue_archive");
         assert_eq!(view.batches[0].state, "queued");
+        assert_eq!(task_index(path, false).unwrap()[0].batch.key, run);
+        assert_eq!(read(path, Some(-9999)).unwrap().selected, None);
         let job = ok(
             &s,
             "job_submit",
@@ -260,6 +382,33 @@ mod tests {
         let view = read(path, Some(-job)).unwrap();
         assert_eq!(view.items[0].id, m.id as usize);
         assert!(view.items[0].active);
+        let rows = task_index(path, false).unwrap();
+        let row = rows.iter().find(|row| row.batch.key == -job).unwrap();
+        assert_eq!((row.total, row.completed, row.active), (1, 0, 1));
+        assert!(!row.human);
+        assert_eq!(rows.len(), 2);
+        let db = &f.repo.connection;
+        let item = &view.items[0];
+        db.execute(
+            "INSERT INTO agent_vision_attempts VALUES('abc',?1,?2,?3,'triage','host','curate','1',1,1,1,1,'sent',NULL)",
+            params![job, item.work_id, item.generation],
+        ).unwrap();
+        let bill = billing(db, job).unwrap();
+        assert_eq!(bill.in_flight, 1);
+        assert!(bill.uncertain.is_empty());
+        db.execute(
+            "UPDATE agent_vision_attempts SET state='host_timeout' WHERE request_id='abc'", [],
+        ).unwrap();
+        let bill = billing(db, job).unwrap();
+        assert!(bill.uncertain.contains(&item.id));
+        assert_eq!((bill.reported, bill.in_flight), (0, 0));
+        db.execute(
+            "UPDATE agent_vision_attempts SET state='accepted',outcome=?1 WHERE request_id='abc'",
+            [json!({"usage":{"cost_microusd":12345}}).to_string()],
+        ).unwrap();
+        let bill = &read(path, Some(-job)).unwrap().batches[0].billing;
+        assert_eq!((bill.reported, bill.attempts, bill.microusd), (1, 1, 12345));
+        assert!(bill.uncertain.is_empty());
         assert!(read(path, Some(run)).unwrap().items.is_empty());
         f.repo
             .connection

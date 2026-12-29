@@ -579,7 +579,7 @@ impl Panel {
         let mut close = false;
         let mut action = None;
         ui.horizontal(|ui| {
-            close = icon_button(ui, "back", "返回工作台", false).clicked();
+            close = icon_button(ui, "back", "返回任务", false).clicked();
             ui.heading("下载订阅");
             if ui
                 .add_enabled(self.pending.is_none(), egui::Button::new("刷新"))

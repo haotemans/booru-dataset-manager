@@ -1,4 +1,26 @@
 use super::*;
+use crate::agent_board::task_name;
+use bdm_infrastructure::agent::monitor::TaskSummary;
+
+fn agent_tab(row: &TaskSummary) -> usize {
+    if row.batch.state == "paused" {
+        3
+    } else if row.batch.unconfirmed.is_some() && row.batch.state != "screen" {
+        1
+    } else {
+        tab(&row.batch.state)
+    }
+}
+
+fn agent_owner(row: &TaskSummary) -> &'static str {
+    if row.human {
+        "人工"
+    } else if row.batch.phase == "curate" {
+        "Agent"
+    } else {
+        "BDM"
+    }
+}
 
 fn tab(state: &str) -> usize {
     match state {
@@ -100,6 +122,9 @@ impl BdmApp {
         if !self.surface.show_tasks {
             return true;
         }
+        if self.surface.agent_index.has_workflow(j.id) {
+            return false;
+        }
         if self.task_matches(
             &j.kind,
             &format!("{} {}", j.id, j.full_artists.join(" ")),
@@ -122,6 +147,8 @@ impl BdmApp {
             self.navigate(Page::Dashboard);
         }
         self.surface.show_tasks = true;
+        self.surface.show_rounds = false;
+        self.surface.agent_index.refresh();
         self.surface.tasks_tab = tab;
         self.surface.task_query.clear();
         self.surface.task_type = 0;
@@ -129,6 +156,14 @@ impl BdmApp {
     pub(super) fn task_summary(&mut self, ui: &mut Ui) {
         let mut counts = [0; 3];
         let mut rows = Vec::new();
+        let index = &self.surface.agent_index;
+        for row in &index.rows {
+            let t = agent_tab(row);
+            if t < 2 {
+                counts[t] += 1;
+                rows.push((t, task_name(row), row.batch.state.clone()));
+            }
+        }
         for (_, name, state) in self.style_jobs() {
             if tab(state) != 2 {
                 counts[tab(state)] += 1;
@@ -139,7 +174,7 @@ impl BdmApp {
             .ingest
             .jobs
             .iter()
-            .filter(|j| !j.dismissed && tab(&j.state) != 2)
+            .filter(|j| !j.dismissed && tab(&j.state) != 2 && !index.has_download(j.id))
         {
             counts[tab(&j.state)] += 1;
             rows.push((tab(&j.state), format!("下载 · {}", j.tag), j.state.clone()));
@@ -148,7 +183,7 @@ impl BdmApp {
             .workflows
             .jobs
             .iter()
-            .filter(|j| !j.dismissed && tab(&j.state) != 2)
+            .filter(|j| !j.dismissed && tab(&j.state) != 2 && !index.has_workflow(j.id))
         {
             counts[tab(&j.state)] += 1;
             rows.push((
@@ -234,20 +269,145 @@ impl BdmApp {
         }
     }
 
+    fn agent_center_rows(&mut self, ui: &mut Ui) -> bool {
+        let index = &self.surface.agent_index;
+        if let Some(message) = index.error {
+            ui.colored_label(AMBER, message);
+        }
+        let query = self.surface.task_query.trim().to_lowercase();
+        let category = self.surface.task_type;
+        let tab = self.surface.tasks_tab;
+        let mut visible = Vec::new();
+        let mut waiting = Vec::new();
+        for row in &index.rows {
+            let batch = &row.batch;
+            let section = agent_tab(row);
+            if section != tab && !(tab == 0 && section == 3) {
+                continue;
+            }
+            let title = task_name(row);
+            let category_matches = match category {
+                0 | 5 => true,
+                1 => batch.key > 0,
+                2 => title.contains("标注"),
+                3 => title.contains("去重"),
+                4 => title.contains("导出"),
+                _ => false,
+            };
+            if !category_matches {
+                continue;
+            }
+            if !query.is_empty() {
+                let desc = format!(
+                    "Agent {} {} {} {} {}",
+                    title,
+                    agent_owner(row),
+                    batch.key.abs(),
+                    batch.job.unwrap_or_default(),
+                    task_label(&batch.state)
+                );
+                if !desc.to_lowercase().contains(&query) {
+                    continue;
+                }
+            }
+            if section == 3 {
+                waiting.push((row, title));
+            } else {
+                visible.push((row, title));
+            }
+        }
+        let found = !visible.is_empty() || !waiting.is_empty();
+        let mut open = None;
+        for (held, group) in [(false, visible), (true, waiting)] {
+            if group.is_empty() {
+                continue;
+            }
+            if held {
+                let expanded = &mut self.surface.show_waiting;
+                let arrow = if *expanded { "⌄" } else { "›" };
+                if ui
+                    .selectable_label(*expanded, format!("{arrow}  等待继续  {}", group.len()))
+                    .clicked()
+                {
+                    *expanded = !*expanded;
+                }
+                if !*expanded {
+                    continue;
+                }
+            }
+            for (row, title) in group {
+                let batch = &row.batch;
+                let owner = agent_owner(row);
+                let subtitle = if row.total > 0 {
+                    format!("{owner}  ·  已完成 {} / {}", row.completed, row.total)
+                } else if batch.key > 0 {
+                    format!("{owner}  ·  已检查 {} 张，入库 {} 张", batch.examined, batch.imported)
+                } else {
+                    owner.to_owned()
+                };
+                let verify = batch.unconfirmed.is_some() && batch.state != "screen";
+                let clicked = task_row(
+                    ui,
+                    TaskRow {
+                        kind: "spark",
+                        title: &title,
+                        subtitle: &subtitle,
+                        state: &batch.state,
+                        action: Some(if verify { "核对" } else { "查看" }),
+                        enabled: index.error.is_none(),
+                        error: batch.problem.as_deref(),
+                    },
+                    |ui| {
+                        if verify {
+                            ui.colored_label(AMBER, "有未确认请求");
+                        }
+                        if row.active > 0 {
+                            ui.colored_label(ACCENT, format!("处理中 {}", row.active));
+                        }
+                        if row.review > 0 {
+                            ui.colored_label(AMBER, format!("需检查 {}", row.review));
+                        }
+                        if row.total > 0 && batch.live() && ui.available_width() > 96.0 {
+                            let ratio = row.completed as f32 / row.total as f32;
+                            ui.add(
+                                egui::ProgressBar::new(ratio)
+                                    .desired_height(5.0)
+                                    .desired_width(ui.available_width().min(200.0))
+                                    .fill(ACCENT),
+                            );
+                        }
+                    },
+                );
+                if clicked {
+                    open = Some(batch.key);
+                }
+            }
+        }
+        if let Some(key) = open {
+            self.open_agent_batch(key);
+        }
+        found
+    }
+
     pub(super) fn tasks_page(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("‹ 总览").clicked() {
                 self.surface.show_tasks = false;
             }
-            ui.heading("全部任务");
+            ui.heading("任务中心");
+            if icon_button(ui, "refresh", "刷新任务", false).clicked() {
+                self.surface.agent_index.refresh();
+                ui.ctx().request_repaint();
+            }
+            self.task_tools(ui);
         });
         ui.add_space(10.);
         ui.horizontal_wrapped(|ui| {
-            for (i, label) in ["进行中", "需处理", "历史"].into_iter().enumerate() {
+            for (i, label) in ["进行中", "待处理", "历史任务"].into_iter().enumerate() {
                 ui.selectable_value(&mut self.surface.tasks_tab, i, label);
             }
             ui.separator();
-            let categories = ["全部类型", "下载", "标注", "去重", "导出", "Agent", "画风"];
+            let categories = ["全部任务", "下载", "标注", "去重", "导出", "Agent", "画风"];
             egui::ComboBox::from_id_salt("task_type")
                 .width(88.)
                 .selected_text(categories[self.surface.task_type])
@@ -268,13 +428,14 @@ impl BdmApp {
         });
         self.refresh_task_members();
         ui.add_space(10.);
+        let agent_rows = self.agent_center_rows(ui);
         if self.surface.tasks_tab == 2 {
             if self.workflows.older_records && ui.button("载入全部历史记录").clicked() {
                 if let Err(e) = self.load_task_history() {
                     self.workflows.error = Some(e);
                 }
             }
-            let mut found = self
+            let mut found = agent_rows || self
                 .style_jobs()
                 .iter()
                 .any(|(_, tag, state)| self.task_matches("style", tag, state));
@@ -285,7 +446,7 @@ impl BdmApp {
                 .jobs
                 .iter()
                 .filter(|j| {
-                    self.task_matches(
+                    !self.surface.agent_index.has_download(j.id) && self.task_matches(
                         "download",
                         &format!("{} {} {}", j.id, j.tag, j.source_label()),
                         &j.state,
@@ -376,7 +537,7 @@ impl BdmApp {
             self.style_task_rows(ui);
             self.ingestion_status(ui);
             self.workflow_status(ui);
-            if ui.cursor().top() - y < 2. {
+            if !agent_rows && ui.cursor().top() - y < 2. {
                 ui.weak(if self.surface.tasks_tab == 0 {
                     "暂无进行中的任务"
                 } else {

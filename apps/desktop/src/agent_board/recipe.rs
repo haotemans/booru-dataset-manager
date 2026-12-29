@@ -31,6 +31,10 @@ impl CatalogBinding {
         CatalogObserver::file_identity(&self.path) == Some(self.identity)
     }
 
+    pub(super) fn matches_path(&self, path: &Path) -> bool {
+        self.path == path && self.still_current()
+    }
+
     fn check(&self) -> Result<(), &'static str> {
         self.still_current().then_some(()).ok_or(REFRESH_CATALOG)
     }
@@ -187,7 +191,7 @@ impl Panel {
         self.poll();
         let close = ui
             .horizontal(|ui| {
-                let close = icon_button(ui, "back", "返回 Agent 工作台", false).clicked();
+                let close = icon_button(ui, "back", "返回任务", false).clicked();
                 ui.heading("筛选配方");
                 close
             })
