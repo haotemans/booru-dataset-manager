@@ -104,14 +104,25 @@ fn training_current_crop_only_and_explicit_revision_fence() {
     let mut args = annotation_args(&m);
     args.caption = None;
     args.tags = None;
-    args.training = Some(serde_json::from_value(bundle()).unwrap());
+    let mut variants = bundle();
+    variants["core_tags"] = json!(["scenery"]);
+    variants["short_complement"] = json!("The figures face the sun.");
+    variants["long_complement"] = json!("The figures turn toward the sun on the left.");
+    variants["style_caption"] = json!("The contours taper.");
+    args.training = Some(serde_json::from_value(variants).unwrap());
     let saved = tools::annotate(&mut f.repo, &settings, args.clone()).unwrap();
+    let result = &saved.metadata["annotation_details"]["training"];
+    assert_eq!(result["core_tag_count"], 1);
+    assert_eq!(result["short_complement"], true);
+    assert_eq!(result["long_complement"], true);
+    assert_eq!(result["style_caption"], true);
     assert_eq!(
         saved.metadata["annotation_details"]["training"]["instance_count"],
         2
     );
     assert_eq!(saved.metadata["verification"]["semantic_approval"], false);
     let original = tools::annotation_details(&f.repo, m.id).unwrap();
+    assert_eq!(original.training, args.training);
     let revision = jobs::annotation_revision(&f.repo, &m).unwrap();
     args.overwrite = true;
     args.training.as_mut().unwrap().short_caption = Some("Two people.".into());

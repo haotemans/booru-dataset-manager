@@ -1210,7 +1210,7 @@ impl BdmApp {
         ui.add_space(8.0);
         let tab = self.media_review.tab;
         if tab >= 3 {
-            self.training_panel(ui, id, height);
+            self.review_training_panel(ui, id, height);
             return;
         }
         let kind = if tab == 2 { "caption" } else { "tags" };

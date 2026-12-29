@@ -27,6 +27,7 @@ pub(super) struct Output {
     pub caption: Option<String>,
     pub tags: Option<String>,
     pub details: Option<AnnotationDetails>,
+    pub from_cache: bool,
 }
 
 impl Output {
@@ -89,6 +90,7 @@ pub(super) fn cached(
         caption: Some(caption),
         tags: Some(tags),
         details: Some(details),
+        from_cache: true,
     }))
 }
 
@@ -239,7 +241,8 @@ impl Guard {
                 .and_then(|raw| serde_json::from_str::<AnnotationDetails>(&raw).ok())
                 .filter(|saved| saved.image_sha256.as_ref() == Some(&current.sha256))
                 .unwrap_or_default();
-            if live.training.is_some() || live.manual_region_revision.is_some() {
+            let manual = live.manual_region_revision.is_some();
+            if output.from_cache || live.training.is_some() || manual {
                 details.training = live.training;
             }
             details.visual_regions = live.visual_regions;
@@ -291,6 +294,7 @@ mod tests {
 
     fn joint(media: &StoredMedia, caption: &str, markers: &[&str]) -> Output {
         Output {
+            from_cache: false,
             caption: Some(caption.into()),
             tags: Some("scenery".into()),
             details: Some(AnnotationDetails {

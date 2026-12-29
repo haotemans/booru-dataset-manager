@@ -1188,6 +1188,7 @@ pub fn run(
                                     ..Default::default()
                                 };
                                 let output = results::Output {
+                                    from_cache: false,
                                     caption: Some(formatted_caption),
                                     tags: Some(formatted_tags),
                                     details: Some(details),

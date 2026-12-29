@@ -698,9 +698,10 @@ impl BdmApp {
                         } else {
                             INK
                         });
+                        let edge = if selected { ACCENT } else { LINE };
                         let button = egui::Button::new(label)
                             .fill(if selected { SOFT } else { PANEL })
-                            .stroke(egui::Stroke::new(1.0, if selected { ACCENT } else { LINE }))
+                            .stroke(egui::Stroke::new(1.0_f32, edge))
                             .rounding(6.0);
                         if ui.add_sized([width, 32.0], button).clicked() {
                             self.action_mode = mode as usize;

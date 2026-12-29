@@ -135,7 +135,7 @@ impl BdmApp {
         )
     }
 
-    pub(in crate::media_review) fn training_panel(
+    pub(in crate::media_review) fn review_training_panel(
         &mut self,
         ui: &mut egui::Ui,
         id: usize,
