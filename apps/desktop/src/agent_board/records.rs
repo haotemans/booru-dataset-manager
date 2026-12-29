@@ -239,7 +239,8 @@ impl Records {
                                 }
                                 if let Some(reason) = &item.review_reason {
                                     ui.add(
-                                        egui::Label::new(RichText::new(reason).color(AMBER)).truncate(),
+                                        egui::Label::new(RichText::new(reason).color(AMBER))
+                                            .truncate(),
                                     )
                                     .on_hover_text(reason);
                                 }

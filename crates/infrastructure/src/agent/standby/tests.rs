@@ -324,90 +324,138 @@ fn compare_native_preview_before_authorized_apply_and_pause_before_final_review(
     for improved in [true, false] {
         let (f, _, m) = fixture();
         let (s, item, job) = start_work(&f, m.id, "curate");
-        ok(&s, "work_view", leased_input(&item,"view",json!({})));
-        let triage = ok(&s,"work_assess",leased_input(&item,"first",json!({
-            "crop_candidate":true,"style":"synthetic","decision":"defer","model":"test","reason":"Check margins"
-        })));
+        ok(&s, "work_view", leased_input(&item, "view", json!({})));
+        let triage = ok(
+            &s,
+            "work_assess",
+            leased_input(
+                &item,
+                "first",
+                json!({
+                    "crop_candidate":true,"style":"synthetic","decision":"defer","model":"test","reason":"Check margins"
+                }),
+            ),
+        );
         assert_eq!(triage["next_stage"], "crop");
         let completion = |v: Value| json!({"usage":{"cost_microusd":30},"choices":[{"message":{"content":v.to_string()}}]});
-        let (mut p,log,server) = mock(vec![
-            completion(json!({"ratio":"1:1","bbox_1000_xyxy":[20,20,980,980],"reason":"Trim margins",
-                "composition":{"protected_regions":[[100,100,900,900]]}})),
-            completion(json!({"improved":improved,"reason":"Inspected the second image against the first."})),
+        let (mut p, log, server) = mock(vec![
+            completion(
+                json!({"ratio":"1:1","bbox_1000_xyxy":[20,20,980,980],"reason":"Trim margins",
+                "composition":{"protected_regions":[[100,100,900,900]]}}),
+            ),
+            completion(
+                json!({"improved":improved,"reason":"Inspected the second image against the first."}),
+            ),
         ]);
         p.crop = true;
         save_profile(f.directory.path(), &p).unwrap();
-        ok(&s,"job_standby",json!({"action":"configure","job_id":job,"revision":0,"budget_revision":0,"confirm":true,
-            "calls":3,"microusd":200,"policy":{"profile":p.id,"binding":p.binding(),"crop":true}}));
-        trigger(&s,job,"handoff",1);
-        assert!(run_once(&s).unwrap(), "{:?}",read(&f.repo,job).unwrap());
-        assert_eq!(receipts(&f.repo,job).unwrap()[0].status,"proposed");
-        assert_eq!(crate::editing::hash(&m.path).unwrap(),m.sha256);
-        let reopened = crate::agent::tests::service(&f,true);
+        ok(
+            &s,
+            "job_standby",
+            json!({"action":"configure","job_id":job,"revision":0,"budget_revision":0,"confirm":true,
+            "calls":3,"microusd":200,"policy":{"profile":p.id,"binding":p.binding(),"crop":true}}),
+        );
+        trigger(&s, job, "handoff", 1);
+        assert!(run_once(&s).unwrap(), "{:?}", read(&f.repo, job).unwrap());
+        assert_eq!(receipts(&f.repo, job).unwrap()[0].status, "proposed");
+        assert_eq!(crate::editing::hash(&m.path).unwrap(), m.sha256);
+        let reopened = crate::agent::tests::service(&f, true);
         assert!(run_once(&reopened).unwrap());
         assert!(!run_once(&reopened).unwrap());
         let after = f.repo.media_by_id(m.id).unwrap().unwrap();
-        assert_eq!(after.sha256!=m.sha256,improved);
-        let expected = if improved {"saved"} else {"declined"};
-        let receipts = receipts(&f.repo,job).unwrap();
-        assert!(receipts.iter().any(|r|r.status==expected),"{receipts:?}");
-        assert_eq!(budget::read(&f.repo.connection,job).unwrap().microusd,60);
+        assert_eq!(after.sha256 != m.sha256, improved);
+        let expected = if improved { "saved" } else { "declined" };
+        let receipts = receipts(&f.repo, job).unwrap();
+        assert!(
+            receipts.iter().any(|r| r.status == expected),
+            "{receipts:?}"
+        );
+        assert_eq!(budget::read(&f.repo.connection, job).unwrap().microusd, 60);
         server.join().unwrap();
-        assert_eq!(log.lock().unwrap().len(),2);
+        assert_eq!(log.lock().unwrap().len(), 2);
     }
 }
 
 #[test]
 fn settled_lookup_never_overwrites_a_new_lock_or_rewinds_its_revision() {
     let (mut f, _, m) = fixture();
-    f.repo.review_from_desktop(m.id,&m.sha256,m.keep,false,true).unwrap();
-    let (s, _, job) = start_work(&f,m.id,"annotate");
-    let (p,log,server) = mock(vec![json!({}),
-        json!({"request_id":"ORIGINAL_ID","status":"charged_result","cost_microusd":12,"result":serde_json::from_str::<Value>(PAYLOAD).unwrap()})]);
-    allow(&f,&s,job,&p,0);
-    trigger(&s,job,"quota",1);
+    f.repo
+        .review_from_desktop(m.id, &m.sha256, m.keep, false, true)
+        .unwrap();
+    let (s, _, job) = start_work(&f, m.id, "annotate");
+    let (p, log, server) = mock(vec![
+        json!({}),
+        json!({"request_id":"ORIGINAL_ID","status":"charged_result","cost_microusd":12,"result":serde_json::from_str::<Value>(PAYLOAD).unwrap()}),
+    ]);
+    allow(&f, &s, job, &p, 0);
+    trigger(&s, job, "quota", 1);
     assert!(run_once(&s).unwrap());
-    let id = &receipts(&f.repo,job).unwrap()[0].request_id;
-    for (rev,locked) in [(0,true),(1,false)] {
-        crate::agent::history::set_lock(&mut f.repo,m.id,&m.sha256,crate::agent::history::Field::Caption,locked,rev).unwrap();
+    let id = &receipts(&f.repo, job).unwrap()[0].request_id;
+    for (rev, locked) in [(0, true), (1, false)] {
+        crate::agent::history::set_lock(
+            &mut f.repo,
+            m.id,
+            &m.sha256,
+            crate::agent::history::Field::Caption,
+            locked,
+            rev,
+        )
+        .unwrap();
     }
     ledger::check(&s, job, id, false).unwrap();
     ledger::check(&s, job, id, false).unwrap();
-    assert_eq!(receipts(&f.repo,job).unwrap()[0].status,"stale");
-    assert!(!jobs::output_complete(&f.repo,&m,"caption").unwrap());
-    assert_eq!(budget::read(&f.repo.connection,job).unwrap().microusd,12);
+    assert_eq!(receipts(&f.repo, job).unwrap()[0].status, "stale");
+    assert!(!jobs::output_complete(&f.repo, &m, "caption").unwrap());
+    assert_eq!(budget::read(&f.repo.connection, job).unwrap().microusd, 12);
     assert!(!run_once(&s).unwrap());
     server.join().unwrap();
-    assert_eq!(log.lock().unwrap().len(),2);
+    assert_eq!(log.lock().unwrap().len(), 2);
 }
 
 #[test]
 fn expired_lease_starts_wait_read_only_and_re_registered_hosts_cannot_send() {
     let (f, _, m) = fixture();
-    f.repo.review_from_desktop(m.id,&m.sha256,m.keep,false,true).unwrap();
-    let (s, _, job) = start_work(&f,m.id,"annotate");
-    let (mut p,log,server) = mock(vec![successful()]);
-    allow(&f,&s,job,&p,300);
-    let reader = crate::agent::tests::service(&f,false);
+    f.repo
+        .review_from_desktop(m.id, &m.sha256, m.keep, false, true)
+        .unwrap();
+    let (s, _, job) = start_work(&f, m.id, "annotate");
+    let (mut p, log, server) = mock(vec![successful()]);
+    allow(&f, &s, job, &p, 300);
+    let reader = crate::agent::tests::service(&f, false);
     assert!(mcp_worker(&reader).is_none());
     assert!(run_once(&reader).is_err());
-    f.repo.connection.execute("UPDATE agent_work SET expires=1 WHERE job_id=?1",[job]).unwrap();
+    f.repo
+        .connection
+        .execute("UPDATE agent_work SET expires=1 WHERE job_id=?1", [job])
+        .unwrap();
     assert!(!run_once(&s).unwrap());
-    assert_eq!(read(&f.repo,job).unwrap().phase,"waiting");
-    f.repo.connection.execute("UPDATE agent_standby SET due=1 WHERE job_id=?1",[job]).unwrap();
-    remove_profile(f.directory.path(),&p.id).unwrap();
-    p.registration="second".into();
-    save_profile(f.directory.path(),&p).unwrap();
+    assert_eq!(read(&f.repo, job).unwrap().phase, "waiting");
+    f.repo
+        .connection
+        .execute("UPDATE agent_standby SET due=1 WHERE job_id=?1", [job])
+        .unwrap();
+    remove_profile(f.directory.path(), &p.id).unwrap();
+    p.registration = "second".into();
+    save_profile(f.directory.path(), &p).unwrap();
     assert!(!run_once(&s).unwrap());
-    let st=read(&f.repo,job).unwrap();
-    assert_eq!(st.phase,"standby");
-    assert!(receipts(&f.repo,job).unwrap().is_empty());
-    let v=trigger(&s,job,"return",st.revision);
-    let cfg = ok(&s,"job_standby",json!({"action":"configure","job_id":job,"revision":v["standby"]["revision"],"budget_revision":1,
-        "calls":2,"microusd":120,"policy":{"profile":p.id,"binding":p.binding()},"confirm":true}));
-    trigger(&s,job,"handoff",cfg["standby"]["revision"].as_u64().unwrap());
+    let st = read(&f.repo, job).unwrap();
+    assert_eq!(st.phase, "standby");
+    assert!(receipts(&f.repo, job).unwrap().is_empty());
+    let v = trigger(&s, job, "return", st.revision);
+    let cfg = ok(
+        &s,
+        "job_standby",
+        json!({"action":"configure","job_id":job,"revision":v["standby"]["revision"],"budget_revision":1,
+        "calls":2,"microusd":120,"policy":{"profile":p.id,"binding":p.binding()},"confirm":true}),
+    );
+    trigger(
+        &s,
+        job,
+        "handoff",
+        cfg["standby"]["revision"].as_u64().unwrap(),
+    );
     assert!(run_once(&s).unwrap());
     server.join().unwrap();
     assert_eq!(log.lock().unwrap().len(), 1);
-    assert!(jobs::output_complete(&f.repo,&m,"caption").unwrap());
+    assert!(jobs::output_complete(&f.repo, &m, "caption").unwrap());
 }

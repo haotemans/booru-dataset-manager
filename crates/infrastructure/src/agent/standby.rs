@@ -378,7 +378,14 @@ pub fn change(repo: &mut SqliteCatalog, root: &Path, c: &Command) -> Result<()> 
                     jobs::now() + i64::from(p.delay_seconds),
                 ),
                 Action::Return if current.phase == "waiting" => ("agent", "returned", 0),
-                Action::Return if matches!(current.phase.as_str(),"standby"|"cooperate"|"to_standby") => ("to_agent", "returned", 0),
+                Action::Return
+                    if matches!(
+                        current.phase.as_str(),
+                        "standby" | "cooperate" | "to_standby"
+                    ) =>
+                {
+                    ("to_agent", "returned", 0)
+                }
                 Action::Cooperate if current.phase == "standby" && (p.annotate || p.correct) => {
                     ("to_cooperate", "cooperate", 0)
                 }

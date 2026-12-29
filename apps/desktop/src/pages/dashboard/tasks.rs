@@ -542,8 +542,19 @@ impl BdmApp {
                     let width = ui.available_width();
                     let first = (width * 0.32).min(420.0);
                     let (rect, _) = ui.allocate_exact_size(vec2(width, 22.0), Sense::hover());
-                    for (x, text) in [(0.0,"任务"),(first+8.0,"执行方"),(first+84.0,"进度"),(width-180.0,"状态")] {
-                        ui.painter().text(rect.left_center()+vec2(x,0.0), egui::Align2::LEFT_CENTER, text, medium(12.0), MUTED);
+                    for (x, text) in [
+                        (0.0, "任务"),
+                        (first + 8.0, "执行方"),
+                        (first + 84.0, "进度"),
+                        (width - 180.0, "状态"),
+                    ] {
+                        ui.painter().text(
+                            rect.left_center() + vec2(x, 0.0),
+                            egui::Align2::LEFT_CENTER,
+                            text,
+                            medium(12.0),
+                            MUTED,
+                        );
                     }
                     ui.add(egui::Separator::default().spacing(4.0));
                 }

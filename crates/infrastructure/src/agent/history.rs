@@ -134,7 +134,12 @@ pub fn describe(field: Field, value: &Value) -> String {
         .to_owned();
     }
     if matches!(field, Field::Core | Field::Complement) {
-        let parts = value.as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
+        let parts = value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>();
         return parts.join(if field == Field::Core { ", " } else { "\n" });
     }
     serde_json::to_string_pretty(value).unwrap_or_default()

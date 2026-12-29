@@ -32,12 +32,20 @@ pub(super) struct Scope {
 }
 impl Scope {
     pub(super) fn binding_current(&self) -> bool {
-        self.binding.as_ref().is_some_and(CatalogBinding::still_current)
+        self.binding
+            .as_ref()
+            .is_some_and(CatalogBinding::still_current)
     }
     pub(super) fn sample() -> Self {
-        Self { job:36,path:PathBuf::new(),project:PathBuf::new(),library:PathBuf::new(),binding:None }
+        Self {
+            job: 36,
+            path: PathBuf::new(),
+            project: PathBuf::new(),
+            library: PathBuf::new(),
+            binding: None,
+        }
     }
-    pub(super) fn visible(&self,app:&BdmApp)->bool{
+    pub(super) fn visible(&self, app: &BdmApp) -> bool {
         (self.binding.is_none() && app.is_capture()) || self.live(app)
     }
     pub(super) fn new(app: &BdmApp, job: i64, binding: &CatalogBinding) -> Option<Self> {
@@ -111,7 +119,9 @@ pub(super) fn header(ui: &mut egui::Ui, title: &str, job: i64, busy: bool) -> bo
             .inner
             .clicked();
         ui.label(egui::RichText::new(title).font(medium(21.0)));
-        if job>0{ui.colored_label(MUTED, format!("批次  #{job}"));}
+        if job > 0 {
+            ui.colored_label(MUTED, format!("批次  #{job}"));
+        }
         if busy {
             ui.spinner();
         }

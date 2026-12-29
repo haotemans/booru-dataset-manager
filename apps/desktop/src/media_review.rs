@@ -308,9 +308,9 @@ impl BdmApp {
     }
 
     pub(crate) fn show_media_review(&mut self, ctx: &egui::Context, id: usize) -> bool {
-        if let Some(mut history)=self.media_review.history.take(){
-            if history.show(self,ctx,id){
-                self.media_review.history=Some(history);
+        if let Some(mut history) = self.media_review.history.take() {
+            if history.show(self, ctx, id) {
+                self.media_review.history = Some(history);
             }
             return false;
         }

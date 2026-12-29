@@ -80,7 +80,8 @@ pub(super) fn reserve(
             .transaction_with_behavior(TransactionBehavior::Immediate),
     )?;
     let s = state(&tx, l.job)?;
-    if s.revision != l.policy_revision || !l.authorized(&tx, &s)?
+    if s.revision != l.policy_revision
+        || !l.authorized(&tx, &s)?
         || provider::resolve(&service.settings.project_root, &p.id, &p.binding())? != *p
     {
         return Err(fail(

@@ -303,7 +303,10 @@ impl Call {
         let schema = if preview.is_some() {
             json!({"type":"object","required":["improved","reason"],"properties":{"improved":{"type":"boolean"},"reason":{"type":"string"}},"additionalProperties":false})
         } else {
-            service.execute("describe", json!({"operation":operation})).metadata["payload_schema"].clone()
+            service
+                .execute("describe", json!({"operation":operation}))
+                .metadata["payload_schema"]
+                .clone()
         };
         if !schema.is_object() {
             return Err(IngestError::Storage);
@@ -330,17 +333,25 @@ impl Call {
             image.mime_type,
             STANDARD.encode(&*image.bytes)
         );
-        let mut content = vec![json!({"type":"text","text":data.to_string()}),
-            json!({"type":"image_url","image_url":{"url":data_uri}})];
+        let mut content = vec![
+            json!({"type":"text","text":data.to_string()}),
+            json!({"type":"image_url","image_url":{"url":data_uri}}),
+        ];
         let prompt = if let Some(candidate) = preview {
             let image = candidate.image.as_ref().ok_or(IngestError::InvalidMedia)?;
-            let uri = format!("data:{};base64,{}",image.mime_type,STANDARD.encode(&*image.bytes));
+            let uri = format!(
+                "data:{};base64,{}",
+                image.mime_type,
+                STANDARD.encode(&*image.bytes)
+            );
             content.push(json!({"type":"image_url","image_url":{"url":uri}}));
             "Compare the full current image (first) with the exact proposed crop (second). Return one JSON object with improved (boolean) and reason (English visual evidence). Only mark improved if the crop clearly improves composition and preserves subjects, poses, expressions, meaningful details and framing. Reject uncertain or harmful crops. Do not change geometry."
         } else {
             prompt
         };
-        let request=p.request(id,false)?.json(&json!({"model":p.model,"max_tokens":p.max_tokens,
+        let request = p
+            .request(id, false)?
+            .json(&json!({"model":p.model,"max_tokens":p.max_tokens,
           "messages":[{"role":"system","content":prompt},{"role":"user","content":content}]}));
         Ok(Self {
             request,

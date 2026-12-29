@@ -11,11 +11,17 @@ pub(super) fn propose(
     payload: Value,
 ) -> Result<&'static str> {
     let composition = &payload["composition"];
-    if !composition["protected_regions"].as_array().is_some_and(|a| !a.is_empty()) {
+    if !composition["protected_regions"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+    {
         return Ok("invalid");
     }
     let preview = lease.submit(service, "work_preview", "", payload.clone());
-    if preview.is_error || !preview.metadata["preview_sha256"].is_string() || preview.image.is_none() {
+    if preview.is_error
+        || !preview.metadata["preview_sha256"].is_string()
+        || preview.image.is_none()
+    {
         return Ok("invalid");
     }
     let mut regions = json!({"protected_regions":composition["protected_regions"]});
@@ -24,7 +30,10 @@ pub(super) fn propose(
     }
     let proposal = json!({"ratio":preview.metadata["ratio"],"bbox_1000_xyxy":preview.metadata["bbox_1000_xyxy"],
                          "preview_sha256":preview.metadata["preview_sha256"],"composition":regions});
-    let tx = storage(Transaction::new_unchecked(&repo.connection, TransactionBehavior::Immediate))?;
+    let tx = storage(Transaction::new_unchecked(
+        &repo.connection,
+        TransactionBehavior::Immediate,
+    ))?;
     if !lease.authorized(&tx, &state(&tx, lease.job)?)? || storage(tx.execute(
         "UPDATE agent_vision_attempts SET outcome=json_set(coalesce(outcome,'{}'),'$.proposal',json(?2))
          WHERE request_id=?1 AND job_id=?3 AND work_id=?4 AND stage='crop'
@@ -48,7 +57,10 @@ pub(super) fn replay(
         "model":model.model,"reason":"Compare verified proposal against the current image",
         "ratio":proposal["ratio"],"bbox_1000_xyxy":proposal["bbox_1000_xyxy"],"composition":proposal["composition"]
     }));
-    if preview.is_error || preview.image.is_none() || preview.metadata["preview_sha256"] != proposal["preview_sha256"] {
+    if preview.is_error
+        || preview.image.is_none()
+        || preview.metadata["preview_sha256"] != proposal["preview_sha256"]
+    {
         return Err(IngestError::Integrity);
     }
     Ok(Some(preview))

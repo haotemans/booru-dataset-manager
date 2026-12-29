@@ -146,10 +146,8 @@ pub fn card() -> egui::Frame {
 
 /// A visible unfilled track on both the white list and the pale workspace.
 pub(crate) fn task_progress(ui: &mut egui::Ui, width: f32, ratio: f32) -> egui::Response {
-    let (track, response) = ui.allocate_exact_size(
-        egui::vec2(width.max(1.0), 6.0),
-        egui::Sense::hover(),
-    );
+    let (track, response) =
+        ui.allocate_exact_size(egui::vec2(width.max(1.0), 6.0), egui::Sense::hover());
     ui.painter().rect_filled(track, 3.0, LINE);
     let filled = track.width() * ratio.clamp(0.0, 1.0);
     if filled > 0.0 {

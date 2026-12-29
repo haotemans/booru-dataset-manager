@@ -145,7 +145,12 @@ impl Lease {
             && self.policy_revision.checked_add(1) == Some(s.revision);
         Ok(eligible
             && (draining || self.policy_revision == s.revision)
-            && scope(if draining {"standby"} else {&s.phase}, p, &self.stage, plan["overwrite"] == true)
+            && scope(
+                if draining { "standby" } else { &s.phase },
+                p,
+                &self.stage,
+                plan["overwrite"] == true,
+            )
             && locks(db, self.media())? == self.locks
             && super::super::collection_scope::still_member(db, &plan, self.media())?)
     }
@@ -158,7 +163,13 @@ impl Lease {
             && crate::workflows::matches_working_file(&m)
             && !(self.stage == "crop" && m.edit.as_ref().is_some_and(|e| e.protect_framing())))
     }
-    pub(super) fn submit(&self, svc: &AgentService, op: &str, id: &str, payload: Value) -> ServiceReply {
+    pub(super) fn submit(
+        &self,
+        svc: &AgentService,
+        op: &str,
+        id: &str,
+        payload: Value,
+    ) -> ServiceReply {
         let mut input = self.item.clone();
         if !id.is_empty() {
             input["request_id"] = json!(id);
@@ -172,7 +183,10 @@ impl Lease {
     }
     fn finish_handoff(&self, svc: &AgentService) -> Result<()> {
         let mut repo = svc.scoped_recipe_connection(false)?;
-        let tx = storage(repo.connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let tx = storage(
+            repo.connection
+                .transaction_with_behavior(TransactionBehavior::Immediate),
+        )?;
         settle(&tx, self.job)?;
         storage(tx.commit())
     }
@@ -298,7 +312,9 @@ fn acquire(
                    AND r.revision=?4 AND r.locks=?5 AND r.policy_revision=?6 AND r.binding=?7 AND r.status='proposed'
                  ORDER BY a.generation DESC LIMIT 1",
                 params![job,id,sha,revision,guard,s.revision,p.binding],|r|r.get(0)).optional())?;
-            saved.map(|raw|storage(serde_json::from_str(&raw))).transpose()?
+            saved
+                .map(|raw| storage(serde_json::from_str(&raw)))
+                .transpose()?
         } else {
             None
         };
@@ -432,7 +448,7 @@ pub(super) fn recover(
         return Ok("stale");
     };
     let view = l.submit(service, "work_view", "", json!({}));
-    let result = if view.is_error || super::crop::replay(service,p,&l).is_err() {
+    let result = if view.is_error || super::crop::replay(service, p, &l).is_err() {
         Ok("stale")
     } else {
         accept(service, p, &l, id, payload)
@@ -461,8 +477,16 @@ fn run(service: &AgentService, repo: &SqliteCatalog, l: &Lease, p: &Profile) -> 
         l.stage,
         p.binding()
     ]));
-    let preview = super::crop::replay(service,p,l)?;
-    let call = provider::Call::prepare(service, p, &id, &view, l.operation(), &l.outputs, preview.as_ref())?;
+    let preview = super::crop::replay(service, p, l)?;
+    let call = provider::Call::prepare(
+        service,
+        p,
+        &id,
+        &view,
+        l.operation(),
+        &l.outputs,
+        preview.as_ref(),
+    )?;
     let status = ledger::reserve(service, l, p, &id, &view)?;
     if status != budget::Dispatch::Ready {
         let note = match status {

@@ -111,21 +111,61 @@ pub(super) struct Pane {
     refresh: Instant,
 }
 impl Pane {
-    pub(super) fn capture(ledger:bool)->detail::Page{
-        let data=Snapshot{
-            state:State::default(),
-            profiles:vec![Profile{id:"sample".into(),name:"本机视觉服务".into(),model:"Vision".into(),
-                endpoint:"http://127.0.0.1".into(),max_cost_microusd:Some(25000),
-                ledger_path:"receipts/{request_id}".into(),review:true,crop:true,..Default::default()}],
-            billing:Billing{attempts:12,microusd:168000,pending_microusd:25000,limits:budget::Limits{revision:1,calls:Some(80),microusd:Some(2000000)},..Default::default()},
-            receipts:["pending","lost","retry"].into_iter().enumerate().map(|(i,status)|Receipt{
-                request_id:format!("bdm-example-{i:04}"),media:Some(101+i as i64),model:"Vision".into(),
-                stage:"annotation".into(),status:status.into(),due:0,updated:0,checks:1,
-                reserved:Some(25000),paid:(i>0).then_some(if i==1{18000}else{0}),
-            }).collect(),
+    pub(super) fn capture(ledger: bool) -> detail::Page {
+        let data = Snapshot {
+            state: State::default(),
+            profiles: vec![Profile {
+                id: "sample".into(),
+                name: "本机视觉服务".into(),
+                model: "Vision".into(),
+                endpoint: "http://127.0.0.1".into(),
+                max_cost_microusd: Some(25000),
+                ledger_path: "receipts/{request_id}".into(),
+                review: true,
+                crop: true,
+                ..Default::default()
+            }],
+            billing: Billing {
+                attempts: 12,
+                microusd: 168000,
+                pending_microusd: 25000,
+                limits: budget::Limits {
+                    revision: 1,
+                    calls: Some(80),
+                    microusd: Some(2000000),
+                },
+                ..Default::default()
+            },
+            receipts: ["pending", "lost", "retry"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, status)| Receipt {
+                    request_id: format!("bdm-example-{i:04}"),
+                    media: Some(101 + i as i64),
+                    model: "Vision".into(),
+                    stage: "annotation".into(),
+                    status: status.into(),
+                    due: 0,
+                    updated: 0,
+                    checks: 1,
+                    reserved: Some(25000),
+                    paid: (i > 0).then_some(if i == 1 { 18000 } else { 0 }),
+                })
+                .collect(),
         };
-        detail::Page::Delegation(Box::new(Self{scope:Scope::sample(),curate:true,form:Form::load(&data),
-            data:Some(data),pending:None,confirm:None,error:None,ledger,all:false,page:0,refresh:Instant::now()}))
+        detail::Page::Delegation(Box::new(Self {
+            scope: Scope::sample(),
+            curate: true,
+            form: Form::load(&data),
+            data: Some(data),
+            pending: None,
+            confirm: None,
+            error: None,
+            ledger,
+            all: false,
+            page: 0,
+            refresh: Instant::now(),
+        }))
     }
     pub(super) fn open(
         scope: Scope,

@@ -312,7 +312,7 @@ fn compute(repo: &SqliteCatalog, target: Target, selection: Selection) -> Result
                 row.current = snapshot.fields[&field].clone();
                 row.state = if !free {
                     blocked("图片正在处理或已挂起")
-                } else if !matches!(target,Target::Saved(_)) && first.previous_pixels.is_some() {
+                } else if !matches!(target, Target::Saved(_)) && first.previous_pixels.is_some() {
                     blocked("处理前的标注属于其他成图")
                 } else {
                     inspect(repo, m, snapshot, first, last, &mut row)?
@@ -401,11 +401,11 @@ fn stage_artifact(
         d.tags_content_sha256 =
             (!value.is_null()).then(|| format!("{:x}", Sha256::digest(content.as_bytes())));
     }
-    Ok(sidecars::Change{
-        temp:file.0,
-        path:file.1,
-        expected:row.current["content"].as_str().map(str::to_owned),
-        replacement:value["content"].as_str().map(str::to_owned),
+    Ok(sidecars::Change {
+        temp: file.0,
+        path: file.1,
+        expected: row.current["content"].as_str().map(str::to_owned),
+        replacement: value["content"].as_str().map(str::to_owned),
     })
 }
 
@@ -504,8 +504,14 @@ pub fn apply(
             next = before.clone();
             for row in rows.iter().filter(|r| !r.field.text()) {
                 let mut trial = next.clone();
-                update_details(&mut trial,row)?;
-                if row.field != Field::Aesthetic && trial.details.training.as_ref().is_some_and(|t|t.validate(&m,&rules).is_err()) {
+                update_details(&mut trial, row)?;
+                if row.field != Field::Aesthetic
+                    && trial
+                        .details
+                        .training
+                        .as_ref()
+                        .is_some_and(|t| t.validate(&m, &rules).is_err())
+                {
                     incompatible.insert(row.field);
                 } else {
                     next = trial;
@@ -549,6 +555,6 @@ pub fn apply(
         "UPDATE annotation_rollbacks SET report=?1 WHERE id=?2",
         params![json!(report).to_string(), report.operation],
     ))?;
-    sidecars::commit(tx,staged)?;
+    sidecars::commit(tx, staged)?;
     Ok(report)
 }

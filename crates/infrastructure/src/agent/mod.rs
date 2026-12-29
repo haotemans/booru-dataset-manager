@@ -120,15 +120,32 @@ impl AgentServer {
             // Dropping the caller future must not return capacity while
             // the blocking worker still owns the underlying operation.
             let _permit = permit;
-            let start = operation == "job_standby" && input["confirm"] == true
-                && matches!(input["action"].as_str(),Some("configure"|"handoff"|"quota"|"disconnected"|"cooperate"|"retry_lost"));
+            let start = operation == "job_standby"
+                && input["confirm"] == true
+                && matches!(
+                    input["action"].as_str(),
+                    Some(
+                        "configure"
+                            | "handoff"
+                            | "quota"
+                            | "disconnected"
+                            | "cooperate"
+                            | "retry_lost"
+                    )
+                );
             let reply = service.execute(&operation, input);
             if !reply.is_error && start {
-                if let (Some(worker), Some(job)) = (standby_jobs, reply.metadata["job_id"].as_i64()) {
+                if let (Some(worker), Some(job)) = (standby_jobs, reply.metadata["job_id"].as_i64())
+                {
                     let _ = worker.send(job);
                 }
             }
-            if !reply.is_error && matches!(operation.as_str(), "work_claim" | "work_next" | "work_finish") {
+            if !reply.is_error
+                && matches!(
+                    operation.as_str(),
+                    "work_claim" | "work_next" | "work_finish"
+                )
+            {
                 delegated.observe(&reply.metadata);
             }
             mcp_reply(reply)

@@ -23,11 +23,15 @@ struct Published {
 impl Change {
     fn publish(self) -> Result<Published> {
         let old = optional(&self.path)?;
-        if old.as_deref().unwrap_or_default() != self.expected.as_deref().unwrap_or_default().as_bytes() {
+        if old.as_deref().unwrap_or_default()
+            != self.expected.as_deref().unwrap_or_default().as_bytes()
+        {
             return Err(IngestError::Integrity);
         }
         let previous = if let Some(bytes) = old {
-            let mut file = storage(NamedTempFile::new_in(self.path.parent().ok_or(IngestError::Storage)?))?;
+            let mut file = storage(NamedTempFile::new_in(
+                self.path.parent().ok_or(IngestError::Storage)?,
+            ))?;
             storage(file.write_all(&bytes))?;
             storage(file.as_file().sync_all())?;
             Some(file)
@@ -43,7 +47,12 @@ impl Change {
         } else if previous.is_some() {
             storage(std::fs::remove_file(&self.path))?;
         }
-        Ok(Published {path:self.path, previous, replacement:self.replacement, committed:false})
+        Ok(Published {
+            path: self.path,
+            previous,
+            replacement: self.replacement,
+            committed: false,
+        })
     }
 }
 
@@ -52,7 +61,9 @@ impl Drop for Published {
         if self.committed {
             return;
         }
-        let Ok(content) = optional(&self.path) else { return };
+        let Ok(content) = optional(&self.path) else {
+            return;
+        };
         if content.as_deref() != self.replacement.as_deref().map(str::as_bytes) {
             return;
         }
@@ -83,19 +94,38 @@ pub(super) fn commit(tx: rusqlite::Transaction<'_>, changes: Vec<Change>) -> Res
 fn partial_publish_failure_rolls_back_sql_and_prior_files_without_losing_external_edits() {
     let root = tempfile::tempdir().unwrap();
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute_batch("CREATE TABLE changes(id INTEGER);").unwrap();
+    db.execute_batch("CREATE TABLE changes(id INTEGER);")
+        .unwrap();
     let tx = db.transaction().unwrap();
-    tx.execute("INSERT INTO changes VALUES(1)",[]).unwrap();
+    tx.execute("INSERT INTO changes VALUES(1)", []).unwrap();
     let file = |name: &str, before: &str| {
         let path = root.path().join(name);
-        std::fs::write(&path,before).unwrap();
+        std::fs::write(&path, before).unwrap();
         let mut temp = NamedTempFile::new_in(root.path()).unwrap();
         temp.write_all(b"new").unwrap();
-        Change{temp,path,expected:Some("old".to_owned()),replacement:Some("new".to_owned())}
+        Change {
+            temp,
+            path,
+            expected: Some("old".to_owned()),
+            replacement: Some("new".to_owned()),
+        }
     };
-    let result = commit(tx,vec![file("first.txt","old"),file("last.txt","manual")]);
+    let result = commit(
+        tx,
+        vec![file("first.txt", "old"), file("last.txt", "manual")],
+    );
     assert!(result.is_err());
-    assert_eq!(std::fs::read(root.path().join("first.txt")).unwrap(),b"old");
-    assert_eq!(std::fs::read(root.path().join("last.txt")).unwrap(),b"manual");
-    assert_eq!(db.query_row("SELECT count(*) FROM changes",[],|r|r.get::<_,i32>(0)).unwrap(),0);
+    assert_eq!(
+        std::fs::read(root.path().join("first.txt")).unwrap(),
+        b"old"
+    );
+    assert_eq!(
+        std::fs::read(root.path().join("last.txt")).unwrap(),
+        b"manual"
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM changes", [], |r| r.get::<_, i32>(0))
+            .unwrap(),
+        0
+    );
 }
