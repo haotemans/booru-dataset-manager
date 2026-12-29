@@ -353,6 +353,7 @@ impl BdmApp {
             self.reload_media()?;
         }
         self.navigate(Page::Artist);
+        self.surface.stock_filter = 4;
         self.selected.insert(id);
         self.log("INFO", &format!("已保存标签下载查询：{query}"));
         Ok(id)
@@ -592,6 +593,10 @@ impl BdmApp {
             CollectionKind::Query => Page::Downloads,
         };
         self.navigate(page);
+        // A newly saved artist may not have any local images yet.
+        if page == Page::Artist {
+            self.surface.artist_view = crate::gallery::surface::ArtistView::All;
+        }
         if let Some(path) = &self.catalog.path {
             let mut media_repo = bdm_infrastructure::catalog::SqliteCatalog::open(path)
                 .map_err(|e| e.to_string())?;

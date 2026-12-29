@@ -260,36 +260,13 @@ impl BdmApp {
         self.paint_media(ui, rect, id);
         let selected = self.selected_media.contains(&id);
         let hover = response.hovered() || response.has_focus();
-        if selected || hover {
-            ui.painter().rect_stroke(
-                rect.shrink(1.),
-                6.,
-                Stroke::new(
-                    if selected { 2.5_f32 } else { 1.5_f32 },
-                    if selected { ACCENT } else { HOVER_LINE },
-                ),
-            );
-        }
-        let check = Rect::from_min_size(rect.min + vec2(6., 6.), vec2(21., 21.));
-        if (hover || !self.selected_media.is_empty()) && rect.height() > 30. {
-            ui.painter().rect_filled(
-                check,
-                6.,
-                if selected {
-                    ACCENT
-                } else {
-                    Color32::from_white_alpha(236)
-                },
-            );
-            ui.painter().rect_stroke(
-                check,
-                6.,
-                Stroke::new(1.0_f32, if selected { ACCENT } else { LINE }),
-            );
-            if selected {
-                icon(ui, check.shrink(3.), "check", Color32::WHITE);
-            }
-        }
+        let check = crate::gallery::cover_selection(
+            ui,
+            rect,
+            hover,
+            selected,
+            !self.selected_media.is_empty(),
+        );
         let p = self.ingest.dashboard.index.data.get(id);
         let rejected =
             self.pending_deletion.contains(&id) || p.is_some_and(|p| p.review == REJECTED);

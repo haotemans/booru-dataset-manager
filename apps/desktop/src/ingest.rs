@@ -28,6 +28,28 @@ struct Download {
     receiver: Receiver<IngestJob>,
 }
 
+// Only the artist wall crops the texture coordinates. The file, cached
+// thumbnail and the gallery's full-frame view all keep their original aspect.
+fn cover_uv(source: egui::Vec2, target: egui::Vec2) -> egui::Rect {
+    let ratio = target.x * source.y / (target.y * source.x);
+    let visible = egui::vec2(ratio.min(1.), (1. / ratio).min(1.));
+    egui::Rect::from_center_size(egui::pos2(0.5, 0.5), visible)
+}
+
+#[test]
+fn artist_cover_centers_either_orientation_without_stretching() {
+    let square = egui::vec2(200., 200.);
+    for (size, expected) in [
+        (egui::vec2(400., 200.), egui::vec2(0.5, 1.)),
+        (egui::vec2(200., 400.), egui::vec2(1., 0.5)),
+        (square, egui::vec2(1., 1.)),
+    ] {
+        let uv = cover_uv(size, square);
+        assert_eq!(uv.center(), egui::pos2(0.5, 0.5));
+        assert_eq!(uv.size(), expected);
+    }
+}
+
 fn download_action(managed: bool, local_active: bool, state: &str) -> Option<&'static str> {
     match (managed, state) {
         (true, "running" | "queued") => Some("暂停"),
@@ -288,6 +310,16 @@ impl BdmApp {
     }
 
     pub fn paint_media(&mut self, ui: &egui::Ui, rect: egui::Rect, id: usize) {
+        self.paint_thumbnail(ui, rect, id, false);
+    }
+
+    pub(crate) fn paint_thumbnail(
+        &mut self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        id: usize,
+        cover: bool,
+    ) {
         if !self.can_display(id) {
             ui.painter().rect_filled(rect, 7.0, BG);
             return;
@@ -309,6 +341,14 @@ impl BdmApp {
         ui.painter().rect_filled(rect, 7.0, BG);
         if let Some(texture) = self.ingest.textures.get(&id) {
             self.ingest.thumbnails.touch(id);
+            if cover {
+                let uv = cover_uv(texture.size_vec2(), rect.size());
+                egui::Image::new((texture.id(), rect.size()))
+                    .uv(uv)
+                    .rounding(7.0)
+                    .paint_at(ui, rect);
+                return;
+            }
             let fit = egui::Rect::from_center_size(
                 rect.center(),
                 texture.size_vec2()

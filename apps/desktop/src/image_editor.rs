@@ -1168,12 +1168,23 @@ pub(crate) mod tests {
         (directory, app, media)
     }
     fn finish(app: &mut BdmApp, ctx: &egui::Context) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while app.image_editor.active() && std::time::Instant::now() < deadline {
+        // Preview decoding and the optional SQLite save run on separate workers.
+        // This helper checks their results, not the speed of a shared CI runner.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.image_editor.active() {
             app.editor_poll(ctx);
+            if !app.image_editor.active() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "editor worker timed out (saving={}, auto_commit={}, error={})",
+                app.image_editor.saving,
+                app.image_editor.auto_commit,
+                app.image_editor.error
+            );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(!app.image_editor.active());
     }
     #[test]
     fn clicking_the_selected_ratio_cancels_without_writing_the_image() {

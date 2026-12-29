@@ -17,6 +17,9 @@ pub(super) struct Insights {
 impl BdmApp {
     pub(crate) fn open_stock(&mut self, page: Page, minimum: usize) {
         self.navigate(page);
+        if page == Page::Artist && minimum == 0 {
+            self.surface.artist_view = ArtistView::All;
+        }
         self.surface.threshold = minimum;
         self.surface.stock_home = true;
         self.page_number = 0;
@@ -31,6 +34,10 @@ impl BdmApp {
             let s = stats(c);
             if page == Page::Artist && self.library.is_query(c.id) {
                 return self.surface.stock_filter == 4;
+            }
+            // Count real inventory, even when SFW hides the cover.
+            if page == Page::Artist && !self.surface.artist_view.includes(s.total) {
+                return false;
             }
             if self.surface.threshold > s.kept() {
                 return false;
@@ -66,7 +73,57 @@ impl BdmApp {
         cards
     }
 
-    pub(in crate::gallery) fn stock_toolbar(&mut self, ui: &mut Ui) {
+    fn artist_tabs(&mut self, ui: &mut Ui) {
+        use ArtistView::{All, Local, Missing};
+
+        for (view, label) in [(Local, "有图"), (Missing, "未下载"), (All, "全部")] {
+            let active = view == self.surface.artist_view;
+            let ink = if active { Color32::WHITE } else { MUTED };
+            if ui
+                .selectable_label(active, RichText::new(label).color(ink))
+                .clicked()
+            {
+                self.surface.artist_view = view;
+                self.surface.threshold = 0;
+                self.surface.stock_filter = 0;
+                self.page_number = 0;
+                self.selected.clear();
+            }
+        }
+        if self.surface.artist_view == Missing {
+            return;
+        }
+        ui.separator();
+        let options = [
+            (0, 0, "不限"),
+            (50, 0, "已保留 ≥50"),
+            (20, 0, "已保留 ≥20"),
+            (0, 1, "不足 20"),
+            (0, 2, "有待审"),
+            (0, 9, "有可见封面"),
+            (0, 7, "缺自然语言"),
+            (0, 5, "Full 新画师缺口"),
+            (0, 6, "Full 老画师缺口"),
+            (0, 4, "标签合集"),
+        ];
+        let current = (self.surface.threshold, self.surface.stock_filter);
+        let label = options
+            .iter()
+            .skip(1)
+            .find(|(n, filter, _)| (*n, *filter) == current)
+            .map_or("筛选", |entry| entry.2);
+        ui.menu_button(format!("{label} ▼"), |ui| {
+            for (n, filter, name) in options {
+                if ui.selectable_label(current == (n, filter), name).clicked() {
+                    self.surface.threshold = n;
+                    self.surface.stock_filter = filter;
+                    ui.close_menu();
+                }
+            }
+        });
+    }
+
+    pub(in crate::gallery) fn stock_toolbar(&mut self, ui: &mut Ui) -> Vec<Collection> {
         let page = self.prefs.page;
         let width = ui.available_width();
         let artist = page == Page::Artist;
@@ -115,48 +172,49 @@ impl BdmApp {
             });
         });
         ui.add_space(8.);
+        let mut cards = Vec::new();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 7.;
-            for (name, n, filter) in [
-                ("全部", 0, 0),
-                ("已保留 ≥50", 50, 0),
-                ("已保留 ≥20", 20, 0),
-                ("不足 20", 0, 1),
-                ("有待审", 0, 2),
-            ] {
-                let current = self.surface.threshold == n && self.surface.stock_filter == filter;
-                if ui
-                    .selectable_label(
-                        current,
-                        RichText::new(name).color(if current { Color32::WHITE } else { MUTED }),
-                    )
-                    .clicked()
-                {
-                    self.surface.threshold = n;
-                    self.surface.stock_filter = filter;
-                }
-            }
-            ui.menu_button("筛选 ▼", |ui| {
-                for (i, label) in [
-                    (8, "有本地图片"),
-                    (9, "有可见封面"),
-                    (3, "尚未入库"),
-                    (7, "缺自然语言"),
-                    (4, "标签合集"),
-                    (5, "Full 新画师缺口"),
-                    (6, "Full 老画师缺口"),
+            if artist {
+                self.artist_tabs(ui);
+            } else {
+                for (name, n, filter) in [
+                    ("全部", 0, 0),
+                    ("已保留 ≥50", 50, 0),
+                    ("已保留 ≥20", 20, 0),
+                    ("不足 20", 0, 1),
+                    ("有待审", 0, 2),
                 ] {
-                    if (artist || matches!(i, 3 | 7 | 8 | 9))
-                        && ui
-                            .selectable_label(self.surface.stock_filter == i, label)
-                            .clicked()
+                    let current = self.surface.threshold == n && self.surface.stock_filter == filter;
+                    if ui
+                        .selectable_label(
+                            current,
+                            RichText::new(name).color(if current { Color32::WHITE } else { MUTED }),
+                        )
+                        .clicked()
                     {
-                        self.surface.stock_filter = i;
-                        self.surface.threshold = 0;
-                        ui.close_menu();
+                        self.surface.threshold = n;
+                        self.surface.stock_filter = filter;
                     }
                 }
-            });
+                ui.menu_button("筛选 ▼", |ui| {
+                    for (i, label) in [
+                        (8, "有本地图片"),
+                        (9, "有可见封面"),
+                        (3, "尚未入库"),
+                        (7, "缺自然语言"),
+                    ] {
+                        if ui
+                            .selectable_label(self.surface.stock_filter == i, label)
+                            .clicked()
+                        {
+                            self.surface.stock_filter = i;
+                            self.surface.threshold = 0;
+                            ui.close_menu();
+                        }
+                    }
+                });
+            }
             let options = ["最新添加", "保留最多", "待审最多", "本地最多", "按名称"];
             ui.menu_button(format!("{} ▼", options[self.surface.stock_sort]), |ui| {
                 for (i, label) in options.iter().enumerate() {
@@ -169,6 +227,10 @@ impl BdmApp {
                 }
             });
             self.character_parent_lookup(ui);
+            cards = self.stock_cards(&crate::gallery::collection_search_key(&self.query));
+            if artist && self.ingest.dashboard.index.ready {
+                ui.weak(format!("{} 位", cards.len()));
+            }
         });
         if old
             != (
@@ -198,6 +260,7 @@ impl BdmApp {
             }
         }
         ui.add_space(6.);
+        cards
     }
 
     pub(super) fn artist_insights(&mut self, ui: &mut Ui) {

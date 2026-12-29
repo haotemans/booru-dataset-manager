@@ -308,6 +308,40 @@ impl BdmApp {
 mod tests {
     use super::*;
     #[test]
+    fn artist_tabs_use_local_stock_even_when_the_cover_is_hidden() {
+        use crate::gallery::surface::ArtistView;
+        let mut app = BdmApp::from_preferences(Default::default(), false, None);
+        app.library = Library::demo();
+        app.library.artists.truncate(2);
+        app.sfw = true;
+        let mut raw = Inventory::default();
+        raw.photos.push(Photo {
+            id: 1,
+            review: PENDING,
+            general: false,
+            ..Default::default()
+        });
+        raw.links.insert(0, vec![1]);
+        app.ingest.dashboard.index.install(raw, &app.library, false);
+        app.navigate(Page::Artist);
+        let ids = |app: &BdmApp| {
+            app.stock_cards("").iter().map(|c| c.id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&app), vec![0]);
+        assert!(app.stock_cards("sample artist b").is_empty());
+        app.surface.artist_view = ArtistView::Missing;
+        assert_eq!(ids(&app), vec![1]);
+        app.enter_collection_gallery(1);
+        assert_eq!(app.surface.artist_view, ArtistView::Missing);
+        app.open_stock(Page::Artist, 0);
+        assert_eq!(ids(&app), vec![1, 0]);
+        app.navigate(Page::Artist);
+        assert_eq!(ids(&app), vec![0]);
+        app.navigate(Page::Character);
+        assert_eq!(ids(&app).len(), app.library.characters.len());
+    }
+
+    #[test]
     fn safe_mode_fails_closed_during_load_and_changes_and_never_hides_totals() {
         let mut app = BdmApp::from_preferences(Default::default(), false, None);
         app.sfw = true;

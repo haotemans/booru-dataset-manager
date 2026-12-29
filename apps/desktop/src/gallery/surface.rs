@@ -89,11 +89,30 @@ struct Results {
     inventory: usize,
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArtistView {
+    #[default]
+    Local,
+    Missing,
+    All,
+}
+
+impl ArtistView {
+    fn includes(self, total: usize) -> bool {
+        match self {
+            Self::Local => total > 0,
+            Self::Missing => total == 0,
+            Self::All => true,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Surface {
     pub extra: Extra,
     pub list_position: Option<(String, usize)>,
     pub threshold: usize,
+    pub artist_view: ArtistView,
     pub stock_sort: usize,
     pub stock_filter: usize,
     pub show_tasks: bool,
