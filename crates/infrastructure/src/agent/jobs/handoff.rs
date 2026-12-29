@@ -1,0 +1,173 @@
+//! Persist the requested owner separately from the current owner. A handoff is
+//! complete only after every outstanding write and live bridge call has settled.
+use super::{human_turn, now};
+use crate::{catalog::SqliteCatalog, ingest::storage};
+use bdm_ports::IngestError;
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde_json::json;
+
+pub(in crate::agent) fn installed(db: &Connection) -> Result<bool, IngestError> {
+    storage(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='agent_handoff_wait' AND type='table')",
+        [],
+        |r| r.get(0),
+    ))
+}
+
+pub(in crate::agent) fn target(db: &Connection, id: i64) -> Result<Option<bool>, IngestError> {
+    if !installed(db)? {
+        return Ok(None);
+    }
+    storage(
+        db.query_row(
+            "SELECT human FROM agent_handoff_wait WHERE job_id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional(),
+    )
+}
+
+fn event(tx: &Transaction<'_>, id: i64, human: bool, action: &str) -> Result<(), IngestError> {
+    let entry = json!({"job_id":id,"handoff":if human {"human"} else {"agent"},"at":now()});
+    storage(tx.execute(
+        "INSERT INTO audit_log(action,metadata) VALUES(?1,?2)",
+        params![action, entry.to_string()],
+    ))?;
+    Ok(())
+}
+
+fn clear(tx: &Transaction<'_>, id: i64) -> Result<(), IngestError> {
+    storage(tx.execute("DELETE FROM agent_handoff_wait WHERE job_id=?1", [id]))?;
+    Ok(())
+}
+
+pub(super) fn request(tx: &Transaction<'_>, id: i64, human: bool) -> Result<(), IngestError> {
+    // Desktop controls may open an older catalog without starting the daemon.
+    storage(tx.execute_batch(super::SCHEMA))?;
+    if human_turn(tx, id)? == human || target(tx, id)?.is_some() {
+        return Ok(());
+    }
+    storage(tx.execute(
+        "INSERT INTO agent_handoff_wait(job_id,human) VALUES(?1,?2)",
+        params![id, human],
+    ))?;
+    event(tx, id, human, "agent_handoff_requested")?;
+    settle(tx, id)
+}
+
+pub fn cancel(repo: &mut SqliteCatalog, id: i64) -> Result<(), IngestError> {
+    let tx = storage(
+        repo.connection
+            .transaction_with_behavior(TransactionBehavior::Immediate),
+    )?;
+    if let Some(human) = target(&tx, id)? {
+        clear(&tx, id)?;
+        event(&tx, id, human, "agent_handoff_cancelled")?;
+    }
+    storage(tx.commit())
+}
+
+pub(in crate::agent) fn settle(tx: &Transaction<'_>, id: i64) -> Result<(), IngestError> {
+    let Some(human) = target(tx, id)? else {
+        return Ok(());
+    };
+    let active: bool = storage(tx.query_row(
+        "SELECT state='running' AND json_extract(options,'$.mode')='curate' FROM agent_jobs WHERE id=?1",
+        [id],
+        |r| r.get(0),
+    ))?;
+    if !active || human_turn(tx, id)? == human {
+        clear(tx, id)?;
+        return event(tx, id, human, "agent_handoff_cancelled");
+    }
+    // Revoke idle work immediately. Do not invalidate the generation of a
+    // writer or an outstanding paid call: their receipts still belong here.
+    storage(tx.execute(
+        "UPDATE agent_work SET lease=NULL,owner=NULL,expires=0,generation=generation+1,viewed=NULL,preview=NULL
+         WHERE job_id=?1 AND busy=0 AND lease IS NOT NULL AND NOT EXISTS(
+            SELECT 1 FROM agent_vision_attempts a WHERE a.job_id=agent_work.job_id
+            AND a.work_id=agent_work.id AND a.generation=agent_work.generation
+            AND a.state IN ('prepared','sent') AND agent_work.expires>?2)",
+        params![id, now()],
+    ))?;
+    let waiting: bool = storage(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_work WHERE job_id=?1 AND (busy=1 OR lease IS NOT NULL))",
+        [id],
+        |r| r.get(0),
+    ))?;
+    if !waiting {
+        storage(tx.execute(
+            "INSERT INTO agent_handoffs(job_id,human) VALUES(?1,?2) ON CONFLICT(job_id) DO UPDATE SET human=excluded.human",
+            params![id, human],
+        ))?;
+        clear(tx, id)?;
+        event(tx, id, human, "agent_job_handoff")?;
+    }
+    Ok(())
+}
+
+pub(super) fn settle_ready(tx: &Transaction<'_>, target_job: i64) -> Result<(), IngestError> {
+    let mut query = storage(tx.prepare(
+        "SELECT job_id FROM agent_handoff_wait WHERE ?1=0 OR job_id=?1",
+    ))?;
+    let ids: Vec<i64> = storage(
+        query
+            .query_map([target_job], |row| row.get(0))
+            .and_then(|rows| rows.collect()),
+    )?;
+    drop(query);
+    for id in ids {
+        settle(tx, id)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::tests::{fixture, ok, start_work};
+
+    #[test]
+    fn pending_handoff_survives_refresh_and_excludes_new_leases() {
+        let (mut f, _, media) = fixture();
+        let (s, item, id) = start_work(&f, media.id, "curate");
+        let db = &f.repo.connection;
+        db.execute("UPDATE agent_work SET busy=1 WHERE job_id=?1", [id])
+            .unwrap();
+        let action = json!({"job_id":id,"action":"handoff_human"});
+        for _ in 0..2 {
+            let result = ok(&s, "job_control", action.clone());
+            assert_eq!(result["handoff_pending"], "human");
+        }
+        let state = ok(&s, "job_status", json!({"job_id":id}));
+        assert_eq!(state["handoff"], "agent");
+        assert_eq!(state["handoff_pending"], "human");
+        let generation: i64 = db
+            .query_row("SELECT generation FROM agent_work WHERE job_id=?1", [id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(generation, item["generation"].as_i64().unwrap());
+        cancel(&mut f.repo, id).unwrap();
+        assert_eq!(target(&f.repo.connection, id).unwrap(), None);
+        ok(&s, "job_control", action);
+        f.repo.connection.execute("UPDATE agent_work SET busy=0 WHERE job_id=?1", [id]).unwrap();
+        let claim = ok(&s, "work_claim", json!({"owner":"original","job_id":id}));
+        assert_eq!(claim["items"], json!([]));
+        assert!(human_turn(&f.repo.connection, id).unwrap());
+        assert_eq!(target(&f.repo.connection, id).unwrap(), None);
+    }
+
+    #[test]
+    fn pause_cancels_a_pending_handoff_and_preserves_the_owner() {
+        let (f, _, media) = fixture();
+        let (s, _, id) = start_work(&f, media.id, "curate");
+        let db = &f.repo.connection;
+        db.execute("UPDATE agent_work SET busy=1 WHERE job_id=?1", [id]).unwrap();
+        for action in ["handoff_human", "pause"] {
+            ok(&s, "job_control", json!({"job_id":id,"action":action}));
+        }
+        assert_eq!(target(db, id).unwrap(), None);
+        assert!(!human_turn(db, id).unwrap());
+        assert_eq!(ok(&s, "job_status", json!({"job_id":id}))["state"], "paused");
+    }
+}

@@ -30,6 +30,7 @@ pub struct Batch {
     pub minimum: Option<f64>,
     pub problem: Option<String>,
     pub billing: Billing,
+    pub handoff_pending: Option<bool>,
 }
 
 #[derive(Clone, Default)]
@@ -148,6 +149,15 @@ fn batches(
     limit: i64,
     history: bool,
 ) -> Result<Vec<Batch>, IngestError> {
+    let mut pending = std::collections::BTreeMap::<i64, bool>::new();
+    if jobs::handoff::installed(tx)? {
+        let mut waiting = storage(tx.prepare("SELECT job_id,human FROM agent_handoff_wait"))?;
+        let rows = storage(waiting.query_map([], |row| Ok((row.get(0)?, row.get(1)?))))?;
+        for row in rows {
+            let (job, human) = storage(row)?;
+            pending.insert(job, human);
+        }
+    }
     let mut stmt=storage(tx.prepare(
         "SELECT * FROM (
          SELECT p.download_id AS k, json_extract(i.metadata,'$.tag') AS label,p.stage AS phase,p.job_id,
@@ -181,6 +191,7 @@ fn batches(
                 minimum: r.get(10)?,
                 problem: r.get(11)?,
                 billing: Billing::default(),
+                handoff_pending: r.get::<_, Option<i64>>(3)?.and_then(|id| pending.get(&id).copied()),
             })
         })
         .and_then(|rows| rows.collect()),
@@ -397,15 +408,18 @@ mod tests {
         assert_eq!(bill.in_flight, 1);
         assert!(bill.uncertain.is_empty());
         db.execute(
-            "UPDATE agent_vision_attempts SET state='host_timeout' WHERE request_id='abc'", [],
-        ).unwrap();
+            "UPDATE agent_vision_attempts SET state='host_timeout' WHERE request_id='abc'",
+            [],
+        )
+        .unwrap();
         let bill = billing(db, job).unwrap();
         assert!(bill.uncertain.contains(&item.id));
         assert_eq!((bill.reported, bill.in_flight), (0, 0));
         db.execute(
             "UPDATE agent_vision_attempts SET state='accepted',outcome=?1 WHERE request_id='abc'",
             [json!({"usage":{"cost_microusd":12345}}).to_string()],
-        ).unwrap();
+        )
+        .unwrap();
         let bill = &read(path, Some(-job)).unwrap().batches[0].billing;
         assert_eq!((bill.reported, bill.attempts, bill.microusd), (1, 1, 12345));
         assert!(bill.uncertain.is_empty());

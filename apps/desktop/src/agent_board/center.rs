@@ -45,7 +45,11 @@ impl TaskIndex {
         if let Some(rx) = &self.worker {
             match rx.try_recv() {
                 Ok(Ok(rows)) => {
-                    self.downloads = rows.iter().map(|r| r.batch.key).filter(|&k| k > 0).collect();
+                    self.downloads = rows
+                        .iter()
+                        .map(|r| r.batch.key)
+                        .filter(|&k| k > 0)
+                        .collect();
                     self.workflows = rows.iter().filter_map(|r| r.batch.job).collect();
                     self.rows = rows;
                     self.error = None;
@@ -57,9 +61,9 @@ impl TaskIndex {
             self.worker = None;
         }
         if history == self.history
-            && self.last.is_some_and(|t| {
-                t.elapsed() < Duration::from_secs(if history { 12 } else { 2 })
-            })
+            && self
+                .last
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(if history { 12 } else { 2 }))
         {
             return;
         }
@@ -70,8 +74,8 @@ impl TaskIndex {
         self.last = Some(Instant::now());
         self.history = history;
         std::thread::spawn(move || {
-            let rows = monitor::task_index(&path, history)
-                .map_err(|_| "未能同步 Agent 任务，请刷新。");
+            let rows =
+                monitor::task_index(&path, history).map_err(|_| "未能同步 Agent 任务，请刷新。");
             let _ = tx.send(rows);
             repaint.request_repaint();
         });
@@ -124,7 +128,10 @@ impl BdmApp {
         let index = &self.surface.agent_index;
         if index.error.is_some()
             || !index.binding.as_ref().is_some_and(|b| {
-                self.catalog.path.as_deref().is_some_and(|p| b.matches_path(p))
+                self.catalog
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| b.matches_path(p))
             })
         {
             self.surface.agent_index.refresh();
@@ -139,7 +146,10 @@ impl BdmApp {
     pub(crate) fn task_tools(&mut self, ui: &mut egui::Ui) {
         let live = !self.demo && !self.is_capture();
         if ui
-            .add_enabled(live && self.catalog.path.is_some(), egui::Button::new("筛选配方"))
+            .add_enabled(
+                live && self.catalog.path.is_some(),
+                egui::Button::new("筛选配方"),
+            )
             .clicked()
         {
             match recipe::Panel::open(self, ui.ctx(), None, None) {
@@ -154,7 +164,9 @@ impl BdmApp {
             }
         }
         if !crate::paths::viewing_received_catalog()
-            && ui.add_enabled(live, egui::Button::new("下载订阅")).clicked()
+            && ui
+                .add_enabled(live, egui::Button::new("下载订阅"))
+                .clicked()
         {
             self.board = Some(Board {
                 subscriptions: Some(subscriptions::Panel::new(self)),

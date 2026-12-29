@@ -25,6 +25,7 @@ mod assessment_contention_tests;
 mod crop_pair;
 mod dataset_bucket;
 pub mod desktop_caption;
+pub mod handoff;
 
 pub(crate) const SCHEMA:&str="
 CREATE TABLE IF NOT EXISTS agent_jobs(id INTEGER PRIMARY KEY REFERENCES workflow_jobs(id),request_id TEXT UNIQUE NOT NULL,fingerprint TEXT NOT NULL,plan TEXT NOT NULL,options TEXT NOT NULL,state TEXT NOT NULL);
@@ -46,6 +47,7 @@ CREATE TABLE IF NOT EXISTS agent_vision_attempts(
 CREATE TABLE IF NOT EXISTS agent_claims(request_id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,response TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS desktop_edit_guard(media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,owner TEXT NOT NULL,expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS agent_handoffs(job_id INTEGER PRIMARY KEY REFERENCES agent_jobs(id), human INTEGER NOT NULL CHECK(human IN (0,1)));
+CREATE TABLE IF NOT EXISTS agent_handoff_wait(job_id INTEGER PRIMARY KEY REFERENCES agent_jobs(id), human INTEGER NOT NULL CHECK(human IN (0,1)));
 CREATE TABLE IF NOT EXISTS agent_daemon(id INTEGER PRIMARY KEY CHECK(id=1),pid INTEGER,heartbeat INTEGER NOT NULL DEFAULT 0,stop INTEGER NOT NULL DEFAULT 0);
 ";
 pub(super) fn now() -> i64 {
@@ -552,6 +554,9 @@ fn status_page(
     }
     let mut result = json!({"job_id":id,"state":state,"progress":progress,"handoff":if human_turn(&tx,id)? {"human"} else {"agent"},"plan":plan,"counts":counts,"items":items,"next_after_id":next});
     result["pending_review_count"] = json!(questions.len());
+    if let Some(human) = handoff::target(&tx, id)? {
+        result["handoff_pending"] = json!(if human { "human" } else { "agent" });
+    }
     if include_usage {
         result["host_usage"] = super::vision::usage(&tx, id)?;
     }
@@ -645,6 +650,7 @@ fn update_progress(
         params![id, state],
     ))?;
     let dismissed = (terminal && !stopped) || state == "cancelled";
+    handoff::settle(tx, id)?;
     storage(tx.execute("UPDATE workflow_jobs SET metadata=json_set(metadata,'$.cursor',?2,'$.state',?3,'$.dismissed',json(?4)) WHERE id=?1",params![id,finished,state,if dismissed{"true"}else{"false"}]))?;
     if terminal
         && !storage(tx.query_row(
@@ -760,40 +766,7 @@ pub fn control(
                     "Handoff currently supports curation jobs only",
                 ));
             }
-            storage(tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS agent_handoffs(job_id INTEGER PRIMARY KEY REFERENCES agent_jobs(id), human INTEGER NOT NULL CHECK(human IN (0,1)))",
-            ))?;
-            let human = action == "handoff_human";
-            if human_turn(&tx, id)? != human {
-                let busy: bool = storage(tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM agent_work WHERE job_id=?1 AND busy=1)",
-                    [id],
-                    |row| row.get(0),
-                ))?;
-                if busy {
-                    return Err(error(
-                        "busy",
-                        "Wait for the current write before handing off",
-                    ));
-                }
-                storage(tx.execute(
-                    "UPDATE agent_work SET lease=NULL,owner=NULL,expires=0,generation=generation+1,viewed=NULL,preview=NULL WHERE job_id=?1 AND lease IS NOT NULL",
-                    [id],
-                ))?;
-                storage(tx.execute(
-                    "INSERT INTO agent_handoffs(job_id,human) VALUES(?1,?2) ON CONFLICT(job_id) DO UPDATE SET human=excluded.human",
-                    params![id, human],
-                ))?;
-                storage(
-                    tx.execute(
-                        "INSERT INTO audit_log(action,metadata) VALUES('agent_job_handoff',?1)",
-                        [
-                            json!({"job_id":id,"handoff":if human {"human"} else {"agent"}})
-                                .to_string(),
-                        ],
-                    ),
-                )?;
-            }
+            handoff::request(&tx, id, action == "handoff_human")?;
         }
 
         JobAction::Pause | JobAction::Cancel => {
@@ -822,8 +795,12 @@ pub fn control(
         params![id, state],
     ))?;
     let progress = update_progress(&tx, id, Some(action))?;
+    let mut result = json!({"job_id":id,"action":action,"progress":progress});
+    if let Some(human) = handoff::target(&tx, id)? {
+        result["handoff_pending"] = json!(if human { "human" } else { "agent" });
+    }
     storage(tx.commit())?;
-    Ok(json!({"job_id":id,"action":action,"progress":progress}))
+    Ok(result)
 }
 
 const SCOPE_CHANGED: &str = "collection_scope_changed";
@@ -933,6 +910,7 @@ pub(super) fn claim_query(job: i64) -> String {
          WHERE j.state='running' AND w.stage IN ('triage','crop','final','annotation')
          AND (NOT ?3 OR w.stage IN ('triage','final'))
          AND coalesce((SELECT human FROM agent_handoffs WHERE job_id=w.job_id),0)=?3
+         AND NOT EXISTS(SELECT 1 FROM agent_handoff_wait WHERE job_id=w.job_id)
          AND w.lease IS NULL AND {scope}
          AND NOT EXISTS(SELECT 1 FROM desktop_edit_guard g WHERE g.media_id=w.media_id AND g.expires>unixepoch())
          AND (?3 OR o.leases IS NULL OR o.leases < coalesce(json_extract(j.options,'$.vision_agent.max_in_flight'),2147483647))
@@ -1037,6 +1015,7 @@ pub(super) fn claim_for(
         update_progress(&tx, id, None)?;
     }
     let mut retired = retire_revoked_leases(&tx)?;
+    handoff::settle_ready(&tx, job)?;
     let sql = claim_query(job);
     let mut q = storage(tx.prepare(&sql))?;
     let candidates: Vec<(i64, i64, i64, String, u64)> = storage(
@@ -1757,6 +1736,7 @@ pub(super) fn tick_for(
     // A dead local worker may have partially exported files. Preserve diagnosis
     // and require reconciliation rather than duplicating its side effects.
     recover_expired_writes(&tx, now(), target)?;
+    handoff::settle_ready(&tx, target)?;
     let row:Option<(i64,i64,i64,String,String)>=storage(tx.query_row("SELECT w.id,w.job_id,w.media_id,j.options,w.sha FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id WHERE w.stage='local' AND j.state='running' AND (?1=0 OR w.job_id=?1) ORDER BY w.id LIMIT 1",[target],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional())?;
     let Some((id, job, media, raw, expected)) = row else {
         storage(tx.commit())?;

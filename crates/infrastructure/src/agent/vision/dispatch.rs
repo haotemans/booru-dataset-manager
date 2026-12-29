@@ -113,7 +113,8 @@ impl AgentService {
              WHERE w.job_id=?9 AND w.id=?10 AND w.stage=?11 AND w.generation=?12
                AND w.lease=?13 AND w.viewed=w.sha AND w.sha=?14 AND w.expires>?8 AND w.busy=0
                AND w.owner='bdm-vision-run' AND j.state='running'
-               AND NOT EXISTS(SELECT 1 FROM agent_handoffs WHERE job_id=w.job_id AND human=1)",
+               AND NOT EXISTS(SELECT 1 FROM agent_handoffs WHERE job_id=w.job_id AND human=1)
+               AND NOT EXISTS(SELECT 1 FROM agent_handoff_wait WHERE job_id=w.job_id)",
             params![
                     header["request_id"]
                         .as_str()
@@ -172,12 +173,17 @@ impl AgentService {
         };
         let record = json!({"outcome":outcome,"usage":usage.map(VisionTelemetry::sanitize),
                           "response_ms":response_ms,"write_ms":write_ms});
-        let n=storage(self.connection(false)?.connection.execute(
-            "UPDATE agent_vision_attempts SET state=?2,outcome=?3 WHERE request_id=?1 AND state='sent'",
-            params![request,state,record.to_string()]))?;
-        if n != 1 {
-            return Err(IngestError::Storage);
-        }
-        Ok(())
+        let mut repo = self.connection(false)?;
+        let tx = storage(
+            repo.connection
+                .transaction_with_behavior(TransactionBehavior::Immediate),
+        )?;
+        let job = storage(tx.query_row(
+            "UPDATE agent_vision_attempts SET state=?2,outcome=?3 WHERE request_id=?1 AND state='sent' RETURNING job_id",
+            params![request, state, record.to_string()],
+            |row| row.get(0),
+        ))?;
+        crate::agent::jobs::handoff::settle(&tx, job)?;
+        storage(tx.commit())
     }
 }

@@ -13,7 +13,9 @@ fn agent_tab(row: &TaskSummary) -> usize {
 }
 
 fn agent_owner(row: &TaskSummary) -> &'static str {
-    if row.human {
+    if row.batch.handoff_pending.is_some() {
+        "交接中"
+    } else if row.human {
         "人工"
     } else if row.batch.phase == "curate" {
         "Agent"
@@ -161,13 +163,13 @@ impl BdmApp {
             let t = agent_tab(row);
             if t < 2 {
                 counts[t] += 1;
-                rows.push((t, task_name(row), row.batch.state.clone()));
+                rows.push((t, task_name(row), row.batch.state.clone(), Some(row.batch.key)));
             }
         }
         for (_, name, state) in self.style_jobs() {
             if tab(state) != 2 {
                 counts[tab(state)] += 1;
-                rows.push((tab(state), format!("画风聚类 · {name}"), state.to_owned()));
+                rows.push((tab(state), format!("画风聚类 · {name}"), state.to_owned(), None));
             }
         }
         for j in self
@@ -177,7 +179,7 @@ impl BdmApp {
             .filter(|j| !j.dismissed && tab(&j.state) != 2 && !index.has_download(j.id))
         {
             counts[tab(&j.state)] += 1;
-            rows.push((tab(&j.state), format!("下载 · {}", j.tag), j.state.clone()));
+            rows.push((tab(&j.state), format!("下载 · {}", j.tag), j.state.clone(), None));
         }
         for j in self
             .workflows
@@ -190,16 +192,17 @@ impl BdmApp {
                 tab(&j.state),
                 format!("{}  #{}", title(&j.kind), j.id),
                 j.state.clone(),
+                None,
             ));
         }
         if self.workflow_active() && !rows.iter().any(|row| row.0 == 0) {
             counts[0] += 1;
-            rows.push((0, "数据处理".into(), "running".into()));
+            rows.push((0, "数据处理".into(), "running".into(), None));
         }
         let pairs = self.pending_similarity_pairs().len();
         if pairs > 0 {
             counts[1] += 1;
-            rows.push((1, format!("去重 · {pairs} 组"), "awaiting_approval".into()));
+            rows.push((1, format!("去重 · {pairs} 组"), "awaiting_approval".into(), None));
         }
         ui.horizontal(|ui| {
             headline(ui, "任务");
@@ -247,7 +250,7 @@ impl BdmApp {
             }
         }
         rows.sort_by_key(|r| r.0);
-        for (t, name, state) in rows
+        for (t, name, state, key) in rows
             .into_iter()
             .take(if self.ingest_active() { 2 } else { 3 })
         {
@@ -264,6 +267,9 @@ impl BdmApp {
                     .clicked()
                 {
                     self.open_tasks(t);
+                    if let Some(id) = key {
+                        self.open_agent_batch(id);
+                    }
                 }
             });
         }
@@ -341,7 +347,10 @@ impl BdmApp {
                 let subtitle = if row.total > 0 {
                     format!("{owner}  ·  已完成 {} / {}", row.completed, row.total)
                 } else if batch.key > 0 {
-                    format!("{owner}  ·  已检查 {} 张，入库 {} 张", batch.examined, batch.imported)
+                    format!(
+                        "{owner}  ·  已检查 {} 张，入库 {} 张",
+                        batch.examined, batch.imported
+                    )
                 } else {
                     owner.to_owned()
                 };
@@ -435,10 +444,11 @@ impl BdmApp {
                     self.workflows.error = Some(e);
                 }
             }
-            let mut found = agent_rows || self
-                .style_jobs()
-                .iter()
-                .any(|(_, tag, state)| self.task_matches("style", tag, state));
+            let mut found = agent_rows
+                || self
+                    .style_jobs()
+                    .iter()
+                    .any(|(_, tag, state)| self.task_matches("style", tag, state));
             self.style_task_rows(ui);
             let mut inspect = None;
             let mut downloads = self
@@ -446,11 +456,12 @@ impl BdmApp {
                 .jobs
                 .iter()
                 .filter(|j| {
-                    !self.surface.agent_index.has_download(j.id) && self.task_matches(
-                        "download",
-                        &format!("{} {} {}", j.id, j.tag, j.source_label()),
-                        &j.state,
-                    )
+                    !self.surface.agent_index.has_download(j.id)
+                        && self.task_matches(
+                            "download",
+                            &format!("{} {} {}", j.id, j.tag, j.source_label()),
+                            &j.state,
+                        )
                 })
                 .collect::<Vec<_>>();
             downloads.sort_by_key(|j| std::cmp::Reverse(j.id));

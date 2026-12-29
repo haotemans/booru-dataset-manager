@@ -9,7 +9,10 @@ pub(super) fn billing(ui: &mut egui::Ui, batch: &super::Batch, cached: usize) {
         if batch.budget > 0 {
             ui.colored_label(
                 MUTED,
-                format!("已预留 {} / {} 次 · 缓存命中 {cached} 张", batch.uploads, batch.budget),
+                format!(
+                    "已预留 {} / {} 次 · 缓存命中 {cached} 张",
+                    batch.uploads, batch.budget
+                ),
             );
         }
         if let Some(id) = batch.unconfirmed {
@@ -36,7 +39,7 @@ pub(super) fn billing(ui: &mut egui::Ui, batch: &super::Batch, cached: usize) {
 #[derive(Default)]
 pub(super) struct Records {
     pub(super) preview: bool,
-    pub(super) grid: bool,
+    following: Option<usize>,
     pub(super) fees: bool,
     pub(super) search: String,
     pub(super) pending_only: bool,
@@ -76,38 +79,37 @@ impl Records {
     pub(super) fn reset(&mut self) {
         *self = Self {
             preview: self.preview,
-            grid: self.grid,
             ..Self::default()
         };
     }
 
-    fn follow(&self, app: &BdmApp, rows: &[&Item]) -> Option<usize> {
+    fn follow(&mut self, app: &BdmApp, items: &[Item]) -> Option<usize> {
         if !self.preview {
+            self.following = None;
             return None;
         }
+        let visible = |item: &Item| !item.changed && app.can_display(item.id);
         if let Some(id) = self.locked {
-            return app.can_display(id).then_some(id);
+            if items.iter().any(|i| i.id == id && visible(i)) {
+                return Some(id);
+            }
+            self.locked = None;
         }
-        rows.iter()
-            .filter(|item| !item.changed && app.can_display(item.id))
+        let current = self.following;
+        self.following = items
+            .iter()
+            .filter(|i| (i.active || i.writing) && !i.review() && i.stage != "completed" && visible(i))
             .min_by_key(|item| {
                 let rank = self.recent.get(&item.id).copied().unwrap_or_default();
-                (!item.active, std::cmp::Reverse(rank))
+                (current != Some(item.id), std::cmp::Reverse(rank))
             })
-            .map(|item| item.id)
+            .map(|item| item.id);
+        self.following
     }
 
     pub(super) fn controls(&mut self, ui: &mut egui::Ui) -> bool {
         let mut reset_page = false;
-        if ui.selectable_label(!self.grid, "记录").clicked() {
-            self.grid = false;
-        }
-        if ui.selectable_label(self.grid, "缩略图").clicked() {
-            self.grid = true;
-        }
-        if !self.grid {
-            ui.checkbox(&mut self.preview, "实时预览");
-        }
+        ui.checkbox(&mut self.preview, "实时预览");
         reset_page |= ui
             .add(
                 egui::TextEdit::singleline(&mut self.search)
@@ -130,14 +132,10 @@ impl Records {
         items: &[Item],
     ) -> Option<usize> {
         let mut open = None;
+        let preview = self.follow(app, items);
         ui.horizontal_top(|ui| {
             if self.preview {
-                if self.locked.is_some_and(|id| {
-                    !app.can_display(id) || !items.iter().any(|i| i.id == id && !i.changed)
-                }) {
-                    self.locked = None;
-                }
-                let id = self.follow(app, rows);
+                let id = preview;
                 let width = (ui.available_width() * 0.4).clamp(130.0, 520.0);
                 ui.allocate_ui_with_layout(
                     vec2(width, 0.0),
@@ -162,8 +160,11 @@ impl Records {
                                 }
                             }
                             let height = (width * 1.22).min(510.0);
-                            let (rect, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
-                            app.paint_media(ui, rect, id);
+                            let (rect, _) =
+                                ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
+                            if app.can_display(id) {
+                                app.paint_media(ui, rect, id);
+                            }
                         } else {
                             ui.colored_label(MUTED, "当前范围没有可预览的图片");
                         }
@@ -186,9 +187,16 @@ impl Records {
                     };
                     ui.push_id(id, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            let arrow = if selected { "⌄" } else { "›" };
-                            if ui.selectable_label(selected, format!("{arrow}  #{id}")).clicked() {
+                            let arrow = if selected { "▾" } else { "›" };
+                            if ui.selectable_label(selected, arrow).on_hover_text("查看处理摘要").clicked() {
                                 self.expanded = (!selected).then_some(id);
+                            }
+                            if ui.selectable_label(preview == Some(id), format!("#{id}")).clicked() {
+                                if self.preview && !item.changed && app.can_display(id) {
+                                    self.locked = Some(id);
+                                } else {
+                                    self.expanded = (!selected).then_some(id);
+                                }
                             }
                             ui.colored_label(color, status);
                             if let Some(score) = item.score {
@@ -201,15 +209,24 @@ impl Records {
                                 ui.colored_label(MUTED, "处理中");
                             }
                             if let Some(reason) = &item.review_reason {
-                                ui.add(egui::Label::new(RichText::new(reason).color(AMBER)).truncate())
-                                    .on_hover_text(reason);
+                                ui.add(
+                                    egui::Label::new(RichText::new(reason).color(AMBER)).truncate(),
+                                )
+                                .on_hover_text(reason);
                             }
                         });
                         if selected {
                             ui.indent("detail", |ui| {
                                 if let Some(mark) = &item.checkpoint {
-                                    let actor = if mark.actor == "human" { "人工" } else { "Agent" };
-                                    ui.label(format!("最近已保存 · {actor} · {}", label(&mark.stage)));
+                                    let actor = if mark.actor == "human" {
+                                        "人工"
+                                    } else {
+                                        "Agent"
+                                    };
+                                    ui.label(format!(
+                                        "最近已保存 · {actor} · {}",
+                                        label(&mark.stage)
+                                    ));
                                 }
                                 if item.cached {
                                     ui.colored_label(MUTED, "已复用原结果");
@@ -226,9 +243,11 @@ impl Records {
                                         self.preview = true;
                                         self.locked = Some(id);
                                     }
-                                    if !item.active && !item.writing
+                                    if !item.active
+                                        && !item.writing
                                         && (item.review() || item.stage == "completed")
-                                        && !app.demo && !app.is_capture()
+                                        && !app.demo
+                                        && !app.is_capture()
                                         && ui.button("图片工作台").clicked()
                                     {
                                         open = Some(id);
@@ -253,21 +272,32 @@ mod tests {
     fn preview_is_opt_in_and_stable_across_identical_observations() {
         let app = BdmApp::from_preferences(Default::default(), true, None);
         let mut state = Records::default();
-        let mut images = [Item::default(), Item { id: 1, ..Default::default() }];
-        let rows = [&images[0], &images[1]];
-        assert_eq!(state.follow(&app, &rows), None);
+        let mut images = [
+            Item::default(),
+            Item {
+                id: 1,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(state.follow(&app, &images), None);
         state.preview = true;
         state.observe(&[], &images);
-        assert_eq!(state.follow(&app, &rows), Some(0));
-        let old = [Item::default(), Item { id: 1, ..Default::default() }];
+        assert_eq!(state.follow(&app, &images), None);
+        images[0].active = true;
+        assert_eq!(state.follow(&app, &images), Some(0));
+        let old = [Item { active: true, ..Default::default() }, Item { id: 1, ..Default::default() }];
         images[1].active = true;
         state.observe(&old, &images);
         state.observe(&images, &images);
-        let rows = [&images[0], &images[1]];
-        assert_eq!(state.follow(&app, &rows), Some(1));
+        assert_eq!(state.follow(&app, &images), Some(0));
+        images[0].active = false;
+        assert_eq!(state.follow(&app, &images), Some(1));
         state.locked = Some(0);
-        assert_eq!(state.follow(&app, &rows), Some(0));
+        assert_eq!(state.follow(&app, &images), Some(0));
+        images[0].changed = true;
+        assert_eq!(state.follow(&app, &images), Some(1));
+        assert!(state.locked.is_none());
         state.reset();
-        assert_eq!(state.follow(&app, &rows), Some(1));
+        assert_eq!(state.follow(&app, &images), Some(1));
     }
 }
