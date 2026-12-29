@@ -69,6 +69,9 @@ fn mock_with(
                 assert!(start.elapsed() < Duration::from_secs(20), "missing request");
                 thread::sleep(Duration::from_millis(10));
             };
+            // Winsock can inherit the listener's nonblocking mode. Only accept
+            // polls. The HTTP reader must wait for headers and body fragments.
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
