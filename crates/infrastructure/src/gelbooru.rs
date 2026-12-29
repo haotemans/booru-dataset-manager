@@ -110,6 +110,7 @@ impl GelbooruProvider {
         {
             return Err(IngestError::Cancelled);
         }
+        crate::providers::pace(SourceProvider::Gelbooru);
         let response = self
             .request(section, params)
             .send()
@@ -465,6 +466,7 @@ impl GelbooruProvider {
         if cancel.load(Ordering::Relaxed) {
             return Err(IngestError::Cancelled);
         }
+        crate::providers::pace(SourceProvider::Gelbooru);
         let response = self
             .media_request(post.file_url.as_deref().ok_or(IngestError::InvalidUrl)?)?
             .send()

@@ -90,7 +90,7 @@ impl BdmApp {
             });
         });
         ui.add_space(3.);
-        if self.ingest_active() && self.ingest.cancel.is_some() {
+        if self.ingest_active() {
             ui.horizontal(|ui| {
                 ui.label("图片下载");
                 self.cancel_batch_button(ui);
@@ -123,7 +123,7 @@ impl BdmApp {
         rows.sort_by_key(|r| r.0);
         for (t, name, state) in
             rows.into_iter()
-                .take(if self.ingest.cancel.is_some() { 2 } else { 3 })
+                .take(if self.ingest_active() { 2 } else { 3 })
         {
             ui.horizontal(|ui| {
                 task_badge(ui, &state);

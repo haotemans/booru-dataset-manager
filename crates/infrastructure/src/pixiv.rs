@@ -206,6 +206,7 @@ impl PixivProvider {
         if let Some(offline) = &self.offline {
             return offline.open(request);
         }
+        crate::providers::pace(bdm_domain::sources::SourceProvider::Pixiv);
         let response = status(request.send().map_err(network)?)?;
         if response
             .content_length()

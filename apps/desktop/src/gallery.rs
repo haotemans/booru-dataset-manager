@@ -93,6 +93,7 @@ impl BdmApp {
     }
 
     pub fn collections_page(&mut self, ui: &mut egui::Ui) {
+        ui.set_max_width((ui.available_width() - 9.).max(160.));
         self.poll_inventory(ui.ctx());
         if self.prefs.page == Page::Character {
             self.character_relationships(ui);
@@ -153,6 +154,18 @@ impl BdmApp {
         });
         ui.add_space(12.0);
         if total == 0 {
+            if self.surface.threshold>0 || self.surface.stock_filter>0 {
+                ui.vertical_centered(|ui|{
+                    ui.add_space(32.);
+                    ui.label("没有符合当前条件的收藏");
+                    if ui.button("清除筛选").clicked(){
+                        self.surface.threshold=0;
+                        self.surface.stock_filter=0;
+                        self.query.clear();
+                    }
+                });
+                return;
+            }
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 empty(

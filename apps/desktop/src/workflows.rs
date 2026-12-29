@@ -16,6 +16,7 @@ use std::{
 };
 
 mod download_history;
+mod queue;
 
 // Process full-library metadata jobs by keyset, not from incidental cached
 // pages or one enormous Vec<StoredMedia>. Freeze an upper bound so concurrent
@@ -102,6 +103,7 @@ impl ExportCheck {
 #[derive(Default)]
 pub struct WorkflowSettings {
     download_history: download_history::DownloadHistory,
+    processing:queue::Processing,
     export_check: Option<ExportCheck>,
     pub overwrite_optimized: bool,
     pub optimize_hint: String,
@@ -251,15 +253,10 @@ impl BdmApp {
     }
 
     pub fn workflow_active(&self) -> bool {
-        self.workflows.pending.is_some() || self.similarity_review.is_saving()
+        self.workflows.pending.is_some() || self.workflows.processing.busy() || self.similarity_review.is_saving()
     }
     pub fn workflow_blocks_ingest(&self) -> bool {
-        self.workflow_active()
-            && !self
-                .workflows
-                .active_kind
-                .as_deref()
-                .is_some_and(|kind| kind.starts_with("dedup"))
+        self.similarity_review.is_saving()
     }
     pub(crate) fn workflow_repo(
         &self,
@@ -356,7 +353,7 @@ impl BdmApp {
             return;
         }
         self.workflows.auto_analysis_waiting = true;
-        if self.demo || self.is_capture() || self.workflow_active() || self.ingest.stored.is_empty()
+        if self.demo || self.is_capture() || self.workflows.pending.is_some() || self.workflows.processing.dedup_pending() || self.ingest.stored.is_empty()
         {
             return;
         }
@@ -435,9 +432,10 @@ impl BdmApp {
         if self.demo || self.is_capture() {
             return Err("示例模式不执行后台任务。".into());
         }
-        if self.workflow_active() {
-            return Err("已有处理任务，可暂停后继续。".into());
+        if resume.is_some_and(|id|self.workflows.processing.owns(id)){
+            return Err("此任务已在队列中。".into());
         }
+        self.check_catalog_identity()?;
         if self.image_editor.active() {
             return Err("正在生成修复预览，请等待或取消后再启动处理。".into());
         }
@@ -471,10 +469,8 @@ impl BdmApp {
                 ..Default::default()
             }
         };
-        if self.ingest_active() && !job.kind.starts_with("dedup") {
-            return Err(
-                "正在下载图片，请在下载和去重结束后手动启动标签优化、描述生成或导出。".into(),
-            );
+        if !matches!(job.kind.as_str(),"dedup"|"dedup-auto"|"export"|"optimize") ||job.dismissed {
+            return Err("此任务需由原处理程序恢复。".into());
         }
         if job.kind.starts_with("dedup") && job.state == "needs_model" {
             job.cursor = 0;
@@ -627,53 +623,12 @@ impl BdmApp {
             None
         };
         if resume.is_none() {
-            job.id = repo
-                .new_workflow(&job.kind, job.ids.clone())
-                .map_err(|e| e.to_string())?
-                .id;
+            if self.workflows.processing.duplicate(&job){return Err("相同的处理任务已提交。".into());}
+            job.id=repo.new_workflow(&job.kind,job.ids.clone()).map_err(|e|e.to_string())?.id;
         }
-        repo.save_workflow(&job).map_err(|e| e.to_string())?;
-        let model = self.model_directory();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let signal = cancel.clone();
-        let (sender, receiver) = mpsc::channel();
-        let repaint = ctx.clone();
-        let active_kind = job.kind.clone();
-        std::thread::Builder::new()
-            .name("dataset-workflow".into())
-            .spawn(move || {
-                let report = |j: &WorkflowJob| {
-                    let _ = sender.send(Event::Job(Box::new(j.clone())));
-                    repaint.request_repaint();
-                };
-                let result = if job.kind.starts_with("dedup") {
-                    bdm_infrastructure::visual::run(&mut repo, &mut job, &model, &signal, report)
-                } else if job.kind == "export" {
-                    let destination = PathBuf::from(&job.destination);
-                    bdm_infrastructure::export::run(
-                        &mut repo,
-                        &mut job,
-                        &destination,
-                        &signal,
-                        report,
-                    )
-                } else if let Some(profile) = profile {
-                    bdm_infrastructure::ai::run(&mut repo, &mut job, &profile, &signal, report)
-                } else {
-                    Err(bdm_ports::IngestError::Storage)
-                };
-                let _ = sender.send(Event::Finished(result.map_err(|e| e.to_string())));
-                repaint.request_repaint();
-            })
-            .map_err(|_| "无法启动处理线程。")?;
-        self.workflows.pending = Some(receiver);
-        self.workflows.active_kind = Some(active_kind.clone());
-        if active_kind == "dedup-auto" {
-            self.workflows.auto_analysis_enabled = true;
-        }
-        self.workflows.cancel = Some(cancel);
-        self.workflows.error = None;
-        Ok(())
+        job.state="queued".into();
+        job.error=None;
+        self.queue_processing(ctx,&mut repo,job,profile)
     }
 
     pub fn image_upload_dialog(
@@ -824,6 +779,7 @@ impl BdmApp {
     }
 
     pub fn poll_workflows(&mut self, ctx: &egui::Context) {
+        self.poll_processing(ctx);
         let Some(receiver) = &self.workflows.pending else {
             return;
         };
@@ -1008,9 +964,7 @@ impl BdmApp {
                 &j.state,
             )
         });
-        let has_active_row = jobs.iter().any(|job| {
-            job.state == "running" && self.workflows.active_kind.as_deref() == Some(&job.kind)
-        });
+        let has_active_row=jobs.iter().any(|j|self.workflows.processing.owns(j.id)||(j.state=="running"&&self.workflows.active_kind.as_deref()==Some(&j.kind)));
         let pairs = if self.task_matches("dedup", "", "awaiting_approval") {
             self.pending_similarity_pairs()
         } else {
@@ -1057,23 +1011,17 @@ impl BdmApp {
                         error.clone()
                     }
                 });
-                let active = self.workflow_active();
+                let owned=self.workflows.processing.owns(job.id);
+                let active = owned || (self.workflows.pending.is_some()&&self.workflows.active_kind.as_deref()==Some(&job.kind)&&job.state=="running");
                 let action = if job.kind == "agent-curation" {
                     if job.state == "running" {
                         Some("暂停")
                     } else {
                         Some("继续")
                     }
-                } else if active
-                    && job.state == "running"
-                    && self.workflows.active_kind.as_deref() == Some(&job.kind)
-                {
-                    Some("暂停")
-                } else if !active {
-                    Some("继续")
-                } else {
-                    None
-                };
+                } else if active {Some("暂停")}
+                else if matches!(job.state.as_str(),"failed"|"deferred"){Some("重试")}
+                else{Some("继续")};
                 let mut clear = false;
                 let clicked = task_row(
                     ui,
@@ -1147,6 +1095,8 @@ impl BdmApp {
                         if let Err(error) = result {
                             self.workflows.error = Some(error);
                         }
+                    } else if owned {
+                        if let Err(error)=self.pause_one(job.id){self.workflows.error=Some(error);}
                     } else if active {
                         self.pause_processing();
                     } else if let Err(error) =
@@ -1156,7 +1106,7 @@ impl BdmApp {
                     }
                 }
             }
-            if self.workflow_active() && !has_active_row && self.task_matches("", "", "running") {
+            if self.workflows.pending.is_some() && !has_active_row && self.task_matches("", "", "running") {
                 let clicked = task_row(
                     ui,
                     TaskRow {
@@ -1271,16 +1221,10 @@ impl BdmApp {
                         && !job.accepted.contains(id)
                         && !covered.get(&job.kind).is_some_and(|ids| ids.contains(id))
                 });
-            if (relevant
-                || (self.workflow_active()
-                    && self.workflows.active_kind.as_deref() == Some(&job.kind)
-                    && job.state == "running"))
-                && kinds.insert(job.kind.clone())
-            {
+            if self.workflows.processing.owns(job.id)
+                || (self.surface.show_tasks && !matches!(job.state.as_str(),"completed"|"cancelled"))
+                || ((relevant || (self.workflow_active()&&self.workflows.active_kind.as_deref()==Some(&job.kind)&&job.state=="running")) && kinds.insert(job.kind.clone())){
                 visible.push(job.clone());
-                if visible.len() == 3 {
-                    break;
-                }
             }
         }
         visible
@@ -1392,6 +1336,7 @@ impl BdmApp {
     }
 
     pub(crate) fn pause_processing(&mut self) {
+        self.workflows.processing.stop_all();
         self.workflows.auto_analysis_enabled = false;
         self.workflows.auto_analysis_waiting = false;
         if let Some(signal) = &self.workflows.cancel {

@@ -316,6 +316,25 @@ mod tests {
     }
 
     #[test]
+    fn batch_is_atomic_and_reset_and_undo_never_remove_files(){
+        let (f,_,m)=fixture();
+        let db=&f.repo;
+        let before=read(&db.connection,m.id).unwrap();
+        let stamp=u64::from_str_radix(&m.sha256[..16],16).unwrap();
+        let one=(m.id as usize,stamp,m.keep,false);
+        assert!(db.batch_desktop_review(&[one,(m.id as usize,stamp^1,false,true)],Some(false)).is_err());
+        assert!(read(&db.connection,m.id).unwrap()==before);
+        let proposed=db.batch_desktop_review(&[one],Some(false)).unwrap();
+        assert!(read(&db.connection,m.id).unwrap().rejected());
+        let reset=db.batch_desktop_review(&[(m.id as usize,stamp,false,true)],None).unwrap();
+        assert!(!read(&db.connection,m.id).unwrap().rejected());
+        db.undo_desktop_batch(&reset).unwrap();
+        db.undo_desktop_batch(&proposed).unwrap();
+        assert!(read(&db.connection,m.id).unwrap()==before);
+        assert_eq!(crate::editing::hash(&m.path).unwrap(),m.sha256);
+    }
+
+    #[test]
     fn human_undo_never_overwrites_a_new_report_on_the_same_pixels() {
         let (f, _, m) = fixture();
         let change = f

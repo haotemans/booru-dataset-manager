@@ -70,7 +70,7 @@ impl BdmApp {
             if tool_icon(ui, "back", "返回", false).clicked() {
                 exit = true;
             }
-            let reserve = if narrow { 223. } else { 368. };
+            let reserve = if narrow { 240. } else { 395. };
             let left = (ui.available_width() - reserve).max(74.);
             let title = if !ready {
                 tag.clone()
@@ -79,12 +79,9 @@ impl BdmApp {
             } else {
                 format!("{tag}  ·  {inventory} 张")
             };
-            ui.add_sized(
-                [left, 34.],
-                egui::Label::new(RichText::new(title).size(18.).strong())
-                    .truncate()
-                    .halign(egui::Align::LEFT),
-            )
+            ui.allocate_ui_with_layout(vec2(left,34.),Layout::left_to_right(Align::Center),|ui|{
+                ui.add(egui::Label::new(RichText::new(title).size(18.).strong().color(INK)).truncate())
+            }).inner
             .on_hover_text(format!(
                 "{tag}  ·  可见 {} 张，本地共 {inventory} 张",
                 counts.total
@@ -171,6 +168,7 @@ impl BdmApp {
                 ui.weak("示例图库不联网");
                 return;
             }
+            if let Some(place)=self.queue_position(){ui.weak(format!("排队中 · 第 {place} 位"));}
             let minimum = self.prefs.minimum_short_side;
             for (min, label) in [
                 (minimum, format!("下载 · 短边 ≥ {minimum} px")),

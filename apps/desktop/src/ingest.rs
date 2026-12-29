@@ -16,8 +16,18 @@ use std::{
     },
 };
 
-// Agent-owned downloads have independent pause/resume controls. A local
-// worker only has one cancellation signal for the entire batch.
+mod queue;
+use bdm_infrastructure::catalog::desktop_queue::{DesktopQueue,Intent};
+use std::collections::VecDeque;
+
+struct Download {
+    collection:i64,
+    original:Option<IngestJob>,
+    cancel:Arc<AtomicBool>,
+    pause:Arc<AtomicBool>,
+    receiver:Receiver<IngestJob>,
+}
+
 fn download_action(managed: bool, local_active: bool, state: &str) -> Option<&'static str> {
     match (managed, state) {
         (true, "running" | "queued") => Some("暂停"),
@@ -25,7 +35,7 @@ fn download_action(managed: bool, local_active: bool, state: &str) -> Option<&'s
         (true, "failed" | "deferred") => Some("重试"),
         (false, _) if local_active => None,
         (false, "cancelled" | "failed" | "deferred") => Some("重试"),
-        (false, "interrupted") => Some("继续"),
+        (false, "interrupted"|"paused") => Some("继续"),
         (false, "queued") => Some("启动"),
         _ => None,
     }
@@ -51,8 +61,8 @@ pub struct IngestSettings {
     pub detail_texture: Option<(usize, egui::TextureHandle)>,
     pub detail_error: Option<(usize, String)>,
     detail_pending: Option<(usize, Receiver<Result<egui::ColorImage, String>>)>,
-    pending: Option<Receiver<IngestJob>>,
-    pub(crate) cancel: Option<Arc<AtomicBool>>,
+    downloads: BTreeMap<i64, Download>,
+    waiting: VecDeque<IngestJob>,
     refresh_pending: bool,
     last_refresh: Option<std::time::Instant>,
 }
@@ -119,7 +129,7 @@ impl BdmApp {
     }
     #[cfg(test)]
     pub(crate) fn pending_for_test(&mut self, receiver: Receiver<IngestJob>) {
-        self.ingest.pending = Some(receiver);
+        self.ingest.downloads.insert(0, Download{collection:0,original:None,cancel:Default::default(),pause:Default::default(),receiver});
     }
     pub fn reload_media(&mut self) -> Result<(), String> {
         if self.demo || self.is_capture() {
@@ -404,14 +414,15 @@ impl BdmApp {
             .map(|(_, texture)| texture.clone())
     }
 
-    pub(crate) fn cancel_ingestion(&self) {
-        if let Some(cancel) = &self.ingest.cancel {
-            cancel.store(true, Ordering::Relaxed);
+    pub(crate) fn cancel_ingestion(&mut self) {
+        self.ingest.waiting.clear();
+        for worker in self.ingest.downloads.values(){
+            worker.cancel.store(true,Ordering::Relaxed);
         }
     }
 
     pub fn ingest_active(&self) -> bool {
-        self.ingest.pending.is_some()
+        !self.ingest.downloads.is_empty() || !self.ingest.waiting.is_empty()
     }
 
     pub fn start_ingest(&mut self, ctx: &egui::Context, resume: Option<i64>) -> Result<(), String> {
@@ -432,23 +443,12 @@ impl BdmApp {
         if self.demo || self.is_capture() {
             return Err("示例模式不下载图片。".into());
         }
-        if self.ingest_active() {
-            return Err("已有下载任务，请等待或取消。".into());
-        }
+        self.check_catalog_identity()?;
         if self.image_editor.active() {
             return Err("正在生成修复预览，请等待或取消后再下载。".into());
         }
-        if self.workflows.metadata_active {
-            return Err("正在更新标签关系，请完成后再开始下载。".into());
-        }
-        if self.workflow_blocks_ingest() {
-            return Err("正在处理图片，请等待完成或暂停处理任务后再下载。".into());
-        }
-        let path = self.catalog.path.clone().ok_or("本地数据库未打开。")?;
-        let credentials = self.saved_danbooru_credentials();
-        let gelbooru_credentials = self.saved_gelbooru_credentials();
-        let mut repo =
-            bdm_infrastructure::catalog::SqliteCatalog::open(&path).map_err(|e| e.to_string())?;
+        self.queue_journal()?;
+        let mut repo=self.workflow_repo()?;
         let jobs = if let Some(id) = resume {
             vec![repo
                 .list_jobs()
@@ -494,6 +494,7 @@ impl BdmApp {
                 .collections(self.prefs.page)
                 .iter()
                 .filter(|c| ids.contains(&c.id))
+                .filter(|c| !self.has_download(c.id as i64,minimum,master_only,&root,c.provider))
                 .map(|c| {
                     let mut job = repo
                         .new_job_with_transparency(
@@ -520,11 +521,32 @@ impl BdmApp {
                 })
                 .collect::<Result<Vec<_>, _>>()?
         };
-        let source_mode = jobs
-            .iter()
-            .find(|job| job.provider != bdm_domain::sources::SourceProvider::Pixiv)
-            .map(|job| job.source_mode)
-            .unwrap_or_default();
+        if jobs.is_empty() {return Err("相同下载任务已提交，进度可在全部任务中查看。".into())}
+        for mut job in jobs{
+            if self.download_owned(job.id){return Err("此任务已在队列中。".into())}
+            self.queue_journal()?.put(true,job.id,Intent::Run)?;
+            job.state="queued".into();job.error=None;
+            bdm_ports::IngestRepository::save_job(&mut repo,&job).map_err(|e|e.to_string())?;
+            self.record_download(job.clone());
+            self.ingest.waiting.push_back(job);
+        }
+        self.workflows.auto_analysis_enabled=true;
+        self.ingest.error=None;
+        self.pump_downloads(ctx);
+        self.log("INFO","图片下载任务已提交。");
+        Ok(())
+    }
+
+    fn spawn_download(&self,ctx:&egui::Context,mut job:IngestJob)->Result<Download,String>{
+        if self.workflow_blocks_ingest(){return Err("正在写入去重结果，请稍后重试。".into())}
+        let mut repo=self.workflow_repo()?;
+        let collection=job.collection_id;
+        let original=Some(job.clone());
+        let credentials=self.saved_danbooru_credentials();
+        let gelbooru_credentials=self.saved_gelbooru_credentials();
+        let source_mode=job.source_mode;
+        let pause=Arc::new(AtomicBool::new(false));
+        let paused=pause.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let signal = cancel.clone();
         let (sender, receiver) = mpsc::channel();
@@ -552,7 +574,7 @@ impl BdmApp {
                         Box::new(bdm_infrastructure::providers::UnavailableProvider(error))
                     }
                 };
-                for mut job in jobs {
+                {
                     let progress = |j: &bdm_domain::ingest::IngestJob| {
                         let _ = sender.send(j.clone());
                         repaint.request_repaint();
@@ -580,7 +602,7 @@ impl BdmApp {
                     };
                     if let Err(error) = result {
                         job.state = if error == bdm_ports::IngestError::Cancelled {
-                            "cancelled"
+                            if paused.load(Ordering::Acquire){"paused"}else{"cancelled"}
                         } else {
                             "failed"
                         }
@@ -594,19 +616,14 @@ impl BdmApp {
                                 .unwrap_or_else(|| error.to_string())
                         ));
                         let _ = bdm_ports::IngestRepository::save_job(&mut repo, &job);
+                        if job.state=="paused"{job.error=None; let _=bdm_ports::IngestRepository::save_job(&mut repo,&job);}
                         let _ = sender.send(job);
-                        break;
                     }
                 }
                 repaint.request_repaint();
             })
             .map_err(|_| "无法启动下载线程。")?;
-        self.ingest.pending = Some(receiver);
-        self.workflows.auto_analysis_enabled = true;
-        self.ingest.cancel = Some(cancel);
-        self.ingest.error = None;
-        self.log("INFO", "图片下载任务已启动。");
-        Ok(())
+        Ok(Download{collection,original,cancel,pause,receiver})
     }
 
     pub fn poll_ingest(&mut self, ctx: &egui::Context) {
@@ -614,32 +631,29 @@ impl BdmApp {
     }
 
     pub(crate) fn poll_ingest_at(&mut self, ctx: &egui::Context, now: std::time::Instant) {
-        let Some(receiver) = &self.ingest.pending else {
-            return;
-        };
-        let mut changed = false;
-        let mut done = false;
-        loop {
-            match receiver.try_recv() {
-                Ok(job) => {
-                    if let Some(old) = self.ingest.jobs.iter_mut().find(|j| j.id == job.id) {
-                        *old = job;
-                    } else {
-                        self.ingest.jobs.push(job);
-                    }
-                    changed = true;
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    done = true;
-                    break;
+        self.pump_downloads(ctx);
+        if self.ingest.downloads.is_empty(){return}
+        let mut updates=Vec::new();
+        let mut finished=Vec::new();
+        for (&id,worker) in &self.ingest.downloads {
+            loop {
+                match worker.receiver.try_recv(){
+                    Ok(j)=>updates.push(j),
+                    Err(TryRecvError::Empty)=>break,
+                    Err(TryRecvError::Disconnected)=>{finished.push(id);break;}
                 }
             }
         }
-        if done {
-            self.ingest.pending = None;
-            self.ingest.cancel = None;
+        let changed=!updates.is_empty();
+        let done=!finished.is_empty();
+        for job in updates {self.record_download(job);}
+        for id in finished{
+            self.ingest.downloads.remove(&id);
+            if let Some(schedule)=&self.schedule{
+                if let Err(e)=schedule.finish(true,id){self.ingest.error=Some(e);}
+            }
         }
+        self.pump_downloads(ctx);
         self.ingest.refresh_pending |= changed;
         let refresh = done
             || (self.ingest.refresh_pending
@@ -667,9 +681,7 @@ impl BdmApp {
         }
         let enabled = !self.demo
             && !self.is_capture()
-            && !self.ingest_active()
-            && !self.workflows.metadata_active
-            && !self.workflow_blocks_ingest()
+            && !self.image_editor.active()
             && (self.context.is_some() || !self.selected.is_empty());
         ui.horizontal(|ui| {
             let minimum = self.prefs.minimum_short_side;
@@ -739,7 +751,11 @@ impl BdmApp {
 
     /// `master_only` runs this one download without keeping the full originals.
     pub(crate) fn download_label(&self) -> &'static str {
-        if self.ingest_active() {
+        if self.context.is_some_and(|id|self.ingest.downloads.values().any(|w|w.collection==id as i64)){
+            "下载中"
+        }else if self.context.is_some_and(|id|self.ingest.waiting.iter().any(|w|w.collection_id==id as i64)){
+            "排队中"
+        }else if self.ingest.downloads.len()>=self.prefs.task_slots[0] {
             "加入队列"
         } else {
             "下载"
@@ -748,7 +764,7 @@ impl BdmApp {
 
     pub(crate) fn start_download(&mut self, ctx: &egui::Context, master_only: bool, minimum: u32) {
         match self.start_ingest_policy(ctx, None, master_only, minimum) {
-            Ok(()) => self.notify(ctx, "下载任务已启动，可在总览查看进度。"),
+            Ok(()) => self.notify(ctx, "下载任务已提交，可在总览查看进度。"),
             Err(error) => {
                 self.notify(ctx, &error);
                 self.ingest.error = Some(error);
@@ -756,9 +772,9 @@ impl BdmApp {
         }
     }
 
-    pub(crate) fn cancel_batch_button(&self, ui: &mut egui::Ui) {
-        if let Some(cancel) = &self.ingest.cancel {
-            let requested = cancel.load(Ordering::Relaxed);
+    pub(crate) fn cancel_batch_button(&mut self, ui: &mut egui::Ui) {
+        if self.ingest_active(){
+            let requested=self.ingest.waiting.is_empty()&&self.ingest.downloads.values().all(|worker| worker.cancel.load(Ordering::Relaxed));
             let label = if requested {
                 "取消中"
             } else {
@@ -772,7 +788,8 @@ impl BdmApp {
                 .on_hover_text("停止本批桌面下载，保留已入库的图片；不影响 Agent 任务。")
                 .clicked()
             {
-                cancel.store(true, Ordering::Relaxed);
+                let ids=self.ingest.downloads.keys().copied().chain(self.ingest.waiting.iter().map(|j|j.id)).collect::<Vec<_>>();
+                for id in ids{if let Err(error)=self.stop_download(id,false){self.ingest.error=Some(error);}}
             }
         }
     }
@@ -842,7 +859,8 @@ impl BdmApp {
                 let managed = catalog.as_ref().is_some_and(|repo| {
                     bdm_infrastructure::agent::jobs::managed_download(repo, job.id)
                 });
-                let action = download_action(managed, active, &job.state);
+                let owned=self.download_owned(job.id);
+                let action = if owned {Some("暂停")}else{download_action(managed, false, &job.state)};
                 let mut clear = false;
                 let clicked = task_row(
                     ui,
@@ -932,6 +950,8 @@ impl BdmApp {
                         if let Err(error) = result {
                             self.ingest.error = Some(error);
                         }
+                    } else if owned {
+                        if let Err(e)=self.stop_download(job.id,true){self.ingest.error=Some(e);}
                     } else if let Err(error) = self.start_ingest(ui.ctx(), Some(job.id)) {
                         self.ingest.error = Some(error);
                     }
@@ -1316,8 +1336,8 @@ mod tests {
         app.catalog.path = Some(path);
         let (sender, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        app.ingest.pending = Some(receiver);
-        app.ingest.cancel = Some(cancel.clone());
+        app.pending_for_test(receiver);
+        app.ingest.downloads.get_mut(&0).unwrap().cancel=cancel.clone();
 
         let ctx = egui::Context::default();
         crate::theme::setup(&ctx);
@@ -1392,20 +1412,20 @@ mod tests {
     }
 
     #[test]
-    fn active_download_keeps_text_work_manual() {
+    fn download_allows_other_task_types_but_never_skips_profile_validation() {
         let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), false, None);
         let path =
             std::env::temp_dir().join(format!("bdm-ingest-gate-{}.sqlite3", std::process::id()));
         app.catalog.path = Some(path.clone());
         let (_sender, receiver) = mpsc::channel();
-        app.ingest.pending = Some(receiver);
+        app.pending_for_test(receiver);
         let ctx = egui::Context::default();
         app.start_background_analysis(&ctx);
         assert!(!app.workflow_active());
         let error = app
             .start_workflow(&ctx, "optimize", vec![1], None)
             .unwrap_err();
-        assert!(error.contains("正在下载"));
+        assert!(error.contains("API 配置"),"{error}");
         assert!(app.workflows.jobs.is_empty());
         std::fs::remove_file(path).unwrap();
     }

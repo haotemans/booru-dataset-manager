@@ -243,7 +243,7 @@ impl BdmApp {
                 choice = Some(false);
             }
             if ui
-                .add_enabled_ui(enabled && !self.ingest_active(), |ui| {
+                .add_enabled_ui(enabled, |ui| {
                     primary(ui, "保存并下载")
                 })
                 .inner
@@ -875,9 +875,8 @@ impl BdmApp {
                     .add_enabled_ui(
                         !self.demo
                             && !self.is_capture()
-                            && !self.workflow_active()
+                            && !self.image_editor.active()
                             && export_label != "检查中…"
-                            && (!self.ingest_active() || kind == "去重")
                             && !self.action_snapshot.is_empty()
                             && matches!(kind, "优化" | "去重" | "导出"),
                         |ui| {

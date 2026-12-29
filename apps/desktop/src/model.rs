@@ -112,6 +112,8 @@ pub struct Preferences {
     pub flatten_transparency: bool,
     #[serde(default = "bdm_domain::ingest::default_minimum_short_side")]
     pub minimum_short_side: u32,
+    /// Independent desktop task limits: downloads, annotation, deduplication, export.
+    pub task_slots: [usize; 4],
     pub profiles: Vec<ApiProfile>,
     pub confirm_image_edits: bool,
     pub repair_tool: crate::image_editor::Tool,
@@ -147,6 +149,7 @@ impl Default for Preferences {
             download_media: bdm_config::DownloadMediaPolicy::default(),
             flatten_transparency: bdm_domain::ingest::default_flatten_transparency(),
             minimum_short_side: bdm_domain::ingest::default_minimum_short_side(),
+            task_slots: [2, 1, 1, 1],
             profiles: Vec::new(),
             confirm_image_edits: true,
             repair_tool: crate::image_editor::Tool::Rectangle,
@@ -166,6 +169,9 @@ impl Preferences {
         if self.layout_version == 0 {
             self.layout = GalleryLayout::Masonry;
             self.layout_version = 1;
+        }
+        for limit in &mut self.task_slots {
+            *limit = (*limit).clamp(1, 8);
         }
         self.artist_filters.retain(|_, f| f.valid());
         crate::gallery::browse::normalize_bookmarks(&mut self.gallery_bookmarks);

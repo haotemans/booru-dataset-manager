@@ -196,6 +196,7 @@ impl DanbooruProvider {
         }
         let url = media_url(post.file_url.as_deref().ok_or(IngestError::InvalidUrl)?)?;
         // This client has no authentication and follows no redirects.
+        crate::providers::pace(bdm_domain::sources::SourceProvider::Danbooru);
         let response = self.media_client.get(url).send().map_err(|error| {
             if error.is_timeout() {
                 CatalogError::Timeout
@@ -233,6 +234,7 @@ impl MediaProvider for DanbooruProvider {
         tag: &str,
         before: Option<i64>,
     ) -> Result<Vec<bdm_domain::ingest::SourcePost>, IngestError> {
+        crate::providers::pace(bdm_domain::sources::SourceProvider::Danbooru);
         let mut response = self.post_request(tag, before).send().map_err(|error| {
             if error.is_timeout() {
                 CatalogError::Timeout

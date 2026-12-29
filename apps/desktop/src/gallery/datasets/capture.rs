@@ -245,7 +245,7 @@ pub(crate) fn launch(
             });
             let app = &mut self.fixture.app;
             app.ingest.thumbnails.poll(ctx, &mut app.ingest.textures);
-            crate::window_chrome::show(ctx);
+            crate::window_chrome::show(ctx, &mut app.sfw);
             app.shell(ctx);
             if app.dataset_panel.is_some() && app.ingest.textures.len() == 3 {
                 self.frames += 1;

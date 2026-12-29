@@ -4,6 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{path::Path, time::Duration};
 
 mod changes;
+pub mod desktop_queue;
 mod migration;
 mod page;
 pub mod projection;

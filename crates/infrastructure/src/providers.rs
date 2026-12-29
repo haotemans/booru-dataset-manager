@@ -66,6 +66,28 @@ impl MediaProvider for UnavailableProvider {
     }
 }
 
+/// Start requests at the provider's normal cadence even with several desktop
+/// downloads. The lock covers scheduling only, never I/O or the transfer itself.
+pub(crate) fn pace(provider: bdm_domain::sources::SourceProvider) {
+    use bdm_domain::sources::SourceProvider;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static DANBOORU: Mutex<Option<Instant>> = Mutex::new(None);
+    static GELBOORU: Mutex<Option<Instant>> = Mutex::new(None);
+    static PIXIV: Mutex<Option<Instant>> = Mutex::new(None);
+    let (gate,ms) = match provider {
+        SourceProvider::Danbooru => (&DANBOORU,250),
+        SourceProvider::Gelbooru => (&GELBOORU,350),
+        SourceProvider::Pixiv => (&PIXIV,200),
+    };
+    let now=Instant::now();
+    let mut next=gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let slot=next.unwrap_or(now).max(now);
+    *next=Some(slot+Duration::from_millis(ms));
+    drop(next);
+    std::thread::sleep(slot.saturating_duration_since(Instant::now()));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

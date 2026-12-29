@@ -363,6 +363,16 @@ impl BdmApp {
     }
 
     fn settings_download_pane(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("任务并发").strong());
+        ui.horizontal_wrapped(|ui|{
+            for (i,name) in ["下载","AI 标注","去重","导出"].into_iter().enumerate(){
+                ui.label(name);
+                ui.add(egui::DragValue::new(&mut self.prefs.task_slots[i]).range(1..=8));
+            }
+        });
+        ui.weak("各类任务独立排队。下载按收藏计，标注请求并发仍受 API 配置限制。降低上限不会打断正在运行的任务。");
+        ui.add_space(12.);
+
         let hover = format!(
             "{} 默认 800 px。下载前筛选、下载后核验。修改用于新任务，继续旧任务沿用原阈值。",
             self.prefs.download_media.description()
@@ -769,7 +779,7 @@ mod tests {
                         ..Default::default()
                     },
                     |ctx| {
-                        crate::window_chrome::show(ctx);
+                        crate::window_chrome::show(ctx, &mut app.sfw);
                         app.shell(ctx);
                     },
                 );
