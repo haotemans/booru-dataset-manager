@@ -413,6 +413,14 @@ fn summary(ui: &mut egui::Ui, b: &Billing) {
     });
 }
 
+fn option_heading(ui: &mut egui::Ui, title: &str) {
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    ui.allocate_ui_with_layout(egui::vec2(106.0, 34.0), layout, |ui| {
+        ui.set_min_width(106.0);
+        ui.label(egui::RichText::new(title).font(medium(15.0)));
+    });
+}
+
 fn options(ui: &mut egui::Ui, f: &mut Form, data: &Snapshot, curate: bool) -> bool {
     let mut clicked = false;
     panel().show(ui, |ui| {
@@ -426,8 +434,8 @@ fn options(ui: &mut egui::Ui, f: &mut Form, data: &Snapshot, curate: bool) -> bo
             return;
         }
         let p = &mut f.policy;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("备用模型");
+        let selected = ui.horizontal_wrapped(|ui| {
+            option_heading(ui, "备用模型");
             let name = data
                 .profiles
                 .iter()
@@ -453,29 +461,26 @@ fn options(ui: &mut egui::Ui, f: &mut Form, data: &Snapshot, curate: bool) -> bo
                         }
                     }
                 });
-        });
-        let Some(model) = data
-            .profiles
-            .iter()
-            .find(|m| m.id == p.profile && m.binding() == p.binding)
-        else {
-            return;
-        };
-        ui.colored_label(
-            MUTED,
-            format!(
-                "{}  ·  {}",
-                model.model,
-                if model.ledger_path.is_empty() {
+            let selected = data
+                .profiles
+                .iter()
+                .find(|m| m.id == p.profile && m.binding() == p.binding);
+            if let Some(m) = selected {
+                let support = if m.ledger_path.is_empty() {
                     "未配置查账"
                 } else {
                     "支持按请求查账"
-                }
-            ),
-        );
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new("允许接手").font(medium(15.0)));
+                };
+                ui.colored_label(MUTED, format!("{}  ·  {support}", m.model));
+            }
+            selected
+        });
+        let Some(model) = selected.inner else {
+            return;
+        };
+        ui.separator();
         ui.horizontal_wrapped(|ui| {
+            option_heading(ui, "允许接手");
             ui.checkbox(&mut p.annotate, "联合标注");
             ui.checkbox(&mut p.correct, "标注纠错");
             ui.add_enabled(
@@ -488,8 +493,8 @@ fn options(ui: &mut egui::Ui, f: &mut Form, data: &Snapshot, curate: bool) -> bo
             );
         });
         ui.separator();
-        ui.label(egui::RichText::new("触发条件").font(medium(15.0)));
         ui.horizontal_wrapped(|ui| {
+            option_heading(ui, "触发条件");
             ui.checkbox(&mut p.handoff, "主动交接");
             ui.checkbox(&mut p.quota, "明确报告额度用完");
             ui.checkbox(&mut p.disconnect, "确认断线后等待");
@@ -501,8 +506,8 @@ fn options(ui: &mut egui::Ui, f: &mut Form, data: &Snapshot, curate: bool) -> bo
             );
         });
         ui.separator();
-        ui.label(egui::RichText::new("本批共享上限").font(medium(15.0)));
         ui.horizontal_wrapped(|ui| {
+            option_heading(ui, "本批共享上限");
             ui.label("调用次数");
             ui.add(
                 egui::TextEdit::singleline(&mut f.calls)
@@ -527,7 +532,7 @@ fn options(ui: &mut egui::Ui, f: &mut Form, data: &Snapshot, curate: bool) -> bo
                 "裁剪提案和双图复核分别计入调用次数，复核通过后才会应用。",
             );
         }
-        ui.add_space(5.0);
+        ui.add_space(8.0);
         clicked = primary(
             ui,
             if data.state.policy.is_some() {
@@ -613,24 +618,32 @@ fn ledger(
                         _ => None,
                     };
                     if let Some((label, op)) = button {
-                        if ui.button(label).clicked() {
+                        let hint = if op == Action::Check {
+                            "仅按原请求编号查账，不重新发送图片。"
+                        } else {
+                            "原结果已丢失。再次调用需要确认，可能产生新费用。"
+                        };
+                        if ui.button(label).on_hover_text(hint).clicked() {
                             action = Some((r.request_id.clone(), op));
                         }
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
-                    let id = r.request_id.chars().take(16).collect::<String>();
-                    if ui
-                        .link(format!("{id}…"))
-                        .on_hover_text("复制完整请求编号")
-                        .clicked()
-                    {
+                    let mut id = r.request_id.chars().take(16).collect::<String>();
+                    if id.len() < r.request_id.len() {
+                        id.push('…');
+                    }
+                    if ui.link(id).on_hover_text("复制完整请求编号").clicked() {
                         ui.ctx().copy_text(r.request_id.clone());
                     }
                     ui.colored_label(
                         MUTED,
                         format!("{}  ·  已查 {} 次", super::label(&r.stage), r.checks),
                     );
+                    if r.status == "pending" && r.due > now() {
+                        let seconds = r.due.saturating_sub(now()).max(1);
+                        ui.colored_label(MUTED, format!("{seconds} 秒后自动核对"));
+                    }
                 });
             });
         });
