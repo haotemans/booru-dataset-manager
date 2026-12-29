@@ -165,6 +165,31 @@ pub(super) fn check_managed_roots(repo: &SqliteCatalog, root: &Path) -> Result<(
     Ok(())
 }
 
+/// The quality center scores the same variants that export can write. Check
+/// the current image and its region bundle once for the entire row.
+pub fn available_texts(
+    repo: &SqliteCatalog,
+    media: &StoredMedia,
+    rules: &TagRules,
+) -> [bool; full::Text::ALL.len()] {
+    use full::Text;
+    let Ok(details) = annotations::checked_details(repo, media, rules) else {
+        return [false; Text::ALL.len()];
+    };
+    let training = details.and_then(|d| d.training);
+    Text::ALL.map(|mode| {
+        if !mode.structured() {
+            return requested_text(repo, media, mode.key(), rules)
+                .is_ok_and(|(txt, pending)| !pending && !txt.trim().is_empty());
+        }
+        training
+            .as_ref()
+            .and_then(|data| training_text(mode, media, rules, data))
+            .is_some()
+            || (mode == Text::Style && repo.style_notes().current(repo, media.id).is_some())
+    })
+}
+
 pub(super) fn requested_text(
     repo: &SqliteCatalog,
     m: &StoredMedia,
@@ -297,6 +322,12 @@ impl Plan {
                     row.annotation_sha256.clone_from(&digest);
                 }
             }
+        }
+        if kind.structured() && rows.iter().all(|row| row.action == "skipped") {
+            return Err(IngestError::StorageDetails(format!(
+                "所选范围没有可导出的「{}」。请选择已保留且有对应标注的图片。未写入文件。",
+                kind.label()
+            )));
         }
         Ok(Self {
             rows,
@@ -465,14 +496,6 @@ pub fn preview(repo: &SqliteCatalog, job: &WorkflowJob) -> Result<Preview, Inges
     }
     validate_layout(job, root)?;
     let plan = Plan::build(job, root, repo)?;
-    if let Some(kind) = full::Text::from_key(&job.mode).filter(|k| k.structured()) {
-        if plan.rows.iter().all(|row| row.action == "skipped") {
-            return Err(IngestError::StorageDetails(format!(
-                "所选范围没有可导出的「{}」。请选择已保留且有对应标注的图片。未写入文件。",
-                kind.label()
-            )));
-        }
-    }
     Ok(Preview {
         summary: plan.summary(),
         fingerprint: plan.fingerprint()?,

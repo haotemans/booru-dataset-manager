@@ -1997,6 +1997,7 @@ mod tests {
     #[test]
     fn final_training_panel_and_overlay_bind_variants_and_hide_edited_pixels() {
         use bdm_infrastructure::ai::{AnnotationDetails, SubjectInstance, TrainingAnnotation};
+        use bdm_infrastructure::export::full::Text;
         let mut app = sample_with_source();
         app.demo = false;
         app.media_review.tab = 7;
@@ -2128,6 +2129,36 @@ mod tests {
             assert!(missing
                 .iter()
                 .any(|s| s.contains('尚') || s.contains('暂') || s.contains("没有")));
+        }
+        let post = &mut app.ingest.stored.get_mut(&3).unwrap().post;
+        post.tag_string_general.push_str(" lineart");
+        post.tag_string.push_str(" lineart");
+        app.workflows.annotation_details.insert(
+            3,
+            AnnotationDetails {
+                image_sha256: Some("replaced-sha".into()),
+                training: Some(TrainingAnnotation {
+                    core_tags: vec!["solo".into()],
+                    short_complement: Some("She turns.".into()),
+                    long_complement: Some("She turns towards the window.".into()),
+                    style_tags: vec!["lineart".into()],
+                    style_caption: Some("The contours taper.".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        for (tab, mode, body) in [
+            (5, Text::Core, "character, solo"),
+            (5, Text::MixedShort, "solo. She turns."),
+            (5, Text::MixedLong, "solo. She turns towards the window."),
+            (6, Text::Style, "The contours taper."),
+        ] {
+            app.media_review.tab = tab;
+            app.media_review.complement = mode;
+            let visible = render(&mut app);
+            assert!(visible.iter().any(|s| s.ends_with(body)), "{visible:?}");
+            assert!(visible.iter().any(|s| s == "复制 TXT"), "{visible:?}");
         }
     }
 

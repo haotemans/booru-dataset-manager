@@ -27,7 +27,7 @@ pub mod offline_snapshot;
 mod report;
 mod style_notes;
 mod text;
-pub use report::{preview, Preview};
+pub use report::{available_texts, preview, Preview};
 pub use style_notes::StyleNotes;
 pub use text::training_text;
 #[cfg(test)]

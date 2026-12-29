@@ -38,13 +38,17 @@ fn copy(ui: &mut egui::Ui, text: &str) {
     }
 }
 
-fn aesthetic(ui: &mut egui::Ui, details: Option<&AnnotationDetails>) {
+fn aesthetic(ui: &mut egui::Ui, details: Option<&AnnotationDetails>, score: Option<f32>) {
     let Some(rating) = details
         .and_then(|d| d.aesthetics.as_ref())
         .map(|a| &a.rating)
         .filter(|r| r.valid())
     else {
-        ui.weak("当前图片还没有美学评分。");
+        if let Some(value) = score {
+            ui.label(format!("美学评分  {value:.1} / 10"));
+        } else {
+            ui.weak("当前图片还没有美学评分。");
+        }
         return;
     };
     review_ui::section().show(ui, |ui| {
@@ -221,7 +225,16 @@ impl BdmApp {
                     return;
                 }
                 if tab == 8 {
-                    aesthetic(ui, details);
+                    let index = &self.ingest.dashboard.index;
+                    let score = index.data.get(id).and_then(|p| {
+                        let sha = stored?.sha256.get(..16)?;
+                        let stamp = u64::from_str_radix(sha, 16).ok()?;
+                        if stamp != p.stamp || index.stale.contains(&id) {
+                            return None;
+                        }
+                        p.score
+                    });
+                    aesthetic(ui, details, score);
                     return;
                 }
                 if !self.form_error.is_empty() {

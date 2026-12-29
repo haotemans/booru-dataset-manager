@@ -1029,7 +1029,6 @@ impl BdmApp {
                         self.navigate(Page::Artist);
                         self.gallery = true;
                         self.context = Some(0);
-                        self.open_action("导出");
                     }
                     10 => {
                         self.dialog = None;
@@ -1122,7 +1121,6 @@ impl BdmApp {
                     28 => {
                         self.gallery = true;
                         self.context = Some(1);
-                        self.open_action("优化");
                     }
                     29 => {
                         self.open_action("去重");
@@ -1442,6 +1440,19 @@ impl BdmApp {
                         return;
                     }
                 }
+            }
+        }
+        // Navigation invalidates the old gallery snapshot. Wait for the same
+        // scope a user click would use before opening the captured action.
+        if matches!(self.capture_step, 9 | 28) && self.dialog.is_none() {
+            if self.installed_gallery_ids().is_none() {
+                ctx.request_repaint();
+                return;
+            }
+            if self.capture_step == 9 {
+                self.open_action("导出");
+            } else {
+                self.open_action("优化");
             }
         }
         self.capture_frames += 1;

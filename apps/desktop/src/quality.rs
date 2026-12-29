@@ -7,6 +7,7 @@ use bdm_infrastructure::{
     ai::AestheticReview,
     catalog::SqliteCatalog,
     editing::hash,
+    export::{available_texts, full::Text},
 };
 use eframe::egui::{self, vec2, RichText, Sense};
 use std::{
@@ -58,7 +59,7 @@ struct Row {
     id: usize,
     size: (u32, u32),
     keep: bool,
-    texts: [bool; 2],
+    texts: [bool; Text::ALL.len()],
     duplicate: bool,
     pixels: Pixels,
     hits: Flags,
@@ -134,10 +135,10 @@ impl Row {
             score -= 30;
         }
         if !self.texts[mode] {
-            reasons.push(if mode == 0 {
-                "描述未就绪"
-            } else {
-                "标签未就绪"
+            reasons.push(match Text::ALL[mode] {
+                Text::Caption => "描述未就绪",
+                Text::Tags => "标签未就绪",
+                _ => "所选训练标注未就绪",
             });
             score -= 30;
         }
@@ -207,22 +208,7 @@ fn scan(
         if !progress(rows.len()) {
             return Err("已停止检查".into());
         }
-        let texts = ["caption", "tags"].map(|kind| {
-            let Some(value) = current
-                .artifacts
-                .iter()
-                .find(|t| t.kind == kind && t.state == "complete" && !t.content.trim().is_empty())
-                .map(|t| &t.content)
-            else {
-                return false;
-            };
-            let filtered = if kind == "tags" {
-                bdm_domain::tags::filter_media_tags(value, true, &m, &rules)
-            } else {
-                bdm_domain::tags::filter_media_caption(value, &m, &rules)
-            };
-            !filtered.trim().is_empty()
-        });
+        let texts = available_texts(&repo, &m, &rules);
         let names = |s: &str| s.split_whitespace().map(str::to_lowercase).collect();
         let pixels = inspect(&m.path, &m.sha256, m.dimensions());
         let aesthetics = current
@@ -456,7 +442,11 @@ impl Center {
                     id: m.id,
                     size: (m.width as u32, m.height as u32),
                     keep: m.keep,
-                    texts: [m.caption, m.optimized],
+                    texts: Text::ALL.map(|kind| match kind {
+                        Text::Caption => m.caption,
+                        Text::Tags => m.optimized,
+                        _ => false,
+                    }),
                     duplicate: false,
                     pixels: Pixels::Good,
                     hits: [false; RULES.len()],
@@ -638,11 +628,18 @@ impl BdmApp {
             let demo = self.demo || self.is_capture();
             ui.horizontal_wrapped(|ui| {
                 ui.label("训练文本");
-                for (i, name) in ["自然语言", "标签"].iter().enumerate() {
-                    if ui.selectable_value(&mut center.mode, i, *name).changed() {
-                        center.page = 0;
-                    }
-                }
+                egui::ComboBox::from_id_salt("quality-training-text")
+                    .selected_text(Text::ALL[center.mode].label())
+                    .show_ui(ui, |ui| {
+                        for kind in Text::ALL {
+                            if ui
+                                .selectable_value(&mut center.mode, kind as usize, kind.label())
+                                .changed()
+                            {
+                                center.page = 0;
+                            }
+                        }
+                    });
                 ui.separator();
                 ui.label(format!("短边 ≥ {} px", center.minimum));
                 if demo {
@@ -1062,7 +1059,7 @@ mod tests {
             id: 7,
             size: (1024, 768),
             keep: true,
-            texts: [false, true],
+            texts: Text::ALL.map(|kind| kind == Text::Tags),
             duplicate: false,
             pixels: Pixels::Good,
             hits: [false; RULES.len()],
@@ -1076,7 +1073,7 @@ mod tests {
     #[test]
     fn screen_runs_before_text_and_requires_a_current_passing_decision() {
         let mut row = sample();
-        row.texts = [false, false];
+        row.texts.fill(false);
         row.keep = false;
         let passed = Decision {
             score: 8.0,
@@ -1129,6 +1126,10 @@ mod tests {
     #[test]
     fn scoring_respects_text_mode_resolution_duplicate_and_file_gates() {
         let mut row = sample();
+        assert_eq!(row.assess(Text::Long as usize, 768, false).0, 70);
+        row.texts[Text::Long as usize] = true;
+        assert_eq!(row.assess(Text::Long as usize, 768, false).0, 100);
+        assert_eq!(row.assess(Text::MixedLong as usize, 768, false).0, 70);
         assert_eq!(row.assess(1, 768, false).0, 100);
         assert_eq!(row.assess(0, 768, false).0, 70);
         assert_eq!(row.assess(1, 769, false).0, 80);

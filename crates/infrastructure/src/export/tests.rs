@@ -893,6 +893,7 @@ fn regular_and_full_text_match_for_every_training_mode() {
         ),
     ] {
         let txt = training_text(mode, &media, &rules, &bundle).unwrap();
+        assert!(available_texts(&f.repo, &media, &rules)[mode as usize]);
         assert_eq!(txt, format!("@artist, character, {body}"));
         assert_eq!(
             full::overview_for(&f.repo, mode).unwrap().artists[0].eligible,
@@ -928,6 +929,14 @@ fn missing_training_does_not_substitute_a_caption_or_reuse_an_old_file() {
     fs::write(&file, "Hand edited").unwrap();
     job.mode = "long".into();
     assert!(preview(&f.repo, &job).is_err());
+    assert!(run(
+        &mut f.repo,
+        &mut job,
+        &root,
+        &AtomicBool::new(false),
+        |_| {}
+    )
+    .is_err());
     job.mode = "bbox".into();
     job.export_layout = "multi-resolution".into();
     assert!(preview(&f.repo, &job).is_err());
