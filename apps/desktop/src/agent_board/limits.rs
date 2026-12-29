@@ -4,14 +4,14 @@ use crate::theme::{AMBER, DANGER, MUTED};
 use bdm_infrastructure::agent::budget::Limits;
 use eframe::egui;
 
-fn usd(value: u64) -> String {
+pub(crate) fn usd(value: u64) -> String {
     format!("{}.{:06}", value / 1_000_000, value % 1_000_000)
         .trim_end_matches('0')
         .trim_end_matches('.')
         .to_owned()
 }
 
-fn amount(input: &str) -> Option<u64> {
+pub(crate) fn amount(input: &str) -> Option<u64> {
     let (whole, part) = input.split_once('.').unwrap_or((input, ""));
     if (whole.is_empty() && part.is_empty())
         || part.len() > 6

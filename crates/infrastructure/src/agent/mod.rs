@@ -118,8 +118,10 @@ impl AgentServer {
             // Dropping the caller future must not return capacity while
             // the blocking worker still owns the underlying operation.
             let _permit = permit;
-            let reply=service.execute(&operation, input);
-            if !reply.is_error {delegated.observe(&reply.metadata);}
+            let reply = service.execute(&operation, input);
+            if !reply.is_error {
+                delegated.observe(&reply.metadata);
+            }
             mcp_reply(reply)
         })
         .await
@@ -223,9 +225,8 @@ fn operation_tool(operation: &str) -> &'static str {
         "work_assess" => "bdm_work_assess",
         "work_annotate" => "bdm_work_annotate",
         "work_heartbeat" | "work_release" => "bdm_work_control",
-        "job_plan" | "job_submit" | "jobs_list" | "job_status" | "job_control" | "job_standby" | "jobs_tick" => {
-            "bdm_job"
-        }
+        "job_plan" | "job_submit" | "jobs_list" | "job_status" | "job_control" | "job_standby"
+        | "jobs_tick" => "bdm_job",
         "download_submit"
         | "download_refresh"
         | "download_subscription"
@@ -702,9 +703,9 @@ pub fn serve_stdio(
     let resources = bdm_config::AgentResources::from_environment()?;
     let server =
         AgentServer::open_with_resources(catalog, project_root, library_root, writes, resources)?;
-    let delegated=server.delegated.clone();
-    let service=server.service.clone();
-    let result=tokio::runtime::Builder::new_current_thread()
+    let delegated = server.delegated.clone();
+    let service = server.service.clone();
+    let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async move {
@@ -715,6 +716,6 @@ pub fn serve_stdio(
                 .await?;
             Ok::<(), Box<dyn std::error::Error>>(())
         });
-    let _=delegated.disconnect(&service);
+    let _ = delegated.disconnect(&service);
     result
 }

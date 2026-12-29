@@ -95,14 +95,14 @@ pub fn save(repo: &mut SqliteCatalog, job: i64, next: Limits) -> Result<bool, In
             .transaction_with_behavior(TransactionBehavior::Immediate),
     )?;
     storage(tx.execute_batch(jobs::SCHEMA))?;
-    if !save_in(&tx,job,next)? {
+    if !save_in(&tx, job, next)? {
         return Ok(false);
     }
     storage(tx.commit())?;
     Ok(true)
 }
 
-pub(super) fn save_in(tx:&Transaction<'_>,job:i64,next:Limits)->Result<bool,IngestError>{
+pub(super) fn save_in(tx: &Transaction<'_>, job: i64, next: Limits) -> Result<bool, IngestError> {
     let active: bool = storage(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_jobs WHERE id=?1 AND state IN ('queued','running','paused')
             AND json_extract(options,'$.mode') IN ('curate','annotate'))",

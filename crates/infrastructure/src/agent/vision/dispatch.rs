@@ -79,20 +79,28 @@ impl AgentService {
             repo.connection
                 .transaction_with_behavior(TransactionBehavior::Immediate),
         )?;
-        let decision=Self::reserve_call(&tx,work,header,preparation_ms,ready_wait_ms,approved_retries,"bdm-vision-run")?;
+        let decision = Self::reserve_call(
+            &tx,
+            work,
+            header,
+            preparation_ms,
+            ready_wait_ms,
+            approved_retries,
+            "bdm-vision-run",
+        )?;
         storage(tx.commit())?;
         Ok(decision)
     }
 
     pub(in crate::agent) fn reserve_call(
-        tx:&rusqlite::Transaction<'_>,
-        work:&Value,
-        header:&Value,
-        preparation_ms:u64,
-        ready_wait_ms:u64,
-        approved_retries:&[String],
-        owner:&str,
-    )->Result<Dispatch,IngestError>{
+        tx: &rusqlite::Transaction<'_>,
+        work: &Value,
+        header: &Value,
+        preparation_ms: u64,
+        ready_wait_ms: u64,
+        approved_retries: &[String],
+        owner: &str,
+    ) -> Result<Dispatch, IngestError> {
         let job = header["job_id"].as_i64().ok_or(IngestError::Storage)?;
         let id = work["work_id"].as_i64().ok_or(IngestError::Storage)?;
         let ctx = &header["vision_context"];

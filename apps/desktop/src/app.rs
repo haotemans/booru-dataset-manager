@@ -24,6 +24,7 @@ pub struct BdmApp {
     pub(crate) surface: crate::gallery::surface::Surface,
     pub(crate) browse: crate::gallery::browse::Browse,
     pub(crate) board: Option<crate::agent_board::Board>,
+    standby_worker: bdm_infrastructure::agent::standby::Worker,
     pub(crate) quality: Option<crate::quality::Center>,
     pub context: Option<usize>,
     pub query: String,
@@ -141,6 +142,7 @@ impl BdmApp {
             surface: Default::default(),
             browse: Default::default(),
             board: None,
+            standby_worker: Default::default(),
             quality: None,
             context: None,
             query: String::new(),
@@ -1502,6 +1504,17 @@ impl eframe::App for BdmApp {
         self.poll_similarity_review(ctx);
         self.editor_poll(ctx);
         self.poll_agent_changes(ctx);
+        if !self.demo && !self.is_capture() {
+            if let Some(catalog) = self.catalog.path.as_deref() {
+                if self.standby_worker.poll_desktop(
+                    catalog,
+                    &crate::paths::project_root(),
+                    std::path::Path::new(&self.prefs.root),
+                ) {
+                    ctx.request_repaint_after(std::time::Duration::from_secs(3));
+                }
+            }
+        }
         self.capture(ctx);
         if self.capture_dir.is_some() {
             // Native snapshots represent idle pages, without accidental cursor hover/tooltips.

@@ -571,7 +571,7 @@ fn status_page(
     }
     let mut result = json!({"job_id":id,"state":state,"progress":progress,"handoff":if human_turn(&tx,id)? {"human"} else {"agent"},"plan":plan,"counts":counts,"items":items,"next_after_id":next});
     result["pending_review_count"] = json!(questions.len());
-    result["standby"] = json!(super::standby::state(&tx,id)?);
+    result["standby"] = json!(super::standby::state(&tx, id)?);
     if let Some(human) = handoff::target(&tx, id)? {
         result["handoff_pending"] = json!(if human { "human" } else { "agent" });
     }
@@ -792,11 +792,11 @@ pub fn control(
                 ));
             }
             handoff::request(&tx, id, action == "handoff_human", finish)?;
-            super::standby::interrupt(&tx,id,true)?;
+            super::standby::interrupt(&tx, id, true)?;
         }
 
         JobAction::Pause | JobAction::Cancel => {
-            super::standby::interrupt(&tx,id,action=="cancel")?;
+            super::standby::interrupt(&tx, id, action == "cancel")?;
             // Seal only unfinished work. Never erase existing receipts, review
             // decisions, or unconfirmed writes while cancelling the rest.
             storage(tx.execute("UPDATE agent_work SET lease=NULL,owner=NULL,expires=0,generation=generation+1,stage=CASE WHEN ?2 THEN 'cancelled' ELSE stage END WHERE job_id=?1 AND busy=0 AND stage IN ('local','triage','crop','final','annotation')",params![id,action=="cancel"]))?;
@@ -957,8 +957,8 @@ pub(super) fn claim_for(
     human: bool,
 ) -> Result<ServiceReply, IngestError> {
     let owner = text(input, "owner")?;
-    if owner==super::standby::OWNER {
-        return Err(error("reserved_owner","Reserved internal executor"));
+    if owner == super::standby::OWNER {
+        return Err(error("reserved_owner", "Reserved internal executor"));
     }
     // Never widen a malformed targeted CLI/legacy request to the whole queue.
     // Typed optional fields are serialized as null when omitted.
@@ -1034,7 +1034,7 @@ pub(super) fn claim_for(
     }
     let at = now();
     recover_expired_writes(&tx, at, 0)?;
-    super::standby::expired(&tx,0)?;
+    super::standby::expired(&tx, 0)?;
     storage(tx.execute("UPDATE agent_work SET lease=NULL,owner=NULL,viewed=NULL,preview=NULL WHERE lease IS NOT NULL AND busy=0 AND expires<=?1",[at]))?;
     // Older releases could stop between recording recovery_required and
     // finishing a job. Reconcile only stranded terminal jobs, never settled
@@ -1092,7 +1092,9 @@ pub(super) fn claim_for(
         }
         let item=storage(tx.query_row("SELECT job_id,media_id,sha,stage,lease,generation,expires FROM agent_work WHERE id=?1",[id],|r|Ok(json!({"work_id":id,"job_id":r.get::<_,i64>(0)?,"media_id":r.get::<_,i64>(1)?,"expected_sha256":r.get::<_,String>(2)?,"stage":r.get::<_,String>(3)?,"lease_token":r.get::<_,String>(4)?,"generation":r.get::<_,i64>(5)?,"expires":r.get::<_,i64>(6)?}))))?;
         *leases += 1;
-        if !human { super::standby::resumed(&tx,job_id)?; }
+        if !human {
+            super::standby::resumed(&tx, job_id)?;
+        }
         items.push(item);
     }
     for &job in &retired {
@@ -1335,7 +1337,7 @@ fn work(
                     "Ownership changed while image was being delivered",
                 ));
             }
-            super::standby::resumed(&tx,job_id)?;
+            super::standby::resumed(&tx, job_id)?;
         }
         storage(tx.commit())?;
         route(
@@ -1444,7 +1446,7 @@ fn work(
         params![id, request, fingerprint, proof],
     ))?;
     let human = human_turn(&tx, job_id)?;
-    super::standby::resumed(&tx,job_id)?;
+    super::standby::resumed(&tx, job_id)?;
     let actor: String = storage(tx.query_row(
         "SELECT coalesce(owner,'Agent') FROM agent_work WHERE id=?1",
         [id],
@@ -1679,7 +1681,7 @@ fn work(
             )?;
             let actor = if human_turn(&tx, job_id)? {
                 "human"
-            } else if actor==super::standby::OWNER {
+            } else if actor == super::standby::OWNER {
                 "standby"
             } else {
                 "agent"

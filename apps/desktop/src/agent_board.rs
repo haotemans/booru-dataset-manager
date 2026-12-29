@@ -16,7 +16,7 @@ use std::{
 
 mod center;
 mod gallery_handoff;
-mod limits;
+pub(crate) mod limits;
 mod recipe;
 mod records;
 pub(crate) mod subscriptions;
