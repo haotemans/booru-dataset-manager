@@ -15,13 +15,23 @@ fn amount(input: &str) -> Option<u64> {
     let (whole, part) = input.split_once('.').unwrap_or((input, ""));
     if (whole.is_empty() && part.is_empty())
         || part.len() > 6
-        || !whole.bytes().chain(part.bytes()).all(|b| b.is_ascii_digit())
+        || !whole
+            .bytes()
+            .chain(part.bytes())
+            .all(|b| b.is_ascii_digit())
     {
         return None;
     }
-    let whole = if whole.is_empty() { 0 } else { whole.parse::<u64>().ok()? };
+    let whole = if whole.is_empty() {
+        0
+    } else {
+        whole.parse::<u64>().ok()?
+    };
     let fraction = format!("{part:0<6}").parse::<u64>().ok()?;
-    whole.checked_mul(1_000_000)?.checked_add(fraction).filter(|&n| i64::try_from(n).is_ok())
+    whole
+        .checked_mul(1_000_000)?
+        .checked_add(fraction)
+        .filter(|&n| i64::try_from(n).is_ok())
 }
 
 pub(super) struct Editor {
@@ -46,15 +56,22 @@ impl Editor {
         let dollars = self.dollars.trim();
         Some(Limits {
             revision: self.revision,
-            calls: if calls.is_empty() { None } else { Some(calls.parse().ok()?) },
-            microusd: if dollars.is_empty() { None } else { Some(amount(dollars)?) },
+            calls: if calls.is_empty() {
+                None
+            } else {
+                Some(calls.parse().ok()?)
+            },
+            microusd: if dollars.is_empty() {
+                None
+            } else {
+                Some(amount(dollars)?)
+            },
         })
     }
 }
 
 pub(super) fn can_limit(batch: &Batch) -> bool {
-    batch.job.is_some()
-        && (batch.key > 0 || matches!(batch.label.as_str(), "curate" | "annotate"))
+    batch.job.is_some() && (batch.key > 0 || matches!(batch.label.as_str(), "curate" | "annotate"))
 }
 
 pub(super) fn show(
@@ -88,21 +105,34 @@ pub(super) fn show(
         } else if let Some(remaining) = bill.remaining() {
             ui.label(format!("可用 {} 美元", usd(remaining)));
         }
-        if live && matches!(batch.state.as_str(), "running" | "queued" | "paused")
-            && edit.is_none() && ui.button("设置本批上限").clicked()
+        if live
+            && matches!(batch.state.as_str(), "running" | "queued" | "paused")
+            && edit.is_none()
+            && ui.button("设置本批上限").clicked()
         {
             *edit = Some(Editor::new(current));
         }
     });
-    ui.colored_label(MUTED, "仅限 BDM 视觉桥接调用。外部 Agent 自带模型和 Google 筛选单独计算。");
+    ui.colored_label(
+        MUTED,
+        "仅限 BDM 视觉桥接调用。外部 Agent 自带模型和 Google 筛选单独计算。",
+    );
     let editor = edit.as_mut()?;
     let mut cancel = false;
     let mut save = None;
     ui.horizontal_wrapped(|ui| {
         ui.label("调用次数");
-        let calls = ui.add(egui::TextEdit::singleline(&mut editor.calls).desired_width(90.0).hint_text("不限"));
+        let calls = ui.add(
+            egui::TextEdit::singleline(&mut editor.calls)
+                .desired_width(90.0)
+                .hint_text("不限"),
+        );
         ui.label("金额（美元）");
-        let money = ui.add(egui::TextEdit::singleline(&mut editor.dollars).desired_width(110.0).hint_text("不限"));
+        let money = ui.add(
+            egui::TextEdit::singleline(&mut editor.dollars)
+                .desired_width(110.0)
+                .hint_text("不限"),
+        );
         if calls.changed() || money.changed() {
             editor.confirm = false;
         }
@@ -110,10 +140,16 @@ pub(super) fn show(
             if next.revision != current.revision {
                 ui.colored_label(AMBER, "限额已变化，请取消后重新打开。");
             } else if editor.confirm {
-                if ui.add_enabled(live, egui::Button::new("确认生效")).clicked() {
+                if ui
+                    .add_enabled(live, egui::Button::new("确认生效"))
+                    .clicked()
+                {
                     save = Some(next);
                 }
-            } else if ui.add_enabled(live && next != current, egui::Button::new("应用")).clicked() {
+            } else if ui
+                .add_enabled(live && next != current, egui::Button::new("应用"))
+                .clicked()
+            {
                 editor.confirm = true;
             }
         } else {
@@ -124,7 +160,10 @@ pub(super) fn show(
     if editor.confirm {
         ui.colored_label(AMBER, "留空将取消对应上限。已发出的请求仍计入本批。");
     } else if !editor.dollars.trim().is_empty() {
-        ui.colored_label(MUTED, "启用金额限制后，未承诺单次费用上限的模型将停止新增调用。");
+        ui.colored_label(
+            MUTED,
+            "启用金额限制后，未承诺单次费用上限的模型将停止新增调用。",
+        );
     }
     if cancel || save.is_some() {
         *edit = None;

@@ -26,6 +26,28 @@ pub(crate) struct TaskIndex {
 }
 
 impl TaskIndex {
+    pub(crate) fn capture_sample(&mut self) {
+        let sample = |tag: &str, key: i64, state: &str, total: usize, done: usize| TaskSummary {
+            batch: monitor::Batch {
+                key,
+                label: tag.to_owned(),
+                phase: "curate".to_owned(),
+                state: state.to_owned(),
+                job: Some(key + 8),
+                ..Default::default()
+            },
+            active: usize::from(state == "running"),
+            total,
+            completed: done,
+            ..Default::default()
+        };
+        self.rows = vec![
+            sample("blue_archive", 28, "running", 24, 14),
+            sample("nvl", 29, "queued", 50, 0),
+            sample("choco_chip", 30, "paused", 50, 21),
+        ];
+    }
+
     pub(crate) fn poll(&mut self, ctx: &egui::Context, path: Option<&Path>, history: bool) {
         let Some(path) = path else {
             if self.binding.is_some() {

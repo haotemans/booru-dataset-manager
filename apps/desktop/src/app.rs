@@ -988,7 +988,10 @@ impl BdmApp {
                             self.resume_browse();
                         }
                         5 => self.surface.stock_detail = true,
-                        6 => self.open_tasks(0),
+                        6 => {
+                            self.open_tasks(0);
+                            self.surface.agent_index.capture_sample();
+                        }
                         _ => {}
                     }
                     continue;

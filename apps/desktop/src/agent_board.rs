@@ -468,6 +468,7 @@ impl BdmApp {
     pub(crate) fn capture_review_filter(&mut self) {
         if let Some(board) = &mut self.board {
             board.filter = 2;
+            board.records.preview = true;
         }
     }
 
@@ -908,7 +909,10 @@ impl BdmApp {
             });
         }
         if let Some((key, job, next)) = budget_update {
-            let updated = self.catalog.path.as_deref()
+            let updated = self
+                .catalog
+                .path
+                .as_deref()
                 .filter(|_| selection == board.pinned && board.data.selected == Some(key))
                 .filter(|path| board.bound_to(Some(path)))
                 .and_then(|path| {

@@ -48,7 +48,11 @@ impl Billing {
     }
 
     fn check(&self, quote: Option<u32>) -> Dispatch {
-        if self.limits.calls.is_some_and(|n| self.attempts >= n as usize) {
+        if self
+            .limits
+            .calls
+            .is_some_and(|n| self.attempts >= n as usize)
+        {
             return Dispatch::CallLimit;
         }
         if let Some(available) = self.remaining() {
@@ -157,11 +161,14 @@ pub(super) fn read(db: &Connection, job: i64) -> Result<Billing, IngestError> {
     while let Some(row) = storage(rows.next())? {
         bill.attempts += 1;
         let state: String = storage(row.get(1))?;
-        let in_flight = matches!(state.as_str(), "prepared" | "sent") && storage(row.get::<_, bool>(3))?;
+        let in_flight =
+            matches!(state.as_str(), "prepared" | "sent") && storage(row.get::<_, bool>(3))?;
         if in_flight {
             bill.in_flight += 1;
-        } else if matches!(state.as_str(), "prepared" | "sent" | "unconfirmed" | "host_timeout")
-            && storage(row.get::<_, bool>(4))?
+        } else if matches!(
+            state.as_str(),
+            "prepared" | "sent" | "unconfirmed" | "host_timeout"
+        ) && storage(row.get::<_, bool>(4))?
         {
             if let Some(media) = storage(row.get(0))? {
                 bill.uncertain.insert(media);
@@ -234,12 +241,28 @@ mod tests {
             cost_microusd: Some(20),
             ..Default::default()
         };
-        s.record_vision_outcome(&request, VisionOutcome::Accepted, Some(usage), 5, None).unwrap();
+        s.record_vision_outcome(&request, VisionOutcome::Accepted, Some(usage), 5, None)
+            .unwrap();
         let bill = read(db, job).unwrap();
         assert_eq!(bill.remaining(), Some(80));
-        assert_eq!((bill.reported, bill.microusd, bill.reserved_microusd), (1, 20, 0));
-        assert!(save(&mut f.repo, job, Limits {revision:1, calls:Some(1), ..caps}).unwrap());
-        assert_eq!(read(&f.repo.connection, job).unwrap().check(Some(1)), Dispatch::CallLimit);
+        assert_eq!(
+            (bill.reported, bill.microusd, bill.reserved_microusd),
+            (1, 20, 0)
+        );
+        assert!(save(
+            &mut f.repo,
+            job,
+            Limits {
+                revision: 1,
+                calls: Some(1),
+                ..caps
+            }
+        )
+        .unwrap());
+        assert_eq!(
+            read(&f.repo.connection, job).unwrap().check(Some(1)),
+            Dispatch::CallLimit
+        );
     }
 
     #[test]
@@ -255,18 +278,23 @@ mod tests {
             "INSERT INTO agent_vision_attempts VALUES('test',?1,?2,?3,'triage','model','triage','v1',1,1,1,1,'sent',NULL)",
             params![job,work["work_id"].as_i64(),work["generation"].as_i64()],
         ).unwrap();
-        f.repo.connection.execute(
-            "INSERT INTO agent_vision_reservations VALUES('test',340)", [],
-        ).unwrap();
+        f.repo
+            .connection
+            .execute(
+                "INSERT INTO agent_vision_reservations VALUES('test',340)",
+                [],
+            )
+            .unwrap();
         let result = jobs::control_id(&mut f.repo, "handoff_human", job).unwrap();
         assert_eq!(result["handoff_pending"], "human");
-        s.record_vision_outcome("test", VisionOutcome::HostTimeout, None, 1, None).unwrap();
-        let view = crate::agent::monitor::read(&s.catalog,Some(-job)).unwrap();
+        s.record_vision_outcome("test", VisionOutcome::HostTimeout, None, 1, None)
+            .unwrap();
+        let view = crate::agent::monitor::read(&s.catalog, Some(-job)).unwrap();
         assert!(view.human_turn);
         let bill = &view.batches[0].billing;
         assert_eq!(bill.pending_microusd, 340);
         assert_eq!(bill.reserved_microusd, 0);
-        assert_eq!(bill.remaining(),Some(160));
+        assert_eq!(bill.remaining(), Some(160));
         assert_eq!(bill.uncertain.len(), 1);
         assert_eq!(bill.check(Some(161)), Dispatch::CostLimit);
     }

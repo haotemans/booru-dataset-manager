@@ -345,6 +345,8 @@ def clear_agent_sessions(db):
                           WHERE lease IS NOT NULL OR busy=1''')
         if 'agent_daemon' in tables:
             db.execute('DELETE FROM agent_daemon')
+        if 'agent_handoff_wait' in tables:
+            db.execute('DELETE FROM agent_handoff_wait')
         if 'desktop_edit_guard' in tables:
             db.execute('DELETE FROM desktop_edit_guard')
         if 'agent_downloads' in tables:

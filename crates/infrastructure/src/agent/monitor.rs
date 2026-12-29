@@ -34,7 +34,6 @@ pub struct Batch {
     pub handoff_pending: Option<bool>,
 }
 
-
 #[derive(Clone, Default)]
 pub struct TaskSummary {
     pub batch: Batch,
@@ -228,7 +227,6 @@ pub fn task_index(path: &Path, history: bool) -> Result<Vec<TaskSummary>, Ingest
     }
     Ok(result)
 }
-
 
 pub fn read(path: &Path, selected: Option<i64>) -> Result<Snapshot, IngestError> {
     let mut db = open(path)?;

@@ -393,6 +393,7 @@ class ModelScopeBackupTests(unittest.TestCase):
             self.db.execute("INSERT INTO agent_claims VALUES ('2', 'print', ?)", (deleted,))
             self.db.execute("DELETE FROM agent_claims WHERE request_id='2'")
             self.db.execute("INSERT INTO desktop_edit_guard VALUES(1, 'local-editor-only', 999)")
+            self.db.execute("INSERT INTO agent_handoff_wait VALUES(1, 1)")
         self.write()
         latest = json.loads(self.remote.files[backup.LATEST])
         manifest = json.loads(self.remote.files[f'backups/{latest["id"]}/backup.json'])
@@ -400,6 +401,11 @@ class ModelScopeBackupTests(unittest.TestCase):
         self.assertNotIn(token.encode(), snapshot)
         self.assertNotIn(deleted.encode(), snapshot)
         self.assertNotIn(b'local-editor-only', snapshot)
+        saved = self.root / 'check-handoff.db'
+        saved.write_bytes(snapshot)
+        with closing(sqlite3.connect(saved)) as db:
+            self.assertEqual(db.execute("SELECT * FROM agent_handoff_wait").fetchall(), [])
+        self.assertEqual(self.db.execute("SELECT * FROM agent_handoff_wait").fetchall(), [(1, 1)])
         self.assertEqual(self.db.execute('SELECT media_id FROM desktop_edit_guard').fetchone(), (1,))
         self.assertEqual(self.db.execute('SELECT response FROM agent_claims').fetchone()[0], token)
 

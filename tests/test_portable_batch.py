@@ -132,6 +132,11 @@ class PortableBatchTests(unittest.TestCase):
         with closing(sqlite3.connect(self.bundle / DATABASE)) as db:
             self.assertEqual(db.execute("SELECT * FROM agent_vision_limits").fetchall(), [(9, 2, 3, 65)])
             self.assertEqual(db.execute("SELECT * FROM agent_vision_reservations").fetchall(), [])
+        received = self.root / "received"
+        import_batch(self.bundle, received)
+        self.assert_restored(received)
+        with closing(sqlite3.connect(received / DATABASE)) as db:
+            self.assertEqual(db.execute("SELECT * FROM agent_vision_limits").fetchall(), [(9, 2, 3, 65)])
         with closing(sqlite3.connect(self.catalog)) as db:
             self.assertEqual(db.execute("SELECT calls,microusd FROM agent_vision_limits WHERE job_id=9").fetchone(),
                              (4, 100))
