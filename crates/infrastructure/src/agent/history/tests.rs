@@ -198,7 +198,10 @@ fn hundred_images_count_only_real_changes_and_preserve_eight_conflicts() {
     let plan = preview(repo, target, pick(&[Field::Tags])).unwrap();
     assert_eq!(plan.counts(), (72, 8, 20));
     let report = apply(repo, &plan, &BTreeSet::new()).unwrap();
-    assert_eq!((report.images, report.fields, report.skipped.len()), (72, 72, 8));
+    assert_eq!(
+        (report.images, report.fields, report.skipped.len()),
+        (72, 72, 8)
+    );
     assert_eq!(apply(repo, &plan, &BTreeSet::new()).unwrap(), report);
     for (i, id) in ids.iter().enumerate() {
         let after = timeline(repo, *id).unwrap();
