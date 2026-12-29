@@ -596,6 +596,9 @@ impl BdmApp {
     }
 
     pub(super) fn training_panel(&mut self, ui: &mut egui::Ui) {
+        if self.dataset_panel.is_some() {
+            self.training_choices(ui, false);
+        }
         if let Some(mut panel) = self.dataset_panel.take() {
             if self.catalog.path.as_ref() == Some(&panel.scope.catalog)
                 && panel.scope.library == std::path::PathBuf::from(&self.prefs.root)
@@ -610,6 +613,10 @@ impl BdmApp {
     }
 
     pub(super) fn training_sets(&mut self, ui: &mut egui::Ui) {
+        self.training_choices(ui, true);
+    }
+
+    fn training_choices(&mut self, ui: &mut egui::Ui, menu: bool) {
         let Some(path) = self.catalog.path.as_ref() else {
             self.dataset_panel = None;
             return;
@@ -633,7 +640,7 @@ impl BdmApp {
         {
             self.dataset_panel = None;
         }
-        ui.push_id("training-sets", |ui| {
+        ui.push_id(("training-tabs",menu), |ui| {
             let exporting = self.dataset_panel.as_ref().is_some_and(|p| p.recipe.open);
             let busy = self.dataset_panel.as_ref().is_some_and(|p| {
                 p.recipe.busy()
@@ -641,13 +648,16 @@ impl BdmApp {
                     || p.intake.as_ref().is_some_and(intake::Editor::busy)
             });
             ui.add_enabled_ui(!busy, |ui| {
-                ui.vertical(|ui| {
+                let layout=if menu { egui::Layout::top_down(egui::Align::Min) }else{egui::Layout::left_to_right(egui::Align::Center)};
+                ui.with_layout(layout, |ui| {
+                    if !menu { ui.set_max_height(34.); }
                     if ui
                         .selectable_label(self.dataset_panel.is_some() && !exporting, "虚拟训练集")
                         .on_hover_text("管理图片引用，不复制原图")
                         .clicked()
                         && self.can_leave_member_caption()
                     {
+                        if menu {ui.close_menu()}
                         if self.dataset_panel.is_some() && !exporting {
                             self.dataset_panel = None;
                         } else {
@@ -661,6 +671,7 @@ impl BdmApp {
                             .clicked()
                         && self.can_leave_member_caption()
                     {
+                        if menu {ui.close_menu()}
                         if exporting {
                             self.dataset_panel = None;
                         } else {

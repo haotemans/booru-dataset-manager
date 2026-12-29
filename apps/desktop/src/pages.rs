@@ -369,6 +369,8 @@ impl BdmApp {
                 ui.label(name);
                 ui.add(egui::DragValue::new(&mut self.prefs.task_slots[i]).range(1..=8));
             }
+            ui.label("画风聚类");
+            ui.add(egui::DragValue::new(&mut self.prefs.style_slots).range(1..=4));
         });
         ui.weak("各类任务独立排队。下载按收藏计，标注请求并发仍受 API 配置限制。降低上限不会打断正在运行的任务。");
         ui.add_space(12.);
@@ -685,6 +687,9 @@ mod tests {
                     visible.iter().any(|t| t.contains("全部任务")),
                     page == Page::Dashboard
                 );
+                if page == Page::Dashboard {
+                    assert!(visible.iter().any(|s|s=="自然语言"));
+                }
                 if summary {
                     assert!(visible.iter().any(|s| s.contains("需处理")));
                     for absent in ["质量中心", "最近入库", "回收站", "成功 0 / 2"] {
@@ -694,7 +699,6 @@ mod tests {
                 for label in [
                     "图片下载",
                     "dashboard_download_fixture",
-                    "自然语言",
                     "成功 0 / 2",
                     "待重试 2",
                     "最近失败：API content_filter：未生成成功",

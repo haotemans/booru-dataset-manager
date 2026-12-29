@@ -8,6 +8,7 @@ pub mod desktop_queue;
 mod migration;
 mod page;
 pub mod projection;
+pub mod style;
 pub use changes::{CatalogChange, CatalogChanges};
 pub(crate) use migration::SCHEMA_VERSION;
 

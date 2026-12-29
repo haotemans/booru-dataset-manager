@@ -2635,14 +2635,15 @@ mod tests {
             .is_empty());
     }
     #[test]
-    fn active_processing_blocks_download_before_creating_jobs_or_reading_credentials() {
+    fn other_processing_allows_download_validation_but_no_catalog_creates_no_jobs() {
         let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), false, None);
         let (_sender, receiver) = mpsc::channel();
         app.workflows.pending = Some(receiver);
         let error = app
             .start_ingest(&egui::Context::default(), None)
             .unwrap_err();
-        assert!(error.contains("正在处理"));
+        assert_eq!(error, "未打开图库。");
+        assert!(app.workflows.pending.is_some());
         assert!(app.ingest.jobs.is_empty());
     }
     #[test]

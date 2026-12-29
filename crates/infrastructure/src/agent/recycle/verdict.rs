@@ -275,8 +275,10 @@ impl SqliteCatalog {
         ))?;
         if let Some(r) = &change.before.report {
             storage(tx.execute(
-                "UPDATE agent_reviews SET image_sha256=?2,decision=?3,report=?4,
-                 survivor_id=?5,survivor_sha256=?6 WHERE media_id=?1",
+                "INSERT INTO agent_reviews(media_id,image_sha256,decision,report,survivor_id,survivor_sha256)
+                 VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(media_id) DO UPDATE SET
+                 image_sha256=excluded.image_sha256,decision=excluded.decision,report=excluded.report,
+                 survivor_id=excluded.survivor_id,survivor_sha256=excluded.survivor_sha256",
                 params![id, r.sha, r.decision, r.body, r.survivor, r.survivor_sha],
             ))?;
         } else {
@@ -333,6 +335,7 @@ mod tests {
             .unwrap();
         assert!(!read(&db.connection, m.id).unwrap().rejected());
         db.undo_desktop_batch(&reset).unwrap();
+        assert!(read(&db.connection, m.id).unwrap().rejected());
         db.undo_desktop_batch(&proposed).unwrap();
         assert!(read(&db.connection, m.id).unwrap() == before);
         assert_eq!(crate::editing::hash(&m.path).unwrap(), m.sha256);

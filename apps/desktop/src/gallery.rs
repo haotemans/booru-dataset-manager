@@ -1003,6 +1003,7 @@ mod tests {
         let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
         app.gallery = true;
         app.prefs.page_size = 20;
+        app.prefs.gallery_paged = true;
         let original = app.library.media[0].clone();
         app.library.media = (1..=1_001)
             .map(|id| Media {
@@ -1038,9 +1039,10 @@ mod tests {
                 },
             );
             assert!(frame.shapes.iter().any(
-                |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "500 / 1001")
+                |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "已保留 500")
             ));
             assert_eq!(app.page_number, 24);
+            assert_eq!(app.surface.page, (1..=20).rev().map(|i|i*2).collect::<Vec<_>>());
         }
         app.open_media(40);
         assert_eq!(app.review_order.len(), 500);

@@ -13,6 +13,7 @@ fn title(kind: &str) -> &'static str {
         "export" => "导出",
         "optimize" => "AI 标注 · 文本优化",
         "download" => "图片下载",
+        "style"=>"画风聚类",
         k if k.starts_with("dedup") => "去重",
         _ => "Agent 数据处理",
     }
@@ -27,7 +28,7 @@ impl BdmApp {
         self.surface.tasks_tab == tab(state)
             && (self.surface.task_type == 0
                 || t.contains(
-                    ["", "下载", "标注", "去重", "导出", "Agent"][self.surface.task_type],
+                    ["", "下载", "标注", "去重", "导出", "Agent","画风"][self.surface.task_type],
                 ))
             && format!("{t} {label} {}", task_label(state))
                 .to_lowercase()
@@ -45,6 +46,7 @@ impl BdmApp {
     pub(super) fn task_summary(&mut self, ui: &mut Ui) {
         let mut counts = [0; 3];
         let mut rows = Vec::new();
+        for (_,name,state)in self.style_jobs(){if tab(state)!=2{counts[tab(state)]+=1;rows.push((tab(state),format!("画风聚类 · {name}"),state.to_owned()));}}
         for j in self
             .ingest
             .jobs
@@ -156,7 +158,7 @@ impl BdmApp {
                 ui.selectable_value(&mut self.surface.tasks_tab, i, label);
             }
             ui.separator();
-            let categories = ["全部类型", "下载", "标注", "去重", "导出", "Agent"];
+            let categories = ["全部类型", "下载", "标注", "去重", "导出", "Agent","画风"];
             egui::ComboBox::from_id_salt("task_type")
                 .width(88.)
                 .selected_text(categories[self.surface.task_type])
@@ -182,7 +184,8 @@ impl BdmApp {
                     self.workflows.error = Some(e);
                 }
             }
-            let mut found = false;
+            let mut found = self.style_jobs().iter().any(|(_,tag,state)|self.task_matches("style",tag,state));
+            self.style_task_rows(ui);
             for j in self
                 .ingest
                 .jobs
@@ -220,6 +223,7 @@ impl BdmApp {
             }
         } else {
             let y = ui.cursor().top();
+            self.style_task_rows(ui);
             self.ingestion_status(ui);
             self.workflow_status(ui);
             if ui.cursor().top() - y < 2. {

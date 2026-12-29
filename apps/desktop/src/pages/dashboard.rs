@@ -116,7 +116,7 @@ fn sample(library: &Library, captions: bool) -> Overview {
             stock.eligible += usize::from(m.keep && text);
         }
         if stock.total > 0 {
-            overview.fifty += usize::from(stock.total >= NEW_SIZE);
+            overview.fifty += usize::from(stock.kept >= NEW_SIZE);
             overview.ready[0] += usize::from(stock.eligible >= NEW_SIZE);
             overview.artists.push(stock);
         }
@@ -653,7 +653,7 @@ mod tests {
     }
 
     #[test]
-    fn inventory_is_independent_of_review_and_annotation_thresholds() {
+    fn inventory_counts_kept_images_independently_of_annotation_thresholds() {
         let mut library = Library::demo();
         let mut media = library.media[0].clone();
         media.artist = Some(0);
@@ -666,7 +666,7 @@ mod tests {
         assert_eq!(sample(&library, true).ready, [0, 0]);
         library.media[0].keep = false;
         let stock = sample(&library, false);
-        assert_eq!((stock.fifty, stock.ready), (1, [0, 0]));
+        assert_eq!((stock.fifty, stock.ready), (0, [0, 0]));
         assert_eq!(stock.artists[0].kept, 49);
     }
 }

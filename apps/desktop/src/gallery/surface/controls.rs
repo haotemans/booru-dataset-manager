@@ -8,7 +8,8 @@ fn compact(ui: &mut Ui) {
 }
 
 impl BdmApp {
-    pub(super) fn clear_gallery_filters(&mut self) {
+    pub(crate) fn clear_gallery_filters(&mut self) {
+        self.surface.style_members=None;
         self.query.clear();
         self.review_filter = 0;
         self.source_filter = 0;

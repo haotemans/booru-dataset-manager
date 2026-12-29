@@ -43,6 +43,7 @@ impl BdmApp {
             self.source_filter,
             self.sfw,
             self.surface.extra,
+            &self.surface.style_members,
             self.minimum_only,
             self.sort,
         ))
@@ -135,6 +136,7 @@ impl BdmApp {
             // stays in this queue even after judging the final item.
             if !self.review_order.iter().any(|&id| self.pending_review(id)) {
                 self.prefs.review_positions.retain(|(key, _)| *key != scope);
+                if !self.demo&&!self.is_capture()&&!session.undo.is_empty(){self.surface.finished_review=self.review_order.iter().copied().collect();}
             }
         }
     }

@@ -1271,6 +1271,12 @@ fn keyboard_selection_freezes_only_visible_cards_and_preserves_prior_pages() {
     f.app.reload_media().unwrap();
     f.app.selected_media.insert(1);
     crate::theme::setup(&f.ctx);
+    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(5);
+    while !f.app.ingest.dashboard.index.ready {
+        f.app.poll_inventory(&f.ctx);
+        assert!(std::time::Instant::now()<deadline, "gallery index timed out");
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
     let modifiers = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
     for events in [
         vec![],

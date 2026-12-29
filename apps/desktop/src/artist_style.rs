@@ -1,4 +1,5 @@
 //! Gallery-only analysis. The worker owns a read-only connection and a new report directory.
+pub(crate) mod timeline;
 use crate::{app::BdmApp, model::Page, theme::*, widgets::*};
 use bdm_domain::sources::SourceProvider;
 use eframe::egui;
@@ -178,9 +179,9 @@ impl BdmApp {
         let Some(item) = self.library.artists.iter().find(|item| item.id == id) else {
             return;
         };
-        if item.provider != SourceProvider::Danbooru {
-            return;
-        }
+        if self.library.is_query(item.id){return}
+        if ui.button("画风时间轴").clicked(){self.surface.artist_detail=true;ui.close_menu();}
+        if item.provider != SourceProvider::Danbooru {return;}
         let panel = &mut self.artist_style;
         if tool_button(ui, "spark", "画风聚类", panel.visible).clicked() {
             panel.visible = !panel.visible;
@@ -214,7 +215,7 @@ impl BdmApp {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.strong(format!("画风时间轴  ·  @{}", panel.artist));
-                ui.colored_label(MUTED, "本地保留的单画师 General 作品 · 2020–2026");
+                ui.colored_label(MUTED, "单画师 General 报告 · 2020–2026");
             });
             ui.add_enabled_ui(!busy, |ui| {
                 ui.horizontal_wrapped(|ui| {

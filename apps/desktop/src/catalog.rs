@@ -218,6 +218,7 @@ impl BdmApp {
         }
         if self.ingest_active()
             || self.workflow_active()
+            || self.timelines.busy()
             || self.image_editor.active()
             || self.media_review.recycle.busy()
             || self.media_review.redownload.is_some()
@@ -227,6 +228,7 @@ impl BdmApp {
         }
         self.reset_catalog_projection();
         self.schedule = None;
+        self.timelines=Default::default();
         self.catalog.path = Some(path.to_owned());
         let mut detail = None;
         fn map_step<E: std::fmt::Display>(

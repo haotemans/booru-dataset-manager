@@ -503,7 +503,7 @@ mod tests {
                         ..Default::default()
                     },
                     |ctx| {
-                        show(ctx);
+                        show(ctx, &mut true);
                         app.shell(ctx);
                     },
                 )

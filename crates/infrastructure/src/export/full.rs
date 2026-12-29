@@ -9,11 +9,15 @@ pub const NEW_SIZE: usize = 50;
 pub const OLD_SIZE: usize = 20;
 pub const TOTAL: usize = NEW * NEW_SIZE + OLD * OLD_SIZE;
 
+mod sampling;
+use sampling::{Candidate, select_new, select_old};
+
 #[derive(Default)]
 struct Pool {
     last_export: i64,
-    // Unique across all Booru collections for this artist. Zero means unseen.
-    images: BTreeMap<i64, i64>,
+    last_full: i64,
+    previous: BTreeSet<i64>,
+    images: BTreeMap<i64,Candidate>,
 }
 
 type Pools = BTreeMap<String, Pool>;
@@ -23,15 +27,37 @@ fn pools(repo: &SqliteCatalog, job: &WorkflowJob) -> Result<Pools, IngestError> 
     // Look up prior exports across the entire catalog, even for a selection
     // containing only new images of an established artist.
     let mut history = storage(repo.connection.prepare(
-        "SELECT w.id, a.value FROM workflow_jobs w, json_each(w.metadata,'$.full_artists') a
-         WHERE w.kind='export' AND json_extract(w.metadata,'$.state')='completed'",
+        "SELECT id,json_extract(metadata,'$.full_artists'),json_extract(metadata,'$.ids')
+         FROM workflow_jobs WHERE kind='export' AND json_extract(metadata,'$.state')='completed'
+           AND json_array_length(metadata,'$.full_artists')=?1
+           AND json_array_length(metadata,'$.ids')=?2 AND json_array_length(metadata,'$.accepted')=?2
+         ORDER BY id DESC",
     ))?;
-    let mut previous = storage(history.query([]))?;
-    while let Some(row) = storage(previous.next())? {
-        let id: i64 = storage(row.get(0))?;
-        let name: String = storage(row.get(1))?;
-        let pool = pools.entry(name).or_default();
-        pool.last_export = pool.last_export.max(id);
+    let mut previous = storage(history.query([NEW+OLD,TOTAL]))?;
+    while let Some(row)=storage(previous.next())?{
+        let id:i64=storage(row.get(0))?;
+        let names:Vec<String>=storage(serde_json::from_str(&storage(row.get::<_,String>(1))?))?;
+        let ids:Vec<i64>=storage(serde_json::from_str(&storage(row.get::<_,String>(2))?))?;
+        let mut items=ids.into_iter();
+        for (index,name) in names.into_iter().enumerate(){
+            let group=items.by_ref().take(if index<NEW{NEW_SIZE}else{OLD_SIZE}).collect::<BTreeSet<_>>();
+            let pool=pools.entry(name).or_default();
+            if pool.last_full==0{
+                pool.last_full=id;
+                pool.last_export=id;
+                pool.previous=group;
+            }
+        }
+    }
+    let mut eras=BTreeMap::new();
+    if let Some(db)=repo.connection.path().filter(|name|!name.is_empty()){
+        let reports=crate::catalog::style::all(Path::new(db)).map_err(IngestError::StorageDetails)?;
+        for (name,report) in reports{
+            let index=eras.entry(name).or_insert_with(BTreeMap::new);
+            for (k,group) in report.groups.into_iter().enumerate(){
+                for (id,sha) in group.members{index.insert(id as i64,(sha,group.year.unwrap_or_default(),k+1));}
+            }
+        }
     }
     let mut query = storage(repo.connection.prepare(
         "WITH entries AS (
@@ -47,23 +73,45 @@ fn pools(repo: &SqliteCatalog, job: &WorkflowJob) -> Result<Pools, IngestError> 
                            AND t.kind=?2 AND t.is_current=1 AND t.state='complete'
                            AND trim(t.content)!='')
          ), pool AS (
-             SELECT id, max(last_job) AS last_job, max(eligible) AS eligible
+             SELECT id, max(last_job) AS last_job, max(eligible) AS eligible, count(DISTINCT nullif(last_job,0)) AS frequency
              FROM entries GROUP BY id
          )
          SELECT CASE WHEN c.provider='pixiv' THEN 'pixiv:' ELSE 'booru:' END || c.tag,
-                p.id, p.last_job, p.eligible
+                p.id, p.last_job, p.eligible, p.frequency, json_extract(m.metadata,'$.sha256'),
+                coalesce(json_extract(m.metadata,'$.post.created_at'),''),
+                CASE WHEN json_valid(q.provenance) AND json_extract(q.provenance,'$.image_sha256')=json_extract(m.metadata,'$.sha256')
+                      AND json_type(q.provenance,'$.aesthetics.rating.aesthetic_score') IN ('integer','real')
+                     THEN json_extract(q.provenance,'$.aesthetics.rating.aesthetic_score')
+                     WHEN json_valid(r.report) AND json_type(r.report,'$.aesthetic') IN ('integer','real')
+                     THEN json_extract(r.report,'$.aesthetic') END
          FROM pool p CROSS JOIN collection_media cm ON cm.media_id=p.id
-         CROSS JOIN collections c ON c.id=cm.collection_id WHERE c.category=1",
+         CROSS JOIN collections c ON c.id=cm.collection_id
+         JOIN media m ON m.id=p.id
+         LEFT JOIN media_quality q ON q.media_id=p.id
+         LEFT JOIN agent_reviews r ON r.media_id=p.id AND r.image_sha256=json_extract(m.metadata,'$.sha256')
+         WHERE c.category=1",
     ))?;
     let ids = storage(serde_json::to_string(&job.ids))?;
     let mut rows = storage(query.query(rusqlite::params![ids, job.mode]))?;
     while let Some(row) = storage(rows.next())? {
         let name: String = storage(row.get(0))?;
         let last: i64 = storage(row.get(2))?;
-        let pool = pools.entry(name).or_default();
+        let pool = pools.entry(name.clone()).or_default();
         pool.last_export = pool.last_export.max(last);
         if storage(row.get::<_, bool>(3))? {
-            pool.images.insert(storage(row.get(1))?, last);
+            let id:i64=storage(row.get(1))?;
+            let sha:String=storage(row.get(5))?;
+            let date:String=storage(row.get(6))?;
+            let fallback=date.get(..4).and_then(|v|v.parse::<u16>().ok()).filter(|y|(1800..=2200).contains(y)).unwrap_or_default();
+            let (year,group)=eras.get(&name).and_then(|m|m.get(&id)).filter(|(h,_,_)|h==&sha).map_or((fallback,0),|(_,yr,k)|(*yr,*k));
+            pool.images.insert(id,Candidate{
+                last,
+                frequency:storage(row.get(4))?,
+                year,
+                group,
+                date,
+                score:storage(row.get::<_,Option<f64>>(7))?.filter(|s|(0.0..=10.0).contains(s))
+            });
         }
     }
     Ok(pools)
@@ -93,34 +141,8 @@ fn choose(
         // Rotate old artists, then give scarce pools first access to shared media.
         groups.sort_by_key(|(_, p)| (p.last_export, p.images.len()));
         for (name, pool) in groups {
-            let mut fresh = Vec::new();
-            let mut past = Vec::new();
-            for (&id, &last) in &pool.images {
-                if !used.contains(&id) {
-                    if last == 0 {
-                        fresh.push(id);
-                    } else {
-                        past.push((last, id));
-                    }
-                }
-            }
-            past.sort_unstable_by(|a, b| b.cmp(a));
-            let mut group = Vec::new();
-            let mut repeats = 0;
-            while group.len() < size {
-                // Alternate while both exist, then fill from the remaining side.
-                let replay = fresh.is_empty() || (!past.is_empty() && group.len() % 2 == 1);
-                let next = if replay {
-                    past.pop().map(|(_, id)| id)
-                } else {
-                    fresh.pop()
-                };
-                let Some(id) = next else { break };
-                if usable(id)? {
-                    group.push(id);
-                    repeats += usize::from(replay);
-                }
-            }
+            let group=if index==0{select_new(pool,&used,size,&mut usable)?}else{select_old(pool,&used,size,&mut usable)?};
+            let repeats=group.iter().filter(|id|pool.images[id].last>0).count();
             if group.len() == size {
                 used.extend(group.iter().copied());
                 ids.extend(group);
@@ -278,7 +300,7 @@ pub fn overview(repo: &SqliteCatalog, captions: bool) -> Result<Overview, Ingest
         });
     }
     Ok(Overview {
-        fifty: artists.iter().filter(|a| a.total >= NEW_SIZE).count(),
+        fifty: artists.iter().filter(|a| a.kept >= NEW_SIZE).count(),
         artists,
         ready,
     })

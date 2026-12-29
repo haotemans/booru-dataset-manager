@@ -114,6 +114,7 @@ pub struct Preferences {
     pub minimum_short_side: u32,
     /// Independent desktop task limits: downloads, annotation, deduplication, export.
     pub task_slots: [usize; 4],
+    pub style_slots: usize,
     pub profiles: Vec<ApiProfile>,
     pub confirm_image_edits: bool,
     pub repair_tool: crate::image_editor::Tool,
@@ -150,6 +151,7 @@ impl Default for Preferences {
             flatten_transparency: bdm_domain::ingest::default_flatten_transparency(),
             minimum_short_side: bdm_domain::ingest::default_minimum_short_side(),
             task_slots: [2, 1, 1, 1],
+            style_slots: 1,
             profiles: Vec::new(),
             confirm_image_edits: true,
             repair_tool: crate::image_editor::Tool::Rectangle,
@@ -170,6 +172,7 @@ impl Preferences {
             self.layout = GalleryLayout::Masonry;
             self.layout_version = 1;
         }
+        self.style_slots=self.style_slots.clamp(1,4);
         for limit in &mut self.task_slots {
             *limit = (*limit).clamp(1, 8);
         }

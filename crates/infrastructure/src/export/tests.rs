@@ -302,7 +302,7 @@ fn full_round_freezes_three_thousand_distinct_ids_and_rechecks_eligibility() {
     db.execute("UPDATE media SET keep=0 WHERE id=1001", [])
         .unwrap();
     let stock = full::overview(&f.repo, true).unwrap();
-    assert_eq!(stock.fifty, 12);
+    assert_eq!(stock.fifty, 11);
     assert_eq!(stock.ready, [11, 120]);
     assert!(full::preview(&f.repo, &job).is_err());
     let cancel = AtomicBool::new(false);

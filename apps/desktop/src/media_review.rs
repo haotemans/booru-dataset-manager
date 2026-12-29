@@ -2358,6 +2358,7 @@ mod tests {
         app.open_global_gallery(None);
         app.sort = 1;
         app.prefs.page_size = 15;
+        app.prefs.gallery_paged = true;
         app.prefs.auto_load_review_original = true;
         app.query = "workspace_probe".into();
         app.page_number = 1;
@@ -2370,7 +2371,7 @@ mod tests {
         let shell_frame = |app: &mut BdmApp, input: Option<(egui::Key, bool)>| {
             ctx.run(
                 egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1050.0, 720.0))),
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1050.0, if app.dialog.is_some(){720.0}else{352.0}))),
                     events: input
                         .map(|(key, pressed)| egui::Event::Key {
                             key,
@@ -2390,9 +2391,13 @@ mod tests {
             shell_frame(app, Some((key, true)));
             shell_frame(app, Some((key, false)))
         };
-        for _ in 0..3 {
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while app.surface.visible.is_empty() {
             shell_frame(&mut app, None);
+            assert!(Instant::now()<deadline, "gallery index timed out");
+            std::thread::sleep(Duration::from_millis(3));
         }
+        shell_frame(&mut app, None);
         let offset = app.browse.scroll;
         assert!(offset > 100.0, "the real page must scroll, got {offset}");
         assert_eq!(app.page_number, 1);
