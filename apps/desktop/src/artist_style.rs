@@ -183,7 +183,7 @@ impl BdmApp {
             return;
         }
         if ui.button("画风时间轴").clicked() {
-            self.surface.artist_detail = true;
+            self.surface.stock_detail = true;
             ui.close_menu();
         }
         if item.provider != SourceProvider::Danbooru {

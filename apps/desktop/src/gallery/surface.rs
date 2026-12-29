@@ -5,8 +5,8 @@ use bdm_infrastructure::catalog::projection::inventory::{Photo, KEPT, PENDING, R
 use eframe::egui::{self, vec2, Align, Color32, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc};
-mod artists;
 mod controls;
+mod stock;
 mod wall;
 
 #[derive(Default, Debug, Clone, Copy, Hash, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,14 +90,14 @@ struct Results {
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ArtistView {
+pub(crate) enum StockView {
     #[default]
     Local,
     Missing,
     All,
 }
 
-impl ArtistView {
+impl StockView {
     fn includes(self, total: usize) -> bool {
         match self {
             Self::Local => total > 0,
@@ -112,7 +112,7 @@ pub(crate) struct Surface {
     pub extra: Extra,
     pub list_position: Option<(String, usize)>,
     pub threshold: usize,
-    pub artist_view: ArtistView,
+    pub stock_view: StockView,
     pub stock_sort: usize,
     pub stock_filter: usize,
     pub show_tasks: bool,
@@ -139,10 +139,10 @@ pub(crate) struct Surface {
     drag: Option<(Pos2, bool)>,
     anchor: Option<usize>,
 
-    pub artist_detail: bool,
+    pub stock_detail: bool,
     pub style_members: Option<BTreeSet<usize>>,
     pub finished_review: BTreeSet<usize>,
-    insights: artists::Insights,
+    insights: stock::Insights,
 }
 pub(crate) struct Batch {
     pub before: Vec<(usize, u64, bool, bool)>,
@@ -163,7 +163,7 @@ impl Surface {
         self.drag = None;
         self.desired = None;
         self.previous = None;
-        self.artist_detail = false;
+        self.stock_detail = false;
         self.style_members = None;
         self.finished_review.clear();
         self.insights = Default::default();
@@ -381,8 +381,8 @@ impl BdmApp {
         self.confirm_review_strip(ui);
         self.style_panel(ui);
         self.training_panel(ui);
-        if self.surface.artist_detail {
-            self.artist_insights(ui);
+        if self.surface.stock_detail {
+            self.stock_insights(ui);
             self.timeline_panel(ui);
         } else if self.surface.style_members.is_some() && ui.link("已筛选画风组 ×").clicked()
         {
@@ -398,7 +398,7 @@ impl BdmApp {
             self.selected_media.clear();
             self.page_number = 0;
             self.browse.restore_scroll = Some(0.0);
-            self.remember_artist_filter();
+            self.remember_collection_filter();
             ui.ctx().request_repaint();
             return;
         }
@@ -433,7 +433,7 @@ impl BdmApp {
                 ui.add_space(10.);
                 if counts.total > 0 && ui.button("清除筛选").clicked() {
                     self.clear_gallery_filters();
-                    self.remember_artist_filter();
+                    self.remember_collection_filter();
                 }
                 if self.context.is_some()
                     && !self.query.is_empty()

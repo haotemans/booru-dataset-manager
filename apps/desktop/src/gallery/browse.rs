@@ -244,31 +244,38 @@ impl BdmApp {
         self.media_review.session.start_on_gallery = true;
     }
 
-    fn artist_filter_key(&self) -> Option<u64> {
-        if self.prefs.page != Page::Artist || self.demo || self.is_capture() {
+    fn collection_filter_key(&self) -> Option<u64> {
+        if self.demo || self.is_capture() {
             return None;
         }
-        let c = self
-            .library
-            .artists
-            .iter()
-            .find(|a| Some(a.id) == self.context)?;
-        Some(egui::Id::new((&self.catalog.path, c.provider.key() == "pixiv", &c.tag)).value())
+        let id = self.context?;
+        let c = self.library.collection(self.prefs.page, id)?;
+        let key = match self.prefs.page {
+            // Preserve existing artist keys, including shared Booru identities.
+            Page::Artist if !self.library.is_query(id) => {
+                egui::Id::new((&self.catalog.path, c.provider.key() == "pixiv", &c.tag))
+            }
+            // Character homonyms from different providers can have distinct roots.
+            Page::Character => {
+                egui::Id::new((&self.catalog.path, "character", c.provider.key(), &c.tag))
+            }
+            _ => return None,
+        };
+        Some(key.value())
     }
-
-    pub(crate) fn remember_artist_filter(&mut self) {
+    pub(crate) fn remember_collection_filter(&mut self) {
         if self.gallery && !self.browse.transient {
-            if let Some(key) = self.artist_filter_key() {
+            if let Some(key) = self.collection_filter_key() {
                 let filter = Filter::current(self);
                 if filter.valid() {
-                    self.prefs.artist_filters.insert(key, filter);
+                    self.prefs.collection_filters.insert(key, filter);
                 }
             }
         }
     }
 
     pub(crate) fn park_browse(&mut self) {
-        self.remember_artist_filter();
+        self.remember_collection_filter();
         let filter = Filter::current(self);
         self.surface.leave_gallery();
         self.browse.clear_range();
@@ -307,8 +314,8 @@ impl BdmApp {
             self.selected_media = view.selection;
             self.browse.restore_scroll = Some(view.scroll);
         } else if let Some(saved) = self
-            .artist_filter_key()
-            .and_then(|key| self.prefs.artist_filters.get(&key).cloned())
+            .collection_filter_key()
+            .and_then(|key| self.prefs.collection_filters.get(&key).cloned())
         {
             saved.apply(self);
         }
@@ -504,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn first_visit_is_clean_and_persisted_artist_filters_survive_reset_and_restart() {
+    fn first_visit_is_clean_and_persisted_collection_filters_survive_reset_and_restart() {
         fn with_artists(prefs: crate::model::Preferences) -> BdmApp {
             let mut app = BdmApp::from_preferences(prefs, false, None);
             app.library = crate::model::Library::demo();
@@ -543,6 +550,45 @@ mod tests {
         next.browse = Default::default();
         next.enter_collection_gallery(1);
         assert_eq!(Filter::current(&next), Filter::default());
+    }
+
+    #[test]
+    fn character_filters_survive_restart_and_do_not_leak_to_namesakes() {
+        use bdm_domain::sources::SourceProvider;
+        fn library(prefs: crate::model::Preferences) -> BdmApp {
+            let mut app = BdmApp::from_preferences(prefs, false, None);
+            app.library = crate::model::Library::demo();
+            app.library.characters[0].tag = app.library.artists[0].tag.clone();
+            app.library.characters[1].tag = app.library.artists[0].tag.clone();
+            app.library.characters[1].provider = SourceProvider::Gelbooru;
+            app.catalog.path = Some("filter-test.sqlite3".into());
+            app
+        }
+        let mut app = library(Default::default());
+        app.navigate(Page::Artist);
+        app.enter_collection_gallery(0);
+        app.review_filter = 1;
+        app.navigate(Page::Character);
+        app.enter_collection_gallery(0);
+        assert_eq!(Filter::current(&app), Filter::default());
+        app.review_filter = 2;
+        app.surface.extra.caption = 3;
+        app.enter_collection_gallery(1);
+        assert_eq!(Filter::current(&app), Filter::default());
+        app.review_filter = 8;
+        app.navigate(Page::Dashboard);
+        let saved = serde_json::to_string(&app.prefs).unwrap();
+        assert!(saved.contains("artist_filters"));
+        let mut next = library(serde_json::from_str(&saved).unwrap());
+        next.navigate(Page::Character);
+        next.enter_collection_gallery(0);
+        assert_eq!(next.review_filter, 2);
+        assert_eq!(next.surface.extra.caption, 3);
+        next.enter_collection_gallery(1);
+        assert_eq!(next.review_filter, 8);
+        next.navigate(Page::Artist);
+        next.enter_collection_gallery(0);
+        assert_eq!(next.review_filter, 1);
     }
 
     #[test]

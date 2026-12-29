@@ -49,6 +49,7 @@ impl BdmApp {
             .unwrap_or_else(|| "图库".into());
         let has_artist = self.prefs.page == Page::Artist
             && self.context.is_some_and(|id| !self.library.is_query(id));
+        let has_character = self.prefs.page == Page::Character && self.context.is_some();
         let mut exit = false;
         let inventory = self.surface.results.as_ref().map_or(0, |r| r.inventory);
         let selected = self.selected_media.len();
@@ -107,14 +108,14 @@ impl BdmApp {
                         action(ui, self, "AI 标注", "优化");
                         action(ui, self, "去重", "去重");
                     }
-                    if has_artist {
-                        if ui
-                            .selectable_label(self.surface.artist_detail, "画师详情 · 核心标签")
-                            .clicked()
-                        {
-                            self.surface.artist_detail = !self.surface.artist_detail;
+                    if has_artist || has_character {
+                        let label = format!("{}详情 · 核心标签", self.prefs.page.title());
+                        if ui.selectable_label(self.surface.stock_detail, label).clicked() {
+                            self.surface.stock_detail = !self.surface.stock_detail;
                             ui.close_menu();
                         }
+                    }
+                    if has_artist {
                         self.style_button(ui);
                     }
                     self.training_sets(ui);
@@ -516,4 +517,35 @@ fn choice_row(ui: &mut Ui, label: &str, value: &mut u8, options: &[&str]) {
             ui.selectable_value(value, i as u8, *label);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaving_a_gallery_restores_the_correct_stock_list() {
+        for page in [Page::Artist, Page::Character] {
+            let mut app = BdmApp::from_preferences(Default::default(), true, None);
+            app.navigate(page);
+            app.surface.stock_view = StockView::All;
+            app.surface.stock_sort = 2;
+            app.surface.threshold = 20;
+            app.query = "sample".into();
+            app.page_number = 3;
+            app.enter_collection_gallery(0);
+            assert!(app.query.is_empty());
+            app.surface.stock_detail = true;
+            app.query = "mountain".into();
+            app.leave_picture_list();
+            assert_eq!(app.prefs.page, page);
+            assert_eq!(app.query, "sample");
+            assert_eq!(app.page_number, 3);
+            assert_eq!(app.surface.stock_view, StockView::All);
+            assert_eq!(app.surface.stock_sort, 2);
+            assert_eq!(app.surface.threshold, 20);
+            assert!(!app.surface.stock_detail);
+            assert!(!app.gallery);
+        }
+    }
 }

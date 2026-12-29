@@ -969,7 +969,7 @@ impl BdmApp {
                             self.context = self.library.artists.first().map(|c| c.id);
                             self.resume_browse();
                         }
-                        5 => self.surface.artist_detail = true,
+                        5 => self.surface.stock_detail = true,
                         6 => self.open_tasks(0),
                         _ => {}
                     }

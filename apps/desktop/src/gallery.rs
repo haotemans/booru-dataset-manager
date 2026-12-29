@@ -2,12 +2,12 @@ use crate::{app::BdmApp, model::*, theme::*, widgets::*};
 use eframe::egui::{self, vec2, Color32, Rect, RichText, Sense, Stroke};
 use std::collections::BTreeSet;
 
-mod artist_card;
 pub(crate) mod browse;
 pub(crate) mod datasets;
 pub(crate) mod inventory;
 pub(crate) mod paged;
 pub(crate) mod selection;
+mod stock_card;
 pub(crate) mod surface;
 mod thumbnail_zoom;
 
@@ -148,7 +148,9 @@ impl BdmApp {
         {
             self.cancel_collection_selection();
         }
-        let collections = if matches!(self.prefs.page, Page::Artist | Page::Character) {
+        let page = self.prefs.page;
+        let stock_page = matches!(page, Page::Artist | Page::Character);
+        let collections = if stock_page {
             self.stock_toolbar(ui)
         } else {
             ui.horizontal_wrapped(|ui| {
@@ -160,40 +162,16 @@ impl BdmApp {
             self.stock_cards(&collection_search_key(&self.query))
         };
         self.training_panel(ui);
-        if self.prefs.page == Page::Artist && !self.ingest.dashboard.index.ready {
+        if stock_page && !self.ingest.dashboard.index.ready {
             return;
         }
         let total = collections.len();
         let pages = total.div_ceil(self.prefs.page_size).max(1);
         self.page_number = self.page_number.min(pages - 1);
-        if self.prefs.page != Page::Artist || !self.selected.is_empty() {
+        if !stock_page || !self.selected.is_empty() {
             ui.horizontal(|ui| {
-                if self.prefs.page != Page::Artist {
-                    ui.colored_label(MUTED, format!("{total} 个{}", self.prefs.page.title()));
-                    if self.surface.threshold != 0
-                        && ui
-                            .link(format!("已保留 ≥{} 张 ×", self.surface.threshold))
-                            .clicked()
-                    {
-                        self.surface.threshold = 0;
-                        self.page_number = 0;
-                    }
-                    let label = match self.surface.stock_filter {
-                        1 => "不足 20 张",
-                        2 => "有待审核",
-                        3 => "尚未入库",
-                        4 => "标签合集",
-                        5 => "新画师缺口",
-                        6 => "老画师缺口",
-                        7 => "缺自然语言",
-                        8 => "有本地图片",
-                        9 => "有可见封面",
-                        _ => "清除筛选",
-                    };
-                    if self.surface.stock_filter != 0 && ui.link(format!("{label} ×")).clicked() {
-                        self.surface.stock_filter = 0;
-                        self.page_number = 0;
-                    }
+                if !stock_page {
+                    ui.colored_label(MUTED, format!("{total} 个{}", page.title()));
                 }
                 if !self.selected.is_empty() {
                     ui.colored_label(ACCENT, format!("已选 {}", self.selected.len()));
@@ -207,23 +185,24 @@ impl BdmApp {
         }
         ui.add_space(12.0);
         if total == 0 {
-            if self.prefs.page == Page::Artist
-                && self.surface.artist_view != surface::ArtistView::All
+            if stock_page
+                && self.surface.stock_view != surface::StockView::All
                 && self.surface.threshold == 0
                 && self.surface.stock_filter == 0
-                && !self.library.artists.is_empty()
+                && !self.library.collections(page).is_empty()
             {
+                let title = page.title();
                 ui.vertical_centered(|ui| {
                     ui.add_space(32.);
                     ui.weak(if !self.query.is_empty() {
-                        "当前分类没有匹配的画师"
-                    } else if self.surface.artist_view == surface::ArtistView::Local {
-                        "还没有已下载图片的画师"
+                        format!("当前分类没有匹配的{title}")
+                    } else if self.surface.stock_view == surface::StockView::Local {
+                        format!("还没有已下载图片的{title}")
                     } else {
-                        "没有未下载的画师"
+                        format!("没有未下载的{title}")
                     });
-                    if ui.button("查看全部画师").clicked() {
-                        self.surface.artist_view = surface::ArtistView::All;
+                    if ui.button(format!("查看全部{title}")).clicked() {
+                        self.surface.stock_view = surface::StockView::All;
                         self.page_number = 0;
                     }
                 });
@@ -330,8 +309,8 @@ impl BdmApp {
 
     fn collection_card(&mut self, ui: &mut egui::Ui, c: &Collection, width: f32) {
         let is_query = self.library.is_query(c.id);
-        if self.prefs.page == Page::Artist && !is_query {
-            self.artist_card(ui, c, width);
+        if self.prefs.page == Page::Character || (self.prefs.page == Page::Artist && !is_query) {
+            self.stock_card(ui, c, width);
             return;
         }
         ui.allocate_ui_with_layout(
@@ -444,16 +423,6 @@ impl BdmApp {
                             let title_text = c.tag.replace('_', " ");
                             let title = egui::Label::new(title_text);
                             ui.add(title.truncate()).on_hover_text(&c.tag);
-                            if self.ingest.dashboard.index.ready && !is_query{
-                                ui.horizontal(|ui|{
-                                    ui.spacing_mut().item_spacing.x=5.;
-                                    ui.label(RichText::new(format!("保留 {}",stock.kept())).color(ACCENT).size(12.));
-                                    ui.label(RichText::new(format!("待审 {}",stock.review[2])).color(MUTED).size(12.));
-                                });
-                                let (bar,_)=ui.allocate_exact_size(vec2(width,3.),Sense::hover());
-                                ui.painter().rect_filled(bar,1.5,LINE);
-                                if stock.total>0{ui.painter().rect_filled(egui::Rect::from_min_size(bar.min,vec2(width*stock.kept() as f32/stock.total as f32,3.)),1.5,ACCENT);}
-                            }
                             ui.horizontal(|ui| {
                                 ui.colored_label(MUTED, image_count.to_string());
                                 let (icon_rect, response) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
@@ -791,15 +760,19 @@ mod tests {
     }
 
     #[test]
-    fn character_cards_use_body_text_for_names_and_counts() {
+    fn saved_query_cards_keep_their_names_and_counts() {
         let ctx = egui::Context::default();
         crate::theme::setup(&ctx);
         let body = egui::TextStyle::Body.resolve(&ctx.style());
         let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
-        app.navigate(Page::Character);
-        let mut record = app.library.collections(Page::Character)[0].clone();
-        record.tag = "示例_ABC".into();
-        record.api_count = Some(123);
+        app.navigate(Page::Downloads);
+        let record = Collection {
+            id: 500,
+            tag: "示例_ABC".into(),
+            api_count: None,
+            provider: bdm_domain::sources::SourceProvider::Danbooru,
+        };
+        app.library.queries.push(record.clone());
         let output = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 app.collection_card(ui, &record, 230.0);
@@ -808,7 +781,7 @@ mod tests {
         let mut found = 0;
         for shape in output.shapes {
             if let egui::Shape::Text(text) = shape.shape {
-                if matches!(text.galley.text(), "示例 ABC" | "API 123" | "4") {
+                if matches!(text.galley.text(), "示例 ABC" | "标签合集" | "0") {
                     found += 1;
                     for section in &text.galley.job.sections {
                         assert_eq!(section.format.font_id, body);

@@ -308,11 +308,12 @@ impl BdmApp {
 mod tests {
     use super::*;
     #[test]
-    fn artist_tabs_use_local_stock_even_when_the_cover_is_hidden() {
-        use crate::gallery::surface::ArtistView;
+    fn stock_tabs_use_local_stock_even_when_the_cover_is_hidden() {
+        use crate::gallery::surface::StockView;
         let mut app = BdmApp::from_preferences(Default::default(), false, None);
         app.library = Library::demo();
         app.library.artists.truncate(2);
+        app.library.characters.truncate(2);
         app.sfw = true;
         let mut raw = Inventory::default();
         raw.photos.push(Photo {
@@ -323,20 +324,24 @@ mod tests {
         });
         raw.links.insert(0, vec![1]);
         app.ingest.dashboard.index.install(raw, &app.library, false);
-        app.navigate(Page::Artist);
         let ids = |app: &BdmApp| app.stock_cards("").iter().map(|c| c.id).collect::<Vec<_>>();
-        assert_eq!(ids(&app), vec![0]);
-        assert!(app.stock_cards("sample artist b").is_empty());
-        app.surface.artist_view = ArtistView::Missing;
-        assert_eq!(ids(&app), vec![1]);
-        app.enter_collection_gallery(1);
-        assert_eq!(app.surface.artist_view, ArtistView::Missing);
-        app.open_stock(Page::Artist, 0);
-        assert_eq!(ids(&app), vec![1, 0]);
-        app.navigate(Page::Artist);
-        assert_eq!(ids(&app), vec![0]);
-        app.navigate(Page::Character);
-        assert_eq!(ids(&app).len(), app.library.characters.len());
+        for (page, query) in [
+            (Page::Artist, "sample artist b"),
+            (Page::Character, "sample character b"),
+        ] {
+            app.navigate(page);
+            assert_eq!(ids(&app), vec![0]);
+            assert!(app.stock_cards(query).is_empty());
+            app.surface.stock_view = StockView::Missing;
+            assert_eq!(ids(&app), vec![1]);
+            assert_eq!(app.stock_cards(query).len(), 1);
+            app.enter_collection_gallery(1);
+            assert_eq!(app.surface.stock_view, StockView::Missing);
+            app.open_stock(page, 0);
+            assert_eq!(ids(&app), vec![1, 0]);
+            app.navigate(page);
+            assert_eq!(ids(&app), vec![0]);
+        }
     }
 
     #[test]

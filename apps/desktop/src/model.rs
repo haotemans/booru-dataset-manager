@@ -102,7 +102,8 @@ pub struct Preferences {
     pub page_size: usize,
     pub gallery_paged: bool,
     pub layout_version: u8,
-    pub(crate) artist_filters: std::collections::BTreeMap<u64, crate::gallery::browse::Filter>,
+    #[serde(rename = "artist_filters")]
+    pub(crate) collection_filters: std::collections::BTreeMap<u64, crate::gallery::browse::Filter>,
     pub(crate) gallery_bookmarks: Vec<crate::gallery::browse::Filter>,
     pub root: String,
     pub model_path: String,
@@ -143,7 +144,7 @@ impl Default for Preferences {
             page_size: 50,
             layout_version: 0,
             gallery_paged: false,
-            artist_filters: Default::default(),
+            collection_filters: Default::default(),
             gallery_bookmarks: Vec::new(),
             root: String::new(),
             model_path: String::new(),
@@ -178,7 +179,7 @@ impl Preferences {
         for limit in &mut self.task_slots {
             *limit = (*limit).clamp(1, 8);
         }
-        self.artist_filters.retain(|_, f| f.valid());
+        self.collection_filters.retain(|_, f| f.valid());
         self.review_routes.truncate(128);
         self.review_positions.truncate(128);
         crate::gallery::browse::normalize_bookmarks(&mut self.gallery_bookmarks);

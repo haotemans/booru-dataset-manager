@@ -593,10 +593,8 @@ impl BdmApp {
             CollectionKind::Query => Page::Downloads,
         };
         self.navigate(page);
-        // A newly saved artist may not have any local images yet.
-        if page == Page::Artist {
-            self.surface.artist_view = crate::gallery::surface::ArtistView::All;
-        }
+        // New artists and characters may not have any local images yet.
+        self.surface.stock_view = crate::gallery::surface::StockView::All;
         if let Some(path) = &self.catalog.path {
             let mut media_repo = bdm_infrastructure::catalog::SqliteCatalog::open(path)
                 .map_err(|e| e.to_string())?;

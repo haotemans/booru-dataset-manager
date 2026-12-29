@@ -8,7 +8,7 @@ use std::{
 type Tags = (usize, Vec<(String, usize)>);
 #[derive(Default)]
 pub(super) struct Insights {
-    key: Option<(usize, u64, bool)>,
+    key: Option<(Page, usize, u64, bool)>,
     tags: Option<Tags>,
     receiver: Option<Receiver<Option<Tags>>>,
     years: BTreeMap<u16, usize>,
@@ -17,9 +17,12 @@ pub(super) struct Insights {
 impl BdmApp {
     pub(crate) fn open_stock(&mut self, page: Page, minimum: usize) {
         self.navigate(page);
-        if page == Page::Artist && minimum == 0 {
-            self.surface.artist_view = ArtistView::All;
-        }
+        self.surface.stock_view = if minimum == 0 {
+            StockView::All
+        } else {
+            StockView::Local
+        };
+        self.surface.stock_filter = 0;
         self.surface.threshold = minimum;
         self.surface.stock_home = true;
         self.page_number = 0;
@@ -36,7 +39,9 @@ impl BdmApp {
                 return self.surface.stock_filter == 4;
             }
             // Count real inventory, even when SFW hides the cover.
-            if page == Page::Artist && !self.surface.artist_view.includes(s.total) {
+            if matches!(page, Page::Artist | Page::Character)
+                && !self.surface.stock_view.includes(s.total)
+            {
                 return false;
             }
             if self.surface.threshold > s.kept() {
@@ -45,8 +50,6 @@ impl BdmApp {
             match self.surface.stock_filter {
                 1 => s.kept() < 20,
                 2 => s.review[PENDING as usize] > 0,
-                3 => s.total == 0,
-                8 => s.total > 0,
                 9 => {
                     if self.sfw {
                         s.safe > 0
@@ -55,7 +58,7 @@ impl BdmApp {
                     }
                 }
                 4 => false,
-                5 | 6 => self
+                5 | 6 if page == Page::Artist => self
                     .ingest
                     .dashboard
                     .full_gap(c, self.surface.stock_filter == 6),
@@ -73,24 +76,24 @@ impl BdmApp {
         cards
     }
 
-    fn artist_tabs(&mut self, ui: &mut Ui) {
-        use ArtistView::{All, Local, Missing};
+    fn stock_tabs(&mut self, ui: &mut Ui) {
+        use StockView::{All, Local, Missing};
 
         for (view, label) in [(Local, "有图"), (Missing, "未下载"), (All, "全部")] {
-            let active = view == self.surface.artist_view;
+            let active = view == self.surface.stock_view;
             let ink = if active { Color32::WHITE } else { MUTED };
             if ui
                 .selectable_label(active, RichText::new(label).color(ink))
                 .clicked()
             {
-                self.surface.artist_view = view;
+                self.surface.stock_view = view;
                 self.surface.threshold = 0;
                 self.surface.stock_filter = 0;
                 self.page_number = 0;
                 self.selected.clear();
             }
         }
-        if self.surface.artist_view == Missing {
+        if self.surface.stock_view == Missing {
             return;
         }
         ui.separator();
@@ -102,18 +105,26 @@ impl BdmApp {
             (0, 2, "有待审"),
             (0, 9, "有可见封面"),
             (0, 7, "缺自然语言"),
+        ];
+        let artist_only = [
             (0, 5, "Full 新画师缺口"),
             (0, 6, "Full 老画师缺口"),
             (0, 4, "标签合集"),
         ];
+        let extra = if self.prefs.page == Page::Artist {
+            &artist_only[..]
+        } else {
+            &[]
+        };
+        let options = options.iter().chain(extra);
         let current = (self.surface.threshold, self.surface.stock_filter);
         let label = options
-            .iter()
+            .clone()
             .skip(1)
             .find(|(n, filter, _)| (*n, *filter) == current)
             .map_or("筛选", |entry| entry.2);
         ui.menu_button(format!("{label} ▼"), |ui| {
-            for (n, filter, name) in options {
+            for &(n, filter, name) in options {
                 if ui.selectable_label(current == (n, filter), name).clicked() {
                     self.surface.threshold = n;
                     self.surface.stock_filter = filter;
@@ -155,9 +166,28 @@ impl BdmApp {
                     self.begin_add_collection();
                 }
                 if self.selected.is_empty() && !self.collection_delete_mode {
-                    ui.menu_button("管理 ▼", |ui| {
+                    let pending = if artist {
+                        0
+                    } else {
+                        self.workflows
+                            .rules
+                            .characters
+                            .iter()
+                            .filter(|r| !r.verified)
+                            .count()
+                    };
+                    let manage = if pending == 0 {
+                        "管理 ▼".into()
+                    } else {
+                        format!("管理 · {pending} 待确认 ▼")
+                    };
+                    ui.menu_button(manage, |ui| {
                         if ui.button("批量选择").clicked() {
                             self.collection_delete_mode = true;
+                            ui.close_menu();
+                        }
+                        if page == Page::Character && ui.button("角色关系").clicked() {
+                            self.dialog = Some(crate::app::Dialog::CharacterRelations);
                             ui.close_menu();
                         }
                         self.training_sets(ui);
@@ -175,47 +205,7 @@ impl BdmApp {
         let mut cards = Vec::new();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 7.;
-            if artist {
-                self.artist_tabs(ui);
-            } else {
-                for (name, n, filter) in [
-                    ("全部", 0, 0),
-                    ("已保留 ≥50", 50, 0),
-                    ("已保留 ≥20", 20, 0),
-                    ("不足 20", 0, 1),
-                    ("有待审", 0, 2),
-                ] {
-                    let current =
-                        self.surface.threshold == n && self.surface.stock_filter == filter;
-                    if ui
-                        .selectable_label(
-                            current,
-                            RichText::new(name).color(if current { Color32::WHITE } else { MUTED }),
-                        )
-                        .clicked()
-                    {
-                        self.surface.threshold = n;
-                        self.surface.stock_filter = filter;
-                    }
-                }
-                ui.menu_button("筛选 ▼", |ui| {
-                    for (i, label) in [
-                        (8, "有本地图片"),
-                        (9, "有可见封面"),
-                        (3, "尚未入库"),
-                        (7, "缺自然语言"),
-                    ] {
-                        if ui
-                            .selectable_label(self.surface.stock_filter == i, label)
-                            .clicked()
-                        {
-                            self.surface.stock_filter = i;
-                            self.surface.threshold = 0;
-                            ui.close_menu();
-                        }
-                    }
-                });
-            }
+            self.stock_tabs(ui);
             let options = ["最新添加", "保留最多", "待审最多", "本地最多", "按名称"];
             ui.menu_button(format!("{} ▼", options[self.surface.stock_sort]), |ui| {
                 for (i, label) in options.iter().enumerate() {
@@ -229,7 +219,7 @@ impl BdmApp {
             });
             self.character_parent_lookup(ui);
             cards = self.stock_cards(&crate::gallery::collection_search_key(&self.query));
-            if artist && self.ingest.dashboard.index.ready {
+            if self.ingest.dashboard.index.ready {
                 ui.weak(format!("{} 位", cards.len()));
             }
         });
@@ -243,7 +233,7 @@ impl BdmApp {
             self.page_number = 0;
             self.selected.clear();
         }
-        if matches!(self.surface.stock_filter, 5 | 6) {
+        if artist && matches!(self.surface.stock_filter, 5 | 6) {
             ui.weak(if self.surface.stock_filter == 5 {
                 "Full 新画师 · 可用文本不足 50 张"
             } else {
@@ -264,14 +254,14 @@ impl BdmApp {
         cards
     }
 
-    pub(super) fn artist_insights(&mut self, ui: &mut Ui) {
+    pub(super) fn stock_insights(&mut self, ui: &mut Ui) {
         let Some(id) = self.context else { return };
         let page = self.prefs.page;
-        let Some(artist) = self.library.collection(page, id).map(|c| c.tag.clone()) else {
+        let Some(subject) = self.library.collection(page, id).map(|c| c.tag.clone()) else {
             return;
         };
         let index = &self.ingest.dashboard.index;
-        let key = (id, index.revision, self.sfw);
+        let key = (page, id, index.revision, self.sfw);
         let summary = index.stock(page, id);
         if self.surface.insights.key != Some(key) {
             let mut insights = Insights {
@@ -317,7 +307,7 @@ impl BdmApp {
                 std::thread::spawn(move || {
                     let result = SqliteCatalog::connect_existing_metadata(&path, true)
                         .ok()
-                        .and_then(|db| db.common_training_tags(&posts, &artist).ok());
+                        .and_then(|db| db.common_training_tags(&posts, &subject).ok());
                     let _ = tx.send(result);
                     repaint.request_repaint();
                 });
@@ -349,7 +339,7 @@ impl BdmApp {
                 ));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.link("收起").clicked() {
-                        self.surface.artist_detail = false;
+                        self.surface.stock_detail = false;
                     }
                 });
             });

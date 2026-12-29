@@ -1384,34 +1384,10 @@ impl BdmApp {
         if editable && self.workflows.relationship_summary.is_none() {
             self.process_discovered_relationships(ui.ctx());
         }
-        let editable = editable && !self.workflow_active();
+        // The collection toolbar links to the existing review dialog. Keep the
+        // automatic local lookup here without rendering a second list of rows.
         if let Some(error) = &self.workflows.error {
             ui.colored_label(AMBER, error);
-        }
-        let pending: Vec<_> = self
-            .workflows
-            .rules
-            .characters
-            .iter()
-            .filter(|r| !r.verified)
-            .cloned()
-            .collect();
-        if !pending.is_empty() {
-            crate::review_ui::section().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    egui::RichText::new(format!("待确认角色关系 · {}", pending.len())).color(AMBER),
-                );
-                egui::ScrollArea::vertical()
-                    .id_salt("character-pending-relations")
-                    .max_height(220.0)
-                    .show(ui, |ui| {
-                        for relation in &pending {
-                            self.character_relation_row(ui, relation, editable);
-                        }
-                    });
-            });
-            ui.add_space(12.0);
         }
     }
 
