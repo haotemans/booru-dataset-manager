@@ -234,7 +234,8 @@ impl BdmApp {
             if rect.is_positive() {
                 ui.painter()
                     .rect_filled(rect, 4., ACCENT.linear_multiply(0.14));
-                ui.painter().rect_stroke(rect, 4., Stroke::new(1.2_f32, ACCENT));
+                ui.painter()
+                    .rect_stroke(rect, 4., Stroke::new(1.2_f32, ACCENT));
             }
         }
         if released {
