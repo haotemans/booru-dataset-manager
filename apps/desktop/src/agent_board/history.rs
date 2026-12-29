@@ -163,7 +163,7 @@ impl Pane {
             }
             return true;
         }
-        if !self.scope.live(app) {
+        if !self.scope.visible(app) {
             ui.colored_label(DANGER, super::recipe::REFRESH_CATALOG);
             return false;
         }
@@ -219,7 +219,7 @@ impl Pane {
                     }
                 });
         });
-        if let Some(cmd) = action {
+        if let Some(cmd) = action.filter(|_| self.scope.live(app)) {
             self.start(ui.ctx(), cmd);
         }
         false
@@ -636,15 +636,24 @@ fn timeline(
                     } else if t.locks.get(&f).is_some_and(|v| v.0) {
                         detail::chip(ui, "已锁定", StatusTone::Attention);
                     } else {
-                        if ui.button("回到处理前").clicked() {
+                        if change.previous_pixels.is_some() {
+                            detail::chip(ui, "旧值属于其他成图", StatusTone::Attention);
+                        } else if ui.button("回到处理前").clicked() {
                             cmd = Some(Command::Preview(Target::Before(change.seq), all()));
                         }
                         if ui.button("恢复此版本").clicked() {
                             cmd = Some(Command::Preview(Target::Saved(change.seq), all()));
                         }
                         if let Some(op) = change.operation {
-                            if ui.button("撤销该次回退").clicked() {
-                                cmd = Some(Command::Preview(Target::Undo(op), all()));
+                            if ui.button("撤销此字段回退").clicked() {
+                                cmd = Some(Command::Preview(
+                                    Target::Undo(op),
+                                    Selection {
+                                        media: Some([id].into()),
+                                        fields: [f].into(),
+                                        ..Default::default()
+                                    },
+                                ));
                             }
                         }
                     }

@@ -144,6 +144,22 @@ pub fn card() -> egui::Frame {
         .inner_margin(20.0)
 }
 
+/// A visible unfilled track on both the white list and the pale workspace.
+pub(crate) fn task_progress(ui: &mut egui::Ui, width: f32, ratio: f32) -> egui::Response {
+    let (track, response) = ui.allocate_exact_size(
+        egui::vec2(width.max(1.0), 6.0),
+        egui::Sense::hover(),
+    );
+    ui.painter().rect_filled(track, 3.0, LINE);
+    let filled = track.width() * ratio.clamp(0.0, 1.0);
+    if filled > 0.0 {
+        let mut bar = track;
+        bar.set_width(filled.max(2.0).min(track.width()));
+        ui.painter().rect_filled(bar, 3.0, ACCENT);
+    }
+    response
+}
+
 /// Semantic status tokens independent of the application's default light theme.
 /// Pair ink with its own opaque surface; avoid relying on tint alone for meaning.
 #[derive(Clone, Copy)]

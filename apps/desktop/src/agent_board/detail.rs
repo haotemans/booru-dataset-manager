@@ -28,11 +28,17 @@ pub(super) struct Scope {
     pub path: PathBuf,
     pub project: PathBuf,
     pub library: PathBuf,
-    binding: CatalogBinding,
+    binding: Option<CatalogBinding>,
 }
 impl Scope {
     pub(super) fn binding_current(&self) -> bool {
-        self.binding.still_current()
+        self.binding.as_ref().is_some_and(CatalogBinding::still_current)
+    }
+    pub(super) fn sample() -> Self {
+        Self { job:36,path:PathBuf::new(),project:PathBuf::new(),library:PathBuf::new(),binding:None }
+    }
+    pub(super) fn visible(&self,app:&BdmApp)->bool{
+        (self.binding.is_none() && app.is_capture()) || self.live(app)
     }
     pub(super) fn new(app: &BdmApp, job: i64, binding: &CatalogBinding) -> Option<Self> {
         let path = app.catalog.path.clone()?;
@@ -44,7 +50,7 @@ impl Scope {
             path,
             project: crate::paths::project_root(),
             library: PathBuf::from(&app.prefs.root),
-            binding: binding.clone(),
+            binding: Some(binding.clone()),
         })
     }
     pub(super) fn live(&self, app: &BdmApp) -> bool {
@@ -52,15 +58,15 @@ impl Scope {
             && !app.is_capture()
             && app.catalog.path.as_ref() == Some(&self.path)
             && std::path::Path::new(&app.prefs.root) == self.library
-            && self.binding.still_current()
+            && self.binding_current()
     }
     pub(super) fn connect(&self, read: bool) -> Result<SqliteCatalog, String> {
-        if !self.binding.still_current() {
+        if !self.binding_current() {
             return Err(super::recipe::REFRESH_CATALOG.into());
         }
         let repo = SqliteCatalog::connect_existing_metadata(&self.path, read)
             .map_err(|_| "无法读取图库，请稍后刷新。")?;
-        if !self.binding.still_current() {
+        if !self.binding_current() {
             return Err(super::recipe::REFRESH_CATALOG.into());
         }
         Ok(repo)
@@ -101,11 +107,11 @@ pub(super) fn header(ui: &mut egui::Ui, title: &str, job: i64, busy: bool) -> bo
     let mut close = false;
     ui.horizontal_wrapped(|ui| {
         close = ui
-            .add_enabled_ui(!busy, |ui| icon_button(ui, "back", "返回任务", false))
+            .add_enabled_ui(!busy, |ui| icon_button(ui, "back", "返回", false))
             .inner
             .clicked();
         ui.label(egui::RichText::new(title).font(medium(21.0)));
-        ui.colored_label(MUTED, format!("批次  #{job}"));
+        if job>0{ui.colored_label(MUTED, format!("批次  #{job}"));}
         if busy {
             ui.spinner();
         }

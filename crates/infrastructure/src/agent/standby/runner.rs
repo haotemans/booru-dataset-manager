@@ -81,6 +81,7 @@ pub(super) struct Lease {
     pub locks: String,
     pub policy_revision: u64,
     pub outputs: Value,
+    pub proposal: Option<Value>,
 }
 fn locks(db: &Connection, id: i64) -> Result<String> {
     let mut q = storage(db.prepare(
@@ -116,6 +117,7 @@ impl Lease {
     pub fn operation(&self) -> &'static str {
         match self.stage.as_str() {
             "annotation" => "work_annotate",
+            "crop" if self.proposal.is_some() => "work_compare",
             "crop" => "work_preview",
             _ => "work_assess",
         }
@@ -137,9 +139,13 @@ impl Lease {
           params![self.item["work_id"].as_i64(),self.job,self.item["generation"].as_i64(),self.item["lease_token"].as_str(),OWNER,self.stage,self.revision,self.item["expected_sha256"].as_str(),self.media()],
           |r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?))).optional())? else{return Ok(false);};
         let plan: Value = storage(serde_json::from_str(&raw))?;
+        // Only an already dispatched request may drain across the return fence.
+        // reserve() always requires the exact grant revision.
+        let draining = matches!(s.phase.as_str(), "to_agent" | "to_cooperate")
+            && self.policy_revision.checked_add(1) == Some(s.revision);
         Ok(eligible
-            && self.policy_revision == s.revision
-            && scope(&s.phase, p, &self.stage, plan["overwrite"] == true)
+            && (draining || self.policy_revision == s.revision)
+            && scope(if draining {"standby"} else {&s.phase}, p, &self.stage, plan["overwrite"] == true)
             && locks(db, self.media())? == self.locks
             && super::super::collection_scope::still_member(db, &plan, self.media())?)
     }
@@ -152,7 +158,7 @@ impl Lease {
             && crate::workflows::matches_working_file(&m)
             && !(self.stage == "crop" && m.edit.as_ref().is_some_and(|e| e.protect_framing())))
     }
-    fn submit(&self, svc: &AgentService, op: &str, id: &str, payload: Value) -> ServiceReply {
+    pub(super) fn submit(&self, svc: &AgentService, op: &str, id: &str, payload: Value) -> ServiceReply {
         let mut input = self.item.clone();
         if !id.is_empty() {
             input["request_id"] = json!(id);
@@ -162,6 +168,13 @@ impl Lease {
     }
     fn release(&self, svc: &AgentService) {
         let _ = self.submit(svc, "work_release", "", json!({}));
+        let _ = self.finish_handoff(svc);
+    }
+    fn finish_handoff(&self, svc: &AgentService) -> Result<()> {
+        let mut repo = svc.scoped_recipe_connection(false)?;
+        let tx = storage(repo.connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        settle(&tx, self.job)?;
+        storage(tx.commit())
     }
 }
 
@@ -185,14 +198,16 @@ fn acquire(
     let Some(options)=storage(tx.query_row("SELECT options FROM agent_jobs j WHERE id=?1 AND state='running'
       AND NOT EXISTS(SELECT 1 FROM agent_handoffs WHERE job_id=j.id AND human=1)
       AND NOT EXISTS(SELECT 1 FROM agent_handoff_wait WHERE job_id=j.id)
-      AND (SELECT count(*) FROM agent_work WHERE job_id=j.id AND lease IS NOT NULL AND expires>unixepoch())
+      AND (SELECT count(*) FROM agent_work w WHERE job_id=j.id AND lease IS NOT NULL AND expires>unixepoch()
+           AND NOT EXISTS(SELECT 1 FROM agent_vision_attempts a WHERE a.request_id=?2 AND a.job_id=j.id
+                  AND a.work_id=w.id AND a.generation=w.generation AND w.owner='bdm-standby'))
             < coalesce(json_extract(options,'$.vision_agent.max_in_flight'),1)",
-        [job],|r|r.get::<_,String>(0)).optional())? else{return Ok(None);};
+        params![job,recovery],|r|r.get::<_,String>(0)).optional())? else{return Ok(None);};
     let plan: Value = storage(serde_json::from_str(&options))?;
     let correct = plan["overwrite"] == true;
     let mut q=storage(tx.prepare(
         "SELECT w.id,w.media_id,w.sha,w.stage,w.revision,w.generation FROM agent_work w JOIN media m ON w.media_id=m.id
-         WHERE w.job_id=?1 AND w.busy=0 AND (w.lease IS NULL OR w.expires<=unixepoch())
+         WHERE w.job_id=?1 AND w.busy=0 AND (w.lease IS NULL OR w.expires<=unixepoch() OR (?5 IS NOT NULL AND w.owner='bdm-standby'))
          AND json_extract(m.metadata,'$.sha256')=w.sha
          AND ((?2 AND w.stage='annotation' AND m.keep=1 AND NOT EXISTS(
              SELECT 1 FROM agent_reviews r WHERE r.media_id=m.id AND r.image_sha256=w.sha AND r.decision<>'keep'))
@@ -200,12 +215,12 @@ fn acquire(
          AND NOT EXISTS(SELECT 1 FROM desktop_edit_guard g WHERE g.media_id=w.media_id AND g.expires>unixepoch())
          AND NOT EXISTS(SELECT 1 FROM agent_work busy WHERE busy.id<>w.id AND busy.media_id=w.media_id AND busy.lease IS NOT NULL)
          AND NOT EXISTS(SELECT 1 FROM annotation_locks l WHERE l.media_id=w.media_id AND l.locked=1
-             AND ((w.stage='annotation' AND l.field<>'aesthetic') OR (w.stage<>'annotation' AND l.field='aesthetic')))
+             AND (w.stage='crop' OR (w.stage IN ('triage','final') AND l.field='aesthetic')))
          AND NOT EXISTS(SELECT 1 FROM agent_receipts r WHERE r.work_id=w.id AND r.state='intent')
          AND NOT EXISTS(SELECT 1 FROM agent_vision_attempts a LEFT JOIN agent_provider_receipts r ON r.request_id=a.request_id
            WHERE a.work_id=w.id AND a.job_id=w.job_id AND a.stage=w.stage AND a.request_id IS NOT ?5
             AND (a.state IN ('sent','prepared','host_timeout','unconfirmed') OR
-             r.status IN ('checking','retrieving','pending','lost','invalid','stale','stopped','partial') OR
+             r.status IN ('checking','retrieving','pending','lost','invalid','stale','stopped','partial','declined') OR
              (r.status='retry' AND r.due>unixepoch())))
          AND (?5 IS NULL OR EXISTS(SELECT 1 FROM agent_vision_attempts a JOIN agent_provider_receipts r ON r.request_id=a.request_id
             WHERE a.request_id=?5 AND a.work_id=w.id AND a.job_id=w.job_id AND a.stage=w.stage AND r.status='retrieving'
@@ -256,6 +271,15 @@ fn acquire(
             .flatten()
             .filter_map(Value::as_str)
         {
+            if stage == "annotation" {
+                let locked:bool=storage(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM annotation_locks WHERE media_id=?1 AND locked=1 AND
+                      (field=?2 OR (?2='regions' AND field NOT IN ('aesthetic','tags','caption'))))",
+                     params![media,out],|r|r.get(0)))?;
+                if locked {
+                    continue;
+                }
+            }
             if stage == "annotation" && out != "regions" {
                 let reviewed:bool=storage(tx.query_row("SELECT EXISTS(SELECT 1 FROM text_artifacts WHERE media_id=?1 AND is_current=1 AND kind=?2 AND reviewed=1)",params![media,out],|r|r.get(0)))?;
                 if reviewed || (!correct && jobs::output_complete(repo, &m, out)?) {
@@ -267,6 +291,17 @@ fn acquire(
         if stage == "annotation" && outputs.is_empty() {
             continue;
         }
+        let proposal = if stage == "crop" {
+            let saved: Option<String> = storage(tx.query_row(
+                "SELECT json_extract(a.outcome,'$.proposal') FROM agent_vision_attempts a JOIN agent_provider_receipts r
+                 ON r.request_id=a.request_id WHERE a.job_id=?1 AND a.work_id=?2 AND a.stage='crop' AND r.sha=?3
+                   AND r.revision=?4 AND r.locks=?5 AND r.policy_revision=?6 AND r.binding=?7 AND r.status='proposed'
+                 ORDER BY a.generation DESC LIMIT 1",
+                params![job,id,sha,revision,guard,s.revision,p.binding],|r|r.get(0)).optional())?;
+            saved.map(|raw|storage(serde_json::from_str(&raw))).transpose()?
+        } else {
+            None
+        };
         let item = json!({"work_id":id,"job_id":job,"media_id":media,"expected_sha256":sha,"stage":stage,"generation":generation+1});
         candidate = Some(Lease {
             job,
@@ -276,6 +311,7 @@ fn acquire(
             locks: guard,
             policy_revision: s.revision,
             outputs: json!(outputs),
+            proposal,
         });
         break;
     }
@@ -297,7 +333,7 @@ pub(super) fn accept(
     id: &str,
     mut payload: Value,
 ) -> Result<&'static str> {
-    let repo = service.scoped_recipe_connection(true)?;
+    let repo = service.scoped_recipe_connection(false)?;
     let s = read(&repo, l.job)?;
     if !l.authorized(&repo.connection, &s)? || !l.fresh(&repo)? {
         return Ok("stale");
@@ -360,21 +396,17 @@ pub(super) fn accept(
         }
     }
     if l.stage == "crop" {
-        if !payload["composition"]["protected_regions"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty())
-        {
+        let Some(proposal) = &l.proposal else {
+            return super::crop::propose(service, &repo, l, id, payload);
+        };
+        if payload["improved"] != true {
+            return Ok("declined");
+        }
+        let Some(reason) = payload["reason"].as_str().filter(|s| !s.trim().is_empty()) else {
             return Ok("invalid");
-        }
-        let preview = l.submit(service, "work_preview", "", payload.clone());
-        if preview.is_error || !preview.metadata["preview_sha256"].is_string() {
-            return Ok("invalid");
-        }
-        if !l.authorized(&repo.connection, &read(&repo, l.job)?)? || !l.fresh(&repo)? {
-            return Ok("stale");
-        }
-        payload.as_object_mut().unwrap().remove("composition");
-        payload["preview_sha256"] = preview.metadata["preview_sha256"].clone();
+        };
+        payload = json!({"model":p.model,"reason":reason,"ratio":proposal["ratio"],
+                         "bbox_1000_xyxy":proposal["bbox_1000_xyxy"],"preview_sha256":proposal["preview_sha256"]});
         op = "work_apply";
     }
     let reply = l.submit(service, op, id, payload);
@@ -400,7 +432,7 @@ pub(super) fn recover(
         return Ok("stale");
     };
     let view = l.submit(service, "work_view", "", json!({}));
-    let result = if view.is_error {
+    let result = if view.is_error || super::crop::replay(service,p,&l).is_err() {
         Ok("stale")
     } else {
         accept(service, p, &l, id, payload)
@@ -429,7 +461,8 @@ fn run(service: &AgentService, repo: &SqliteCatalog, l: &Lease, p: &Profile) -> 
         l.stage,
         p.binding()
     ]));
-    let call = provider::Call::prepare(service, p, &id, &view, l.operation(), &l.outputs)?;
+    let preview = super::crop::replay(service,p,l)?;
+    let call = provider::Call::prepare(service, p, &id, &view, l.operation(), &l.outputs, preview.as_ref())?;
     let status = ledger::reserve(service, l, p, &id, &view)?;
     if status != budget::Dispatch::Ready {
         let note = match status {

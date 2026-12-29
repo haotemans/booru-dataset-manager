@@ -26,6 +26,9 @@ impl Receipt {
             "retrieving" => "核验成图与版本",
             "lost" => "已扣费，结果丢失",
             "saved" => "已保存",
+            "proposed" => "待对比裁剪预览",
+            "declined" => "裁剪未通过，保留当前构图",
+            "reapproved" => "已同意重新调用",
             "stale" => "版本已变更，未写入",
             "invalid" => "结果需复核",
             "retry" => "未执行，等待重试",
@@ -77,7 +80,7 @@ pub(super) fn reserve(
             .transaction_with_behavior(TransactionBehavior::Immediate),
     )?;
     let s = state(&tx, l.job)?;
-    if !l.authorized(&tx, &s)?
+    if s.revision != l.policy_revision || !l.authorized(&tx, &s)?
         || provider::resolve(&service.settings.project_root, &p.id, &p.binding())? != *p
     {
         return Err(fail(
@@ -199,17 +202,18 @@ pub(super) fn finish(
     let expected = if lease.is_some() { "sent" } else { "checking" };
     let row=storage(tx.query_row(
         "SELECT a.work_id,a.stage,json_extract(a.outcome,'$.usage.cost_microusd'),
-         EXISTS(SELECT 1 FROM agent_receipts r WHERE r.work_id=a.work_id AND r.request_id=a.request_id AND r.state='complete')
+         EXISTS(SELECT 1 FROM agent_receipts r WHERE r.work_id=a.work_id AND r.request_id=a.request_id AND r.state='complete'),
+         json_extract(a.outcome,'$.proposal') IS NOT NULL
          FROM agent_vision_attempts a JOIN agent_provider_receipts p ON p.request_id=a.request_id
          WHERE a.request_id=?1 AND a.job_id=?2 AND p.binding=?3 AND p.status=?4",
-        params![id,job,p.binding(),expected],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<u32>>(2)?,r.get::<_,bool>(3)?))).optional())?;
-    let Some((work, stage, prior, already_saved)) = row else {
+        params![id,job,p.binding(),expected],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<u32>>(2)?,r.get::<_,bool>(3)?,r.get::<_,bool>(4)?))).optional())?;
+    let Some((work, stage, prior, already_saved, proposed)) = row else {
         return Ok(());
     };
     let now = jobs::now();
     let cost = answer.cost.or(prior);
     if answer.not_executed {
-        if already_saved || prior.is_some() {
+        if already_saved || proposed || prior.is_some() {
             drop(tx);
             return pending(service, id, false);
         }
@@ -236,7 +240,7 @@ pub(super) fn finish(
             return pending(service, id, false);
         }
         storage(tx.execute(
-            "UPDATE agent_vision_attempts SET state='settled',outcome=?2 WHERE request_id=?1",
+            "UPDATE agent_vision_attempts SET state='settled',outcome=json_patch(coalesce(outcome,'{}'),?2) WHERE request_id=?1",
             params![id,json!({"usage":{"cost_microusd":paid},"source":if lease.is_some(){"response"}else{"lookup"}}).to_string()]))?;
     }
     if answer.payload.is_none() && cost.is_none() {
@@ -247,6 +251,8 @@ pub(super) fn finish(
     storage(tx.commit())?;
     let status = if already_saved {
         "saved"
+    } else if proposed {
+        "proposed"
     } else if let Some(payload) = answer.payload {
         if let Some(l) = lease {
             runner::accept(service, p, l, id, payload).unwrap_or("stale")
@@ -264,7 +270,7 @@ pub(super) fn finish(
             .transaction_with_behavior(TransactionBehavior::Immediate),
     )?;
     let journal = match status {
-        "saved" => "accepted",
+        "saved" | "proposed" => "accepted",
         "partial" => "partial",
         "lost" => "charged_lost",
         _ => "rejected",

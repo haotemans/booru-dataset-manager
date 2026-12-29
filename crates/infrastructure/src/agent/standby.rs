@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
 
+mod crop;
 mod ledger;
 mod provider;
 mod runner;
@@ -23,6 +24,37 @@ mod tests;
 
 pub(super) const OWNER: &str = "bdm-standby";
 type Result<T> = std::result::Result<T, IngestError>;
+
+/// A new MCP connection stays passive. Only an explicit grant or delegation
+/// starts polling that batch. Neither a status query nor a reconnect starts work.
+pub(super) fn mcp_worker(service: &AgentService) -> Option<std::sync::mpsc::Sender<i64>> {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    if !service.settings.writes {
+        return None;
+    }
+    let (send, jobs) = channel();
+    let svc = service.clone();
+    std::thread::Builder::new()
+        .name("bdm-standby-mcp".into())
+        .spawn(move || {
+            let mut active = std::collections::BTreeSet::new();
+            loop {
+                match jobs.recv_timeout(std::time::Duration::from_secs(3)) {
+                    Ok(job) => {
+                        active.insert(job);
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        for &job in &active {
+                            let _ = runner::step(&svc, Some(job));
+                        }
+                    }
+                }
+            }
+        })
+        .ok()?;
+    Some(send)
+}
 
 fn fail(key: &'static str, msg: &'static str) -> IngestError {
     super::contract::feedback(key, msg, None)
@@ -321,7 +353,7 @@ pub fn change(repo: &mut SqliteCatalog, root: &Path, c: &Command) -> Result<()> 
         Action::RetryLost => {
             let id = c.request_id.as_deref().unwrap_or("");
             if run!="running" || !owned || !matches!(current.phase.as_str(),"standby"|"cooperate") ||
-                storage(tx.execute("UPDATE agent_provider_receipts SET status='retry',due=0,updated=?3 WHERE request_id=?1 AND status='lost' AND EXISTS(
+                storage(tx.execute("UPDATE agent_provider_receipts SET status='reapproved',due=0,updated=?3 WHERE request_id=?1 AND status='lost' AND EXISTS(
               SELECT 1 FROM agent_vision_attempts a JOIN agent_work w ON w.id=a.work_id
               WHERE a.request_id=?1 AND a.job_id=?2 AND w.job_id=a.job_id AND w.stage=a.stage
               AND w.sha=agent_provider_receipts.sha AND w.revision=agent_provider_receipts.revision)",
@@ -345,7 +377,8 @@ pub fn change(repo: &mut SqliteCatalog, root: &Path, c: &Command) -> Result<()> 
                     "disconnected",
                     jobs::now() + i64::from(p.delay_seconds),
                 ),
-                Action::Return if current.phase != "agent" => ("to_agent", "returned", 0),
+                Action::Return if current.phase == "waiting" => ("agent", "returned", 0),
+                Action::Return if matches!(current.phase.as_str(),"standby"|"cooperate"|"to_standby") => ("to_agent", "returned", 0),
                 Action::Cooperate if current.phase == "standby" && (p.annotate || p.correct) => {
                     ("to_cooperate", "cooperate", 0)
                 }
@@ -396,9 +429,9 @@ fn settle(tx: &Transaction<'_>, job: i64) -> Result<()> {
     // in this transaction. Late results cannot cross the generation boundary.
     storage(tx.execute("UPDATE agent_work SET lease=NULL,owner=NULL,expires=0,generation=generation+1,viewed=NULL,preview=NULL
        WHERE job_id=?1 AND busy=0 AND lease IS NOT NULL AND NOT EXISTS(
-         SELECT 1 FROM agent_vision_attempts a WHERE a.job_id=agent_work.job_id
+         SELECT 1 FROM agent_vision_attempts a LEFT JOIN agent_provider_receipts p ON p.request_id=a.request_id WHERE a.job_id=agent_work.job_id
          AND a.work_id=agent_work.id AND a.generation=agent_work.generation
-         AND a.state IN ('prepared','sent') AND agent_work.expires>?2)",params![job,jobs::now()]))?;
+         AND (a.state IN ('prepared','sent') OR p.status='retrieving') AND agent_work.expires>?2)",params![job,jobs::now()]))?;
     let drained:bool=storage(tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM agent_work WHERE job_id=?1 AND (busy=1 OR lease IS NOT NULL))",[job],|r|r.get(0)))?;
     if drained {
         transition(tx, job, target, &s.cause, 0)?;

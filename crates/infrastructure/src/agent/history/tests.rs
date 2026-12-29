@@ -212,3 +212,39 @@ fn hundred_images_count_only_real_changes_and_preserve_eight_conflicts() {
         assert!(after.current[&Field::Caption].is_null());
     }
 }
+
+#[test]
+fn cannot_bind_displaced_regions_or_style_to_new_pixels() {
+    let (mut f, _, m) = fixture();
+    let repo = &mut f.repo;
+    install_style_terms(repo);
+    let mut old = bundle(&m, "previous");
+    old.image_sha256 = Some("a".repeat(64));
+    repo.save_annotation_details(m.id, &old).unwrap();
+    repo.annotation_source = Source::job(701,"Agent",true);
+    repo.save_annotation_details(m.id,&bundle(&m,"updated")).unwrap();
+    let p = preview(repo, Target::Batch(701),pick(&[Field::Style])).unwrap();
+    assert_eq!(p.counts(),(0,1,0));
+    assert_eq!(apply(repo,&p,&BTreeSet::new()).unwrap().fields,0);
+    assert_eq!(timeline(repo,m.id).unwrap().current[&Field::Style]["description"],"Smooth updated shading.");
+}
+
+#[test]
+fn undo_single_text_field_from_a_batch_restores_only_the_selected_sidecar() {
+    let (mut f, _, m) = fixture();
+    let repo = &mut f.repo;
+    let original_tags = timeline(repo,m.id).unwrap().current[&Field::Tags].clone();
+    repo.annotation_source=Source::job(702,"Agent",true);
+    repo.write_ai_artifact(&m, "caption", "Caption.", "test").unwrap();
+    repo.write_ai_artifact(&m, "tags", "flat color", "test").unwrap();
+    let plan=preview(repo,Target::Batch(702),pick(&[Field::Tags,Field::Caption])).unwrap();
+    let r=apply(repo,&plan,&BTreeSet::new()).unwrap();
+    assert_eq!(r.fields,2);
+    assert!(!m.path.with_extension("txt").exists());
+    let mut scope = pick(&[Field::Caption]);
+    scope.media=Some([m.id].into());
+    let undo=preview(repo,Target::Undo(r.operation),scope).unwrap();
+    assert_eq!(apply(repo,&undo,&BTreeSet::new()).unwrap().fields,1);
+    assert_eq!(std::fs::read_to_string(m.path.with_extension("txt")).unwrap(),"Caption.");
+    assert_eq!(timeline(repo,m.id).unwrap().current[&Field::Tags], original_tags);
+}

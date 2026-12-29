@@ -36,6 +36,7 @@ impl BdmApp {
         let installed = existing.is_some();
         let mut profile = existing.unwrap_or_else(|| Profile {
             timeout_seconds: (api.request.timeout_seconds as u32).clamp(5, 300),
+            registration: crate::model::new_profile_id(),
             ..Default::default()
         });
         profile.id = api.id.clone();

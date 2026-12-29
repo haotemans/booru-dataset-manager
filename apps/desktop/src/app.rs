@@ -616,6 +616,8 @@ impl BdmApp {
             self.navigate(Page::Artist);
         }
         let board = std::env::args().any(|arg| arg == "--capture-agent-board");
+        let details=board && std::env::args().any(|arg|arg=="--capture-task-details");
+        let board_views=["agent-board","agent-review","standby","receipts","rollback"];
         if board && self.capture_step == 0 && self.capture_frames == 0 {
             self.library = crate::model::Library::demo();
             self.capture_board();
@@ -792,6 +794,8 @@ impl BdmApp {
                 7
             } else if modelscope_upload || collections {
                 3
+            } else if details{
+                board_views.len()
             } else if board || download_queries {
                 2
             } else if groups || task_status || source_settings || training_crop {
@@ -896,11 +900,7 @@ impl BdmApp {
                             } else if groups {
                                 "group-review"
                             } else if board {
-                                if self.capture_step == 0 {
-                                    "agent-board"
-                                } else {
-                                    "agent-review"
-                                }
+                                board_views[self.capture_step]
                             } else if download_history {
                                 "download-history"
                             } else if training_crop {
@@ -947,11 +947,7 @@ impl BdmApp {
                     let screen = ctx.screen_rect();
                     let monitor = ctx
                         .input(|input| input.viewport().monitor_size.map(|size| [size.x, size.y]));
-                    let name = if self.capture_step == 0 {
-                        "agent-board.png"
-                    } else {
-                        "agent-review.png"
-                    };
+                    let name = format!("{}.png",board_views[self.capture_step]);
                     crate::diagnostics::event(format!(
                         "gui_capture_geometry={}",
                         serde_json::json!({
@@ -1001,7 +997,11 @@ impl BdmApp {
                     continue;
                 }
                 if board {
-                    self.capture_review_filter();
+                    if details && self.capture_step >= 2 {
+                        self.capture_batch_details(ctx,self.capture_step);
+                    }else{
+                        self.capture_review_filter();
+                    }
                     continue;
                 }
                 if modelscope_upload {

@@ -37,6 +37,7 @@ pub struct ReviewState {
     pub(crate) sidebar: bool,
     pub(crate) show_annotation_boxes: bool,
     region_editor: Option<training::editor::Editor>,
+    history: Option<crate::agent_board::ReviewHistory>,
     canvas_id: Option<usize>,
     pub(crate) view: CanvasView,
     pub(crate) redownload: Option<(usize, Receiver<Result<StoredMedia, String>>)>,
@@ -91,6 +92,7 @@ impl Default for ReviewState {
             sidebar: false,
             show_annotation_boxes: false,
             region_editor: None,
+            history: None,
             canvas_id: None,
             view: CanvasView::default(),
             redownload: None,
@@ -306,6 +308,12 @@ impl BdmApp {
     }
 
     pub(crate) fn show_media_review(&mut self, ctx: &egui::Context, id: usize) -> bool {
+        if let Some(mut history)=self.media_review.history.take(){
+            if history.show(self,ctx,id){
+                self.media_review.history=Some(history);
+            }
+            return false;
+        }
         if !self.can_display(id) {
             let mut close = false;
             egui::Area::new("hidden_review".into())
@@ -830,6 +838,13 @@ impl BdmApp {
                     .on_hover_text(
                         "人物、文字、水印、贴纸等区域；仅显示与当前图片哈希一致的标注，不修改图片像素。",
                     );
+                if !self.demo && !self.is_capture() &&
+                    ui.add_enabled(!busy&&!self.image_editor.visible&&!self.image_editor.has_draft(id),egui::Button::new("标注历史与回退"))
+                        .on_disabled_hover_text("请先处理当前图片编辑草稿。").clicked(){
+                    self.media_review.history=crate::agent_board::ReviewHistory::open(self,ui.ctx(),id);
+                    if self.media_review.history.is_none(){self.form_error="无法确认当前图库，请刷新。".into();}
+                    ui.close_menu();
+                }
                 ui.label(
                     RichText::new("← → 切图 · 滚轮缩放 · 双击适应")
                         .size(11.0)

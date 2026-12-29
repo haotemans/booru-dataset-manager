@@ -1,5 +1,5 @@
 use super::{label, reason_key, BdmApp, Item};
-use crate::theme::{ACCENT, AMBER, DANGER, INK, MUTED};
+use crate::theme::{StatusTone, ACCENT, AMBER, DANGER, MUTED};
 use eframe::egui::{self, vec2, RichText};
 use std::collections::BTreeMap;
 
@@ -175,116 +175,123 @@ impl Records {
                         }
                     },
                 );
-                ui.separator();
             }
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 3.0;
-                ui.spacing_mut().interact_size.y = 26.0;
-                ui.spacing_mut().button_padding.y = 3.0;
-                for item in rows {
-                    let id = item.id;
-                    let selected = self.expanded == Some(id);
-                    let checkpoint = item.checkpoint.as_ref();
-                    let human = checkpoint.filter(|m| m.actor == "human");
-                    let agent = checkpoint.filter(|m| m.actor != "human");
-                    let status = label(reason_key(item));
-                    let color = if item.review() {
-                        AMBER
-                    } else if item.active {
-                        ACCENT
-                    } else {
-                        INK
-                    };
-                    ui.push_id(id, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            let arrow = if selected { "−" } else { "›" };
-                            if ui
-                                .selectable_label(selected, arrow)
-                                .on_hover_text("查看处理摘要")
-                                .clicked()
-                            {
-                                self.expanded = (!selected).then_some(id);
-                            }
-                            if ui
-                                .selectable_label(preview == Some(id), format!("#{id}"))
-                                .clicked()
-                            {
-                                if self.preview && !item.changed && app.can_display(id) {
-                                    self.locked = Some(id);
-                                } else {
+                if rows.is_empty() {
+                    return;
+                }
+                super::panel().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.spacing_mut().interact_size.y = 26.0;
+                    ui.spacing_mut().button_padding.y = 3.0;
+                    for (i, item) in rows.iter().enumerate() {
+                        if i > 0 {
+                            ui.add(egui::Separator::default().spacing(4.0));
+                        }
+                        let id = item.id;
+                        let selected = self.expanded == Some(id);
+                        let checkpoint = item.checkpoint.as_ref();
+                        let human = checkpoint.filter(|m| m.actor == "human");
+                        let agent = checkpoint.filter(|m| m.actor != "human");
+                        let status = label(reason_key(item));
+                        let tone = if item.review() {
+                            StatusTone::Attention
+                        } else if item.active {
+                            StatusTone::Active
+                        } else if item.stage == "completed" {
+                            StatusTone::Success
+                        } else {
+                            StatusTone::Quiet
+                        };
+                        ui.push_id(id, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let arrow = if selected { "−" } else { "›" };
+                                if ui
+                                    .selectable_label(selected, arrow)
+                                    .on_hover_text("查看处理摘要")
+                                    .clicked()
+                                {
                                     self.expanded = (!selected).then_some(id);
                                 }
-                            }
-                            ui.colored_label(color, status);
-                            if let Some(score) = item.score {
-                                ui.colored_label(INK, format!("{score:.1}"))
-                                    .on_hover_text("美学评分 / 10");
-                            }
-                            if item.writing {
-                                ui.colored_label(ACCENT, "正在保存");
-                            } else if item.active {
-                                ui.colored_label(MUTED, "处理中");
-                            }
-                            if let Some(mark) = human {
-                                let stage = label(&mark.stage);
-                                ui.colored_label(MUTED, format!("已登记：人工 · {stage}"));
-                            }
-                            if let Some(reason) = &item.review_reason {
-                                ui.add(
-                                    egui::Label::new(RichText::new(reason).color(AMBER)).truncate(),
-                                )
-                                .on_hover_text(reason);
-                            }
-                        });
-                        if selected {
-                            ui.indent("detail", |ui| {
-                                if let Some(mark) = agent {
-                                    let stage = label(&mark.stage);
-                                    let actor = if mark.actor == "standby" {
-                                        "备用模型"
+                                if ui
+                                    .selectable_label(preview == Some(id), format!("#{id}"))
+                                    .clicked()
+                                {
+                                    if self.preview && !item.changed && app.can_display(id) {
+                                        self.locked = Some(id);
                                     } else {
-                                        "Agent"
-                                    };
-                                    ui.label(format!("最近已保存 · {actor} · {stage}"));
+                                        self.expanded = (!selected).then_some(id);
+                                    }
                                 }
-                                if item.cached {
-                                    ui.colored_label(MUTED, "已复用原结果");
+                                super::detail::chip(ui, status, tone);
+                                if let Some(score) = item.score {
+                                    ui.colored_label(MUTED, format!("美学  {score:.1}"))
+                                        .on_hover_text("美学评分 / 10");
+                                }
+                                if item.writing {
+                                    ui.colored_label(ACCENT, "正在保存");
+                                }
+                                if let Some(mark) = human {
+                                    let stage = label(&mark.stage);
+                                    ui.colored_label(MUTED, format!("已登记：人工 · {stage}"));
                                 }
                                 if let Some(reason) = &item.review_reason {
-                                    ui.label(reason);
+                                    ui.add(
+                                        egui::Label::new(RichText::new(reason).color(AMBER)).truncate(),
+                                    )
+                                    .on_hover_text(reason);
                                 }
-                                if item.changed || !app.can_display(id) {
-                                    ui.weak("当前图片已变更或不可见");
-                                    return;
-                                }
-                                ui.horizontal_wrapped(|ui| {
-                                    if item.work_id.is_some()
-                                        && !app.demo
-                                        && !app.is_capture()
-                                        && ui.button("标注历史").clicked()
-                                    {
-                                        self.history = Some(id);
-                                    }
-                                    if ui.button("锁定预览").clicked() {
-                                        self.preview = true;
-                                        self.locked = Some(id);
-                                    }
-                                    if !item.active
-                                        && !item.writing
-                                        && (item.review() || item.stage == "completed")
-                                        && !app.demo
-                                        && !app.is_capture()
-                                        && ui.button("图片工作台").clicked()
-                                    {
-                                        open = Some(id);
-                                    }
-                                });
                             });
-                        }
-                        ui.add(egui::Separator::default().spacing(5.0));
-                    });
-                }
+                            if selected {
+                                ui.indent("detail", |ui| {
+                                    if let Some(mark) = agent {
+                                        let stage = label(&mark.stage);
+                                        let actor = if mark.actor == "standby" {
+                                            "备用模型"
+                                        } else {
+                                            "Agent"
+                                        };
+                                        ui.label(format!("最近已保存 · {actor} · {stage}"));
+                                    }
+                                    if item.cached {
+                                        ui.colored_label(MUTED, "已复用原结果");
+                                    }
+                                    if let Some(reason) = &item.review_reason {
+                                        ui.label(reason);
+                                    }
+                                    if item.changed || !app.can_display(id) {
+                                        ui.weak("当前图片已变更或不可见");
+                                        return;
+                                    }
+                                    ui.horizontal_wrapped(|ui| {
+                                        if item.work_id.is_some()
+                                            && !app.demo
+                                            && !app.is_capture()
+                                            && ui.button("标注历史").clicked()
+                                        {
+                                            self.history = Some(id);
+                                        }
+                                        if ui.button("锁定预览").clicked() {
+                                            self.preview = true;
+                                            self.locked = Some(id);
+                                        }
+                                        if !item.active
+                                            && !item.writing
+                                            && (item.review() || item.stage == "completed")
+                                            && !app.demo
+                                            && !app.is_capture()
+                                            && ui.button("图片工作台").clicked()
+                                        {
+                                            open = Some(id);
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                    }
+                });
             });
         });
         open

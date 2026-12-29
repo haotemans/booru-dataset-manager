@@ -129,16 +129,11 @@ fn agent_task_row(ui: &mut Ui, row: &TaskSummary, title: &str, pending: bool) ->
         } else if row.total > 0 {
             let count = format!("{} / {}", row.completed, row.total);
             let tip = format!("处理中 {} 张，需检查 {} 张", row.active, row.review);
-            ui.colored_label(INK, count).on_hover_text(tip);
+            ui.colored_label(INK, count).on_hover_text(&tip);
             let free = ui.available_rect_before_wrap().width();
             if batch.live() && row.completed > 0 && free > 60.0 {
                 let ratio = row.completed as f32 / row.total as f32;
-                ui.add(
-                    egui::ProgressBar::new(ratio)
-                        .desired_height(5.0)
-                        .desired_width(free.min(180.0))
-                        .fill(ACCENT),
-                );
+                task_progress(ui, free.min(248.0), ratio).on_hover_text(tip);
             }
         } else if batch.key > 0 {
             ui.colored_label(
@@ -186,7 +181,6 @@ fn agent_task_row(ui: &mut Ui, row: &TaskSummary, title: &str, pending: bool) ->
         })
         .inner
     };
-    ui.add(egui::Separator::default().spacing(5.0));
     open || clicked
 }
 
@@ -541,20 +535,36 @@ impl BdmApp {
                     continue;
                 }
             }
-            for (row, title) in group {
-                let batch = &row.batch;
-                let clicked = ui
-                    .push_id(batch.key, |ui| {
-                        ui.add_enabled_ui(index.error.is_none(), |ui| {
-                            agent_task_row(ui, row, &title, tab == 1)
-                        })
-                        .inner
-                    })
-                    .inner;
-                if clicked {
-                    open = Some(batch.key);
+            card().inner_margin(vec2(14.0, 10.0)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                if ui.available_width() >= 590.0 {
+                    let width = ui.available_width();
+                    let first = (width * 0.32).min(420.0);
+                    let (rect, _) = ui.allocate_exact_size(vec2(width, 22.0), Sense::hover());
+                    for (x, text) in [(0.0,"任务"),(first+8.0,"执行方"),(first+84.0,"进度"),(width-180.0,"状态")] {
+                        ui.painter().text(rect.left_center()+vec2(x,0.0), egui::Align2::LEFT_CENTER, text, medium(12.0), MUTED);
+                    }
+                    ui.add(egui::Separator::default().spacing(4.0));
                 }
-            }
+                for (i, (row, title)) in group.into_iter().enumerate() {
+                    if i != 0 {
+                        ui.add(egui::Separator::default().spacing(4.0));
+                    }
+                    let batch = &row.batch;
+                    let clicked = ui
+                        .push_id(batch.key, |ui| {
+                            ui.add_enabled_ui(index.error.is_none(), |ui| {
+                                agent_task_row(ui, row, &title, tab == 1)
+                            })
+                            .inner
+                        })
+                        .inner;
+                    if clicked {
+                        open = Some(batch.key);
+                    }
+                }
+            });
         }
         if let Some(key) = open {
             self.open_agent_batch(key);
@@ -564,7 +574,7 @@ impl BdmApp {
 
     pub(super) fn tasks_page(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
-            if ui.button("‹ 总览").clicked() {
+            if icon_button(ui, "back", "返回总览", false).clicked() {
                 self.surface.show_tasks = false;
             }
             ui.heading("任务中心");
@@ -610,6 +620,7 @@ impl BdmApp {
             ui.add(
                 egui::TextEdit::singleline(&mut self.surface.task_query)
                     .hint_text("搜索任务、画师或角色")
+                    .margin(egui::vec2(9.0, 8.0))
                     .desired_width(180.),
             );
             if filtered && ui.small_button("重置").clicked() {

@@ -88,6 +88,7 @@ pub const POLICY: &str = include_str!("policy.txt");
 pub struct AgentServer {
     service: AgentService,
     delegated: standby::Session,
+    standby_jobs: Option<std::sync::mpsc::Sender<i64>>,
     tool_router: ToolRouter<Self>,
     admission: admission::Admission,
 }
@@ -114,12 +115,20 @@ impl AgentServer {
         };
         let service = self.service.clone();
         let delegated = self.delegated.clone();
+        let standby_jobs = self.standby_jobs.clone();
         match tokio::task::spawn_blocking(move || {
             // Dropping the caller future must not return capacity while
             // the blocking worker still owns the underlying operation.
             let _permit = permit;
+            let start = operation == "job_standby" && input["confirm"] == true
+                && matches!(input["action"].as_str(),Some("configure"|"handoff"|"quota"|"disconnected"|"cooperate"|"retry_lost"));
             let reply = service.execute(&operation, input);
-            if !reply.is_error {
+            if !reply.is_error && start {
+                if let (Some(worker), Some(job)) = (standby_jobs, reply.metadata["job_id"].as_i64()) {
+                    let _ = worker.send(job);
+                }
+            }
+            if !reply.is_error && matches!(operation.as_str(), "work_claim" | "work_next" | "work_finish") {
                 delegated.observe(&reply.metadata);
             }
             mcp_reply(reply)
@@ -165,6 +174,7 @@ impl AgentServer {
             )?,
             tool_router: Self::tool_router(),
             delegated: standby::Session::default(),
+            standby_jobs: None,
             admission: admission::Admission::new(resources),
         })
     }
@@ -304,7 +314,7 @@ impl AgentServer {
             .await
     }
     #[tool(
-        description = "Plan, submit, inspect or control durable jobs. Each operation has its exact typed input in this schema. Read policy; Choose media_ids, collection_id or one exact collection tag, never combined. For local bucketing only, choose a whole virtual dataset by exact ID/revision and confirm the inspected plan SHA. Resume requested outputs only by default. jobs_tick can advance only one selected job_id."
+        description = "Plan, submit, inspect or control durable jobs. Choose media_ids, collection_id or one exact collection tag, never combined. For local bucketing, choose a whole virtual dataset by exact ID/revision and confirm the inspected plan SHA. Resume only requested outputs. jobs_tick advances one job_id. job_standby action show reads the batch grant, limits and receipts. Configure, transfer or retry a lost paid result only with explicit user permission. Use check with the original request_id for billing uncertainty, never resubmit inference to check."
     )]
     async fn bdm_job(&self, Parameters(args): Parameters<JobRequest>) -> CallToolResult {
         let request = json!(args);
@@ -701,10 +711,11 @@ pub fn serve_stdio(
     writes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let resources = bdm_config::AgentResources::from_environment()?;
-    let server =
+    let mut server =
         AgentServer::open_with_resources(catalog, project_root, library_root, writes, resources)?;
     let delegated = server.delegated.clone();
     let service = server.service.clone();
+    server.standby_jobs = standby::mcp_worker(&service);
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?

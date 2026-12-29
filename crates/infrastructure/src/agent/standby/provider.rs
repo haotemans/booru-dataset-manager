@@ -19,6 +19,8 @@ use std::{
 #[serde(default, deny_unknown_fields)]
 pub struct Profile {
     pub id: String,
+    /// A fresh registration cannot silently reactivate an old batch grant.
+    pub registration: String,
     pub name: String,
     pub endpoint: String,
     pub model: String,
@@ -34,6 +36,7 @@ impl Default for Profile {
     fn default() -> Self {
         Self {
             id: String::new(),
+            registration: String::new(),
             name: String::new(),
             endpoint: String::new(),
             model: String::new(),
@@ -75,6 +78,7 @@ impl Profile {
     pub fn validate(&self) -> Result<()> {
         let endpoint = Url::parse(&self.endpoint).map_err(|_| invalid())?;
         if !valid_id(&self.id)
+            || (!self.registration.is_empty() && !valid_id(&self.registration))
             || !super::super::vision::identifier(&self.model)
             || self.endpoint.len() > 2048
             || !endpoint.has_host()
@@ -293,12 +297,14 @@ impl Call {
         view: &ServiceReply,
         operation: &str,
         outputs: &Value,
+        preview: Option<&ServiceReply>,
     ) -> Result<Self> {
         let image = view.image.as_ref().ok_or(IngestError::InvalidMedia)?;
-        let schema = service
-            .execute("describe", json!({"operation":operation}))
-            .metadata["payload_schema"]
-            .clone();
+        let schema = if preview.is_some() {
+            json!({"type":"object","required":["improved","reason"],"properties":{"improved":{"type":"boolean"},"reason":{"type":"string"}},"additionalProperties":false})
+        } else {
+            service.execute("describe", json!({"operation":operation})).metadata["payload_schema"].clone()
+        };
         if !schema.is_object() {
             return Err(IngestError::Storage);
         }
@@ -324,9 +330,18 @@ impl Call {
             image.mime_type,
             STANDARD.encode(&*image.bytes)
         );
+        let mut content = vec![json!({"type":"text","text":data.to_string()}),
+            json!({"type":"image_url","image_url":{"url":data_uri}})];
+        let prompt = if let Some(candidate) = preview {
+            let image = candidate.image.as_ref().ok_or(IngestError::InvalidMedia)?;
+            let uri = format!("data:{};base64,{}",image.mime_type,STANDARD.encode(&*image.bytes));
+            content.push(json!({"type":"image_url","image_url":{"url":uri}}));
+            "Compare the full current image (first) with the exact proposed crop (second). Return one JSON object with improved (boolean) and reason (English visual evidence). Only mark improved if the crop clearly improves composition and preserves subjects, poses, expressions, meaningful details and framing. Reject uncertain or harmful crops. Do not change geometry."
+        } else {
+            prompt
+        };
         let request=p.request(id,false)?.json(&json!({"model":p.model,"max_tokens":p.max_tokens,
-          "messages":[{"role":"system","content":prompt},{"role":"user","content":[{"type":"text","text":data.to_string()},
-          {"type":"image_url","image_url":{"url":data_uri}}]}]}));
+          "messages":[{"role":"system","content":prompt},{"role":"user","content":content}]}));
         Ok(Self {
             request,
             id: id.into(),
@@ -362,7 +377,7 @@ pub(super) fn lookup(p: &Profile, id: &str) -> Result<Answer> {
     }
     let paid = cost(&v["cost_microusd"]);
     Ok(match v["status"].as_str() {
-        Some("charged_result") if paid.is_some() => Answer {
+        Some("charged_result") if paid.is_some() && result(&v["result"]).is_some() => Answer {
             cost: paid,
             payload: result(&v["result"]),
             not_executed: false,

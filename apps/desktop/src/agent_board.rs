@@ -28,6 +28,32 @@ pub(crate) use center::{task_name, TaskIndex};
 
 const PAGE_SIZE: usize = 24;
 
+pub(crate) struct ReviewHistory {
+    media:usize,
+    page:detail::Page,
+}
+
+impl ReviewHistory {
+    pub(crate) fn open(app:&BdmApp,ctx:&egui::Context,media:usize)->Option<Self>{
+        let binding=recipe::CatalogBinding::capture(app.catalog.path.as_deref()?)?;
+        let scope=detail::Scope::new(app,0,&binding)?;
+        Some(Self{media,page:history::Pane::open(scope,Some(media as i64),None,ctx)})
+    }
+    pub(crate) fn show(&mut self,app:&mut BdmApp,ctx:&egui::Context,id:usize)->bool{
+        if id!=self.media || !app.can_display(id){return false;}
+        let screen=crate::window_chrome::content_rect(ctx);
+        let mut open=true;
+        egui::Window::new("单图标注历史").id(egui::Id::new("review_history"))
+            .title_bar(false).movable(false).resizable(false)
+            .fixed_pos(screen.min).fixed_size((screen.size()-vec2(40.0,32.0)).max(vec2(120.0,120.0)))
+            .frame(egui::Frame::none().fill(BG).inner_margin(vec2(20.0,16.0)))
+            .show(ctx,|ui|{
+                open=!self.page.show(app,ui);
+            });
+        open
+    }
+}
+
 type BoardRead = Result<(Snapshot, Option<recipe::CatalogBinding>), String>;
 
 #[derive(Default)]
@@ -496,6 +522,17 @@ impl BdmApp {
         }
     }
 
+    pub(crate) fn capture_batch_details(&mut self,ctx:&egui::Context,step:usize){
+        if !self.is_capture(){return;}
+        if let Some(board)=&mut self.board{
+            board.detail=match step{
+                2|3=>Some(delegation::Pane::capture(step==3)),
+                4=>Some(history::Pane::open(detail::Scope::sample(),None,Some((1..=100).collect()),ctx)),
+                _=>None,
+            };
+        }
+    }
+
     pub(crate) fn open_board(&mut self) {
         self.board = Some(Board::default());
     }
@@ -824,7 +861,7 @@ impl BdmApp {
                         ui.colored_label(INK,format!("{n}/{total}")).on_hover_text(details.as_str());
                         let ratio=n as f32/total as f32;
                         let width=ui.available_width().max(1.0);
-                        ui.add(egui::ProgressBar::new(ratio).desired_width(width).desired_height(5.0).fill(ACCENT))
+                        task_progress(ui,width,ratio)
                             .on_hover_text(details.as_str());
                     });
                 }

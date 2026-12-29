@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod restore;
+mod sidecars;
 pub use restore::{apply, preview, Disposition, Plan, Report, Row, Selection, Target};
 #[cfg(test)]
 mod tests;
@@ -132,6 +133,10 @@ pub fn describe(field: Field, value: &Value) -> String {
         .trim()
         .to_owned();
     }
+    if matches!(field, Field::Core | Field::Complement) {
+        let parts = value.as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
+        return parts.join(if field == Field::Core { ", " } else { "\n" });
+    }
     serde_json::to_string_pretty(value).unwrap_or_default()
 }
 
@@ -154,6 +159,7 @@ impl Source {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Snapshot {
     id: i64,
     sha: String,
@@ -251,6 +257,19 @@ impl Snapshot {
             } else {
                 &source.actor
             };
+            // A fresh annotation after a crop may replace an old bundle. Never
+            // attribute the displaced geometry to the new pixels.
+            let origin = if field == Field::Tags {
+                self.details.tags_image_sha256.as_ref()
+            } else {
+                self.details.image_sha256.as_ref()
+            };
+            let old = match origin {
+                Some(hash) if hash != &self.sha && !old.is_null() => {
+                    json!({"previous_pixels":hash,"value":old})
+                }
+                _ => old,
+            };
             storage(db.execute("INSERT INTO annotation_versions(media_id,sha,job,actor,automated,field,previous,saved,operation)
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![self.id,self.sha,source.job,actor,source.automated,field.key(),
                 old.to_string(),value.to_string(),source.operation]))?;
@@ -302,6 +321,7 @@ pub struct Version {
     pub seq: i64,
     pub media: i64,
     pub sha: String,
+    pub previous_pixels: Option<String>,
     pub job: Option<i64>,
     pub actor: String,
     pub automated: bool,
@@ -332,6 +352,11 @@ fn versions(db: &Connection, filter: &str, id: i64) -> Result<Vec<Version>> {
         let parse = |i: usize| -> Result<Value> {
             storage(serde_json::from_str(&storage(r.get::<_, String>(i))?))
         };
+        let mut before = parse(7)?;
+        let previous_pixels = before["previous_pixels"].as_str().map(str::to_owned);
+        if previous_pixels.is_some() {
+            before = before["value"].take();
+        }
         result.push(Version {
             seq: storage(r.get(0))?,
             media: storage(r.get(1))?,
@@ -340,7 +365,8 @@ fn versions(db: &Connection, filter: &str, id: i64) -> Result<Vec<Version>> {
             actor: storage(r.get(4))?,
             automated: storage(r.get(5))?,
             field,
-            before: parse(7)?,
+            previous_pixels,
+            before,
             saved: parse(8)?,
             operation: storage(r.get(9))?,
             at: storage(r.get(10))?,

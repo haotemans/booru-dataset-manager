@@ -35,6 +35,59 @@ permission prompts remain controlled by Antigravity's permission mode.
 
 Protocol v3 adds `bdm_agent` for durable batches, leased work, job controls, operation-schema discovery, download queues, bucket planning and local health checks. Existing configuration above remains valid. The optional `bdm.exe mcp-serve` entry serves the same tools without linking the desktop UI; `bdm.exe --help` documents standalone JSON commands. See [the implemented control-plane contract](../agent-control-plane.md) for exact commands, restart behavior and current limits.
 
+## Optional standby execution and billing
+
+Use the native **API 配置 → 备用模型** editor to register a compatible image model. This saves no batch permission. Store secrets with the API profile, never in the ledger or a prompt. Optional review and crop capabilities are separate. Enter the per-request upper bound in USD. Only a loopback model can declare a zero charge. The provider must honor the quoted maximum for the local preflight budget to bound real charges.
+
+In **任务中心 → 查看 → 更多 → 备用模型接管**, grant only the current job. Annotation and correction are selected initially. Review and crop each need an additional grant on a curation job. A crop proposal and visual comparison are separate budgeted calls. The model must inspect the full current image and the exact regenerated preview before any crop can be applied. Final review still requires permission.
+
+The same settings are available through `bdm_job` and the `bdm.exe job_standby` command. A new MCP connection stays passive. Start with a read-only call and summarize the current owner, paused work, completed steps and unresolved requests. Only change the selected job on explicit instruction. A show request uses this shape.
+
+```json
+{"operation":"job_standby","input":{"job_id":42,"action":"show"}}
+```
+
+For `configure`, pass the current `standby.revision` as `revision`, the current `budget.revision` as `budget_revision`, and copy a model's `id` and `binding` from `profiles`. Amounts are integer millionths of a US dollar. This example allows up to 20 calls and a total of 0.50 USD.
+
+```json
+{
+  "operation":"job_standby",
+  "input":{
+    "job_id":42, "action":"configure", "revision":0, "budget_revision":0,
+    "calls":20, "microusd":500000, "confirm":true,
+    "policy":{
+      "profile":"<id>", "binding":"<binding>",
+      "annotate":true, "correct":true, "review":false, "crop":false,
+      "handoff":true, "quota":true, "disconnect":true, "delay_seconds":300
+    }
+  }
+}
+```
+
+* With the latest revision and explicit confirmation, `handoff` and `quota` start immediate transfer. Report quota exhaustion only when known. `disconnected` starts the configured grace period. Closing an owning MCP session or expiration of the last active external lease can also start it. Status queries and heartbeats alone do not count as resumed work. Manual pause takes priority.
+* `return` hands execution back. `cooperate` leaves review, cropping and final review with the external Agent and delegates eligible annotation work. `disable` revokes the grant. Changes to model identity or privileges require a fresh grant. Previous charges stay with the job. Before handoff finishes, wait for in-flight writes and check unresolved items.
+* The running desktop, daemon and explicitly activated writable MCP host can process authorized work. For a one-shot CLI host, `tick` advances one authorized step. If all hosts are closed, no further requests are sent. Reopening a read-only client does not start a worker.
+* Use `check` with the original `request_id` to look up a receipt. It can settle charges and recover a matching saved result, so the host needs write permission. Only `retry_lost` with the exact lost request ID, current revision and explicit confirmation allows another paid attempt. Each new inference needs its own reservation. Never retry an unresolved request to test billing.
+
+### Provider contract
+
+Use a compatible image chat completions endpoint over HTTPS or a local loopback endpoint. BDM sends `X-BDM-Request-ID` and `Idempotency-Key` with the same request ID. Return an annotation object as JSON text in `choices[0].message.content` and integer `usage.cost_microusd` with the final charge. If the response has a `request_id`, it must match the original. A missing amount stays unresolved even when an otherwise valid result can be saved.
+
+The optional receipt route is relative to the same API base, for example `receipts/{request_id}`. GET accepts only the original `request_id`, a matching `model` if included, and a nonnegative integer `cost_microusd`. The supported status values are listed below.
+
+| Status | Required evidence | Effect |
+| --- | --- | --- |
+| `charged_result` | Final charge and a `result` object containing the annotation or the original completion | Settle once. Reuse only if work, image, authorization, locks and annotation versions match. |
+| `charged_lost` | Final charge and explicit loss of the result | Settle once and wait for manual retry approval. |
+| `not_executed` | Zero cost, no result and explicit non-execution | Release the original reservation. Retry at most twice within authorization and remaining limits. |
+| Unknown, malformed, unavailable or mismatched | Insufficient evidence | Hold the reservation and isolate the request. No automatic inference retry. |
+
+This is a request-level integration. A balance-only API cannot establish whether an individual request ran. Lookups do not estimate the charges of an external Agent's own model. Without a compatible route, review unresolved requests under **任务中心 → 待处理 → 核对请求**.
+
+### Annotation history
+
+Open **图片工作台 → 更多 → 标注历史与回退** for one image or **任务中心 → 查看 → 更多 → 标注回退** for a batch. Select fields, preview the affected images and review the conflicts before confirming. The preview compares the prior, saved and current values. Locks, later manual edits, changed pixels and modified TXT files remain protected. A later verified Agent change requires separate approval. Undo records a new version and rechecks the same protections. The ledger starts with new edits. Legacy changes with no recorded before-value cannot be reconstructed.
+
 ## ModelScope backup and restore in Antigravity
 
 Install the Python dependencies on each machine. The backup MCP server can start on the destination before a local catalog exists. It uses the same `config/modelscope.json` and Windows Credential Manager entries as BDM desktop.

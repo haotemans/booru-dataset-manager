@@ -943,7 +943,7 @@ pub(super) fn claim_query(job: i64) -> String {
          AND (?3 OR NOT EXISTS(SELECT 1 FROM agent_vision_attempts a
             JOIN agent_provider_receipts p ON p.request_id=a.request_id
             WHERE a.job_id=w.job_id AND a.work_id=w.id AND a.stage=w.stage
-            AND (p.status IN ('pending','sent','lost','retrieving','checking','invalid','stale','stopped') OR (p.status='retry' AND p.due>unixepoch()))))
+            AND (p.status IN ('pending','sent','lost','retrieving','checking') OR (p.status='retry' AND p.due>unixepoch()))))
          AND w.lease IS NULL AND {scope}
          AND NOT EXISTS(SELECT 1 FROM desktop_edit_guard g WHERE g.media_id=w.media_id AND g.expires>unixepoch())
          AND (?3 OR o.leases IS NULL OR o.leases < coalesce(json_extract(j.options,'$.vision_agent.max_in_flight'),2147483647))
