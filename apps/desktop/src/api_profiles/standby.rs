@@ -20,15 +20,30 @@ impl BdmApp {
         if !self.is_capture() {
             return;
         }
-        let api=ApiProfile{
-            id:"sample".into(),name:"本机视觉服务".into(),model:"Vision".into(),endpoint:"http://127.0.0.1:8000/v1".into(),
-            concurrency:1,request:bdm_config::AiRequestSettings{send_images:true,..Default::default()},..Default::default()
+        let api = ApiProfile {
+            id: "sample".into(),
+            name: "本机视觉服务".into(),
+            model: "Vision".into(),
+            endpoint: "http://127.0.0.1:8000/v1".into(),
+            concurrency: 1,
+            request: bdm_config::AiRequestSettings {
+                send_images: true,
+                ..Default::default()
+            },
+            ..Default::default()
         };
-        self.api_profiles.standby=Some(Editor{
-            profile:Profile{id:api.id.clone(), no_auth:true, ledger_path:"receipts/{request_id}".into(),..Default::default()},
-            price:"0".into(),installed:false,invalid:None,
+        self.api_profiles.standby = Some(Editor {
+            profile: Profile {
+                id: api.id.clone(),
+                no_auth: true,
+                ledger_path: "receipts/{request_id}".into(),
+                ..Default::default()
+            },
+            price: "0".into(),
+            installed: false,
+            invalid: None,
         });
-        self.prefs.profiles=vec![api];
+        self.prefs.profiles = vec![api];
     }
 
     pub(super) fn forget_standby(id: &str) -> Result<(), String> {

@@ -191,7 +191,7 @@ impl Lease {
                 .transaction_with_behavior(TransactionBehavior::Immediate),
         )?;
         settle(&tx, self.job)?;
-        jobs::handoff::settle(&tx,self.job)?;
+        jobs::handoff::settle(&tx, self.job)?;
         storage(tx.commit())
     }
 }

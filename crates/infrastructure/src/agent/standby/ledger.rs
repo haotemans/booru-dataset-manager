@@ -247,7 +247,9 @@ pub(super) fn finish(
             "UPDATE agent_vision_attempts SET state='settled',outcome=json_patch(coalesce(outcome,'{}'),?2) WHERE request_id=?1",
             params![id,json!({"usage":{"cost_microusd":paid},"source":if lease.is_some(){"response"}else{"lookup"}}).to_string()]))?;
     }
-    if answer.payload.is_none() && (answer.cost.is_none() || (lease.is_some() && !p.ledger_path.is_empty())) {
+    if answer.payload.is_none()
+        && (answer.cost.is_none() || (lease.is_some() && !p.ledger_path.is_empty()))
+    {
         storage(tx.commit())?;
         return pending(service, id, !p.ledger_path.is_empty());
     }

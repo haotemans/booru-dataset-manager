@@ -54,7 +54,9 @@ pub(super) fn allows_work(
                AND ((p.operation='work_annotate' AND ?5='annotate')
                  OR (p.operation='work_assess' AND ?5='assess')
                  OR (p.operation='work_compare' AND ?5='apply')))",
-            params![job,work,generation,id,action], |r|r.get(0)))?;
+            params![job, work, generation, id, action],
+            |r| r.get(0),
+        ))?;
         if standby {
             return Ok(true);
         }

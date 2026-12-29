@@ -1152,10 +1152,20 @@ impl BdmApp {
                 }
                 if verb == "return_agent" {
                     use bdm_infrastructure::agent::standby::{self, Action, Command};
-                    let batch = board.data.batches.iter().find(|b| b.key==id).ok_or("任务已变化")?;
-                    let mut c = Command::new(job.ok_or("缺少任务编号")?, Action::Return, batch.standby.revision);
+                    let batch = board
+                        .data
+                        .batches
+                        .iter()
+                        .find(|b| b.key == id)
+                        .ok_or("任务已变化")?;
+                    let mut c = Command::new(
+                        job.ok_or("缺少任务编号")?,
+                        Action::Return,
+                        batch.standby.revision,
+                    );
                     c.confirm = true;
-                    standby::change(&mut repo, &crate::paths::project_root(), &c).map_err(|_|"执行方已变化，请刷新后重试。")?;
+                    standby::change(&mut repo, &crate::paths::project_root(), &c)
+                        .map_err(|_| "执行方已变化，请刷新后重试。")?;
                     return Ok(false);
                 }
                 let outcome = if let Some(job) = job {

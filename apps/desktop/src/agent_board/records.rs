@@ -215,9 +215,19 @@ impl Records {
                                 {
                                     self.expanded = (!selected).then_some(id);
                                 }
-                                let width = if ui.available_rect_before_wrap().width() > 400.0 {86.0} else {60.0};
+                                let width = if ui.available_rect_before_wrap().width() > 400.0 {
+                                    86.0
+                                } else {
+                                    60.0
+                                };
                                 if ui
-                                    .add_sized([width,26.0],egui::SelectableLabel::new(preview == Some(id), format!("#{id}")))
+                                    .add_sized(
+                                        [width, 26.0],
+                                        egui::SelectableLabel::new(
+                                            preview == Some(id),
+                                            format!("#{id}"),
+                                        ),
+                                    )
                                     .clicked()
                                 {
                                     if self.preview && !item.changed && app.can_display(id) {

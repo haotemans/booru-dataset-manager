@@ -97,12 +97,27 @@ impl Form {
     }
 
     fn summary(&self, c: &Command, data: &Snapshot) -> String {
-        let model=data.profiles.iter().find(|m|m.binding()==self.policy.binding).map_or("", |m| m.model.as_str());
-        let mut caps=Vec::new();
-        if let Some(limit)=c.calls {caps.push(format!("{limit} 次"));}
-        if let Some(limit)=c.microusd {caps.push(format!("共 ${}",usd(limit)));}
-        let limits=if caps.is_empty(){"本地调用不限额".to_owned()}else{format!("本批上限 {}",caps.join(" · "))};
-        format!("仅授权批次 #{} 使用 {model}，{limits}。触发后会发送当前图片和标注所需信息。",c.job_id)
+        let model = data
+            .profiles
+            .iter()
+            .find(|m| m.binding() == self.policy.binding)
+            .map_or("", |m| m.model.as_str());
+        let mut caps = Vec::new();
+        if let Some(limit) = c.calls {
+            caps.push(format!("{limit} 次"));
+        }
+        if let Some(limit) = c.microusd {
+            caps.push(format!("共 ${}", usd(limit)));
+        }
+        let limits = if caps.is_empty() {
+            "本地调用不限额".to_owned()
+        } else {
+            format!("本批上限 {}", caps.join(" · "))
+        };
+        format!(
+            "仅授权批次 #{} 使用 {model}，{limits}。触发后会发送当前图片和标注所需信息。",
+            c.job_id
+        )
     }
 }
 
@@ -378,7 +393,11 @@ fn summary(ui: &mut egui::Ui, b: &Billing) {
             .map(|n| format!(" / {n}"))
             .unwrap_or_default();
         ui.label(format!("调用  {}{calls}", b.attempts));
-        let limit=b.limits.microusd.map(|v|format!(" / ${}",usd(v))).unwrap_or_default();
+        let limit = b
+            .limits
+            .microusd
+            .map(|v| format!(" / ${}", usd(v)))
+            .unwrap_or_default();
         ui.label(format!("已用  ${}{limit}", usd(b.microusd)));
         if b.reserved_microusd > 0 {
             ui.colored_label(MUTED, format!("处理中  ${}", usd(b.reserved_microusd)));
@@ -503,7 +522,10 @@ fn options(ui: &mut egui::Ui, f: &mut Form, data: &Snapshot, curate: bool) -> bo
             }
         });
         if p.crop {
-            ui.colored_label(MUTED, "裁剪提案和双图复核分别计入调用次数，复核通过后才会应用。");
+            ui.colored_label(
+                MUTED,
+                "裁剪提案和双图复核分别计入调用次数，复核通过后才会应用。",
+            );
         }
         ui.add_space(5.0);
         clicked = primary(
@@ -535,7 +557,19 @@ fn ledger(
     let list: Vec<_> = data
         .receipts
         .iter()
-        .filter(|r| *all || matches!(r.status.as_str(), "pending" | "checking" | "lost" | "stale" | "invalid" | "stopped" | "declined" | "partial"))
+        .filter(|r| {
+            *all || matches!(
+                r.status.as_str(),
+                "pending"
+                    | "checking"
+                    | "lost"
+                    | "stale"
+                    | "invalid"
+                    | "stopped"
+                    | "declined"
+                    | "partial"
+            )
+        })
         .collect();
     if list.is_empty() {
         ui.colored_label(
@@ -558,7 +592,9 @@ fn ledger(
                         r.label(),
                         match r.status.as_str() {
                             "saved" | "released" => StatusTone::Success,
-                            "sent" | "checking" | "proposed" | "retrieving" | "reapproved" => StatusTone::Active,
+                            "sent" | "checking" | "proposed" | "retrieving" | "reapproved" => {
+                                StatusTone::Active
+                            }
                             _ => StatusTone::Attention,
                         },
                     );
