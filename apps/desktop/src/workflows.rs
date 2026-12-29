@@ -2387,6 +2387,8 @@ mod tests {
                                     .vertical_scroll_offset(scroll_offset.get())
                                     .show(ui, |ui| app.settings_page(ui));
                                 height.set(settings.content_size.y);
+                            } else if surface == 3 {
+                                app.collections_page(ui);
                             } else {
                                 let start = ui.cursor().top();
                                 app.character_relationships(ui);
@@ -2510,13 +2512,51 @@ mod tests {
                 exclusive_group: String::new(),
                 evidence: "ambiguous".into(),
             });
-            let text = frame(&mut app, 0, Vec::new());
+            assert!(frame(&mut app, 0, Vec::new()).is_empty());
+            assert!(height.get() < 1.0);
+            app.navigate(crate::model::Page::Character);
+            app.library = crate::model::Library::demo();
+            let pending = app.workflows.rules.clone();
+            for label in ["管理 · 1 待确认 ▼", "角色关系"] {
+                for _ in 0..3 {
+                    frame(&mut app, 3, Vec::new());
+                }
+                let labels = frame(&mut app, 3, Vec::new());
+                assert!(!labels.iter().any(|(s, _)| s.contains("pending_base")));
+                assert!(!labels.iter().any(|(s, _)| s.contains("base_0")));
+                assert!(!labels.iter().any(|(s, _)| s == "确认关系"));
+                let pos = labels
+                    .iter()
+                    .find(|(text, _)| text == label)
+                    .map(|(_, pos)| *pos + egui::vec2(14.0, 8.0))
+                    .unwrap_or_else(|| panic!("missing {label} in {labels:?}"));
+                frame(&mut app, 3, vec![egui::Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    frame(
+                        &mut app,
+                        3,
+                        vec![egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        }],
+                    );
+                }
+            }
+            assert!(matches!(
+                app.dialog,
+                Some(crate::app::Dialog::CharacterRelations)
+            ));
+            for _ in 0..3 {
+                frame(&mut app, 2, Vec::new());
+            }
+            let text = frame(&mut app, 2, Vec::new());
             assert!(text.iter().any(|(s, _)| s.contains("pending_base")));
             assert!(text.iter().any(|(s, _)| s == "确认关系"));
-            assert!(!text.iter().any(|(s, _)| s.contains("base_0")));
-            assert!(!text
-                .iter()
-                .any(|(s, _)| s == "处理状态" || s == "自动处理" || s.contains("管理已确认")));
+            assert!(text.iter().any(|(s, _)| s == "拒绝关系"));
+            assert_eq!(app.workflows.rules, pending);
+            assert!(!app.workflow_active());
         }
     }
     #[test]
