@@ -350,6 +350,8 @@ pub enum JobRequest {
     Status(JobStatusArgs),
     #[serde(rename = "job_control")]
     Control(JobControlArgs),
+    #[serde(rename = "job_standby")]
+    Standby(super::standby::Command),
     /// Advance queued work, including explicitly authorized pipeline screening.
     #[serde(rename = "jobs_tick")]
     Tick(JobTickArgs),
@@ -658,6 +660,7 @@ pub const SCHEMA_OPERATIONS: &[&str] = &[
     "jobs_list",
     "job_status",
     "job_control",
+    "job_standby",
     "jobs_tick",
     "download_submit",
     "download_refresh",
@@ -725,6 +728,7 @@ pub fn operation_schema(operation: &str) -> Option<serde_json::Value> {
         "jobs_list" => schema!(JobsListArgs),
         "job_status" => schema!(JobStatusArgs),
         "job_control" => schema!(JobControlArgs),
+        "job_standby" => schema!(super::standby::Command),
         "download_submit" => schema!(DownloadSubmitArgs),
         "download_refresh" => schema!(DownloadRefreshArgs),
         "download_subscription" => schema!(DownloadSubscriptionArgs),

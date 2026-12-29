@@ -79,6 +79,20 @@ impl AgentService {
             repo.connection
                 .transaction_with_behavior(TransactionBehavior::Immediate),
         )?;
+        let decision=Self::reserve_call(&tx,work,header,preparation_ms,ready_wait_ms,approved_retries,"bdm-vision-run")?;
+        storage(tx.commit())?;
+        Ok(decision)
+    }
+
+    pub(in crate::agent) fn reserve_call(
+        tx:&rusqlite::Transaction<'_>,
+        work:&Value,
+        header:&Value,
+        preparation_ms:u64,
+        ready_wait_ms:u64,
+        approved_retries:&[String],
+        owner:&str,
+    )->Result<Dispatch,IngestError>{
         let job = header["job_id"].as_i64().ok_or(IngestError::Storage)?;
         let id = work["work_id"].as_i64().ok_or(IngestError::Storage)?;
         let ctx = &header["vision_context"];
@@ -107,7 +121,7 @@ impl AgentService {
         let quote = header["max_cost_microusd"]
             .as_u64()
             .and_then(|v| u32::try_from(v).ok());
-        let decision = budget::check(&tx, job, quote)?;
+        let decision = budget::check(tx, job, quote)?;
         if decision != Dispatch::Ready {
             return Ok(decision);
         }
@@ -119,7 +133,7 @@ impl AgentService {
              FROM agent_work w JOIN agent_jobs j ON j.id=w.job_id
              WHERE w.job_id=?9 AND w.id=?10 AND w.stage=?11 AND w.generation=?12
                AND w.lease=?13 AND w.viewed=w.sha AND w.sha=?14 AND w.expires>?8 AND w.busy=0
-               AND w.owner='bdm-vision-run' AND j.state='running'
+               AND w.owner=?15 AND j.state='running'
                AND NOT EXISTS(SELECT 1 FROM agent_handoffs WHERE job_id=w.job_id AND human=1)
                AND NOT EXISTS(SELECT 1 FROM agent_handoff_wait WHERE job_id=w.job_id)",
             params![
@@ -140,7 +154,8 @@ impl AgentService {
                     stage,
                     work["generation"].as_i64(),
                     work["lease_token"].as_str(),
-                    work["expected_sha256"].as_str()
+                    work["expected_sha256"].as_str(),
+                    owner
                 ],
         ))?;
         if inserted != 1 {
@@ -152,7 +167,6 @@ impl AgentService {
                 params![header["request_id"].as_str(), maximum],
             ))?;
         }
-        storage(tx.commit())?;
         Ok(Dispatch::Ready)
     }
 

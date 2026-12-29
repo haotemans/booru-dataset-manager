@@ -154,7 +154,7 @@ impl Default for Profile {
     }
 }
 
-fn identifier(s: &str) -> bool {
+pub(super) fn identifier(s: &str) -> bool {
     (1..=96).contains(&s.len())
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes()

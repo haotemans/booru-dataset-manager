@@ -50,6 +50,15 @@ SAFE_TABLES = OTHER_TABLES | MEDIA_TABLES.keys()
 # shipped table definitions. A portable job must not carry another machine's
 # recovery cursor or dispatch history.
 V3_LOCAL_TABLES = {
+    "agent_standby": """CREATE TABLE agent_standby(
+        job_id INTEGER PRIMARY KEY REFERENCES agent_jobs(id), revision INTEGER NOT NULL, policy TEXT,
+        phase TEXT NOT NULL, cause TEXT NOT NULL, due INTEGER NOT NULL, message TEXT NOT NULL,
+        updated INTEGER NOT NULL)""",
+    "agent_provider_receipts": """CREATE TABLE agent_provider_receipts(
+        request_id TEXT PRIMARY KEY REFERENCES agent_vision_attempts(request_id), profile TEXT NOT NULL,
+        binding TEXT NOT NULL, sha TEXT NOT NULL, revision TEXT NOT NULL, locks TEXT NOT NULL,
+        status TEXT NOT NULL, due INTEGER NOT NULL, checks INTEGER NOT NULL DEFAULT 0,
+        updated INTEGER NOT NULL, operation TEXT NOT NULL, policy_revision INTEGER NOT NULL)""",
     "annotation_rollbacks": """CREATE TABLE annotation_rollbacks(
         id INTEGER PRIMARY KEY AUTOINCREMENT, request TEXT UNIQUE NOT NULL,
         target TEXT NOT NULL, report TEXT, at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""",
@@ -172,7 +181,7 @@ def transfer_limits(db, present, job):
     for cost, bound in db.execute(
         "SELECT json_extract(a.outcome,'$.usage.cost_microusd'),r.microusd "
         "FROM agent_vision_attempts a LEFT JOIN agent_vision_reservations r USING(request_id) "
-        "WHERE a.job_id=?", (job,),
+        "WHERE a.job_id=? AND a.state<>'not_executed'", (job,),
     ):
         if calls is not None:
             calls = max(0, calls - 1)
@@ -198,7 +207,7 @@ def select_batch(db, job):
         raise BackupError("Finish or reconcile the in-flight step before exporting.")
     if "agent_vision_attempts" in present and db.execute(
         "SELECT 1 FROM agent_vision_attempts WHERE job_id=? "
-        "AND state IN ('prepared','sent','unconfirmed','host_timeout') LIMIT 1",
+        "AND state IN ('prepared','sent','unconfirmed','host_timeout','charged_lost','settled') LIMIT 1",
         (job,),
     ).fetchone():
         raise BackupError("Reconcile unresolved visual dispatches before transferring this batch.")

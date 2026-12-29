@@ -95,13 +95,21 @@ pub fn save(repo: &mut SqliteCatalog, job: i64, next: Limits) -> Result<bool, In
             .transaction_with_behavior(TransactionBehavior::Immediate),
     )?;
     storage(tx.execute_batch(jobs::SCHEMA))?;
+    if !save_in(&tx,job,next)? {
+        return Ok(false);
+    }
+    storage(tx.commit())?;
+    Ok(true)
+}
+
+pub(super) fn save_in(tx:&Transaction<'_>,job:i64,next:Limits)->Result<bool,IngestError>{
     let active: bool = storage(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_jobs WHERE id=?1 AND state IN ('queued','running','paused')
             AND json_extract(options,'$.mode') IN ('curate','annotate'))",
         [job],
         |r| r.get(0),
     ))?;
-    if !active || limits(&tx, job)?.revision != next.revision {
+    if !active || limits(tx, job)?.revision != next.revision {
         return Ok(false);
     }
     storage(tx.execute(
@@ -114,7 +122,6 @@ pub fn save(repo: &mut SqliteCatalog, job: i64, next: Limits) -> Result<bool, In
         "INSERT INTO audit_log(action,metadata) VALUES('agent_vision_limits',?1)",
         [record.to_string()],
     ))?;
-    storage(tx.commit())?;
     Ok(true)
 }
 
@@ -155,7 +162,7 @@ pub(super) fn read(db: &Connection, job: i64) -> Result<Billing, IngestError> {
                     AND b.work_id=a.work_id AND b.stage=a.stage AND b.generation>a.generation),
                 {quote}
          FROM agent_vision_attempts a LEFT JOIN agent_work w ON w.id=a.work_id AND w.job_id=a.job_id
-         WHERE a.job_id=?1"
+         WHERE a.job_id=?1 AND a.state <> 'not_executed'"
     )))?;
     let mut rows = storage(stmt.query(params![job, jobs::now()]))?;
     while let Some(row) = storage(rows.next())? {

@@ -336,6 +336,11 @@ def clear_agent_sessions(db):
     db.execute('PRAGMA secure_delete=ON')
     with db:
         clear_refresh_schedules(db)
+        if 'agent_standby' in tables:
+            db.execute('DELETE FROM agent_standby')
+        if 'agent_provider_receipts' in tables:
+            # Preserve accounting, never resume lookup or paid execution on a different machine.
+            db.execute("UPDATE agent_provider_receipts SET due=0,profile='',binding=''")
         if 'agent_claims' in tables:
             db.execute('DELETE FROM agent_claims')
         if 'agent_work' in tables:

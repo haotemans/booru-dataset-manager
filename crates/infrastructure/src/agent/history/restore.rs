@@ -198,11 +198,11 @@ fn inspect(
             return Ok(blocked("版本不连续"));
         }
         expected = storage(serde_json::from_str(&storage(r.get::<_, String>(5))?))?;
-        if latest <= last.seq && job.is_some() && job == first.job {
-            continue;
-        }
         if !storage(r.get::<_, bool>(3))? || job.is_none() || old["reviewed"] == true {
             return Ok(blocked("后续人工修改"));
+        }
+        if latest <= last.seq && job == first.job {
+            continue;
         }
         disposition = Disposition::LaterAgent(storage(r.get(2))?, job.unwrap_or_default());
     }

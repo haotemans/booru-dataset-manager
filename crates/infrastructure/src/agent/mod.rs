@@ -21,6 +21,7 @@ mod preview;
 pub(crate) mod recycle;
 pub mod service;
 pub mod source_use;
+pub mod standby;
 mod state;
 pub mod storage;
 mod tools;
@@ -86,6 +87,7 @@ pub const POLICY: &str = include_str!("policy.txt");
 #[derive(Clone)]
 pub struct AgentServer {
     service: AgentService,
+    delegated: standby::Session,
     tool_router: ToolRouter<Self>,
     admission: admission::Admission,
 }
@@ -111,11 +113,14 @@ impl AgentServer {
             return overloaded();
         };
         let service = self.service.clone();
+        let delegated = self.delegated.clone();
         match tokio::task::spawn_blocking(move || {
             // Dropping the caller future must not return capacity while
             // the blocking worker still owns the underlying operation.
             let _permit = permit;
-            mcp_reply(service.execute(&operation, input))
+            let reply=service.execute(&operation, input);
+            if !reply.is_error {delegated.observe(&reply.metadata);}
+            mcp_reply(reply)
         })
         .await
         {
@@ -157,6 +162,7 @@ impl AgentServer {
                 resources,
             )?,
             tool_router: Self::tool_router(),
+            delegated: standby::Session::default(),
             admission: admission::Admission::new(resources),
         })
     }
@@ -217,7 +223,7 @@ fn operation_tool(operation: &str) -> &'static str {
         "work_assess" => "bdm_work_assess",
         "work_annotate" => "bdm_work_annotate",
         "work_heartbeat" | "work_release" => "bdm_work_control",
-        "job_plan" | "job_submit" | "jobs_list" | "job_status" | "job_control" | "jobs_tick" => {
+        "job_plan" | "job_submit" | "jobs_list" | "job_status" | "job_control" | "job_standby" | "jobs_tick" => {
             "bdm_job"
         }
         "download_submit"
@@ -442,6 +448,7 @@ impl AgentServer {
                 | "jobs_list"
                 | "job_status"
                 | "job_control"
+                | "job_standby"
                 | "jobs_tick"
                 | "work_claim"
                 | "work_view"
@@ -695,7 +702,9 @@ pub fn serve_stdio(
     let resources = bdm_config::AgentResources::from_environment()?;
     let server =
         AgentServer::open_with_resources(catalog, project_root, library_root, writes, resources)?;
-    tokio::runtime::Builder::new_current_thread()
+    let delegated=server.delegated.clone();
+    let service=server.service.clone();
+    let result=tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async move {
@@ -705,5 +714,7 @@ pub fn serve_stdio(
                 .waiting()
                 .await?;
             Ok::<(), Box<dyn std::error::Error>>(())
-        })
+        });
+    let _=delegated.disconnect(&service);
+    result
 }

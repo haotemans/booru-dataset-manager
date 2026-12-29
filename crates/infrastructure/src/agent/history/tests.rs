@@ -23,10 +23,19 @@ fn bundle(m: &StoredMedia, mark: &str) -> AnnotationDetails {
     }
 }
 
+fn install_style_terms(repo: &mut SqliteCatalog) {
+    let mut rules = repo.tag_rules().unwrap();
+    for tag in ["cel_shading", "hard_edges"] {
+        rules.categories.insert(tag.into(), 0);
+    }
+    repo.save_tag_rules(&rules).unwrap();
+}
+
 #[test]
 fn rollback_per_field_protects_locks_and_later_manual_changes_and_can_undo() {
     let (mut f, _, m) = fixture();
     let repo = &mut f.repo;
+    install_style_terms(repo);
     let original = bundle(&m, "original");
     repo.save_annotation_details(m.id, &original).unwrap();
     repo.annotation_source = Source::job(45, "Agent", true);
@@ -104,6 +113,7 @@ fn rollback_rechecks_versions_and_image_without_rewriting_unrelated_sidecars() {
 fn restored_style_is_one_linked_change_even_when_authorization_goes_stale() {
     let (mut f, _, m) = fixture();
     let repo = &mut f.repo;
+    install_style_terms(repo);
     let old = bundle(&m, "flat");
     repo.save_annotation_details(m.id, &old).unwrap();
     repo.annotation_source = Source::job(8, "Agent", true);

@@ -171,6 +171,7 @@ impl AgentService {
             let repo = SqliteCatalog::connect_existing(catalog, !writes)?;
             if writes {
                 repo.connection.execute_batch(super::jobs::SCHEMA)?;
+                repo.connection.execute_batch(super::history::SCHEMA)?;
                 repo.connection.execute_batch(super::downloads::SCHEMA)?;
                 repo.connection.execute_batch(super::pipeline::SCHEMA)?;
                 repo.connection.execute_batch("CREATE INDEX IF NOT EXISTS collection_tag_page ON collections(tag,id); CREATE INDEX IF NOT EXISTS media_collections_page ON collection_media(media_id,collection_id);")?;
@@ -298,6 +299,9 @@ impl AgentService {
                     Some(json!({"action":"check_schema"}))
                 ))?
             };
+        }
+        if operation == "job_standby" {
+            return super::standby::dispatch(self, args!(super::standby::Command));
         }
         if operation == "gallery_recipe" {
             return super::gallery_recipe::run(self, args!(super::gallery_recipe::Request));

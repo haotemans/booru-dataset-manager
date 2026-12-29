@@ -49,6 +49,16 @@ CREATE TABLE IF NOT EXISTS agent_vision_limits(
  calls INTEGER CHECK(calls>=0), microusd INTEGER CHECK(microusd>=0));
 CREATE TABLE IF NOT EXISTS agent_vision_reservations(
  request_id TEXT PRIMARY KEY REFERENCES agent_vision_attempts(request_id), microusd INTEGER NOT NULL CHECK(microusd>=0));
+CREATE TABLE IF NOT EXISTS agent_standby(
+ job_id INTEGER PRIMARY KEY REFERENCES agent_jobs(id), revision INTEGER NOT NULL, policy TEXT,
+ phase TEXT NOT NULL, cause TEXT NOT NULL, due INTEGER NOT NULL, message TEXT NOT NULL,
+ updated INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS agent_provider_receipts(
+ request_id TEXT PRIMARY KEY REFERENCES agent_vision_attempts(request_id), profile TEXT NOT NULL,
+ binding TEXT NOT NULL, sha TEXT NOT NULL, revision TEXT NOT NULL, locks TEXT NOT NULL,
+ status TEXT NOT NULL, due INTEGER NOT NULL, checks INTEGER NOT NULL DEFAULT 0,
+ updated INTEGER NOT NULL, operation TEXT NOT NULL, policy_revision INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS agent_receipt_due ON agent_provider_receipts(status,due);
 CREATE TABLE IF NOT EXISTS agent_claims(request_id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,response TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS desktop_edit_guard(media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,owner TEXT NOT NULL,expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS agent_handoffs(job_id INTEGER PRIMARY KEY REFERENCES agent_jobs(id), human INTEGER NOT NULL CHECK(human IN (0,1)));
@@ -561,6 +571,7 @@ fn status_page(
     }
     let mut result = json!({"job_id":id,"state":state,"progress":progress,"handoff":if human_turn(&tx,id)? {"human"} else {"agent"},"plan":plan,"counts":counts,"items":items,"next_after_id":next});
     result["pending_review_count"] = json!(questions.len());
+    result["standby"] = json!(super::standby::state(&tx,id)?);
     if let Some(human) = handoff::target(&tx, id)? {
         result["handoff_pending"] = json!(if human { "human" } else { "agent" });
     }
@@ -781,9 +792,11 @@ pub fn control(
                 ));
             }
             handoff::request(&tx, id, action == "handoff_human", finish)?;
+            super::standby::interrupt(&tx,id,true)?;
         }
 
         JobAction::Pause | JobAction::Cancel => {
+            super::standby::interrupt(&tx,id,action=="cancel")?;
             // Seal only unfinished work. Never erase existing receipts, review
             // decisions, or unconfirmed writes while cancelling the rest.
             storage(tx.execute("UPDATE agent_work SET lease=NULL,owner=NULL,expires=0,generation=generation+1,stage=CASE WHEN ?2 THEN 'cancelled' ELSE stage END WHERE job_id=?1 AND busy=0 AND stage IN ('local','triage','crop','final','annotation')",params![id,action=="cancel"]))?;
@@ -925,6 +938,12 @@ pub(super) fn claim_query(job: i64) -> String {
          AND (NOT ?3 OR w.stage IN ('triage','final'))
          AND coalesce((SELECT human FROM agent_handoffs WHERE job_id=w.job_id),0)=?3
          AND NOT EXISTS(SELECT 1 FROM agent_handoff_wait WHERE job_id=w.job_id)
+         AND (?3 OR NOT EXISTS(SELECT 1 FROM agent_standby s WHERE s.job_id=w.job_id
+             AND s.phase NOT IN ('agent','waiting') AND (s.phase<>'cooperate' OR w.stage='annotation')))
+         AND (?3 OR NOT EXISTS(SELECT 1 FROM agent_vision_attempts a
+            JOIN agent_provider_receipts p ON p.request_id=a.request_id
+            WHERE a.job_id=w.job_id AND a.work_id=w.id AND a.stage=w.stage
+            AND (p.status IN ('pending','sent','lost','retrieving','checking','invalid','stale','stopped') OR (p.status='retry' AND p.due>unixepoch()))))
          AND w.lease IS NULL AND {scope}
          AND NOT EXISTS(SELECT 1 FROM desktop_edit_guard g WHERE g.media_id=w.media_id AND g.expires>unixepoch())
          AND (?3 OR o.leases IS NULL OR o.leases < coalesce(json_extract(j.options,'$.vision_agent.max_in_flight'),2147483647))
@@ -938,6 +957,9 @@ pub(super) fn claim_for(
     human: bool,
 ) -> Result<ServiceReply, IngestError> {
     let owner = text(input, "owner")?;
+    if owner==super::standby::OWNER {
+        return Err(error("reserved_owner","Reserved internal executor"));
+    }
     // Never widen a malformed targeted CLI/legacy request to the whole queue.
     // Typed optional fields are serialized as null when omitted.
     let job = if input["job_id"].is_null() {
@@ -1012,6 +1034,7 @@ pub(super) fn claim_for(
     }
     let at = now();
     recover_expired_writes(&tx, at, 0)?;
+    super::standby::expired(&tx,0)?;
     storage(tx.execute("UPDATE agent_work SET lease=NULL,owner=NULL,viewed=NULL,preview=NULL WHERE lease IS NOT NULL AND busy=0 AND expires<=?1",[at]))?;
     // Older releases could stop between recording recovery_required and
     // finishing a job. Reconcile only stranded terminal jobs, never settled
@@ -1069,6 +1092,7 @@ pub(super) fn claim_for(
         }
         let item=storage(tx.query_row("SELECT job_id,media_id,sha,stage,lease,generation,expires FROM agent_work WHERE id=?1",[id],|r|Ok(json!({"work_id":id,"job_id":r.get::<_,i64>(0)?,"media_id":r.get::<_,i64>(1)?,"expected_sha256":r.get::<_,String>(2)?,"stage":r.get::<_,String>(3)?,"lease_token":r.get::<_,String>(4)?,"generation":r.get::<_,i64>(5)?,"expires":r.get::<_,i64>(6)?}))))?;
         *leases += 1;
+        if !human { super::standby::resumed(&tx,job_id)?; }
         items.push(item);
     }
     for &job in &retired {
@@ -1311,6 +1335,7 @@ fn work(
                     "Ownership changed while image was being delivered",
                 ));
             }
+            super::standby::resumed(&tx,job_id)?;
         }
         storage(tx.commit())?;
         route(
@@ -1419,6 +1444,7 @@ fn work(
         params![id, request, fingerprint, proof],
     ))?;
     let human = human_turn(&tx, job_id)?;
+    super::standby::resumed(&tx,job_id)?;
     let actor: String = storage(tx.query_row(
         "SELECT coalesce(owner,'Agent') FROM agent_work WHERE id=?1",
         [id],
@@ -1653,6 +1679,8 @@ fn work(
             )?;
             let actor = if human_turn(&tx, job_id)? {
                 "human"
+            } else if actor==super::standby::OWNER {
+                "standby"
             } else {
                 "agent"
             };
@@ -2319,6 +2347,7 @@ fn daemon_loop(
     use std::time::{Duration, Instant};
     let mut last_heartbeat = Instant::now();
     let mut next_schedule_poll = Instant::now();
+    let mut fallback = super::standby::Worker::default();
     let mut idle = idle_poll::IdlePoll::default();
     loop {
         let stop: Option<bool> = repo
@@ -2345,6 +2374,7 @@ fn daemon_loop(
             }
             last_heartbeat = Instant::now();
         }
+        fallback.poll(service);
         if tick(service, repo)?["processed"] == 0 {
             if let Some(binding) = schedule_binding.filter(|_| Instant::now() >= next_schedule_poll)
             {
