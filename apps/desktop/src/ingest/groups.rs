@@ -84,6 +84,7 @@ impl BdmApp {
         let catalog = self.catalog.path.as_deref().and_then(|path| {
             bdm_infrastructure::catalog::SqliteCatalog::connect_existing(path, true).ok()
         });
+        let repo = catalog.as_ref();
         for (index, (key, members)) in groups.into_iter().rev().enumerate() {
             if index > 0 {
                 ui.separator();
@@ -94,10 +95,7 @@ impl BdmApp {
                 continue;
             }
             for job in members.into_iter().rev() {
-                let managed = catalog.as_ref().is_some_and(|repo| {
-                    bdm_infrastructure::agent::jobs::managed_download(repo, job.id)
-                });
-                ui.push_id(job.id, |ui| self.download_task_row(ui, job, managed));
+                ui.push_id(job.id, |ui| self.download_task_row(ui, job, repo));
             }
         }
     }

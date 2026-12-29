@@ -961,7 +961,14 @@ impl BdmApp {
         ui.add_space(12.0);
     }
 
-    fn download_task_row(&mut self, ui: &mut egui::Ui, job: IngestJob, managed: bool) {
+    fn download_task_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        job: IngestJob,
+        catalog: Option<&bdm_infrastructure::catalog::SqliteCatalog>,
+    ) {
+        use bdm_infrastructure::agent::jobs::managed_download;
+        let managed = catalog.is_some_and(|db| managed_download(db, job.id));
         let active = self.ingest_active();
         let owned = self.download_owned(job.id);
         let action = if owned {
@@ -1013,9 +1020,8 @@ impl BdmApp {
                     }
                     if label == "跳过" && value > 0 {
                         ui.small(format!("跳过 {value}")).on_hover_ui(|ui| {
-                            let counts = catalog
-                                .as_ref()
-                                .and_then(|db| db.download_skip_counts(job.id).ok());
+                            let id = job.id;
+                            let counts = catalog.and_then(|db| db.download_skip_counts(id).ok());
                             if let Some((small, unavailable)) = counts {
                                 let other = value.saturating_sub(small + unavailable);
                                 ui.label(format!("尺寸不足 {small}"));
