@@ -56,7 +56,7 @@ pub(crate) fn task_badge(ui: &mut Ui, state: &str) -> Response {
         egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), status.label)
     });
     if ui.is_rect_visible(rect) {
-        ui.painter().rect_filled(rect, 6.0, fill);
+        ui.painter().rect_filled(rect, rect.height() * 0.5, fill);
         icon(
             ui,
             Rect::from_center_size(rect.left_center() + vec2(12.0, 0.0), vec2(12.0, 12.0)),

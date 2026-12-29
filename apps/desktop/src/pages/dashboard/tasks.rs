@@ -67,6 +67,12 @@ fn agent_owner(row: &TaskSummary) -> &'static str {
         "交接中"
     } else if row.human {
         "人工"
+    } else if row.batch.standby.phase == "standby" {
+        "备用模型"
+    } else if row.batch.standby.phase == "cooperate" {
+        "协同"
+    } else if row.batch.standby.phase == "waiting" {
+        "等待重连"
     } else if row.batch.phase == "curate" {
         "Agent"
     } else {
@@ -697,6 +703,7 @@ impl BdmApp {
                     Some((id, skip_detail(self, id)))
                 };
             }
+            let mut rollback = None;
             for j in self
                 .workflows
                 .jobs
@@ -714,7 +721,15 @@ impl BdmApp {
                         j.accepted.len(),
                         j.ids.len()
                     ));
+                    if j.kind == "optimize" && !self.demo && !self.is_capture()
+                        && ui.button("标注回退").clicked()
+                    {
+                        rollback = Some(j.id);
+                    }
                 });
+            }
+            if let Some(job) = rollback {
+                self.open_annotation_history(ui.ctx(), job);
             }
             if !found {
                 ui.weak("没有匹配的历史记录");

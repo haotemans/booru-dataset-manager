@@ -3,8 +3,10 @@ use crate::{
     model::{new_profile_id, ApiProfile},
 };
 use bdm_ports::{ApiCredentialStore, ApiCredentials};
+mod standby;
 
 pub struct ApiProfileSettings {
+    pub(crate) standby: Option<standby::Editor>,
     pub key_draft: String,
     pub key_saved: bool,
     pub load_error: Option<String>,
@@ -14,6 +16,7 @@ pub struct ApiProfileSettings {
 impl Default for ApiProfileSettings {
     fn default() -> Self {
         Self {
+            standby: None,
             key_draft: String::new(),
             key_saved: false,
             load_error: None,
@@ -64,6 +67,14 @@ impl BdmApp {
             .to_string();
         let endpoint = endpoint.trim_end_matches('/').to_owned();
         let key = self.api_profiles.key_draft.trim();
+        let invalidate_standby = index
+            .and_then(|i| self.prefs.profiles.get(i))
+            .is_some_and(|old| {
+                old.endpoint.trim() != self.profile_draft.endpoint.trim()
+                    || old.model.trim() != self.profile_draft.model.trim()
+                    || !self.profile_draft.request.send_images
+                    || !key.is_empty()
+            });
         if !key.is_empty() {
             if key.len() > 1024
                 || endpoint.len() + key.len() > 1279
@@ -71,9 +82,10 @@ impl BdmApp {
             {
                 return Err("API Key 格式无效或过长，请检查复制内容。".into());
             }
-            self.api_profiles
-                .store
-                .save(
+            if invalidate_standby {
+                Self::forget_standby(&self.profile_draft.id)?;
+            }
+            self.api_profiles.store.save(
                     &self.profile_draft.id,
                     &ApiCredentials {
                         endpoint,
@@ -98,6 +110,10 @@ impl BdmApp {
         } else {
             self.api_profiles.key_saved = false;
         }
+        if invalidate_standby && key.is_empty() {
+            Self::forget_standby(&self.profile_draft.id)?;
+        }
+        self.api_profiles.standby = None;
         let mut draft = self.profile_draft.clone();
         draft.name = draft.name.trim().to_owned();
         draft.endpoint = draft.endpoint.trim().to_owned();
@@ -118,6 +134,8 @@ impl BdmApp {
     }
 
     pub fn clear_api_profile_key(&mut self) -> Result<(), String> {
+        Self::forget_standby(&self.profile_draft.id)?;
+        self.api_profiles.standby = None;
         self.api_profiles
             .store
             .clear(&self.profile_draft.id)
@@ -131,6 +149,8 @@ impl BdmApp {
 
     pub fn remove_api_profile(&mut self, index: usize) -> Result<(), String> {
         let profile = self.prefs.profiles.get(index).ok_or("配置已不存在。")?;
+        Self::forget_standby(&profile.id)?;
+        self.api_profiles.standby = None;
         self.api_profiles
             .store
             .clear(&profile.id)

@@ -126,8 +126,12 @@ impl BdmApp {
                         if ui.button("编辑").clicked() {
                             self.begin_api_profile(Some(index));
                         }
-                        ui.add_enabled(false, egui::Button::new("测试连接"))
-                            .on_hover_text("保存不发起请求；可在优化弹窗中选择此配置执行任务。");
+                        if ui.add_enabled(profile.request.send_images,
+                            egui::Button::new("备用模型"))
+                            .on_disabled_hover_text("此配置仅允许文本。请先允许发送图片。")
+                            .clicked() {
+                            self.edit_standby(profile);
+                        }
                     });
                 });
                 ui.add_space(8.0);
@@ -166,6 +170,7 @@ impl BdmApp {
                     .size(13.0)
                     .color(MUTED),
                 );
+                self.standby_settings(ui,profile);
             });
             ui.add_space(12.0);
         }

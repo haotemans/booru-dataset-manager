@@ -131,6 +131,10 @@ def tables(db):
            if table not in PINNED_TABLES):
         raise BackupError("Unknown BDM catalog structure. Use the matching app version.")
     for kind, name, table, sql in rows:
+        if (kind == "index" and table == "agent_provider_receipts" and name == "agent_receipt_due"
+                and normalized_ddl(sql) == normalized_ddl(
+                    "CREATE INDEX agent_receipt_due ON agent_provider_receipts(status,due)")):
+            continue
         if table in PINNED_TABLES and not (
             kind == "table" and name == table
             and normalized_ddl(sql) == normalized_ddl(PINNED_TABLES[table])

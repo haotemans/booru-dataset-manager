@@ -31,6 +31,7 @@ pub struct Batch {
     pub minimum: Option<f64>,
     pub problem: Option<String>,
     pub billing: Billing,
+    pub standby: super::standby::State,
     pub handoff_pending: Option<bool>,
     pub collection: Option<String>,
 }
@@ -183,6 +184,7 @@ fn batches(tx: &Connection, selected: Option<i64>, limit: i64) -> Result<Vec<Bat
                 problem: r.get(11)?,
                 collection: r.get(12)?,
                 billing: Billing::default(),
+                standby: Default::default(),
                 handoff_pending: r
                     .get::<_, Option<i64>>(3)?
                     .and_then(|id| pending.get(&id).copied()),
@@ -211,7 +213,7 @@ pub fn task_index(path: &Path, history: bool) -> Result<Vec<TaskSummary>, Ingest
         let mut query = storage(tx.prepare(
             "SELECT a.job_id,count(DISTINCT a.work_id)
              FROM agent_vision_attempts a JOIN agent_work w ON w.job_id=a.job_id AND w.id=a.work_id
-             WHERE (a.state IN ('unconfirmed','host_timeout') OR
+             WHERE (a.state IN ('unconfirmed','host_timeout','charged_lost') OR
                (a.state IN ('sent','prepared') AND (w.lease IS NULL OR w.expires<=?1 OR w.generation!=a.generation)))
              AND NOT EXISTS(SELECT 1 FROM agent_vision_attempts b
                  WHERE b.job_id=a.job_id AND b.work_id=a.work_id AND b.stage=a.stage AND b.generation>a.generation)
@@ -230,11 +232,12 @@ pub fn task_index(path: &Path, history: bool) -> Result<Vec<TaskSummary>, Ingest
          FROM agent_work WHERE job_id=?1",
     ))?;
     let mut result = Vec::new();
-    for batch in batches(&tx, None, -1)? {
+    for mut batch in batches(&tx, None, -1)? {
         let closed = matches!(batch.state.as_str(), "completed" | "cancelled" | "empty");
         let mut questions = 0;
         let mut unresolved = 0;
         if let Some(job) = batch.job {
+            batch.standby = super::standby::state(&tx, job)?;
             unresolved = uncertain.get(&job).copied().unwrap_or_default();
             if batch.state != "cancelled"
                 && storage(tx.query_row(
@@ -293,6 +296,7 @@ pub fn read(path: &Path, selected: Option<i64>) -> Result<Snapshot, IngestError>
     let key = b.key;
     if let Some(job) = b.job {
         b.billing = billing(&tx, job)?;
+        b.standby = super::standby::state(&tx, job)?;
     }
     let mut questions = pending_reviews(&tx, b.job.unwrap_or(0))?;
     let mut q = storage(tx.prepare(

@@ -38,6 +38,7 @@ pub(super) fn billing(ui: &mut egui::Ui, batch: &super::Batch, cached: usize) {
 
 #[derive(Default)]
 pub(super) struct Records {
+    pub(super) history: Option<usize>,
     pub(super) preview: bool,
     following: Option<usize>,
     pub(super) fees: bool,
@@ -240,7 +241,8 @@ impl Records {
                             ui.indent("detail", |ui| {
                                 if let Some(mark) = agent {
                                     let stage = label(&mark.stage);
-                                    ui.label(format!("最近已保存 · Agent · {stage}"));
+                                    let actor = if mark.actor == "standby" { "备用模型" } else { "Agent" };
+                                    ui.label(format!("最近已保存 · {actor} · {stage}"));
                                 }
                                 if item.cached {
                                     ui.colored_label(MUTED, "已复用原结果");
@@ -253,6 +255,11 @@ impl Records {
                                     return;
                                 }
                                 ui.horizontal_wrapped(|ui| {
+                                    if item.work_id.is_some() && !app.demo && !app.is_capture()
+                                        && ui.button("标注历史").clicked()
+                                    {
+                                        self.history = Some(id);
+                                    }
                                     if ui.button("锁定预览").clicked() {
                                         self.preview = true;
                                         self.locked = Some(id);

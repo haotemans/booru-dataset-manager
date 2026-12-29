@@ -137,6 +137,10 @@ pub(super) fn check(
     Ok(read(tx, job)?.check(quote))
 }
 
+pub fn current(repo: &SqliteCatalog, job: i64) -> Result<Billing, IngestError> {
+    read(&repo.connection, job)
+}
+
 pub(super) fn read(db: &Connection, job: i64) -> Result<Billing, IngestError> {
     let mut bill = Billing::default();
     let (present, budget): (bool, bool) = storage(db.query_row(
@@ -174,7 +178,7 @@ pub(super) fn read(db: &Connection, job: i64) -> Result<Billing, IngestError> {
             bill.in_flight += 1;
         } else if matches!(
             state.as_str(),
-            "prepared" | "sent" | "unconfirmed" | "host_timeout"
+            "prepared" | "sent" | "unconfirmed" | "host_timeout" | "charged_lost"
         ) && storage(row.get::<_, bool>(4))?
         {
             if let Some(media) = storage(row.get(0))? {

@@ -1,17 +1,16 @@
 use eframe::egui::{self, Color32, FontFamily, FontId, Stroke, TextStyle};
 
-pub const BG: Color32 = Color32::WHITE;
+pub const BG: Color32 = Color32::from_rgb(245, 248, 251);
 pub const PANEL: Color32 = Color32::WHITE;
-pub const INK: Color32 = Color32::from_rgb(48, 50, 60);
-pub const MUTED: Color32 = Color32::from_rgb(105, 110, 124);
-pub const LINE: Color32 = Color32::from_rgb(233, 235, 242);
-// Darken interactive blue and red for small text on white and selected cards.
-pub const ACCENT: Color32 = Color32::from_rgb(63, 110, 163);
-pub const SOFT: Color32 = Color32::from_rgb(232, 242, 254);
-pub const NAV: Color32 = Color32::from_rgb(247, 248, 252);
-pub const HOVER_LINE: Color32 = Color32::from_rgb(137, 185, 234);
-pub const AMBER: Color32 = Color32::from_rgb(144, 100, 42);
-pub const DANGER: Color32 = Color32::from_rgb(178, 66, 88);
+pub const INK: Color32 = Color32::from_rgb(35, 49, 68);
+pub const MUTED: Color32 = Color32::from_rgb(88, 106, 126);
+pub const LINE: Color32 = Color32::from_rgb(220, 228, 237);
+pub const ACCENT: Color32 = Color32::from_rgb(46, 96, 151);
+pub const SOFT: Color32 = Color32::from_rgb(230, 241, 253);
+pub const NAV: Color32 = Color32::from_rgb(240, 245, 251);
+pub const HOVER_LINE: Color32 = Color32::from_rgb(149, 183, 218);
+pub const AMBER: Color32 = Color32::from_rgb(137, 86, 27);
+pub const DANGER: Color32 = Color32::from_rgb(170, 53, 70);
 
 pub fn medium(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("medium".into()))
@@ -107,7 +106,7 @@ pub fn setup(ctx: &egui::Context) {
         visuals.rounding = 7.0.into();
         visuals.expansion = 0.0;
     }
-    style.visuals.window_rounding = 10.0.into();
+    style.visuals.window_rounding = 12.0.into();
     style.visuals.window_stroke = Stroke::new(1.0_f32, LINE);
     style.visuals.window_shadow = egui::epaint::Shadow {
         offset: [0.0, 4.0].into(),
@@ -141,7 +140,7 @@ pub fn card() -> egui::Frame {
     egui::Frame::none()
         .fill(PANEL)
         .stroke(Stroke::new(1.0_f32, LINE))
-        .rounding(10.0)
+        .rounding(12.0)
         .inner_margin(20.0)
 }
 
@@ -164,7 +163,7 @@ impl StatusTone {
             (false, Self::Active) => (ACCENT, SOFT),
             (false, Self::Attention) => (rgb(131, 82, 14), rgb(255, 246, 224)),
             (false, Self::Failure) => (rgb(179, 39, 55), rgb(255, 239, 241)),
-            (false, Self::Success) => (rgb(16, 106, 79), rgb(229, 248, 240)),
+            (false, Self::Success) => (rgb(23, 99, 88), rgb(229, 246, 242)),
             (true, Self::Quiet) => (rgb(197, 209, 224), rgb(45, 55, 71)),
             (true, Self::Active) => (rgb(161, 199, 255), rgb(29, 55, 93)),
             (true, Self::Attention) => (rgb(255, 212, 139), rgb(78, 57, 29)),

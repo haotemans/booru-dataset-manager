@@ -36,7 +36,7 @@ pub struct Row {
     stamp: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Plan {
     pub target: Target,
     pub rows: Vec<Row>,
