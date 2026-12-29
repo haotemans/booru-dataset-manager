@@ -127,6 +127,8 @@ pub(crate) fn task_name(row: &TaskSummary) -> String {
             _ => "筛选与标注",
         };
         format!("{} · {step}", b.label)
+    } else if let Some(name) = &b.collection {
+        format!("{name} · {}", label(&b.label))
     } else {
         format!("{} · #{}", label(&b.label), -b.key)
     }
@@ -162,6 +164,7 @@ impl BdmApp {
         self.open_board();
         if let Some(board) = self.board.as_mut() {
             board.pinned = Some(key);
+            board.return_to_list = true;
         }
     }
 

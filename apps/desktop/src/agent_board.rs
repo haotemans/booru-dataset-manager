@@ -367,10 +367,22 @@ impl Board {
                         manual.observe(&data);
                     }
                     if self.data.selected != data.selected {
+                        let opening = self.return_to_list && self.data.selected.is_none();
                         self.page = 0;
                         self.reason = None;
                         self.filter = 0;
                         self.records.reset();
+                        if opening {
+                            self.return_to_list = false;
+                            if let Some(batch) = data.batches.iter().find(|b| Some(b.key) == data.selected) {
+                                self.records.pending_only = !batch.billing.uncertain.is_empty();
+                                self.records.fees = self.records.pending_only
+                                    || (batch.unconfirmed.is_some() && batch.state != "screen");
+                                if !self.records.fees && data.items.iter().any(|i| i.review_reason.is_some()) {
+                                    self.filter = 2;
+                                }
+                            }
+                        }
                         self.manual_status = None;
                         self.control_error = None;
                     }
@@ -689,12 +701,11 @@ impl BdmApp {
                         }
                     }
                     ui.menu_button("更多", |ui| {
-                        if limits::can_limit(batch) || batch.budget > 0 || batch.billing.attempts > 0 || batch.unconfirmed.is_some() {
-                            if ui.selectable_label(board.records.fees,"费用与限额").clicked() {
-                                board.records.fees = !board.records.fees;
-                                board.records.editor = None;
-                                ui.close_menu();
-                            }
+                        let has_fees = limits::can_limit(batch) || batch.budget > 0 || batch.billing.attempts > 0 || batch.unconfirmed.is_some();
+                        if has_fees && ui.selectable_label(board.records.fees,"费用与限额").clicked() {
+                            board.records.fees = !board.records.fees;
+                            board.records.editor = None;
+                            ui.close_menu();
                         }
                         if let Some(job) = batch.job {
                             if ui.button(format!("复制任务编号  #{job}")).clicked() {
@@ -724,8 +735,9 @@ impl BdmApp {
                 }
                 if !items.is_empty(){
                     let total=items.len();
-                    let n=if batch.phase=="screen" {checked}else{done+review};
-                    let title=if batch.phase=="screen" {"筛选进度"}else{"已处理（含待复核）"};
+                    let annotation=batch.label=="annotate" && batch.key<0;
+                    let n=if batch.phase=="screen" {checked}else if annotation {done} else {done+review};
+                    let title=if batch.phase=="screen" {"筛选进度"}else if annotation {"已保存标注"}else{"已处理（含待复核）"};
                     let mut details=format!("{title} · {n}/{total}");
                     if batch.key>0 {
                         details.push_str(&format!("\n来源检查 {} 张 · 入库 {} 张",batch.examined,batch.imported));

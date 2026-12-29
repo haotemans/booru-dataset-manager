@@ -81,7 +81,7 @@ impl BatchSettings {
                     .parse::<i64>()
                     .ok()
                     .filter(|id| *id > 0)
-                    .ok_or("请输入 Agent 工作台的任务 ID。")?;
+                    .ok_or("请输入任务中心里的 Agent 任务编号。")?;
                 Ok(BatchTransfer::Export {
                     data: paths::data_directory(),
                     library: library.to_path_buf(),

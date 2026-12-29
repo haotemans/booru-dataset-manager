@@ -604,6 +604,8 @@ mod tests {
         crate::theme::setup(&ctx);
         let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
         app.ingest.jobs = vec![bdm_domain::ingest::IngestJob {
+            submission: None,
+            batch_paused: false,
             training_master_only: false,
             pixiv_max_works: None,
             provider: bdm_domain::sources::SourceProvider::Danbooru,

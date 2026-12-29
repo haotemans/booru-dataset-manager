@@ -2,10 +2,15 @@ use super::*;
 use crate::agent_board::task_name;
 use bdm_infrastructure::agent::monitor::TaskSummary;
 
+type SummaryRow = (usize, String, String, Option<i64>);
+
 fn agent_tab(row: &TaskSummary) -> usize {
     if row.batch.state == "paused" {
         3
-    } else if row.batch.unconfirmed.is_some() && row.batch.state != "screen" {
+    } else if (row.batch.unconfirmed.is_some() && row.batch.state != "screen")
+        || row.uncertain > 0
+        || (row.questions > 0 && row.active == 0)
+    {
         1
     } else {
         tab(&row.batch.state)
@@ -30,6 +35,76 @@ fn tab(state: &str) -> usize {
         "completed" | "cancelled" | "empty" => 2,
         _ => 1,
     }
+}
+
+fn agent_task_row(ui: &mut Ui, row: &TaskSummary, title: &str) -> bool {
+    let batch = &row.batch;
+    let verify = (batch.unconfirmed.is_some() && batch.state != "screen") || row.uncertain > 0;
+    let action = if verify { "核对请求" } else if row.questions > 0 { "去复核" } else { "查看" };
+    let wide = ui.available_width() >= 590.0;
+    let mut clicked = false;
+    let mut identity = |ui: &mut Ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+        icon(ui, rect.shrink(2.0), "spark", ACCENT);
+        let text = egui::Label::new(RichText::new(title).font(medium(13.0)))
+            .selectable(false)
+            .sense(Sense::click())
+            .truncate();
+        clicked |= ui.add(text).on_hover_text(title)
+            .on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+    };
+    let progress = |ui: &mut Ui| {
+        if verify {
+            let n = row.uncertain + usize::from(batch.unconfirmed.is_some());
+            ui.colored_label(AMBER, format!("需核对 {n} 张"));
+        } else if row.questions > 0 {
+            ui.colored_label(AMBER, format!("待复核 {} 张", row.questions));
+        } else if let Some(problem) = &batch.problem {
+            ui.add(egui::Label::new(RichText::new(problem).color(DANGER)).truncate())
+                .on_hover_text(problem);
+        } else if batch.state == "queued" {
+            if row.total > 0 {
+                ui.colored_label(MUTED, format!("{} 张", row.total));
+            }
+        } else if row.total > 0 {
+            let count = format!("{} / {}", row.completed, row.total);
+            let tip = format!("处理中 {} 张，需检查 {} 张", row.active, row.review);
+            ui.colored_label(INK, count).on_hover_text(tip);
+            if batch.live() && row.completed > 0 && ui.available_width() > 60.0 {
+                let ratio = row.completed as f32 / row.total as f32;
+                ui.add(egui::ProgressBar::new(ratio).desired_height(5.0)
+                    .desired_width(ui.available_width().min(180.0)).fill(ACCENT));
+            }
+        } else if batch.key > 0 {
+            ui.colored_label(MUTED, format!("检查 {} · 入库 {}", batch.examined, batch.imported));
+        }
+    };
+    let owner = agent_owner(row);
+    let open = if wide {
+        let width = ui.available_width();
+        let label_width = (width * 0.32).min(420.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let layout = egui::Layout::left_to_right(egui::Align::Center);
+            ui.allocate_ui_with_layout(vec2(label_width, 34.0),layout, &mut identity);
+            ui.allocate_ui_with_layout(vec2(68.0,34.0),layout,|ui| { ui.colored_label(MUTED,owner); });
+            let remaining = (width-label_width-68.0-94.0-78.0-32.0).max(1.0);
+            ui.allocate_ui_with_layout(vec2(remaining,34.0),layout,progress);
+            ui.allocate_ui_with_layout(vec2(94.0,34.0),layout,|ui| { task_badge(ui,&batch.state); });
+            ui.add_sized([78.0, 29.0], egui::Button::new(action)).clicked()
+        }).inner
+    } else {
+        ui.horizontal(&mut identity);
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(MUTED, owner);
+            task_badge(ui, &batch.state);
+            let open = ui.button(action).clicked();
+            progress(ui);
+            open
+        }).inner
+    };
+    ui.add(egui::Separator::default().spacing(5.0));
+    open || clicked
 }
 
 fn skip_detail(app: &BdmApp, id: i64) -> String {
@@ -155,7 +230,7 @@ impl BdmApp {
         self.surface.task_query.clear();
         self.surface.task_type = 0;
     }
-    pub(super) fn task_summary(&mut self, ui: &mut Ui) {
+    fn current_tasks(&self) -> ([usize; 3], Vec<SummaryRow>) {
         let mut counts = [0; 3];
         let mut rows = Vec::new();
         let index = &self.surface.agent_index;
@@ -182,25 +257,33 @@ impl BdmApp {
                 ));
             }
         }
+        let mut submissions = std::collections::BTreeSet::new();
         for j in self
             .ingest
             .jobs
             .iter()
             .filter(|j| !j.dismissed && tab(&j.state) != 2 && !index.has_download(j.id))
         {
+            if j.state == "paused" {
+                continue;
+            }
+            let name = if let Some(key) = j.submission {
+                if !submissions.insert((key, tab(&j.state))) {
+                    continue;
+                }
+                let size = self.ingest.jobs.iter().filter(|k| k.submission == Some(key)).count();
+                format!("下载 · {} 等 {size} 项", j.tag)
+            } else {
+                format!("下载 · {}", j.tag)
+            };
             counts[tab(&j.state)] += 1;
-            rows.push((
-                tab(&j.state),
-                format!("下载 · {}", j.tag),
-                j.state.clone(),
-                None,
-            ));
+            rows.push((tab(&j.state), name, j.state.clone(), None));
         }
         for j in self
             .workflows
             .jobs
             .iter()
-            .filter(|j| !j.dismissed && tab(&j.state) != 2 && !index.has_workflow(j.id))
+            .filter(|j| !j.dismissed && j.state != "paused" && tab(&j.state) != 2 && !index.has_workflow(j.id))
         {
             counts[tab(&j.state)] += 1;
             rows.push((
@@ -224,6 +307,11 @@ impl BdmApp {
                 None,
             ));
         }
+        (counts, rows)
+    }
+
+    pub(super) fn task_summary(&mut self, ui: &mut Ui) {
+        let (counts, mut rows) = self.current_tasks();
         ui.horizontal(|ui| {
             headline(ui, "任务");
             if counts[0] > 0 {
@@ -240,7 +328,7 @@ impl BdmApp {
         });
         ui.add_space(3.);
         if self.ingest_active() {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("图片下载");
                 self.cancel_batch_button(ui);
             });
@@ -343,6 +431,9 @@ impl BdmApp {
             }
         }
         let found = !visible.is_empty() || !waiting.is_empty();
+        if tab == 0 {
+            visible.sort_by_key(|(row, _)| row.batch.state == "queued");
+        }
         let mut open = None;
         for (held, group) in [(false, visible), (true, waiting)] {
             if group.is_empty() {
@@ -357,56 +448,15 @@ impl BdmApp {
                 {
                     *expanded = !*expanded;
                 }
-                if !*expanded {
+                if !*expanded && query.is_empty() {
                     continue;
                 }
             }
             for (row, title) in group {
                 let batch = &row.batch;
-                let owner = agent_owner(row);
-                let subtitle = if row.total > 0 {
-                    format!("{owner}  ·  已完成 {} / {}", row.completed, row.total)
-                } else if batch.key > 0 {
-                    format!(
-                        "{owner}  ·  已检查 {} 张，入库 {} 张",
-                        batch.examined, batch.imported
-                    )
-                } else {
-                    owner.to_owned()
-                };
-                let verify = batch.unconfirmed.is_some() && batch.state != "screen";
-                let clicked = task_row(
-                    ui,
-                    TaskRow {
-                        kind: "spark",
-                        title: &title,
-                        subtitle: &subtitle,
-                        state: &batch.state,
-                        action: Some(if verify { "核对" } else { "查看" }),
-                        enabled: index.error.is_none(),
-                        error: batch.problem.as_deref(),
-                    },
-                    |ui| {
-                        if verify {
-                            ui.colored_label(AMBER, "有未确认请求");
-                        }
-                        if row.active > 0 {
-                            ui.colored_label(ACCENT, format!("处理中 {}", row.active));
-                        }
-                        if row.review > 0 {
-                            ui.colored_label(AMBER, format!("需检查 {}", row.review));
-                        }
-                        if row.total > 0 && batch.live() && ui.available_width() > 96.0 {
-                            let ratio = row.completed as f32 / row.total as f32;
-                            ui.add(
-                                egui::ProgressBar::new(ratio)
-                                    .desired_height(5.0)
-                                    .desired_width(ui.available_width().min(200.0))
-                                    .fill(ACCENT),
-                            );
-                        }
-                    },
-                );
+                let clicked = ui.push_id(batch.key, |ui| {
+                    ui.add_enabled_ui(index.error.is_none(), |ui| agent_task_row(ui, row, &title)).inner
+                }).inner;
                 if clicked {
                     open = Some(batch.key);
                 }
@@ -428,11 +478,18 @@ impl BdmApp {
                 self.surface.agent_index.refresh();
                 ui.ctx().request_repaint();
             }
-            self.task_tools(ui);
+            if ui.available_width() > 240.0 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.task_tools(ui);
+                });
+            } else {
+                self.task_tools(ui);
+            }
         });
         ui.add_space(10.);
         ui.horizontal_wrapped(|ui| {
-            for (i, label) in ["进行中", "待处理", "历史任务"].into_iter().enumerate() {
+            let (counts, _) = self.current_tasks();
+            for (i, label) in [format!("进行中  {}",counts[0]), format!("待处理  {}",counts[1]), "历史任务".to_owned()].into_iter().enumerate() {
                 ui.selectable_value(&mut self.surface.tasks_tab, i, label);
             }
             ui.separator();
@@ -447,7 +504,7 @@ impl BdmApp {
                 });
             ui.add(
                 egui::TextEdit::singleline(&mut self.surface.task_query)
-                    .hint_text("搜索画师或任务")
+                    .hint_text("搜索任务、画师或角色")
                     .desired_width(180.),
             );
             if ui.small_button("重置").clicked() {

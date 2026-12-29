@@ -267,6 +267,11 @@ pub struct IngestProgress {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestJob {
+    /// First job ID of one explicit multi-selection. Never infer a group by tag or time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub batch_paused: bool,
     #[serde(default)]
     pub training_master_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

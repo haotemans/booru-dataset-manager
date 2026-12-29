@@ -196,7 +196,21 @@ impl BdmApp {
     }
 
     pub(super) fn stop_download(&mut self, id: i64, pause: bool) -> Result<(), String> {
+        self.stop_download_for(id, pause, false)
+    }
+
+    pub(super) fn stop_download_for(
+        &mut self,
+        id: i64,
+        pause: bool,
+        batch: bool,
+    ) -> Result<(), String> {
         if !self.download_owned(id) {
+            return Ok(());
+        }
+        if self.ingest.downloads.get(&id).is_some_and(|worker| {
+            worker.cancel.load(Ordering::Acquire)
+        }) {
             return Ok(());
         }
         if id > 0 {
@@ -207,10 +221,12 @@ impl BdmApp {
             )?;
         }
         if let Some(worker) = self.ingest.downloads.get(&id) {
+            worker.batch_pause.store(batch && pause, Ordering::Release);
             worker.pause.store(pause, Ordering::Release);
             worker.cancel.store(true, Ordering::Release);
         } else if let Some(i) = self.ingest.waiting.iter().position(|j| j.id == id) {
             let mut job = self.ingest.waiting.remove(i).unwrap();
+            job.batch_paused = batch && pause;
             job.state = if pause { "paused" } else { "cancelled" }.into();
             self.record_download(job.clone());
             self.workflow_repo()?
@@ -291,6 +307,7 @@ mod tests {
                         collection: j.collection_id,
                         cancel: Default::default(),
                         pause: Default::default(),
+                        batch_pause: Default::default(),
                         receiver: mpsc::channel().1,
                         original: Some(j),
                     },

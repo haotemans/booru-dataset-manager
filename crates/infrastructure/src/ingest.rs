@@ -396,6 +396,8 @@ impl SqliteCatalog {
             [collection_id],
         ))?;
         let job = IngestJob {
+            submission: None,
+            batch_paused: false,
             training_master_only: false,
             pixiv_max_works: None,
             provider: bdm_domain::sources::SourceProvider::Danbooru,

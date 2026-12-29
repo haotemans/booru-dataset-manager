@@ -32,6 +32,7 @@ pub struct Batch {
     pub problem: Option<String>,
     pub billing: Billing,
     pub handoff_pending: Option<bool>,
+    pub collection: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -42,6 +43,8 @@ pub struct TaskSummary {
     pub active: usize,
     pub review: usize,
     pub human: bool,
+    pub uncertain: usize,
+    pub questions: usize,
 }
 
 /// Non-secret marker for the latest successfully recorded step, not a lease,
@@ -139,7 +142,6 @@ fn batches(
     tx: &Connection,
     selected: Option<i64>,
     limit: i64,
-    history: bool,
 ) -> Result<Vec<Batch>, IngestError> {
     let mut pending = std::collections::BTreeMap::<i64, bool>::new();
     if jobs::handoff::installed(tx)? {
@@ -157,18 +159,19 @@ fn batches(
               WHEN a.state!='completed' THEN a.state
               WHEN p.stage='download' THEN 'prepare' ELSE p.stage END AS state,
          coalesce(json_extract(i.metadata,'$.progress.imported'),0), coalesce(json_extract(i.metadata,'$.progress.examined'),0),
-         p.uploads,coalesce(json_extract(p.options,'$.max_uploads'),0),u.media,json_extract(p.options,'$.illustration_minimum'),p.error
+         p.uploads,coalesce(json_extract(p.options,'$.max_uploads'),0),u.media,json_extract(p.options,'$.illustration_minimum'),p.error,NULL
          FROM agent_pipelines p JOIN agent_downloads a ON a.id=p.download_id
          JOIN ingest_jobs i ON i.id=a.id LEFT JOIN agent_jobs j ON j.id=p.job_id
          LEFT JOIN agent_upload_intent u ON u.run=p.download_id
          UNION ALL
-         SELECT -j.id,coalesce(json_extract(j.options,'$.mode'),'curate'),'curate',j.id,j.state,0,0,0,0,NULL,json_extract(j.options,'$.illustration_minimum'),NULL
-         FROM agent_jobs j WHERE NOT EXISTS(SELECT 1 FROM agent_pipelines p WHERE p.job_id=j.id)
-        ) WHERE ?3 OR state NOT IN ('completed','cancelled','empty')
+         SELECT -j.id,coalesce(json_extract(j.options,'$.mode'),'curate'),'curate',j.id,j.state,0,0,0,0,NULL,json_extract(j.options,'$.illustration_minimum'),NULL,c.tag
+         FROM agent_jobs j LEFT JOIN collections c ON c.id=json_extract(j.options,'$.collection_id')
+         WHERE NOT EXISTS(SELECT 1 FROM agent_pipelines p WHERE p.job_id=j.id)
+        )
         ORDER BY k IS ?1 DESC, state IN ('running','queued','prepare','screen','pausing') DESC, abs(k) DESC LIMIT ?2"
     ))?;
     storage(
-        stmt.query_map(params![selected, limit, history], |r| {
+        stmt.query_map(params![selected, limit], |r| {
             Ok(Batch {
                 key: r.get(0)?,
                 label: r.get(1)?,
@@ -182,6 +185,7 @@ fn batches(
                 unconfirmed: r.get(9)?,
                 minimum: r.get(10)?,
                 problem: r.get(11)?,
+                collection: r.get(12)?,
                 billing: Billing::default(),
                 handoff_pending: r
                     .get::<_, Option<i64>>(3)?
@@ -200,6 +204,29 @@ pub fn task_index(path: &Path, history: bool) -> Result<Vec<TaskSummary>, Ingest
     if !installed(&tx)? {
         return Ok(Vec::new());
     }
+    let mut uncertain = std::collections::BTreeMap::<i64, usize>::new();
+    let journal: bool = storage(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='agent_vision_attempts')",
+        [],
+        |row| row.get(0),
+    ))?;
+    let at = jobs::now();
+    if journal {
+        let mut query = storage(tx.prepare(
+            "SELECT a.job_id,count(DISTINCT a.work_id)
+             FROM agent_vision_attempts a JOIN agent_work w ON w.job_id=a.job_id AND w.id=a.work_id
+             WHERE (a.state IN ('unconfirmed','host_timeout') OR
+               (a.state IN ('sent','prepared') AND (w.lease IS NULL OR w.expires<=?1 OR w.generation!=a.generation)))
+             AND NOT EXISTS(SELECT 1 FROM agent_vision_attempts b
+                 WHERE b.job_id=a.job_id AND b.work_id=a.work_id AND b.stage=a.stage AND b.generation>a.generation)
+             GROUP BY a.job_id",
+        ))?;
+        let rows = storage(query.query_map([at], |r| Ok((r.get(0)?, r.get(1)?))))?;
+        for row in rows {
+            let (job, n) = storage(row)?;
+            uncertain.insert(job, n);
+        }
+    }
     let mut counts = storage(tx.prepare(
         "SELECT count(*),count(*) FILTER (WHERE stage='completed'),
                 count(*) FILTER (WHERE busy=1 OR (lease IS NOT NULL AND expires>?2)),
@@ -207,10 +234,27 @@ pub fn task_index(path: &Path, history: bool) -> Result<Vec<TaskSummary>, Ingest
          FROM agent_work WHERE job_id=?1",
     ))?;
     let mut result = Vec::new();
-    let at = jobs::now();
-    for batch in batches(&tx, None, -1, history)? {
+    for batch in batches(&tx, None, -1)? {
+        let closed = matches!(batch.state.as_str(), "completed" | "cancelled" | "empty");
+        let mut questions = 0;
+        let mut unresolved = 0;
+        if let Some(job) = batch.job {
+            unresolved = uncertain.get(&job).copied().unwrap_or_default();
+            if batch.state != "cancelled" && storage(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_work WHERE job_id=?1 AND stage='deferred')",
+                [job],
+                |row| row.get::<_, bool>(0),
+            ))? {
+                questions = pending_reviews(&tx, job)?.len();
+            }
+        }
+        if !history && closed && questions == 0 && unresolved == 0 && batch.unconfirmed.is_none() {
+            continue;
+        }
         let mut summary = TaskSummary {
             batch,
+            questions,
+            uncertain: unresolved,
             ..Default::default()
         };
         if let Some(job) = summary.batch.job {
@@ -235,7 +279,7 @@ pub fn read(path: &Path, selected: Option<i64>) -> Result<Snapshot, IngestError>
         return Ok(Snapshot::default());
     }
     let daemon = jobs::daemon_status(&tx, path)?.is_some_and(|status| status.alive);
-    let mut batches = batches(&tx, selected, 40, true)?;
+    let mut batches = batches(&tx, selected, 40)?;
     let Some(index) = batches
         .iter()
         .position(|b| Some(b.key) == selected)
@@ -368,6 +412,7 @@ mod tests {
         .unwrap();
         let bill = billing(db, job).unwrap();
         assert!(bill.uncertain.contains(&item.id));
+        assert_eq!(task_index(path, false).unwrap().iter().find(|r| r.batch.job == Some(job)).unwrap().uncertain, 1);
         assert_eq!((bill.reported, bill.in_flight), (0, 0));
         db.execute(
             "UPDATE agent_vision_attempts SET state='accepted',outcome=?1 WHERE request_id='abc'",

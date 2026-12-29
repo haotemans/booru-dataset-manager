@@ -16,6 +16,7 @@ use std::{
     },
 };
 
+mod groups;
 mod queue;
 use bdm_infrastructure::catalog::desktop_queue::{DesktopQueue, Intent};
 use std::collections::VecDeque;
@@ -25,6 +26,7 @@ struct Download {
     original: Option<IngestJob>,
     cancel: Arc<AtomicBool>,
     pause: Arc<AtomicBool>,
+    batch_pause: Arc<AtomicBool>,
     receiver: Receiver<IngestJob>,
 }
 
@@ -73,6 +75,7 @@ pub struct IngestSettings {
     pub(crate) original_setting_button: Option<egui::Rect>,
     pub source_providers: BTreeMap<usize, BTreeSet<bdm_domain::sources::SourceProvider>>,
     pub jobs: Vec<IngestJob>,
+    groups: groups::State,
     pub stored: BTreeMap<usize, StoredMedia>,
     pub textures: BTreeMap<usize, egui::TextureHandle>,
     pub thumbnails: crate::thumbnails::Thumbnails,
@@ -158,6 +161,7 @@ impl BdmApp {
                 original: None,
                 cancel: Default::default(),
                 pause: Default::default(),
+                batch_pause: Default::default(),
                 receiver,
             },
         );
@@ -574,13 +578,16 @@ impl BdmApp {
                 .collect::<Result<Vec<_>, _>>()?
         };
         if jobs.is_empty() {
-            return Err("相同下载任务已提交，进度可在全部任务中查看。".into());
+            return Err("相同下载任务已提交，进度可在任务中心查看。".into());
         }
+        let submission = (jobs.len() > 1).then(|| jobs[0].id);
         for mut job in jobs {
             if self.download_owned(job.id) {
                 return Err("此任务已在队列中。".into());
             }
             self.queue_journal()?.put(true, job.id, Intent::Run)?;
+            job.submission = job.submission.or(submission);
+            job.batch_paused = false;
             job.state = "queued".into();
             job.error = None;
             bdm_ports::IngestRepository::save_job(&mut repo, &job).map_err(|e| e.to_string())?;
@@ -606,6 +613,8 @@ impl BdmApp {
         let source_mode = job.source_mode;
         let pause = Arc::new(AtomicBool::new(false));
         let paused = pause.clone();
+        let batch_pause = Arc::new(AtomicBool::new(false));
+        let entire_batch = batch_pause.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let signal = cancel.clone();
         let (sender, receiver) = mpsc::channel();
@@ -662,6 +671,7 @@ impl BdmApp {
                     if let Err(error) = result {
                         job.state = if error == bdm_ports::IngestError::Cancelled {
                             if paused.load(Ordering::Acquire) {
+                                job.batch_paused = entire_batch.load(Ordering::Acquire);
                                 "paused"
                             } else {
                                 "cancelled"
@@ -694,6 +704,7 @@ impl BdmApp {
             original,
             cancel,
             pause,
+            batch_pause,
             receiver,
         })
     }
@@ -867,42 +878,6 @@ impl BdmApp {
         }
     }
 
-    pub(crate) fn cancel_batch_button(&mut self, ui: &mut egui::Ui) {
-        if self.ingest_active() {
-            let requested = self.ingest.waiting.is_empty()
-                && self
-                    .ingest
-                    .downloads
-                    .values()
-                    .all(|worker| worker.cancel.load(Ordering::Relaxed));
-            let label = if requested {
-                "取消中"
-            } else {
-                "取消本批"
-            };
-            if ui
-                .add_enabled(
-                    !requested && !self.demo && !self.is_capture(),
-                    egui::Button::new(label).small(),
-                )
-                .on_hover_text("停止本批桌面下载，保留已入库的图片；不影响 Agent 任务。")
-                .clicked()
-            {
-                let ids = self
-                    .ingest
-                    .downloads
-                    .keys()
-                    .copied()
-                    .chain(self.ingest.waiting.iter().map(|j| j.id))
-                    .collect::<Vec<_>>();
-                for id in ids {
-                    if let Err(error) = self.stop_download(id, false) {
-                        self.ingest.error = Some(error);
-                    }
-                }
-            }
-        }
-    }
 
     pub fn ingestion_status(&mut self, ui: &mut egui::Ui) {
         let (checking, interrupted) = self.original_check_status();
@@ -934,7 +909,7 @@ impl BdmApp {
         if let Some(error) = &self.ingest.error {
             ui.add(egui::Label::new(RichText::new(error).size(12.0).color(DANGER)).wrap());
         }
-        let jobs: Vec<_> = self
+        let mut jobs: Vec<_> = self
             .ingest
             .jobs
             .iter()
@@ -945,11 +920,22 @@ impl BdmApp {
                     && self.task_matches(
                         "download",
                         &format!("{} {} {}", job.id, job.tag, job.source_label()),
-                        &job.state,
+                        if job.state == "paused" { "running" } else { &job.state },
                     )
             })
             .cloned()
             .collect();
+        let paused = jobs.iter().filter(|j| j.state == "paused").count();
+        if self.surface.show_tasks && paused > 0 {
+            let expanded = &mut self.ingest.groups.waiting;
+            let arrow = if *expanded { "−" } else { "›" };
+            if ui.selectable_label(*expanded, format!("{arrow}  等待继续 · 下载 {paused}")).clicked() {
+                *expanded = !*expanded;
+            }
+            if !*expanded && self.surface.task_query.trim().is_empty() {
+                jobs.retain(|j| j.state != "paused");
+            }
+        }
         if jobs.is_empty()
             && (!self.ingest_active() || !self.task_matches("download", "", "running"))
         {
@@ -957,139 +943,133 @@ impl BdmApp {
         }
         egui::Frame::none().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("图片下载").size(12.0).color(MUTED));
-                self.cancel_batch_button(ui);
+                if !jobs.iter().any(|job| job.submission.is_some()) {
+                    self.cancel_batch_button(ui);
+                }
             });
             ui.add_space(10.0);
-            for (index, job) in jobs.into_iter().rev().enumerate() {
-                if index > 0 {
-                    ui.separator();
-                    ui.add_space(6.0);
-                }
-                let active = self.ingest_active();
-                let catalog = self.catalog.path.as_deref().and_then(|path| {
-                    bdm_infrastructure::catalog::SqliteCatalog::connect_existing(path, true).ok()
-                });
-                let managed = catalog.as_ref().is_some_and(|repo| {
-                    bdm_infrastructure::agent::jobs::managed_download(repo, job.id)
-                });
-                let owned = self.download_owned(job.id);
-                let action = if owned {
-                    Some("暂停")
-                } else {
-                    download_action(managed, false, &job.state)
-                };
-                let mut clear = false;
-                let clicked = task_row(
-                    ui,
-                    TaskRow {
-                        kind: "image",
-                        title: &job.tag,
-                        subtitle: &format!(
-                            "{} · 短边 ≥ {} px",
-                            job.source_label(),
-                            job.minimum_short_side
-                        ),
-                        state: &job.state,
-                        action,
-                        enabled: !self.demo && !self.is_capture(),
-                        error: job.error.as_deref().or(job.fallback_reason.as_deref()),
-                    },
-                    |ui| {
-                        for (label, value, color) in [
-                            ("检查", job.progress.examined, MUTED),
-                            ("入库", job.progress.imported, ACCENT),
-                            ("复用", job.progress.duplicates, MUTED),
-                            (
-                                "跳过",
-                                job.progress
-                                    .skipped
-                                    .saturating_sub(job.progress.previously_deleted),
-                                MUTED,
-                            ),
-                            ("已删除跳过", job.progress.previously_deleted, MUTED),
-                            (
-                                "失败",
-                                job.progress.failed,
-                                if job.progress.failed > 0 {
-                                    DANGER
-                                } else {
-                                    MUTED
-                                },
-                            ),
-                        ] {
-                            if label == "已删除跳过" && value == 0 {
-                                continue;
-                            }
-                            if label == "跳过" && value > 0 {
-                                ui.small(format!("跳过 {value}")).on_hover_ui(|ui| {
-                                    let counts = catalog
-                                        .as_ref()
-                                        .and_then(|db| db.download_skip_counts(job.id).ok());
-                                    if let Some((small, unavailable)) = counts {
-                                        let other = value.saturating_sub(small + unavailable);
-                                        ui.label(format!("尺寸不足 {small}"));
-                                        ui.label(format!("源文件不可用 {unavailable}"));
-                                        ui.label(format!("其他 {other}"));
-                                        if small > 0 {
-                                            ui.label("可选「不限尺寸下载」补下小图。");
-                                        }
-                                    } else {
-                                        ui.label("暂时无法读取跳过原因");
-                                    }
-                                });
-                            } else {
-                                task_metric(ui, label, value, color);
-                            }
-                        }
-                        if !active && !self.demo && !self.is_capture() {
-                            clear = ui
-                                .small_button("清除")
-                                .on_hover_text("移出任务列表，保留已下载图片")
-                                .clicked();
-                        }
-                    },
-                );
-                if clear {
-                    self.dismiss_dashboard_task(true, job.id);
-                }
-                if clicked {
-                    if managed {
-                        let result = (|| {
-                            let path = self.catalog.path.as_deref().ok_or("本地数据库未打开")?;
-                            let mut repo =
-                                bdm_infrastructure::catalog::SqliteCatalog::connect_existing(
-                                    path, false,
-                                )
-                                .map_err(|e| e.to_string())?;
-                            bdm_infrastructure::agent::jobs::control_download(
-                                &mut repo,
-                                job.id,
-                                if matches!(job.state.as_str(), "running" | "queued") {
-                                    "pause"
-                                } else {
-                                    "resume"
-                                },
-                            )
-                            .map_err(|e| e.to_string())?;
-                            self.ingest.jobs = repo.list_jobs().map_err(|e| e.to_string())?;
-                            Ok::<_, String>(())
-                        })();
-                        if let Err(error) = result {
-                            self.ingest.error = Some(error);
-                        }
-                    } else if owned {
-                        if let Err(e) = self.stop_download(job.id, true) {
-                            self.ingest.error = Some(e);
-                        }
-                    } else if let Err(error) = self.start_ingest(ui.ctx(), Some(job.id)) {
-                        self.ingest.error = Some(error);
-                    }
-                }
-            }
+            self.download_groups(ui, jobs);
         });
         ui.add_space(12.0);
+    }
+
+    fn download_task_row(&mut self, ui: &mut egui::Ui, job: IngestJob, managed: bool) {
+        let active = self.ingest_active();
+        let owned = self.download_owned(job.id);
+        let action = if owned {
+            Some("暂停")
+        } else {
+            download_action(managed, false, &job.state)
+        };
+        let mut clear = false;
+        let clicked = task_row(
+            ui,
+            TaskRow {
+                kind: "image",
+                title: &job.tag,
+                subtitle: &format!(
+                    "{} · 短边 ≥ {} px",
+                    job.source_label(),
+                    job.minimum_short_side
+                ),
+                state: &job.state,
+                action,
+                enabled: !self.demo && !self.is_capture(),
+                error: job.error.as_deref().or(job.fallback_reason.as_deref()),
+            },
+            |ui| {
+                for (label, value, color) in [
+                    ("检查", job.progress.examined, MUTED),
+                    ("入库", job.progress.imported, ACCENT),
+                    ("复用", job.progress.duplicates, MUTED),
+                    (
+                        "跳过",
+                        job.progress
+                            .skipped
+                            .saturating_sub(job.progress.previously_deleted),
+                        MUTED,
+                    ),
+                    ("已删除跳过", job.progress.previously_deleted, MUTED),
+                    (
+                        "失败",
+                        job.progress.failed,
+                        if job.progress.failed > 0 {
+                            DANGER
+                        } else {
+                            MUTED
+                        },
+                    ),
+                ] {
+                    if label == "已删除跳过" && value == 0 {
+                        continue;
+                    }
+                    if label == "跳过" && value > 0 {
+                        ui.small(format!("跳过 {value}")).on_hover_ui(|ui| {
+                            let counts = catalog
+                                .as_ref()
+                                .and_then(|db| db.download_skip_counts(job.id).ok());
+                            if let Some((small, unavailable)) = counts {
+                                let other = value.saturating_sub(small + unavailable);
+                                ui.label(format!("尺寸不足 {small}"));
+                                ui.label(format!("源文件不可用 {unavailable}"));
+                                ui.label(format!("其他 {other}"));
+                                if small > 0 {
+                                    ui.label("可选「不限尺寸下载」补下小图。");
+                                }
+                            } else {
+                                ui.label("暂时无法读取跳过原因");
+                            }
+                        });
+                    } else {
+                        task_metric(ui, label, value, color);
+                    }
+                }
+                if !active && !self.demo && !self.is_capture() {
+                    clear = ui
+                        .small_button("清除")
+                        .on_hover_text("移出任务列表，保留已下载图片")
+                        .clicked();
+                }
+            },
+        );
+        if clear {
+            self.dismiss_dashboard_task(true, job.id);
+        }
+        if clicked {
+            if managed {
+                let result = (|| {
+                    let path = self.catalog.path.as_deref().ok_or("本地数据库未打开")?;
+                    let mut repo =
+                        bdm_infrastructure::catalog::SqliteCatalog::connect_existing(
+                            path, false,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    bdm_infrastructure::agent::jobs::control_download(
+                        &mut repo,
+                        job.id,
+                        if matches!(job.state.as_str(), "running" | "queued") {
+                            "pause"
+                        } else {
+                            "resume"
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                    self.ingest.jobs = repo.list_jobs().map_err(|e| e.to_string())?;
+                    Ok::<_, String>(())
+                })();
+                if let Err(error) = result {
+                    self.ingest.error = Some(error);
+                }
+            } else if owned {
+                if let Err(e) = self.stop_download(job.id, true) {
+                    self.ingest.error = Some(e);
+                }
+            } else if let Err(error) = self.start_ingest(ui.ctx(), Some(job.id)) {
+                self.ingest.error = Some(error);
+            }
+        }
     }
 }
 
@@ -1500,20 +1480,26 @@ mod tests {
         frame(&mut app, vec![]);
         let shown = frame(&mut app, vec![]);
         assert!(!shown.contains_key("暂无进行中的任务"));
-        let pos = shown["取消本批"];
-        for pressed in [true, false] {
-            frame(
-                &mut app,
-                vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: Default::default(),
-                    },
-                ],
-            );
+        let mut pos = shown["取消本批"];
+        for confirm in [false, true] {
+            assert!(!cancel.load(Ordering::Relaxed));
+            if confirm {
+                pos = frame(&mut app, vec![])["确认取消"];
+            }
+            for pressed in [true, false] {
+                frame(
+                    &mut app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
         }
         assert!(cancel.load(Ordering::Relaxed));
         let provider = UnavailableProvider(CatalogError::Network);

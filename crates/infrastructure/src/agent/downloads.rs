@@ -227,6 +227,8 @@ pub(super) fn dispatch(
             return Ok(reply);
         }
         let mut job = IngestJob {
+            submission: None,
+            batch_paused: false,
             training_master_only,
             pixiv_max_works,
             id: 0,
