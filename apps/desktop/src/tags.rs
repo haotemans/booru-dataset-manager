@@ -2,7 +2,7 @@ mod private_import;
 mod standard;
 mod statistics;
 use crate::{app::BdmApp, model::*, theme::*, widgets::*};
-use bdm_infrastructure::catalog::projection::tag_counts::Samples;
+use bdm_infrastructure::catalog::projection::tag_counts::{key, Samples};
 use eframe::egui::{self, vec2, RichText};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -38,7 +38,7 @@ impl TagSummary {
             (&app.library.characters, "角色"),
         ] {
             for c in collections {
-                names.insert(c.tag.to_lowercase(), kind);
+                names.insert(key(&c.tag), kind);
             }
         }
         let mut counts: BTreeMap<_, _> = samples
@@ -47,6 +47,9 @@ impl TagSummary {
             .map(|(tag, ids)| (tag.clone(), ids.len()))
             .collect();
         if dictionary {
+            for tag in &rules.protected {
+                counts.entry(tag.clone()).or_default();
+            }
             for tag in &rules.private_visual {
                 if rules.allows_private_visual(tag) {
                     counts.entry(tag.clone()).or_default();
@@ -117,7 +120,7 @@ impl TagPageState {
     }
 
     fn filter(&mut self, summary: &Arc<TagSummary>, query: &str, tab: usize) -> bool {
-        let query = query.trim().to_lowercase().replace(' ', "_");
+        let query = key(query);
         let new_summary = self
             .filtered_summary
             .as_ref()
@@ -139,7 +142,7 @@ impl TagPageState {
                 row.search.contains(&query)
                     && match tab {
                         1 => matches!(row.kind, "通用" | "私人视觉词"),
-                        2 => !matches!(row.kind, "通用" | "私人视觉词"),
+                        2 => matches!(row.kind, "画师" | "角色" | "作品"),
                         3 => row.kind == "未解析",
                         _ => true,
                     }

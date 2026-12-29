@@ -15,7 +15,7 @@ type Scope = Option<(Page, usize)>;
 pub(super) struct State {
     scope: Scope,
     optimized: bool,
-    search: String,
+    search: [String; 3],
     index: Option<Arc<TagIndex>>,
     pending: Option<Pending>,
     error: Option<String>,
@@ -76,9 +76,17 @@ pub(super) fn sample(app: &BdmApp, scope: Scope) -> TagIndex {
 }
 
 impl BdmApp {
+    pub(crate) fn show_query_statistics(&mut self, id: usize) {
+        if self.library.is_query(id) && self.can_leave_member_caption() {
+            self.open_tag_statistics();
+            self.tag_tab = 0;
+            self.select_tag_scope(Some((Page::Downloads, id)));
+        }
+    }
+
     fn select_tag_scope(&mut self, scope: Scope) {
         self.tags.stats.scope = scope;
-        self.tags.stats.search.clear();
+        self.tags.stats.search = Default::default();
         self.tags.stats.optimized = matches!(scope, Some((Page::Artist | Page::Character, _)));
         self.tags.page = 0;
         self.tags.invalidate();
@@ -89,41 +97,31 @@ impl BdmApp {
         let mut next = current;
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut next, None, "全库");
-            for (page, title) in [
-                (Page::Artist, "画师"),
-                (Page::Character, "角色"),
-                (Page::Downloads, "合集"),
+            for (slot, page, title) in [
+                (0, Page::Artist, "画师"),
+                (1, Page::Character, "角色"),
+                (2, Page::Downloads, "合集"),
             ] {
                 let selected = current
                     .filter(|(p, _)| *p == page)
                     .and_then(|(_, id)| self.library.collection(page, id));
                 let label = selected.map_or_else(
-                    || RichText::new(format!("{title} ▾")),
+                    || RichText::new(format!("{title} ▼")),
                     |c| {
                         let mut name: String = c.tag.chars().take(22).collect();
                         if name.len() < c.tag.len() {
                             name.push('…');
                         }
-                        RichText::new(format!("{title} · {name} ▾"))
+                        RichText::new(format!("{title} · {name} ▼"))
                             .color(ACCENT)
                             .strong()
                     },
                 );
                 ui.menu_button(label, |ui| {
                     ui.set_width(258.);
-                    search(
-                        ui,
-                        &mut self.tags.stats.search,
-                        &format!("搜索{title}"),
-                        232.,
-                    );
-                    let query = self
-                        .tags
-                        .stats
-                        .search
-                        .trim()
-                        .replace('_', " ")
-                        .to_lowercase();
+                    let text = &mut self.tags.stats.search[slot];
+                    search(ui, text, &format!("搜索{title}"), 232.);
+                    let query = text.trim().replace('_', " ").to_lowercase();
                     let mut cards = self.library.gallery_cards(page, &query);
                     if page == Page::Artist {
                         cards.retain(|c| !self.library.is_query(c.id));
@@ -215,6 +213,7 @@ impl BdmApp {
             return Some(index);
         };
         let scope = scope_ids(self, scope);
+        let warnings = self.tags.rules_view;
         let (send, result) = mpsc::channel();
         let active = Arc::new(());
         let cancel = Arc::downgrade(&active);
@@ -225,7 +224,7 @@ impl BdmApp {
                 let data = SqliteCatalog::connect_existing(&path, true)
                     .map_err(|e| e.to_string())
                     .and_then(|repo| {
-                        repo.tag_index(scope.as_ref(), || cancel.strong_count() == 0)
+                        repo.tag_index(scope.as_ref(), warnings, || cancel.strong_count() == 0)
                             .map_err(|e| e.to_string())
                     });
                 if send.send(data).is_ok() {
@@ -301,9 +300,11 @@ impl BdmApp {
                 if icon_button(ui, "reset", "刷新统计", false).clicked() {
                     self.tags.invalidate();
                     ui.ctx().request_repaint();
-                    return;
                 }
             });
+            if self.tags.summary.is_none() {
+                return;
+            }
             let changed = self.tags.filter(&summary, &self.query, self.tag_tab);
             if changed {
                 self.tags.stats.detail = None;

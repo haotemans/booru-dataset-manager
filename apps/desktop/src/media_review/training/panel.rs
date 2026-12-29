@@ -270,7 +270,12 @@ impl BdmApp {
                             }
                         }
                     } else if mode == Text::Core {
-                        let tags = txt.split(", ").map(String::from).collect::<Vec<_>>();
+                        let tags = txt
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|tag| !tag.is_empty())
+                            .map(String::from)
+                            .collect::<Vec<_>>();
                         super::super::review_tags(ui, &tags, None);
                     } else {
                         review_ui::section().show(ui, |ui| {

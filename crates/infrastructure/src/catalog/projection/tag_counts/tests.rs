@@ -83,22 +83,22 @@ fn statistics_scan_beyond_one_page_and_exclude_noncurrent_or_unreviewed_images()
             [f.collection],
         )
         .unwrap();
-    let all = f.repo.tag_index(None, || false).unwrap();
+    let all = f.repo.tag_index(None, false, || false).unwrap();
     assert_eq!(all.kept, 601);
     assert_eq!(all.raw.matches("scenery").len(), 601);
     assert_eq!(all.optimized.matches("soft_edges"), &[1001]);
     assert_eq!(all.optimized.matches("sky"), &[1001]);
     assert!(all.optimized.matches("scenery").is_empty());
     let scope = BTreeSet::from([f.collection as usize]);
-    let selected = f.repo.tag_index(Some(&scope), || false).unwrap();
+    let selected = f.repo.tag_index(Some(&scope), false, || false).unwrap();
     assert_eq!(selected.raw.matches("scenery"), &[1001]);
     assert_eq!(
         f.repo
-            .tag_index(Some(&BTreeSet::new()), || false)
+            .tag_index(Some(&BTreeSet::new()), false, || false)
             .unwrap()
             .kept,
         0
     );
-    assert!(f.repo.tag_index(None, || true).is_err());
+    assert!(f.repo.tag_index(None, false, || true).is_err());
     assert!(f.repo.connection.is_autocommit());
 }

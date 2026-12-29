@@ -64,7 +64,7 @@ impl BdmApp {
                 }
             }
             Dialog::DeleteCollections(scope) => match scope.page {
-                Page::Downloads => "删除下载查询",
+                Page::Downloads => "删除标签合集",
                 Page::Artist => "删除画师",
                 _ => "删除角色",
             },
@@ -221,17 +221,17 @@ impl BdmApp {
                 ui,
                 "tag",
                 "空格分隔",
-                "多个完整标签须同时满足；支持标签内的冒号，不支持搜索操作符、通配符或排除词。",
+                "每个标签都要匹配。支持标签内的冒号，不能用搜索操作符、通配符或排除词。",
             );
             icon_label(
                 ui,
-                "artist",
-                "画师页合集",
-                "整批图片统一审核、裁剪、优化和导出；每张图片保留真实画师信息。",
+                "layers",
+                "标签合集",
+                "在「标签 → 合集」查看匹配图片和统计。每张图保留原画师信息。",
             );
             hint(
                 ui,
-                "保存不联网；下载沿用来源账号与权限，已有图片直接复用，任务进度显示在总览。",
+                "保存不联网。下载沿用来源账号与权限，已有图片直接复用，任务进度显示在总览。",
             );
         });
         ui.add_space(20.0);
@@ -259,13 +259,13 @@ impl BdmApp {
                         if let Err(error) = self.start_ingest(ui.ctx(), None) {
                             self.notify(
                                 ui.ctx(),
-                                &format!("合集已加入画师页，下载未启动：{error}"),
+                                &format!("合集已保存，下载未启动 · {error}"),
                             );
                             return true;
                         }
-                        self.notify(ui.ctx(), "合集已加入画师页，下载进度在总览查看");
+                        self.notify(ui.ctx(), "合集已保存，下载进度在总览查看");
                     } else {
-                        self.notify(ui.ctx(), "合集已加入画师页，点击卡片进入图库审核");
+                        self.notify(ui.ctx(), "合集已保存，点「查看图片」进入图库审核");
                     }
                     return true;
                 }

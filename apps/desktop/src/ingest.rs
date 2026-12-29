@@ -518,7 +518,7 @@ impl BdmApp {
                 self.selected.clone()
             };
             if ids.is_empty() {
-                return Err("请先选择画师、角色或下载查询，或进入其图库。".into());
+                return Err("请先选择画师、角色或标签合集，或进入其图库。".into());
             }
             if master_only
                 && (ids.len() != 1
@@ -771,7 +771,7 @@ impl BdmApp {
             if ui
                 .add_enabled_ui(enabled, |ui| icon_button(ui, "download", &hint, false))
                 .inner
-                .on_disabled_hover_text("选择画师、角色或标签查询卡片，或进入单个收藏的图库。")
+                .on_disabled_hover_text("选择画师、角色或标签合集，或进入单个收藏的图库。")
                 .clicked()
             {
                 self.start_download(ui.ctx(), false, minimum);
@@ -832,14 +832,18 @@ impl BdmApp {
 
     /// `master_only` runs this one download without keeping the full originals.
     pub(crate) fn download_label(&self) -> &'static str {
-        if self.context.is_some_and(|id| {
+        self.download_label_for(self.context)
+    }
+
+    pub(crate) fn download_label_for(&self, collection: Option<usize>) -> &'static str {
+        if collection.is_some_and(|id| {
             self.ingest
                 .downloads
                 .values()
                 .any(|w| w.collection == id as i64)
         }) {
             "下载中"
-        } else if self.context.is_some_and(|id| {
+        } else if collection.is_some_and(|id| {
             self.ingest
                 .waiting
                 .iter()

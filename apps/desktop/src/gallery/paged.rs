@@ -527,7 +527,6 @@ impl BdmApp {
                 .artifacts
                 .retain(|(id, _), _| keep.contains(id));
             self.library.media.retain(|m| keep.contains(&m.id));
-            self.tags.invalidate();
         }
         self.cache_projection(rows);
         Ok(())

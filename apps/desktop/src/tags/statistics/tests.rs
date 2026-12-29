@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn batch_review_and_undo_invalidate_tag_counts_without_reopening_the_catalog() {
+    let ctx = egui::Context::default();
+    let mut app = BdmApp::from_preferences(Preferences::default(), true, None);
+    app.poll_inventory(&ctx);
+    assert_eq!(app.load_tag_index(&ctx).unwrap().kept, 18);
+    app.selected_media.extend([0, 4]);
+    let kept = bdm_infrastructure::catalog::projection::inventory::KEPT;
+    app.mark_selected(&ctx, kept);
+    assert_eq!(app.load_tag_index(&ctx).unwrap().kept, 20);
+    app.undo_selected(&ctx);
+    assert_eq!(app.load_tag_index(&ctx).unwrap().kept, 18);
+}
+
+#[test]
 fn single_tag_destination_switches_between_statistics_saved_queries_and_rules() {
     let ctx = egui::Context::default();
     crate::theme::setup(&ctx);

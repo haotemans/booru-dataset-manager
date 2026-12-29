@@ -2101,8 +2101,12 @@ mod tests {
             );
         }
         for s in [
-            "变体：jacket",
-            "变体：coat",
+            "角色",
+            "alex",
+            "变体",
+            "jacket",
+            "coat",
+            "hat",
             "[510, 100, 1000, 900]",
             "Visible coat",
         ] {

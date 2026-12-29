@@ -407,16 +407,22 @@ impl BdmApp {
                     .animated(false)
                     .show(ui, |ui| {
                         let top = ui.cursor().top();
+                        let tag_gallery = self.gallery && self.surface.tag_result.is_some();
                         let global_gallery = self.gallery
+                            && !tag_gallery
                             && self.context.is_none()
                             && self.board.is_none()
                             && self.quality.is_none();
+                        let destination = if tag_gallery || self.prefs.page == Page::Downloads {
+                            Page::Tags
+                        } else {
+                            self.prefs.page
+                        };
                         let (primary, secondary) = Page::ALL.split_at(4);
                         for &page in primary {
                             let selected = self.board.is_none()
                                 && self.quality.is_none()
-                                && (self.prefs.page == page
-                                    || (page == Page::Tags && self.prefs.page == Page::Downloads))
+                                && destination == page
                                 && !global_gallery;
                             if nav_button(ui, page.icon(), page.title(), selected, expanded)
                                 .clicked()

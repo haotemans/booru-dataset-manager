@@ -140,7 +140,9 @@ impl BdmApp {
         }
         let old = (self.tags.page, self.prefs.page_size);
         ui.horizontal_wrapped(|ui| {
-            ui.weak(format!("{total} 个标签"));
+            if total <= self.prefs.page_size {
+                ui.weak(format!("{total} 个标签"));
+            }
             if total > 20 {
                 egui::ComboBox::from_id_salt("tag_page_size")
                     .selected_text(format!("{} / 页", self.prefs.page_size))
@@ -253,8 +255,8 @@ impl BdmApp {
                     }
                 });
                 let rect = response.response.rect;
-                ui.painter()
-                    .hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1., LINE));
+                let stroke = egui::Stroke::new(1_f32, LINE);
+                ui.painter().hline(rect.x_range(), rect.bottom(), stroke);
             }
         });
         if let Some(tag) = selected {

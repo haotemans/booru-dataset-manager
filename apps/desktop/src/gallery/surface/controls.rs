@@ -532,6 +532,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tag_results_stay_exact_after_filter_reset_and_back_restores_search() {
+        let ctx = egui::Context::default();
+        let mut app = BdmApp::from_preferences(Default::default(), true, None);
+        app.navigate(Page::Tags);
+        app.open_global_gallery(Some(1));
+        app.surface.list_position = Some(("sk".into(), 0));
+        let hits = BTreeSet::from([1, 3, 7]);
+        app.surface.tag_result = Some(("sky".into(), hits.clone()));
+        app.poll_inventory(&ctx);
+        for _ in 0..2 {
+            assert!(app.prepare_wall(&ctx).unwrap());
+            let ids = app.installed_gallery_ids().unwrap();
+            assert_eq!(ids.iter().copied().collect::<BTreeSet<_>>(), hits);
+            app.clear_gallery_filters();
+        }
+        app.leave_picture_list();
+        assert_eq!(app.prefs.page, Page::Tags);
+        assert_eq!(app.query, "sk");
+        assert!(app.surface.tag_result.is_none());
+    }
+
+    #[test]
     fn leaving_a_gallery_restores_the_correct_stock_list() {
         for page in [Page::Artist, Page::Character] {
             let mut app = BdmApp::from_preferences(Default::default(), true, None);

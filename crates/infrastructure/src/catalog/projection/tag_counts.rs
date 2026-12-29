@@ -132,6 +132,7 @@ impl SqliteCatalog {
     pub fn tag_index(
         &self,
         scope: Option<&BTreeSet<usize>>,
+        include_warnings: bool,
         cancelled: impl Fn() -> bool,
     ) -> Result<TagIndex, IngestError> {
         let tx = storage(self.connection.unchecked_transaction())?;
@@ -166,11 +167,15 @@ impl SqliteCatalog {
                 return Err(IngestError::Storage);
             }
             let id: usize = storage(row.get(0))?;
+            let kept = storage(row.get::<_, bool>(2))?;
+            if !kept && !include_warnings {
+                continue;
+            }
             let mut media: StoredMedia =
                 storage(serde_json::from_str(&storage(row.get::<_, String>(1))?))?;
             media.id = id as i64;
-            media.keep = storage(row.get(2))?;
-            if scope.is_none() {
+            media.keep = kept;
+            if include_warnings {
                 index.warnings.extend(
                     normalize_media_tags(&media, &rules)
                         .warnings

@@ -67,7 +67,12 @@ fn section(ui: &mut egui::Ui, data: &TrainingAnnotation) {
                     ("变体", &subject.variant_tag),
                 ] {
                     if let Some(tag) = tag {
-                        ui.add(egui::Label::new(format!("{label}：{tag}")).wrap());
+                        ui.horizontal_top(|ui| {
+                            ui.add_sized([36., 26.], egui::Label::new(label));
+                            ui.vertical(|ui| {
+                                super::raw_review_tags(ui, std::slice::from_ref(tag), Some(1));
+                            });
+                        });
                     }
                 }
                 if !subject.tags.is_empty() {

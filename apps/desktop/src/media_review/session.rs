@@ -156,6 +156,7 @@ impl BdmApp {
     }
 
     fn project_decision(&mut self, id: usize, keep: bool, pending: bool, queued: bool) {
+        self.tags.invalidate();
         self.ingest.dashboard.index.update_review(id, keep, pending);
         self.ingest.dashboard.invalidate();
         self.agent_sync.record_review(id, queued);
