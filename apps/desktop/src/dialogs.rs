@@ -735,14 +735,83 @@ impl BdmApp {
         ui.label(RichText::new(hint).size(12.0).color(MUTED));
     }
 
-    fn action_dialog(&mut self, ui: &mut egui::Ui, kind: &str) -> bool {
-        ui.set_min_width(460.0);
-        ui.set_max_width(460.0);
-        egui::ScrollArea::vertical()
-            .id_salt(("action-options", kind))
-            .max_height((ui.ctx().screen_rect().height() - 210.0).max(200.0))
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
+    fn export_options(&mut self, ui: &mut egui::Ui) {
+        use bdm_infrastructure::export::full::Text;
+        ui.spacing_mut().item_spacing.y = 4.0;
+        section(ui, "文本", "");
+        self.export_text_options(ui);
+        ui.add_space(10.0);
+        section(ui, "图片", "");
+        let bbox = self.action_mode == Text::Bbox as usize;
+        let previous = (self.workflows.export_full, self.workflows.export_multires);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let width = (ui.available_width() - 12.0) / 3.0;
+            let detail = if self.workflows.export_folders {
+                "逐图文件夹"
+            } else {
+                "图片 + TXT"
+            };
+            let native = !previous.0 && !previous.1;
+            if choice_card(ui, "image", "原尺寸", detail, native, width)
+                .on_hover_text("保持当前分辨率，每张图片配一个同名 TXT。")
+                .clicked()
+            {
+                self.workflows.export_full = false;
+                self.workflows.export_multires = false;
+            }
+            ui.add_enabled_ui(!bbox, |ui| {
+                if choice_card(ui, "layers", "多分辨率", "分档目录", previous.1, width)
+                    .on_disabled_hover_text("BBox 坐标对应当前画面，仅支持原尺寸和 Full。")
+                    .on_hover_text("分档导出图片和同名 TXT，跳过尺寸不足的档位。")
+                    .clicked()
+                {
+                    self.workflows.export_full = false;
+                    self.workflows.export_multires = true;
+                    self.workflows.export_folders = false;
+                }
+            });
+            if choice_card(ui, "artist", "Full 训练", "3000 张", previous.0, width)
+                .on_hover_text("新画师 12 位 × 50 张，老画师 120 位 × 20 张，新老图混合。")
+                .clicked()
+            {
+                self.workflows.export_full = true;
+                self.workflows.export_multires = false;
+                self.workflows.export_folders = false;
+            }
+        });
+        if previous != (self.workflows.export_full, self.workflows.export_multires) {
+            self.reset_export_check();
+            self.workflows.error = None;
+        }
+        if self.workflows.export_full {
+            ui.weak("新画师 12 位 × 50 张，老画师 120 位 × 20 张。按成功导出记录区分新老。");
+        }
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            section(ui, "保存位置", "");
+            if self.workflows.export_full {
+                ui.weak("每轮使用独立空目录，原尺寸导出。");
+            } else {
+                ui.weak("保留已有 TXT")
+                    .on_hover_text("需要全部使用新文本时，请换用空目录。");
+            }
+        });
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut self.workflows.export_root)
+                    .hint_text("D:\\DatasetExport")
+                    .desired_width(f32::INFINITY)
+                    .margin(vec2(12.0, 8.0)),
+            )
+            .changed()
+        {
+            self.reset_export_check();
+            self.workflows.error = None;
+        }
+    }
+
+    fn action_options(&mut self, ui: &mut egui::Ui, kind: &str) {
         let selected_count = self
             .action_snapshot
             .iter()
@@ -754,9 +823,11 @@ impl BdmApp {
                 ui.add_space(12.0);
             }
             if self.gallery && self.installed_gallery_ids().is_some() {
-                let label=if self.action_selected { "已选" } else { "筛选结果" };
-                ui.strong(format!("{label} · {} 张",self.action_snapshot.len())).on_hover_text("以打开时的图片为准，后续入库不会自动加入。");
-            }else{
+                let selected = self.action_selected;
+                let label = if selected { "已选" } else { "筛选结果" };
+                ui.strong(format!("{label} · {} 张", self.action_snapshot.len()))
+                    .on_hover_text("以打开时的图片为准，后续入库不会自动加入。");
+            } else {
                 ui.radio_value(
                     &mut self.action_selected,
                     false,
@@ -772,6 +843,11 @@ impl BdmApp {
                 });
             }
         });
+        if kind == "导出" {
+            ui.add_space(10.0);
+            self.export_options(ui);
+            return;
+        }
         ui.add_space(16.0);
         ui.separator();
         ui.add_space(16.0);
@@ -795,114 +871,95 @@ impl BdmApp {
                 });
             });
             self.candidate_review(ui);
-        } else {
-            if kind == "导出" {
-                section(ui, "文本", "");
-                ui.add_space(8.0);
-                self.export_text_options(ui);
-                ui.add_space(16.0);
-            }
-            if kind == "优化" {
-                self.action_mode = 2;
-                section(ui, "联合标注与美学评分", "");
-                ui.add_space(6.0);
-                icon_label(
-                    ui,
-                    "wand",
-                    "标签、自然语言、互补描述、画风、BBox 和美学",
-                    "同一次请求生成完整短描述和长描述、核心标签及短长互补描述，识别画风、人物框和文字框。画师与角色名由本地加入。",
-                );
-                ui.add_space(10.0);
-                ui.checkbox(
-                    &mut self.workflows.overwrite_optimized,
-                    "覆盖已有结果",
-                ).on_hover_text("默认只补全尚未同时具备自然语言与优化标签的图片。勾选或填写补充提示词后会重新处理已有结果。");
-                ui.add_space(6.0);
-                let selected = self
-                    .prefs
-                    .profiles
-                    .get(self.workflows.profile)
-                    .map(|p| p.name.as_str())
-                    .unwrap_or("选择 API 配置");
-                egui::ComboBox::from_id_salt("optimization_profile")
-                    .width(ui.available_width())
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        for (i, profile) in self.prefs.profiles.iter().enumerate() {
-                            ui.selectable_value(&mut self.workflows.profile, i, &profile.name);
-                        }
-                    });
-                ui.add_space(10.0);
-                ui.label(RichText::new("补充提示词 · 精准重审（可选）").size(12.0).color(MUTED));
-                ui.add_space(4.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.workflows.optimize_hint)
-                        .hint_text("例如：异色瞳左蓝右红，手持折扇，右上角气泡文字需标注…")
-                        .desired_width(f32::INFINITY)
-                        .margin(vec2(10.0, 8.0)),
-                );
-                ui.add_space(8.0);
-                icon_label(ui, "image", "图片 + 通用标签先验", "发送图片和空格分隔的 Danbooru 通用视觉标签先验；画师、角色及作品名在本地合成，不发送给 AI。");
-            }
-            if kind == "导出" {
-                section(ui, "图片", "");
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    let width = (ui.available_width() - 12.0) / 2.0;
-                    let detail = if self.workflows.export_folders { "逐图文件夹" } else { "扁平 · 图片 + TXT" };
-                    if choice_card(ui, "image", "原尺寸", detail, !self.workflows.export_multires && !self.workflows.export_full, width)
-                        .on_hover_text("默认：保留当前分辨率，所有档位混合直出同一目录，不缩小、不放大。附 1024 训练参考配置，缩放由训练脚本完成。")
-                        .clicked() { self.workflows.export_full = false; self.workflows.export_multires = false; self.workflows.export_folders = false; }
-                    let bbox = self.action_mode == bdm_infrastructure::export::full::Text::Bbox as usize;
-                    ui.add_enabled_ui(!bbox, |ui| {
-                        if choice_card(ui, "layers", "多分辨率", "独立分辨率目录", self.workflows.export_multires, width)
-                            .on_disabled_hover_text("BBox 坐标对应当前画面，仅支持原尺寸和 Full。")
-                            .on_hover_text("分档导出图片和同名 TXT。跳过尺寸不足的档位，原文件不变。")
-                            .clicked() { self.workflows.export_full = false; self.workflows.export_multires = true; self.workflows.export_folders = false; }
-                    });
+        } else if kind == "优化" {
+            self.action_mode = 2;
+            section(ui, "联合标注与美学评分", "");
+            ui.add_space(6.0);
+            icon_label(
+                ui,
+                "wand",
+                "标签、自然语言、互补描述、画风、BBox 和美学",
+                "同一次请求生成完整短描述和长描述、核心标签及短长互补描述，识别画风、人物框和文字框。画师与角色名由本地加入。",
+            );
+            ui.add_space(10.0);
+            ui.checkbox(&mut self.workflows.overwrite_optimized, "覆盖已有结果")
+                .on_hover_text("默认只处理缺少自然语言或优化标签的图片。勾选或填写补充提示词可重新处理已有结果。");
+            ui.add_space(6.0);
+            let selected = self
+                .prefs
+                .profiles
+                .get(self.workflows.profile)
+                .map(|p| p.name.as_str())
+                .unwrap_or("选择 API 配置");
+            egui::ComboBox::from_id_salt("optimization_profile")
+                .width(ui.available_width())
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    for (i, profile) in self.prefs.profiles.iter().enumerate() {
+                        ui.selectable_value(&mut self.workflows.profile, i, &profile.name);
+                    }
                 });
-                ui.add_space(8.0);
-                if choice_card(
-                    ui, "artist", "Full 训练 · 3000 张",
-                    "新画师 12 位 × 50 张　老画师 120 位 × 20 张 · 新旧图混合",
-                    self.workflows.export_full, ui.available_width(),
-                ).clicked() {
-                    self.workflows.export_full = true;
-                    self.workflows.export_multires = false;
-                    self.workflows.export_folders = false;
-                }
-                if self.workflows.export_full {
-                    ui.add_space(6.0);
-                    ui.label("本图库成功导出过作品的画师算老画师。每张图只选一次，缺额时提示，不写入文件。");
-                }
-                ui.add_space(16.0);
-                section(ui, "保存位置", "");
-                ui.add_space(8.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.workflows.export_root)
-                        .hint_text("D:\\DatasetExport")
-                        .desired_width(f32::INFINITY)
-                        .margin(vec2(12.0, 10.0)),
-                );
-                ui.add_space(8.0);
-                if self.workflows.export_full {
-                    ui.label("每轮请选独立空目录，按原尺寸导出图片和同名 TXT。");
-                } else {
-                ui.horizontal(|ui| {
-                    icon_label(ui, "lock", "保留已有 TXT", "同目录再次导出时，更新经导出清单和哈希核实的图片，已有 TXT 原样保留；人工改图会提示冲突，不生成旧图备份。");
-                    hint(ui, "所有档位符合条件的图片均可导出；默认扁平结构，每张图片配一个同名 TXT。");
-                });
-                }
-            }
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("补充提示词 · 精准重审（可选）")
+                    .size(12.0)
+                    .color(MUTED),
+            );
+            ui.add_space(4.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.workflows.optimize_hint)
+                    .hint_text("例如：异色瞳左蓝右红，手持折扇，右上角气泡文字需标注…")
+                    .desired_width(f32::INFINITY)
+                    .margin(vec2(10.0, 8.0)),
+            );
+            ui.add_space(8.0);
+            icon_label(
+                ui,
+                "image",
+                "图片 + 通用标签先验",
+                "发送图片和 Danbooru 通用视觉标签，画师、角色及作品名保留在本地。",
+            );
         }
-            });
-        let export_label = if kind == "导出" {
-            let label = self.export_controls(ui);
-            if let Some(error) = &self.workflows.error {
-                ui.label(RichText::new(error).color(AMBER));
-            }
-            label
+    }
+
+    fn action_dialog(&mut self, ui: &mut egui::Ui, kind: &str) -> bool {
+        const FEEDBACK_HEIGHT: f32 = 112.0;
+        ui.set_min_width(460.0);
+        ui.set_max_width(460.0);
+        let exporting = kind == "导出";
+        let feedback = exporting && self.has_export_feedback();
+        // Reserve space for the result and the fixed action row even when the
+        // summary or a path error wraps at the minimum desktop window size.
+        let limit = if exporting {
+            let reserved = if feedback {
+                FEEDBACK_HEIGHT + 12.0
+            } else {
+                0.0
+            };
+            crate::window_chrome::content_rect(ui.ctx()).height() - 254.0 - reserved
+        } else {
+            ui.ctx().screen_rect().height() - 210.0
+        };
+        egui::ScrollArea::vertical()
+            .id_salt(("action-options", kind))
+            .max_height(limit.max(160.0))
+            .auto_shrink([false, true])
+            .show(ui, |ui| self.action_options(ui, kind));
+        let export_label = if feedback {
+            egui::ScrollArea::vertical()
+                .id_salt("export-feedback")
+                .max_height(FEEDBACK_HEIGHT)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let label = self.export_controls(ui);
+                    if let Some(error) = &self.workflows.error {
+                        ui.add(egui::Label::new(RichText::new(error).color(AMBER)).wrap());
+                    }
+                    label
+                })
+                .inner
+        } else if exporting {
+            "检查导出"
         } else {
             ""
         };

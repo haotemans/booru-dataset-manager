@@ -169,6 +169,10 @@ impl BdmApp {
         self.workflows.export_check = None;
     }
 
+    pub(crate) fn has_export_feedback(&self) -> bool {
+        self.workflows.export_check.is_some() || self.workflows.error.is_some()
+    }
+
     pub(crate) fn check_export(
         &mut self,
         ctx: &egui::Context,
@@ -1967,6 +1971,70 @@ mod tests {
             assert_eq!(app.configure_export(&mut job).is_err(), text == Text::Bbox);
             app.workflows.export_multires = false;
         }
+    }
+
+    #[test]
+    fn compact_export_keeps_the_action_visible_during_preview_and_errors() {
+        use bdm_infrastructure::export::{full::Text, Preview};
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1050.0, 720.0));
+        let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), true, None);
+        app.open_action("导出");
+        app.action_snapshot = vec![1];
+        app.workflows.export_root = std::env::temp_dir().display().to_string();
+        let render = |app: &mut BdmApp| {
+            let mut visible = BTreeSet::new();
+            for _ in 0..4 {
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| app.show_dialog(ctx),
+                );
+                visible.clear();
+                for shape in output.shapes {
+                    if let egui::Shape::Text(text) = shape.shape {
+                        let center = text.pos + text.galley.size() * 0.5;
+                        if screen.shrink(5.0).contains(center) && shape.clip_rect.contains(center) {
+                            visible.insert(text.galley.text().to_owned());
+                        }
+                    }
+                }
+            }
+            visible
+        };
+        let visible = render(&mut app);
+        for kind in Text::ALL {
+            assert!(visible.contains(kind.label()), "{visible:?}");
+        }
+        for label in ["原尺寸", "多分辨率", "Full 训练", "保存位置", "检查导出"] {
+            assert!(visible.contains(label), "{visible:?}");
+        }
+        let mut job = WorkflowJob {
+            ids: app.action_ids(),
+            ..Default::default()
+        };
+        app.configure_export(&mut job).unwrap();
+        app.workflows.export_check = Some(ExportCheck {
+            full: false,
+            job,
+            pending: mpsc::channel().1,
+            preview: Some(Preview {
+                summary: "新增 TXT · 跳过缺少对应标注的图片\n".repeat(16),
+                fingerprint: String::new(),
+                full: None,
+            }),
+        });
+        let preview = render(&mut app);
+        assert!(preview.contains("确认导出"), "{preview:?}");
+        app.reset_export_check();
+        app.workflows.error = Some("请更换目录后重试。\n".repeat(32));
+        let failed = render(&mut app);
+        assert!(failed.contains("检查导出"), "{failed:?}");
+        assert!(!failed.contains("确认导出"));
     }
 
     struct PipelineFixture {
