@@ -110,7 +110,10 @@ impl BdmApp {
                     }
                     if has_artist || has_character {
                         let label = format!("{}详情 · 核心标签", self.prefs.page.title());
-                        if ui.selectable_label(self.surface.stock_detail, label).clicked() {
+                        if ui
+                            .selectable_label(self.surface.stock_detail, label)
+                            .clicked()
+                        {
                             self.surface.stock_detail = !self.surface.stock_detail;
                             ui.close_menu();
                         }
