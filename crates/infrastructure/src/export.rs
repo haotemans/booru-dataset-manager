@@ -25,11 +25,20 @@ pub mod gallery_recipe;
 mod guard;
 pub mod offline_snapshot;
 mod report;
+mod style_notes;
+mod text;
 pub use report::{preview, Preview};
+pub use style_notes::StyleNotes;
+pub use text::training_text;
 #[cfg(test)]
 mod tests;
 
 fn validate_layout(job: &WorkflowJob, destination: &Path) -> Result<(), IngestError> {
+    if job.mode == "bbox" && job.export_layout == "multi-resolution" {
+        return Err(IngestError::StorageDetails(
+            "BBox 坐标对应当前画面，请使用原尺寸或 Full 导出。".into(),
+        ));
+    }
     guard::directory(destination)?;
     if !destination.exists() {
         return Ok(());
@@ -67,10 +76,7 @@ pub fn run(
     cancel: &AtomicBool,
     mut report: impl FnMut(&WorkflowJob),
 ) -> Result<(), IngestError> {
-    let kind = full::Text::from_key(&job.mode).ok_or(IngestError::Storage)?;
-    if !destination.is_absolute()
-        || (job.full_artists.is_empty() && !matches!(kind, full::Text::Tags | full::Text::Caption))
-    {
+    if !destination.is_absolute() || full::Text::from_key(&job.mode).is_none() {
         return Err(IngestError::Storage);
     }
     job.state = "running".into();
@@ -81,7 +87,7 @@ pub fn run(
     }
     repo.save_workflow(job)?;
     let result: Result<(), IngestError> = (|| {
-        guard::directory(destination)?;
+        validate_layout(job, destination)?;
         if !job.full_artists.is_empty() {
             full::validate(repo, job, destination)?;
         }

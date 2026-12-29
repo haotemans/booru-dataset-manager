@@ -225,9 +225,8 @@ impl Guard {
             versions.push(tx.last_insert_rowid());
         }
         if let Some(mut details) = output.details {
-            // A joint model (including a cache replay) owns its own outputs, never
-            // the Agent's separate per-person/final-image training bundle. Read
-            // the live value inside the guarded transaction, not the cached copy.
+            // A first joint pass can supply a training bundle. Keep the current
+            // Agent result and all manual corrections on subsequent passes.
             let existing: Option<String> = storage(
                 tx.query_row(
                     "SELECT provenance FROM media_quality WHERE media_id=?1",
@@ -240,7 +239,10 @@ impl Guard {
                 .and_then(|raw| serde_json::from_str::<AnnotationDetails>(&raw).ok())
                 .filter(|saved| saved.image_sha256.as_ref() == Some(&current.sha256))
                 .unwrap_or_default();
-            details.training = live.training;
+            if live.training.is_some() || live.manual_region_revision.is_some() {
+                details.training = live.training;
+            }
+            details.visual_regions = live.visual_regions;
             details.locked_instances = live.locked_instances;
             details.manual_region_revision = live.manual_region_revision;
             let [caption, tags] = versions.as_slice() else {

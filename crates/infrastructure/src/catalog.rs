@@ -15,6 +15,7 @@ pub(crate) use migration::SCHEMA_VERSION;
 pub struct SqliteCatalog {
     pub(crate) connection: Connection,
     pub(crate) media_lock: std::sync::Arc<crate::coordination::MediaLock>,
+    pub(crate) style_notes: std::cell::OnceCell<crate::export::StyleNotes>,
 }
 
 #[derive(Clone, Copy)]
@@ -66,6 +67,7 @@ impl SqliteCatalog {
         let catalog = Self {
             connection,
             media_lock: crate::coordination::media_lock(path),
+            style_notes: Default::default(),
         };
         catalog.recover_overwrites_on_open(
             read_only || matches!(purpose, OpenPurpose::MetadataOnly),
@@ -144,6 +146,7 @@ impl SqliteCatalog {
         Ok(Self {
             connection,
             media_lock: Default::default(),
+            style_notes: Default::default(),
         })
     }
 }

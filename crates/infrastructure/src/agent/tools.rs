@@ -1407,6 +1407,11 @@ pub(super) fn annotate(
             "cropped_out_count":training.cropped_out.as_ref().map_or(0,|c| c.subjects.len()),
             "short_caption":training.short_caption.is_some(),
             "long_caption":training.long_caption.is_some(),
+            "core_tag_count":training.core_tags.len(),
+            "short_complement":training.short_complement.is_some(),
+            "long_complement":training.long_complement.is_some(),
+            "style_tag_count":training.style_tags.len(),
+            "style_caption":training.style_caption.is_some(),
             "local_validation":if training_requested {"passed"} else {"not_run"},
             "requires_visual_review":true
         });

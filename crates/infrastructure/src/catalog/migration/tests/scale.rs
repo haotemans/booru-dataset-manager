@@ -96,6 +96,7 @@ fn catalog_scale_v7_to_change_feed() {
         let old = SqliteCatalog {
             connection: rusqlite::Connection::open(&path).unwrap(),
             media_lock: crate::coordination::media_lock(&path),
+            style_notes: Default::default(),
         };
         let after = count - 24;
         let expected = old_page(&old, after);

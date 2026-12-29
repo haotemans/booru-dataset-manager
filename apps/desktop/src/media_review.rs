@@ -29,6 +29,7 @@ pub struct ReviewState {
     pub(crate) recycle: crate::review::RecyclePanel,
     pub(crate) order_hint: std::cell::Cell<usize>,
     pub tab: usize,
+    pub(crate) complement: bdm_infrastructure::export::full::Text,
     pub auto_advance: bool,
     pub(crate) questions: std::collections::BTreeMap<usize, String>,
     pub(crate) session: session::Session,
@@ -82,6 +83,7 @@ impl Default for ReviewState {
             recycle: Default::default(),
             order_hint: Default::default(),
             tab: 0,
+            complement: bdm_infrastructure::export::full::Text::MixedShort,
             auto_advance: true,
             questions: Default::default(),
             session: Default::default(),
@@ -1191,20 +1193,26 @@ impl BdmApp {
             .rounding(6.0)
             .inner_margin(3.0)
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
                 let width = (ui.available_width() - 6.0) / 3.0;
-                ui.horizontal(|ui| {
-                    for (index, label) in ["原始标签", "优化标签", "自然语言"].iter().enumerate()
-                    {
-                        let selected = self.media_review.tab == index;
-                        if crate::review_ui::choice(ui, label, selected, width).clicked() {
-                            self.media_review.tab = index;
+                for (row, labels) in training::TABS.chunks(3).enumerate() {
+                    ui.horizontal(|ui| {
+                        for (column, label) in labels.iter().enumerate() {
+                            let index = row * 3 + column;
+                            let selected = self.media_review.tab == index;
+                            if crate::review_ui::choice(ui, label, selected, width).clicked() {
+                                self.media_review.tab = index;
+                            }
                         }
-                    }
-                });
+                    });
+                }
             });
         ui.add_space(8.0);
         let tab = self.media_review.tab;
+        if tab >= 3 {
+            self.training_panel(ui, id, height);
+            return;
+        }
         let kind = if tab == 2 { "caption" } else { "tags" };
         let artifact = self.review_output(id, tab);
         let content = self.review_text(media, tab);
@@ -1221,7 +1229,9 @@ impl BdmApp {
         let needs_confirmation = tab != 0
             && !self.demo
             && !self.is_capture()
-            && artifact.as_ref().is_some_and(|a| !a.reviewed);
+            && artifact
+                .as_ref()
+                .is_some_and(|a| !a.reviewed && a.state == "needs_review");
         let error_height = if self.form_error.is_empty() {
             0.0
         } else {
@@ -1242,8 +1252,10 @@ impl BdmApp {
             );
             if artifact.as_ref().is_some_and(|a| a.reviewed) && tab != 0 {
                 badge(ui, "已确认", ACCENT);
+            } else if artifact.as_ref().is_some_and(|a| a.state == "complete") {
+                badge(ui, "已完成", ACCENT);
             } else if artifact.is_some() && tab != 0 {
-                badge(ui, "待确认", AMBER);
+                badge(ui, "待复核", AMBER);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -1280,11 +1292,14 @@ impl BdmApp {
             .min_scrolled_height(body_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let details = self.current_review_details(id);
-                let training = details.and_then(|d| d.training.as_ref()).filter(|_| tab == 2);
-                if content.is_empty() && training.is_some() {
-                    ui.label(RichText::new("暂无独立 TXT 描述").size(12.0).color(MUTED));
-                } else if content.is_empty() {
+                if needs_confirmation {
+                    if let Some(details) = self.current_review_details(id) {
+                        for reason in &details.review_reasons {
+                            ui.colored_label(AMBER, reason);
+                        }
+                    }
+                }
+                if content.is_empty() {
                     ui.add_space((body_height * 0.23).max(12.0));
                     ui.vertical_centered(|ui| {
                         let (rect, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
@@ -1403,76 +1418,6 @@ impl BdmApp {
                         ui.add_space(16.0);
                     }
                 }
-                let mut show_boxes = self.media_review.show_annotation_boxes;
-                let mut edit_regions = false;
-                if let Some(data) = training {
-                    if !self.demo && !self.is_capture() && !self.image_editor.visible {
-                        edit_regions = ui.button("编辑人物区域与服装").clicked();
-                        if let Some(d) = details.filter(|d| !d.locked_instances.is_empty()) {
-                            ui.label(format!("人工锁定：{}", d.locked_instances.join("、")));
-                        }
-                    }
-                    training::section(ui, data, &mut show_boxes);
-                }
-                if let Some(details) = details {
-                    if !details.text_regions.is_empty() || !details.special_elements.is_empty() {
-                        ui.add_space(10.0);
-                        egui::Frame::none()
-                            .fill(NAV)
-                            .rounding(6.0)
-                            .inner_margin(10.0)
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                if !details.special_elements.is_empty() {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new("特殊结构").size(12.0).color(MUTED));
-                                        for elem in &details.special_elements {
-                                            badge(ui, &elem.replace('_', " "), ACCENT);
-                                        }
-                                    });
-                                    if !details.text_regions.is_empty() {
-                                        ui.add_space(6.0);
-                                    }
-                                }
-                                if !details.text_regions.is_empty() {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "画面文字 BBox · {}",
-                                            details.text_regions.len()
-                                        ))
-                                        .size(12.0)
-                                        .color(MUTED),
-                                    );
-                                    ui.add_space(4.0);
-                                    for r in &details.text_regions {
-                                        let [x1, y1, x2, y2] = r.bbox_1000_xyxy;
-                                        ui.horizontal_wrapped(|ui| {
-                                            badge(
-                                                ui,
-                                                &format!(
-                                                    "{} [{x1},{y1},{x2},{y2}]",
-                                                    r.kind.replace('_', " ")
-                                                ),
-                                                MUTED,
-                                            );
-                                            ui.label(RichText::new(&r.text).size(12.0).color(INK));
-                                        });
-                                    }
-                                }
-                            });
-                    }
-                }
-                if edit_regions {
-                    match training::editor::Editor::open(self, id) {
-                        Ok(editor) => {
-                            self.media_review.region_editor = Some(editor);
-                            self.load_review_original(ui.ctx(), id);
-                            self.form_error.clear();
-                        }
-                        Err(e) => self.form_error = e,
-                    }
-                }
-                self.media_review.show_annotation_boxes = show_boxes;
                 if tab != 0 && !self.demo && !self.is_capture() {
                     ui.add_space(10.0);
                     egui::Frame::none()
@@ -1710,7 +1655,7 @@ impl BdmApp {
         id: usize,
         tab: usize,
     ) -> Option<bdm_infrastructure::workflows::TextArtifact> {
-        if tab == 0 {
+        if !matches!(tab, 1 | 2) {
             return None;
         }
         self.workflows
@@ -1981,6 +1926,11 @@ fn annotation_boxes(
             "logo" => "标识",
             "signature" => "署名",
             "overlay" => "叠加素材",
+            "subject" => "主体",
+            "background" => "背景",
+            "detail_inset" => "局部",
+            "embedded_image" => "嵌图",
+            "x_ray" | "cross_section" => "特殊结构",
             _ => continue,
         };
         boxes.push((
@@ -2049,7 +1999,7 @@ mod tests {
         use bdm_infrastructure::ai::{AnnotationDetails, SubjectInstance, TrainingAnnotation};
         let mut app = sample_with_source();
         app.demo = false;
-        app.media_review.tab = 2;
+        app.media_review.tab = 7;
         app.media_review.show_annotation_boxes = true;
         app.workflows.artifacts.clear();
         app.ingest.stored.get_mut(&3).unwrap().sha256 = "final-sha".into();
@@ -2130,8 +2080,6 @@ mod tests {
             );
         }
         for s in [
-            "Two versions",
-            "Two versions of a character wearing hats.",
             "变体：jacket",
             "变体：coat",
             "[510, 100, 1000, 900]",
@@ -2144,6 +2092,11 @@ mod tests {
             "invalid" | "duplicate" | "ambiguous_a" | "ambiguous_b"
         ) || s.contains("gloves")
             || s.contains("hat_")));
+        for (tab, body) in [(3, "Two versions"), (4, "Two versions of a character wearing hats.")] {
+            app.media_review.tab = tab;
+            assert!(render(&mut app).iter().any(|s| s == body));
+        }
+        app.media_review.tab = 7;
         assert!(app.workflows.artifacts.is_empty());
         app.image_editor.visible = true;
         app.image_editor.show_preview = true;

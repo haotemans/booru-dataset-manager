@@ -111,6 +111,7 @@ pub struct WorkflowSettings {
     pub artifacts: BTreeMap<(usize, String), TextArtifact>,
     pub annotation_details: BTreeMap<usize, bdm_infrastructure::ai::AnnotationDetails>,
     pub rules: TagRules,
+    pub(crate) style_notes: Option<bdm_infrastructure::export::StyleNotes>,
     pub candidates: Vec<DuplicateCandidate>,
     pub(crate) deferred_pairs: bool,
     pub(crate) older_records: bool,
@@ -139,8 +140,10 @@ impl BdmApp {
         let text = bdm_infrastructure::export::full::Text::ALL
             .get(self.action_mode)
             .ok_or("请选择有效的导出文本。")?;
-        if !self.workflows.export_full && self.action_mode > 1 {
-            return Err("该描述类型仅用于 Full 导出。".into());
+        if !self.workflows.export_full && self.workflows.export_multires
+            && *text == bdm_infrastructure::export::full::Text::Bbox
+        {
+            return Err("BBox 坐标对应当前画面，请使用原尺寸或 Full 导出。".into());
         }
         job.mode = text.key().into();
         let destination = std::path::Path::new(self.workflows.export_root.trim());
@@ -303,6 +306,7 @@ impl BdmApp {
     }
 
     pub fn reload_workflow_data(&mut self) -> Result<(), String> {
+        self.workflows.style_notes = None;
         let repo = self.workflow_repo()?;
         self.workflows.jobs = repo.list_workflows().map_err(|e| e.to_string())?;
         let rules = repo.tag_rules().map_err(|e| e.to_string())?;
@@ -1012,7 +1016,7 @@ impl BdmApp {
                     match job.mode.as_str() {
                         "caption" => "自然语言",
                         "tags" => "标签",
-                        _ => "V4 联合双输出",
+                        _ => "联合标注",
                     }
                 } else {
                     ""
@@ -1314,7 +1318,7 @@ impl BdmApp {
                                         match job.mode.as_str() {
                                             "caption" => "自然语言",
                                             "tags" => "标签",
-                                            _ => "V4 联合双输出",
+                                            _ => "联合标注",
                                         },
                                         job.ids
                                             .iter()

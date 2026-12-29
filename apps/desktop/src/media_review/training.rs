@@ -1,5 +1,7 @@
 //! Final-image training details. The existing TXT approval is separate.
 pub(super) mod editor;
+mod panel;
+pub(super) use panel::TABS;
 use super::{egui, RichText, ACCENT, INK, MUTED};
 use bdm_infrastructure::ai::{SubjectInstance, TrainingAnnotation};
 
@@ -40,30 +42,15 @@ fn copyable(ui: &mut egui::Ui, title: &str, text: &str) {
     );
 }
 
-pub(super) fn section(ui: &mut egui::Ui, data: &TrainingAnnotation, show_boxes: &mut bool) {
+fn section(ui: &mut egui::Ui, data: &TrainingAnnotation) {
     ui.add_space(8.0);
     crate::review_ui::section().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(
-            RichText::new("训练标注 · 需视觉复核")
-                .size(13.0)
-                .color(ACCENT),
-        )
-        .on_hover_text("确认自然语言仅确认 TXT，不会同时确认这些训练标注。");
-        if let Some(caption) = &data.short_caption {
-            copyable(ui, "短描述", caption);
-        }
-        if let Some(caption) = &data.long_caption {
-            copyable(ui, "长描述", caption);
-        }
         let count = subjects(data).count();
         if count != data.instances.len() {
             ui.colored_label(super::DANGER, "部分人物区域无效或超出数量限制，已隐藏。");
         }
         if count > 0 {
-            ui.separator();
-            ui.checkbox(show_boxes, format!("显示标注框 · {count} 个人物实例"))
-                .on_hover_text("坐标按最终图片左上角为原点，范围 0–1000，右下边界不含。");
             for subject in subjects(data) {
                 ui.add(
                     egui::Label::new(RichText::new(&subject.instance_id).color(ACCENT).size(13.0))

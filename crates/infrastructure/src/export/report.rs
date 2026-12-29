@@ -172,29 +172,20 @@ pub(super) fn requested_text(
     rules: &TagRules,
 ) -> Result<(String, bool), IngestError> {
     let kind = full::Text::from_key(mode).ok_or(IngestError::Storage)?;
-    if !matches!(kind, full::Text::Caption | full::Text::Tags) {
-        let Some(training) = annotations::checked_details(repo, m, rules)?.and_then(|d| d.training)
-        else {
-            return Ok((String::new(), false));
-        };
-        let body = match kind {
-            full::Text::Short => training.short_caption.as_deref(),
-            full::Text::Long => training.long_caption.as_deref(),
-            full::Text::Bbox if !training.instances.is_empty() => training.short_caption.as_deref(),
-            _ => None,
-        };
-        let Some(body) = body else {
-            return Ok((String::new(), false));
-        };
-        let mut names = bdm_domain::tags::normalize_media_tags(m, rules);
-        if let Some(crop) = &training.cropped_out {
-            crop.project(&mut names);
+    if kind.structured() {
+        let mut data = annotations::checked_details(repo, m, rules)?.and_then(|d| d.training);
+        if kind == full::Text::Style
+            && data.as_ref().is_none_or(|d| d.style_tags.is_empty() && d.style_caption.is_none())
+        {
+            if let Some(mut note) = repo.style_notes().current(repo, m.id) {
+                note.cropped_out = data.and_then(|d| d.cropped_out);
+                data = Some(note);
+            }
         }
-        let mut text = crate::ai::format_caption(body, &names, "at", "plain");
-        if kind == full::Text::Bbox {
-            text.push('\n');
-            text.push_str(&training.inline_bbox_caption());
-        }
+        let text = data
+            .as_ref()
+            .and_then(|d| training_text(kind, m, rules, d))
+            .unwrap_or_default();
         return Ok((text, false));
     }
     let mut query = storage(repo.connection.prepare_cached(
@@ -234,6 +225,7 @@ impl Plan {
         check_managed_roots(repo, root)?;
         let rules = repo.tag_rules()?;
         let mut rows = Vec::new();
+        let kind = full::Text::from_key(&job.mode).ok_or(IngestError::Storage)?;
         let sizes = if job.export_layout == "multi-resolution" {
             bdm_domain::training::RESOLUTIONS.map(Some).to_vec()
         } else {
@@ -265,6 +257,8 @@ impl Plan {
                     let (w, h) = m.dimensions();
                     if !m.keep {
                         row.reason = "未通过审核";
+                    } else if kind.structured() && digest.is_none() {
+                        row.reason = "缺少对应训练标注";
                     } else if size.is_some_and(|r| bdm_domain::training::plan(w, h, r).is_err()) {
                         row.reason = "尺寸不符合档位";
                     } else {
@@ -397,8 +391,14 @@ impl Plan {
             .filter(|r| r.text_kind == "unknown")
             .count();
         let review = self.rows.iter().filter(|r| r.needs_review).count();
+        let missing = self.rows.iter().filter(|r| r.reason == "缺少对应训练标注").count();
+        let detail = if missing > 0 {
+            format!(" · 缺少对应标注 {missing}")
+        } else {
+            String::new()
+        };
         format!(
-            "按输出项统计 · 新增 TXT {} · 沿用 {} · 跳过 {}\n待复核 {review} 项，其中类型冲突 {conflicts}、类型未知 {unknown}",
+            "按输出项统计 · 新增 TXT {} · 沿用 {} · 跳过 {}{detail}\n待复核 {review} 项，其中类型冲突 {conflicts}、类型未知 {unknown}",
             count("created"),
             count("preserved"),
             count("skipped")
@@ -459,6 +459,14 @@ pub fn preview(repo: &SqliteCatalog, job: &WorkflowJob) -> Result<Preview, Inges
     }
     validate_layout(job, root)?;
     let plan = Plan::build(job, root, repo)?;
+    if let Some(kind) = full::Text::from_key(&job.mode).filter(|k| k.structured()) {
+        if plan.rows.iter().all(|row| row.action == "skipped") {
+            return Err(IngestError::StorageDetails(format!(
+                "所选范围没有可导出的「{}」。请选择已保留且有对应标注的图片。未写入文件。",
+                kind.label()
+            )));
+        }
+    }
     Ok(Preview {
         summary: plan.summary(),
         fingerprint: plan.fingerprint()?,

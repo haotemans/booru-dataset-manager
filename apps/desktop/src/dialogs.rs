@@ -679,6 +679,55 @@ impl BdmApp {
         false
     }
 
+    fn export_text_options(&mut self, ui: &mut egui::Ui) {
+        use bdm_infrastructure::export::full::Text;
+        let previous = self.action_mode;
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+            let width = (ui.available_width() - 12.0) / 3.0;
+            for row in [
+                [Text::Tags, Text::Caption, Text::Style],
+                [Text::Short, Text::Long, Text::Bbox],
+                [Text::Core, Text::MixedShort, Text::MixedLong],
+            ] {
+                ui.horizontal(|ui| {
+                    for mode in row {
+                        let selected = self.action_mode == mode as usize;
+                        let label = RichText::new(mode.label())
+                            .size(13.0)
+                            .color(if selected { ACCENT } else { INK });
+                        let button = egui::Button::new(label)
+                            .fill(if selected { SOFT } else { PANEL })
+                            .stroke(egui::Stroke::new(1.0, if selected { ACCENT } else { LINE }))
+                            .rounding(6.0);
+                        if ui.add_sized([width, 32.0], button).clicked() {
+                            self.action_mode = mode as usize;
+                        }
+                    }
+                });
+            }
+        });
+        if previous != self.action_mode {
+            self.reset_export_check();
+            self.workflows.error = None;
+        }
+        let Some(mode) = Text::ALL.get(self.action_mode) else { return };
+        ui.add_space(6.0);
+        let hint = match mode {
+            Text::Bbox => {
+                self.workflows.export_multires = false;
+                "全局描述和每个人物框的完整描述写入同一个 TXT。仅支持原尺寸或 Full。"
+            }
+            Text::Core => "画师、角色和核心视觉标签。缺少核心标签时跳过。",
+            Text::MixedShort | Text::MixedLong => "核心标签与对应的互补描述一起导出。缺少任一项时跳过。",
+            Text::Style => "画师、角色及画风标签与画风描述。支持已核对的历史画风记录。",
+            Text::Short | Text::Long => "使用独立生成的完整描述。缺失时跳过，不截取原有自然语言。",
+            Text::Caption => "导出已有的完整自然语言正文。",
+            Text::Tags => "导出已完成的优化标签。",
+        };
+        ui.label(RichText::new(hint).size(12.0).color(MUTED));
+    }
+
     fn action_dialog(&mut self, ui: &mut egui::Ui, kind: &str) -> bool {
         ui.set_min_width(460.0);
         ui.set_max_width(460.0);
@@ -743,59 +792,18 @@ impl BdmApp {
             if kind == "导出" {
                 section(ui, "文本", "");
                 ui.add_space(8.0);
-                if self.workflows.export_full {
-                    use bdm_infrastructure::export::full::Text;
-                    ui.horizontal_wrapped(|ui| {
-                        for kind in Text::ALL {
-                            ui.selectable_value(&mut self.action_mode, kind as usize, kind.label());
-                        }
-                    });
-                    if self.action_mode == Text::Bbox as usize {
-                        ui.weak("短描述和完整区域框一并写入 TXT，缺一项即跳过。");
-                    } else if self.action_mode > 1 {
-                        ui.weak("仅使用对应的已核验训练描述，不用普通描述补缺。");
-                    }
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 12.0;
-                        let width = (ui.available_width() - 12.0) / 2.0;
-                        if choice_card(
-                            ui,
-                            "text",
-                            "自然语言",
-                            "画面描述",
-                            self.action_mode == 0,
-                            width,
-                        )
-                        .clicked()
-                        {
-                            self.action_mode = 0;
-                        }
-                        if choice_card(
-                            ui,
-                            "tag",
-                            "优化标签",
-                            "Danbooru",
-                            self.action_mode == 1,
-                            width,
-                        )
-                        .clicked()
-                        {
-                            self.action_mode = 1;
-                        }
-                    });
-                }
+                self.export_text_options(ui);
                 ui.add_space(16.0);
             }
             if kind == "优化" {
                 self.action_mode = 2;
-                section(ui, "V4 联合标注与美学评分", "");
+                section(ui, "联合标注与美学评分", "");
                 ui.add_space(6.0);
                 icon_label(
                     ui,
                     "wand",
-                    "自然语言 + Danbooru 标签 + 文字 BBox + 美学评分",
-                    "每张图片只调用一次多模态模型，同步产出单行英文描述与无下划线 Danbooru 视觉标签（涵盖人物、动作、服饰、场景、构图、光影、画风、细节及文字框），画师与角色名在本地强保护拼接。美学评分共用本次上传，会增加输出 Token 用量。",
+                    "标签、自然语言、互补描述、画风、BBox 和美学",
+                    "同一次请求生成完整短描述和长描述、核心标签及短长互补描述，识别画风、人物框和文字框。画师与角色名由本地加入。",
                 );
                 ui.add_space(10.0);
                 ui.checkbox(
@@ -839,9 +847,13 @@ impl BdmApp {
                     if choice_card(ui, "image", "原尺寸", detail, !self.workflows.export_multires && !self.workflows.export_full, width)
                         .on_hover_text("默认：保留当前分辨率，所有档位混合直出同一目录，不缩小、不放大。附 1024 训练参考配置，缩放由训练脚本完成。")
                         .clicked() { self.workflows.export_full = false; self.workflows.export_multires = false; self.workflows.export_folders = false; }
-                    if choice_card(ui, "layers", "多分辨率", "768 · 1024 · 1536 · 2048", self.workflows.export_multires, width)
-                        .on_hover_text("生成四个独立目录，各自放置图片和同名 TXT；不放大小图，尺寸不足的档位跳过。原文件不修改。")
-                        .clicked() { self.workflows.export_full = false; self.workflows.export_multires = true; self.workflows.export_folders = false; }
+                    let bbox = self.action_mode == bdm_infrastructure::export::full::Text::Bbox as usize;
+                    ui.add_enabled_ui(!bbox, |ui| {
+                        if choice_card(ui, "layers", "多分辨率", "独立分辨率目录", self.workflows.export_multires, width)
+                            .on_disabled_hover_text("BBox 坐标对应当前画面，仅支持原尺寸和 Full。")
+                            .on_hover_text("分档导出图片和同名 TXT。跳过尺寸不足的档位，原文件不变。")
+                            .clicked() { self.workflows.export_full = false; self.workflows.export_multires = true; self.workflows.export_folders = false; }
+                    });
                 });
                 ui.add_space(8.0);
                 if choice_card(
@@ -852,9 +864,6 @@ impl BdmApp {
                     self.workflows.export_full = true;
                     self.workflows.export_multires = false;
                     self.workflows.export_folders = false;
-                }
-                if !self.workflows.export_full && self.action_mode > 1 {
-                    self.action_mode = 0;
                 }
                 if self.workflows.export_full {
                     ui.add_space(6.0);

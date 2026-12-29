@@ -955,6 +955,16 @@ fn v4_joint_inference_produces_both_caption_and_space_tags_with_bbox_in_one_call
                             "lineart",
                             "speech bubble"
                         ],
+                        "training": {
+                            "core_tags":["solo","long_hair"],
+                            "short_caption":"A girl in a white dress stands in sunlight.",
+                            "long_caption":"A girl in a white dress stands in the field, her long hair lit from the left.",
+                            "short_complement":"She stands in sunlight.",
+                            "long_complement":"She stands in a field looking toward the light.",
+                            "style_tags":["lineart"],"style_caption":"Fine outlines taper into the light.",
+                            "instances":[{"instance_id":"p1","bbox_1000_xyxy":[100,40,900,990],
+                                "caption":"A girl in a white dress stands in the field.","tags":["white dress"]}]
+                        },
                         "text_regions": [{
                             "text": "Hello",
                             "bbox_1000_xyxy": [700, 80, 920, 210],
@@ -1021,6 +1031,13 @@ fn v4_joint_inference_produces_both_caption_and_space_tags_with_bbox_in_one_call
     );
     let details = f.repo.list_annotation_details().unwrap();
     let media_details = &details[&media.id];
+    let bundle = media_details.training.as_ref().unwrap();
+    assert_eq!(bundle.core_tags, ["solo", "long hair"]);
+    assert_eq!(bundle.style_tags, ["lineart"]);
+    assert_eq!(bundle.instances[0].bbox_1000_xyxy, [100, 40, 900, 990]);
+    assert!(bundle.short_caption.is_some() && bundle.long_caption.is_some());
+    assert!(bundle.short_complement.is_some() && bundle.long_complement.is_some());
+    assert!(requests[0]["messages"][0]["content"].as_str().unwrap().contains("short_complement"));
     let review = media_details.aesthetics.as_ref().unwrap();
     let (_, signature) = caption.provenance.split_once(":cache=").unwrap();
     let cached = results::cached(&f.repo, &media, "joint", signature)

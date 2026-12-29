@@ -174,6 +174,19 @@ pub struct TrainingAnnotation {
     pub short_caption: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub long_caption: Option<String>,
+    /// Salient verified visual terms only. Source identities are added locally.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub core_tags: Vec<String>,
+    /// Prose written to complement core_tags, independent of standalone captions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_complement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_complement: Option<String>,
+    /// A single group for linked sampling of rendering terms and their explanation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub style_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style_caption: Option<String>,
     /// One independent record per visible person, including repeated depictions.
     #[serde(default)]
     pub instances: Vec<SubjectInstance>,
@@ -190,9 +203,19 @@ pub struct TrainingAnnotation {
 impl TrainingAnnotation {
     /// Local checks only. Semantic and spatial correctness still need visual inspection.
     pub fn validate(&self, media: &StoredMedia, rules: &TagRules) -> Result<(), &'static str> {
-        if self.short_caption.is_none() && self.long_caption.is_none() && self.instances.is_empty()
+        if self.short_caption.is_none()
+            && self.long_caption.is_none()
+            && self.instances.is_empty()
+            && self.core_tags.is_empty()
+            && self.style_tags.is_empty()
+            && self.style_caption.is_none()
         {
             return Err("empty_training");
+        }
+        if self.core_tags.is_empty()
+            && (self.short_complement.is_some() || self.long_complement.is_some())
+        {
+            return Err("missing_core_tags");
         }
         if self.instances.len() > 64 {
             return Err("too_many_instances");
@@ -205,6 +228,9 @@ impl TrainingAnnotation {
         };
         if self.short_caption.as_ref().is_some_and(|s| !prose(s, 2048))
             || self.long_caption.as_ref().is_some_and(|s| !prose(s, 8192))
+            || self.short_complement.as_ref().is_some_and(|s| !prose(s, 2048))
+            || self.long_complement.as_ref().is_some_and(|s| !prose(s, 8192))
+            || self.style_caption.as_ref().is_some_and(|s| !prose(s, 2048))
         {
             return Err("invalid_training_caption");
         }
@@ -215,6 +241,20 @@ impl TrainingAnnotation {
         let mut boxes = BTreeSet::new();
         let source_general: BTreeSet<_> =
             media.post.tag_string_general.split_whitespace().collect();
+        for terms in [&self.core_tags, &self.style_tags] {
+            if terms.len() > 64 {
+                return Err("too_many_training_tags");
+            }
+            let mut unique = BTreeSet::new();
+            for tag in terms {
+                if tag.len() > 256
+                    || identity::check_visual_tag_with_source(tag, rules, &source_general)? != *tag
+                    || !unique.insert(tag)
+                {
+                    return Err("invalid_or_duplicate_training_tag");
+                }
+            }
+        }
         for instance in &self.instances {
             let id = &instance.instance_id;
             if id.is_empty()
@@ -306,6 +346,9 @@ impl TrainingAnnotation {
             .short_caption
             .iter()
             .chain(&self.long_caption)
+            .chain(&self.short_complement)
+            .chain(&self.long_complement)
+            .chain(&self.style_caption)
             .chain(self.instances.iter().map(|i| &i.caption))
             .chain(
                 self.expression_sheet

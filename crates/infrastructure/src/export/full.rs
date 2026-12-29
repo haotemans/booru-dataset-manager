@@ -9,7 +9,7 @@ pub const NEW_SIZE: usize = 50;
 pub const OLD_SIZE: usize = 20;
 pub const TOTAL: usize = NEW * NEW_SIZE + OLD * OLD_SIZE;
 
-/// The first two choices also serve the existing regular export dialog.
+/// Stable keys and selector order shared by regular and Full exports.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Text {
     Caption,
@@ -18,15 +18,23 @@ pub enum Text {
     Short,
     Long,
     Bbox,
+    Core,
+    MixedShort,
+    MixedLong,
+    Style,
 }
 
 impl Text {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 9] = [
         Self::Caption,
         Self::Tags,
         Self::Short,
         Self::Long,
         Self::Bbox,
+        Self::Core,
+        Self::MixedShort,
+        Self::MixedLong,
+        Self::Style,
     ];
 
     pub fn key(self) -> &'static str {
@@ -36,6 +44,10 @@ impl Text {
             Self::Short => "short",
             Self::Long => "long",
             Self::Bbox => "bbox",
+            Self::Core => "core",
+            Self::MixedShort => "mixed_short",
+            Self::MixedLong => "mixed_long",
+            Self::Style => "style",
         }
     }
 
@@ -43,10 +55,18 @@ impl Text {
         match self {
             Self::Caption => "自然语言",
             Self::Tags => "优化标签",
-            Self::Short => "短自然语言",
-            Self::Long => "长自然语言",
+            Self::Short => "短描述",
+            Self::Long => "长描述",
             Self::Bbox => "BBox 描述",
+            Self::Core => "核心标签",
+            Self::MixedShort => "核心 + 短互补",
+            Self::MixedLong => "核心 + 长互补",
+            Self::Style => "画风",
         }
+    }
+
+    pub fn structured(self) -> bool {
+        !matches!(self, Self::Caption | Self::Tags)
     }
 
     pub fn from_key(value: &str) -> Option<Self> {
@@ -129,14 +149,27 @@ fn pools(repo: &SqliteCatalog, job: &WorkflowJob) -> Result<Pools, IngestError> 
                            AND t.kind=?2 AND t.is_current=1 AND t.state='complete'
                            AND t.provenance NOT IN ('','local-normalization-v1')
                            AND trim(t.content,char(9,10,11,12,13,32))!=''))
-               OR (?2 IN ('short','long','bbox') AND EXISTS (
+               OR (?2='style' AND m.id IN (SELECT value FROM json_each(?3)))
+               OR (?2 NOT IN ('tags','caption') AND EXISTS (
                 SELECT 1 FROM media_quality q WHERE q.media_id=m.id
                 AND CASE WHEN json_valid(q.provenance) THEN
                     json_extract(q.provenance,'$.image_sha256')=json_extract(m.metadata,'$.sha256')
                     AND coalesce(json_array_length(q.provenance,'$.review_reasons'),0)=0
-                    AND trim(json_extract(q.provenance,CASE WHEN ?2='long' THEN '$.training.long_caption'
-                        ELSE '$.training.short_caption' END),char(9,10,11,12,13,32))<>''
-                    AND (?2<>'bbox' OR json_array_length(q.provenance,'$.training.instances')>0)
+                    AND CASE ?2
+                        WHEN 'short' THEN trim(json_extract(q.provenance,'$.training.short_caption'))<>''
+                        WHEN 'long' THEN trim(json_extract(q.provenance,'$.training.long_caption'))<>''
+                        WHEN 'core' THEN json_array_length(q.provenance,'$.training.core_tags')>0
+                        WHEN 'mixed_short' THEN json_array_length(q.provenance,'$.training.core_tags')>0
+                            AND trim(json_extract(q.provenance,'$.training.short_complement'))<>''
+                        WHEN 'mixed_long' THEN json_array_length(q.provenance,'$.training.core_tags')>0
+                            AND trim(json_extract(q.provenance,'$.training.long_complement'))<>''
+                        WHEN 'style' THEN json_array_length(q.provenance,'$.training.style_tags')>0
+                            OR trim(json_extract(q.provenance,'$.training.style_caption'))<>''
+                        WHEN 'bbox' THEN json_array_length(q.provenance,'$.training.instances')>0
+                            AND (trim(json_extract(q.provenance,'$.training.short_caption'))<>''
+                              OR (json_array_length(q.provenance,'$.training.core_tags')>0
+                                AND trim(json_extract(q.provenance,'$.training.short_complement'))<>''))
+                        ELSE 0 END
                 ELSE 0 END)))
            AND NOT EXISTS(SELECT 1 FROM media_quality version WHERE version.media_id=m.id
                          AND json_extract(CASE WHEN json_valid(version.provenance) THEN version.provenance ELSE '{}' END,
@@ -162,7 +195,12 @@ fn pools(repo: &SqliteCatalog, job: &WorkflowJob) -> Result<Pools, IngestError> 
          WHERE c.category=1",
     ))?;
     let ids = storage(serde_json::to_string(&job.ids))?;
-    let mut rows = storage(query.query(rusqlite::params![ids, job.mode]))?;
+    let archived = if job.mode == "style" {
+        storage(serde_json::to_string(&repo.style_notes().current_ids(repo)))?
+    } else {
+        "[]".into()
+    };
+    let mut rows = storage(query.query(rusqlite::params![ids, job.mode, archived]))?;
     while let Some(row) = storage(rows.next())? {
         let name: String = storage(row.get(0))?;
         let last: i64 = storage(row.get(2))?;

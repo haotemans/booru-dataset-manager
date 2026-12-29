@@ -215,6 +215,7 @@ impl BdmApp {
         self.workflows.candidates = candidates;
         self.workflows.artifacts.clear();
         self.workflows.annotation_details.clear();
+        self.workflows.style_notes = None;
         self.ingest.source_providers.clear();
         self.ingest.collection_summaries.clear();
         self.tags.invalidate();

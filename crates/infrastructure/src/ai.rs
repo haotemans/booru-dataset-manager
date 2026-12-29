@@ -785,7 +785,7 @@ pub fn run(
                             &profile.settings.caption_system_prompt
                         };
                         let cache_mode = if mode == "joint" {
-                            "joint-aesthetics-v1"
+                            "joint-training-v2"
                         } else {
                             mode.as_str()
                         };
@@ -1147,6 +1147,17 @@ pub fn run(
                                 {
                                     continue;
                                 }
+                                let training = joint.training.as_deref().cloned();
+                                if let Some(bundle) = &training {
+                                    if bundle.validate(media, &rules).is_err()
+                                        || bundle.core_tags.iter()
+                                            .chain(&bundle.style_tags)
+                                            .chain(bundle.instances.iter().flat_map(|i| &i.tags))
+                                            .any(|tag| !tags.contains(tag))
+                                    {
+                                        continue;
+                                    }
+                                }
                                 let formatted_caption = format_caption(
                                     &joint.caption,
                                     normalized,
@@ -1161,6 +1172,7 @@ pub fn run(
                                 );
                                 let details = AnnotationDetails {
                                     schema_version: "2.0".into(),
+                                    training,
                                     aesthetics: joint.aesthetics.clone().map(|rating| {
                                         AestheticReview {
                                             model: profile.model.clone(),

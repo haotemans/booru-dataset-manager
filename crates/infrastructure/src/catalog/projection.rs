@@ -134,6 +134,7 @@ pub(crate) fn annotation_details(raw: &str) -> Option<AnnotationDetails> {
                 || details.user_hint.is_some()
                 || !details.schema_version.is_empty()
                 || details.training.is_some()
+                || details.aesthetics.is_some()
         })
 }
 
