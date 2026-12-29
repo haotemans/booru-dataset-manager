@@ -185,7 +185,8 @@ impl BdmApp {
                     ("不足 20", 0, 1),
                     ("有待审", 0, 2),
                 ] {
-                    let current = self.surface.threshold == n && self.surface.stock_filter == filter;
+                    let current =
+                        self.surface.threshold == n && self.surface.stock_filter == filter;
                     if ui
                         .selectable_label(
                             current,

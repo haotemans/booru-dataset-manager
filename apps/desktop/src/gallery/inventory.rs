@@ -324,9 +324,7 @@ mod tests {
         raw.links.insert(0, vec![1]);
         app.ingest.dashboard.index.install(raw, &app.library, false);
         app.navigate(Page::Artist);
-        let ids = |app: &BdmApp| {
-            app.stock_cards("").iter().map(|c| c.id).collect::<Vec<_>>()
-        };
+        let ids = |app: &BdmApp| app.stock_cards("").iter().map(|c| c.id).collect::<Vec<_>>();
         assert_eq!(ids(&app), vec![0]);
         assert!(app.stock_cards("sample artist b").is_empty());
         app.surface.artist_view = ArtistView::Missing;
