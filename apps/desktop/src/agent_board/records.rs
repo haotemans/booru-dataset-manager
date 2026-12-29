@@ -241,7 +241,11 @@ impl Records {
                             ui.indent("detail", |ui| {
                                 if let Some(mark) = agent {
                                     let stage = label(&mark.stage);
-                                    let actor = if mark.actor == "standby" { "备用模型" } else { "Agent" };
+                                    let actor = if mark.actor == "standby" {
+                                        "备用模型"
+                                    } else {
+                                        "Agent"
+                                    };
                                     ui.label(format!("最近已保存 · {actor} · {stage}"));
                                 }
                                 if item.cached {
@@ -255,7 +259,9 @@ impl Records {
                                     return;
                                 }
                                 ui.horizontal_wrapped(|ui| {
-                                    if item.work_id.is_some() && !app.demo && !app.is_capture()
+                                    if item.work_id.is_some()
+                                        && !app.demo
+                                        && !app.is_capture()
                                         && ui.button("标注历史").clicked()
                                     {
                                         self.history = Some(id);

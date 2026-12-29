@@ -118,6 +118,12 @@ class PortableBatchTests(unittest.TestCase):
         with closing(sqlite3.connect(self.catalog)) as db, db:
             for sql in V3_LOCAL_TABLES.values():
                 db.execute(sql)
+            db.execute("CREATE INDEX agent_receipt_due ON agent_provider_receipts(status,due)")
+            db.execute("INSERT INTO agent_standby VALUES (9,3,'{}','standby','handoff',0,'',10)")
+            db.execute("INSERT INTO agent_provider_receipts VALUES("
+                       "'proof','local-only','binding','sha','rev','locks','saved',0,0,0,'work_annotate',3)")
+            db.execute("INSERT INTO agent_vision_attempts VALUES("
+                       "'unused',9,23,4,'annotation','test','caption','v1',10,0,0,0,'not_executed',NULL)")
             db.execute("INSERT INTO agent_handoff_wait VALUES (9, 0, 0)")
             db.execute("INSERT INTO agent_vision_limits VALUES (9,2,4,100),(10,3,7,900)")
             db.execute("INSERT INTO agent_vision_attempts VALUES("
@@ -132,6 +138,8 @@ class PortableBatchTests(unittest.TestCase):
         with closing(sqlite3.connect(self.bundle / DATABASE)) as db:
             self.assertEqual(db.execute("SELECT * FROM agent_vision_limits").fetchall(), [(9, 2, 3, 65)])
             self.assertEqual(db.execute("SELECT * FROM agent_vision_reservations").fetchall(), [])
+            self.assertEqual(db.execute("SELECT * FROM agent_standby").fetchall(), [])
+            self.assertEqual(db.execute("SELECT * FROM agent_provider_receipts").fetchall(), [])
         received = self.root / "received"
         import_batch(self.bundle, received)
         self.assert_restored(received)

@@ -721,7 +721,9 @@ impl BdmApp {
                         j.accepted.len(),
                         j.ids.len()
                     ));
-                    if j.kind == "optimize" && !self.demo && !self.is_capture()
+                    if j.kind == "optimize"
+                        && !self.demo
+                        && !self.is_capture()
                         && ui.button("标注回退").clicked()
                     {
                         rollback = Some(j.id);

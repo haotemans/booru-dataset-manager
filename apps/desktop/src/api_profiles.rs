@@ -67,14 +67,15 @@ impl BdmApp {
             .to_string();
         let endpoint = endpoint.trim_end_matches('/').to_owned();
         let key = self.api_profiles.key_draft.trim();
-        let invalidate_standby = index
-            .and_then(|i| self.prefs.profiles.get(i))
-            .is_some_and(|old| {
-                old.endpoint.trim() != self.profile_draft.endpoint.trim()
-                    || old.model.trim() != self.profile_draft.model.trim()
-                    || !self.profile_draft.request.send_images
-                    || !key.is_empty()
-            });
+        let invalidate_standby =
+            index
+                .and_then(|i| self.prefs.profiles.get(i))
+                .is_some_and(|old| {
+                    old.endpoint.trim() != self.profile_draft.endpoint.trim()
+                        || old.model.trim() != self.profile_draft.model.trim()
+                        || !self.profile_draft.request.send_images
+                        || !key.is_empty()
+                });
         if !key.is_empty() {
             if key.len() > 1024
                 || endpoint.len() + key.len() > 1279
@@ -85,7 +86,9 @@ impl BdmApp {
             if invalidate_standby {
                 Self::forget_standby(&self.profile_draft.id)?;
             }
-            self.api_profiles.store.save(
+            self.api_profiles
+                .store
+                .save(
                     &self.profile_draft.id,
                     &ApiCredentials {
                         endpoint,

@@ -384,7 +384,8 @@ impl Board {
                                 data.batches.iter().find(|b| Some(b.key) == data.selected)
                             {
                                 self.records.pending_only = !batch.billing.uncertain.is_empty();
-                                self.open_ledger = self.records.pending_only && batch.standby.revision > 0;
+                                self.open_ledger =
+                                    self.records.pending_only && batch.standby.revision > 0;
                                 self.records.fees = self.records.pending_only
                                     || (batch.unconfirmed.is_some() && batch.state != "screen");
                                 if !self.records.fees
@@ -499,13 +500,21 @@ impl BdmApp {
         self.board = Some(Board::default());
     }
 
-    pub(crate) fn open_annotation_history(&mut self,ctx:&egui::Context,job:i64){
-        let scope=self.catalog.path.as_deref().and_then(recipe::CatalogBinding::capture)
-            .and_then(|binding|detail::Scope::new(self,job,&binding));
-        if let Some(scope)=scope{
-            self.board=Some(Board{return_to_list:true,detail:Some(history::Pane::open(scope,None,None,ctx)),..Default::default()});
-        }else{
-            self.notify(ctx,recipe::REFRESH_CATALOG);
+    pub(crate) fn open_annotation_history(&mut self, ctx: &egui::Context, job: i64) {
+        let scope = self
+            .catalog
+            .path
+            .as_deref()
+            .and_then(recipe::CatalogBinding::capture)
+            .and_then(|binding| detail::Scope::new(self, job, &binding));
+        if let Some(scope) = scope {
+            self.board = Some(Board {
+                return_to_list: true,
+                detail: Some(history::Pane::open(scope, None, None, ctx)),
+                ..Default::default()
+            });
+        } else {
+            self.notify(ctx, recipe::REFRESH_CATALOG);
         }
     }
 
@@ -514,15 +523,17 @@ impl BdmApp {
             return;
         };
         let live = !self.demo && !self.is_capture();
-        if let Some(page)=&mut board.detail{
-            if page.show(self,ui){
+        if let Some(page) = &mut board.detail {
+            if page.show(self, ui) {
                 self.surface.agent_index.refresh();
-                if board.return_to_list{return;}
-                board.detail=None;
+                if board.return_to_list {
+                    return;
+                }
+                board.detail = None;
                 board.reset();
                 ui.ctx().request_repaint();
             }
-            self.board=Some(board);
+            self.board = Some(board);
             return;
         }
         if let Some(panel) = &mut board.gallery_handoff {
@@ -940,18 +951,33 @@ impl BdmApp {
             }
             let current = rows.chunks(PAGE_SIZE).nth(board.page).unwrap_or_default();
             let open = board.records.show(self, ui, current, items);
-            let single=board.records.history.take();
-            if delegation_open.is_some()||rollback_open||single.is_some(){
-                if let Some(scope)=batch.job.and_then(|job|board.data_catalog.as_ref()
-                    .and_then(|b|detail::Scope::new(self,job,b))).filter(|_|selection==board.pinned&&board.manual.is_none()){
-                    board.detail=Some(if let Some(ledger)=delegation_open{
-                        delegation::Pane::open(scope,batch.label!="annotate",ledger,ui.ctx())
-                    }else{
-                        let selected=rows.iter().map(|i|i.id as i64).collect();
-                        history::Pane::open(scope,single.map(|id|id as i64),Some(selected),ui.ctx())
+            let single = board.records.history.take();
+            if delegation_open.is_some() || rollback_open || single.is_some() {
+                if let Some(scope) = batch
+                    .job
+                    .and_then(|job| {
+                        board
+                            .data_catalog
+                            .as_ref()
+                            .and_then(|b| detail::Scope::new(self, job, b))
+                    })
+                    .filter(|_| selection == board.pinned && board.manual.is_none())
+                {
+                    board.detail = Some(if let Some(ledger) = delegation_open {
+                        delegation::Pane::open(scope, batch.label != "annotate", ledger, ui.ctx())
+                    } else {
+                        let selected = rows.iter().map(|i| i.id as i64).collect();
+                        history::Pane::open(
+                            scope,
+                            single.map(|id| id as i64),
+                            Some(selected),
+                            ui.ctx(),
+                        )
                     });
                     ui.ctx().request_repaint();
-                }else{board.control_error=Some("请先确认当前图库与任务范围。".into());}
+                } else {
+                    board.control_error = Some("请先确认当前图库与任务范围。".into());
+                }
             }
             if let Some(id) = open {
                 let order = rows

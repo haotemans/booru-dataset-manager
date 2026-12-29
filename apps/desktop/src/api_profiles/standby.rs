@@ -1,72 +1,116 @@
 use crate::{
-    agent_board::limits::{amount,usd}, app::BdmApp,model::ApiProfile,
-    theme::*,widgets::primary,
+    agent_board::limits::{amount, usd},
+    app::BdmApp,
+    model::ApiProfile,
+    theme::*,
+    widgets::primary,
 };
-use bdm_infrastructure::agent::standby::{self,Profile};
+use bdm_infrastructure::agent::standby::{self, Profile};
 use eframe::egui;
 
-pub(crate) struct Editor{
-    profile:Profile,
-    price:String,
-    installed:bool,
-    invalid:Option<String>,
+pub(crate) struct Editor {
+    profile: Profile,
+    price: String,
+    installed: bool,
+    invalid: Option<String>,
 }
 
-impl BdmApp{
-    pub(super) fn forget_standby(id:&str)->Result<(),String>{
-        standby::remove_profile(&crate::paths::project_root(),id)
-            .map_err(|_|"无法撤销原模型绑定，请检查本机配置目录。".to_string())
+impl BdmApp {
+    pub(super) fn forget_standby(id: &str) -> Result<(), String> {
+        standby::remove_profile(&crate::paths::project_root(), id)
+            .map_err(|_| "无法撤销原模型绑定，请检查本机配置目录。".to_string())
     }
-    pub(crate) fn edit_standby(&mut self,api:&ApiProfile){
-        if self.api_profiles.standby.as_ref().is_some_and(|e|e.profile.id==api.id) {
-            self.api_profiles.standby=None;
+    pub(crate) fn edit_standby(&mut self, api: &ApiProfile) {
+        if self
+            .api_profiles
+            .standby
+            .as_ref()
+            .is_some_and(|e| e.profile.id == api.id)
+        {
+            self.api_profiles.standby = None;
             return;
         }
-        let existing=standby::profiles(&crate::paths::project_root()).into_iter().find(|p|p.id==api.id);
-        let installed=existing.is_some();
-        let mut profile=existing.unwrap_or_else(||Profile{
-            timeout_seconds:(api.request.timeout_seconds as u32).clamp(5,300),
+        let existing = standby::profiles(&crate::paths::project_root())
+            .into_iter()
+            .find(|p| p.id == api.id);
+        let installed = existing.is_some();
+        let mut profile = existing.unwrap_or_else(|| Profile {
+            timeout_seconds: (api.request.timeout_seconds as u32).clamp(5, 300),
             ..Default::default()
         });
-        profile.id=api.id.clone();
-        profile.name=api.name.clone();
-        profile.endpoint=url::Url::parse(api.endpoint.trim()).map(|u|u.to_string().trim_end_matches('/').to_string()).unwrap_or_default();
-        profile.model=api.model.trim().to_owned();
-        self.api_profiles.standby=Some(Editor{price:profile.max_cost_microusd.map(|v|usd(u64::from(v))).unwrap_or_default(),profile,installed,invalid:None});
+        profile.id = api.id.clone();
+        profile.name = api.name.clone();
+        profile.endpoint = url::Url::parse(api.endpoint.trim())
+            .map(|u| u.to_string().trim_end_matches('/').to_string())
+            .unwrap_or_default();
+        profile.model = api.model.trim().to_owned();
+        self.api_profiles.standby = Some(Editor {
+            price: profile
+                .max_cost_microusd
+                .map(|v| usd(u64::from(v)))
+                .unwrap_or_default(),
+            profile,
+            installed,
+            invalid: None,
+        });
     }
-    pub(crate) fn standby_settings(&mut self,ui:&mut egui::Ui,api:&ApiProfile){
-        let live=!self.demo&&!self.is_capture();
-        let Some(editor)=self.api_profiles.standby.as_mut().filter(|e|e.profile.id==api.id) else{return;};
-        let p=&mut editor.profile;
-        let mut close=false;
-        let mut note=None;
+    pub(crate) fn standby_settings(&mut self, ui: &mut egui::Ui, api: &ApiProfile) {
+        let live = !self.demo && !self.is_capture();
+        let Some(editor) = self
+            .api_profiles
+            .standby
+            .as_mut()
+            .filter(|e| e.profile.id == api.id)
+        else {
+            return;
+        };
+        let p = &mut editor.profile;
+        let mut close = false;
+        let mut note = None;
         ui.add_space(4.0);
         ui.separator();
-        ui.horizontal_wrapped(|ui|{
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("备用模型").font(medium(15.0)));
-            ui.colored_label(MUTED,"只保存模型能力。调用前需在任务中心单独授权本批。");
+            ui.colored_label(MUTED, "只保存模型能力。调用前需在任务中心单独授权本批。");
         });
-        ui.horizontal_wrapped(|ui|{
+        ui.horizontal_wrapped(|ui| {
             ui.label("单次费用上界  USD");
-            ui.add(egui::TextEdit::singleline(&mut editor.price).desired_width(112.0).hint_text("如 0.025"));
+            ui.add(
+                egui::TextEdit::singleline(&mut editor.price)
+                    .desired_width(112.0)
+                    .hint_text("如 0.025"),
+            );
             ui.label("输出上限");
             ui.add(egui::DragValue::new(&mut p.max_tokens).range(128..=65536));
             ui.label("超时");
-            ui.add(egui::DragValue::new(&mut p.timeout_seconds).range(5..=300).suffix(" 秒"));
+            ui.add(
+                egui::DragValue::new(&mut p.timeout_seconds)
+                    .range(5..=300)
+                    .suffix(" 秒"),
+            );
         });
-        ui.horizontal_wrapped(|ui|{
-            ui.colored_label(MUTED,"支持联合标注、纠错");
-            ui.checkbox(&mut p.review,"图片审核");
-            ui.checkbox(&mut p.crop,"智能裁剪");
-            ui.checkbox(&mut p.no_auth,"无需密钥");
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(MUTED, "支持联合标注、纠错");
+            ui.checkbox(&mut p.review, "图片审核");
+            ui.checkbox(&mut p.crop, "智能裁剪");
+            ui.checkbox(&mut p.no_auth, "无需密钥");
         });
-        ui.horizontal_wrapped(|ui|{
+        ui.horizontal_wrapped(|ui| {
             ui.label("查账路径");
-            let w=(ui.available_width()-10.0).clamp(160.0,420.0);
-            ui.add(egui::TextEdit::singleline(&mut p.ledger_path).desired_width(w).hint_text("可选，例如 receipts/{request_id}"));
+            let w = (ui.available_width() - 10.0).clamp(160.0, 420.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut p.ledger_path)
+                    .desired_width(w)
+                    .hint_text("可选，例如 receipts/{request_id}"),
+            );
         });
-        ui.colored_label(MUTED,"仅向原服务地址查询。未配置查账路径时，费用不明的请求会保留预留金额。");
-        if let Some(error)=&editor.invalid {ui.colored_label(DANGER,error);}
+        ui.colored_label(
+            MUTED,
+            "仅向原服务地址查询。未配置查账路径时，费用不明的请求会保留预留金额。",
+        );
+        if let Some(error) = &editor.invalid {
+            ui.colored_label(DANGER, error);
+        }
         ui.horizontal_wrapped(|ui|{
             if ui.add_enabled_ui(live&&api.request.send_images,|ui|primary(ui,"保存备用模型")).inner.clicked(){
                 let price=editor.price.trim();
@@ -94,7 +138,11 @@ impl BdmApp{
                 }
             }
         });
-        if close{self.api_profiles.standby=None;}
-        if let Some(msg)=note{self.notify(ui.ctx(),msg);}
+        if close {
+            self.api_profiles.standby = None;
+        }
+        if let Some(msg) = note {
+            self.notify(ui.ctx(), msg);
+        }
     }
 }

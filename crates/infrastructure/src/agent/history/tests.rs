@@ -144,3 +144,68 @@ fn restored_style_is_one_linked_change_even_when_authorization_goes_stale() {
     assert_eq!(t.style_caption.as_deref(), Some("Smooth flat shading."));
     assert_eq!(t.short_caption.as_deref(), Some("Small sharp shape."));
 }
+
+#[test]
+fn hundred_images_count_only_real_changes_and_preserve_eight_conflicts() {
+    let (mut f, _, base) = fixture();
+    let repo = &mut f.repo;
+    let ids: Vec<i64> = (101..=200).collect();
+    let job = repo.new_workflow("optimize", ids.clone()).unwrap();
+    for (i, id) in ids.iter().copied().enumerate() {
+        let mut m = base.clone();
+        m.id = id;
+        m.path = base.path.with_file_name(format!("copy-{id}.png"));
+        m.post.tag_string_artist = format!("artist_{}", i % 3);
+        m.artist_scope.clear();
+        std::fs::hard_link(&base.path, &m.path).unwrap();
+        repo.connection
+            .execute(
+                "INSERT INTO media(id,md5,metadata,keep) VALUES(?1,?2,?3,1)",
+                params![id, format!("{id:032x}"), json!(m).to_string()],
+            )
+            .unwrap();
+        repo.annotation_source = Source::default();
+        repo.write_ai_artifact(&m, "tags", "scenery", "initial")
+            .unwrap();
+        if i < 80 {
+            repo.annotation_source = Source::job(job.id, "Agent", true);
+            repo.write_ai_artifact(&m, "tags", "scenery, clouds", "batch")
+                .unwrap();
+            if i < 4 {
+                repo.write_ai_artifact(&m, "tags", "scenery, sky", "correction")
+                    .unwrap();
+            }
+        }
+        if (72..77).contains(&i) {
+            repo.annotation_source = Source::default();
+            repo.write_ai_artifact(&m, "tags", "scenery, manual", "manual")
+                .unwrap();
+        } else if (77..80).contains(&i) {
+            repo.connection
+                .execute(
+                    "UPDATE media SET metadata=json_set(metadata,'$.sha256',?2) WHERE id=?1",
+                    params![id, "b".repeat(64)],
+                )
+                .unwrap();
+        }
+    }
+    let target = Target::Batch(job.id);
+    let mut selection = pick(&[Field::Tags]);
+    selection.artist = "artist_1".into();
+    let artist = preview(repo, target, selection).unwrap();
+    assert_eq!(artist.total, 33);
+    assert!(artist.rows.iter().all(|r| (r.media - 101) % 3 == 1));
+    let plan = preview(repo, target, pick(&[Field::Tags])).unwrap();
+    assert_eq!(plan.counts(), (72, 8, 20));
+    let report = apply(repo, &plan, &BTreeSet::new()).unwrap();
+    assert_eq!((report.images, report.fields, report.skipped.len()), (72, 72, 8));
+    assert_eq!(apply(repo, &plan, &BTreeSet::new()).unwrap(), report);
+    for (i, id) in ids.iter().enumerate() {
+        let after = timeline(repo, *id).unwrap();
+        let tag = after.current[&Field::Tags]["content"].as_str().unwrap();
+        assert_eq!(tag.contains("manual"), (72..77).contains(&i));
+        assert_eq!(tag.contains("clouds"), (77..80).contains(&i));
+        assert!(!tag.contains("sky"));
+        assert!(after.current[&Field::Caption].is_null());
+    }
+}

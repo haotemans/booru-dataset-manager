@@ -126,10 +126,11 @@ impl BdmApp {
                         if ui.button("编辑").clicked() {
                             self.begin_api_profile(Some(index));
                         }
-                        if ui.add_enabled(profile.request.send_images,
-                            egui::Button::new("备用模型"))
+                        if ui
+                            .add_enabled(profile.request.send_images, egui::Button::new("备用模型"))
                             .on_disabled_hover_text("此配置仅允许文本。请先允许发送图片。")
-                            .clicked() {
+                            .clicked()
+                        {
                             self.edit_standby(profile);
                         }
                     });
@@ -170,7 +171,7 @@ impl BdmApp {
                     .size(13.0)
                     .color(MUTED),
                 );
-                self.standby_settings(ui,profile);
+                self.standby_settings(ui, profile);
             });
             ui.add_space(12.0);
         }
