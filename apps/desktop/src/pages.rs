@@ -364,8 +364,8 @@ impl BdmApp {
 
     fn settings_download_pane(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("任务并发").strong());
-        ui.horizontal_wrapped(|ui|{
-            for (i,name) in ["下载","AI 标注","去重","导出"].into_iter().enumerate(){
+        ui.horizontal_wrapped(|ui| {
+            for (i, name) in ["下载", "AI 标注", "去重", "导出"].into_iter().enumerate() {
                 ui.label(name);
                 ui.add(egui::DragValue::new(&mut self.prefs.task_slots[i]).range(1..=8));
             }

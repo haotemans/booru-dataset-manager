@@ -79,9 +79,17 @@ impl BdmApp {
             } else {
                 format!("{tag}  ·  {inventory} 张")
             };
-            ui.allocate_ui_with_layout(vec2(left,34.),Layout::left_to_right(Align::Center),|ui|{
-                ui.add(egui::Label::new(RichText::new(title).size(18.).strong().color(INK)).truncate())
-            }).inner
+            ui.allocate_ui_with_layout(
+                vec2(left, 34.),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(title).size(18.).strong().color(INK))
+                            .truncate(),
+                    )
+                },
+            )
+            .inner
             .on_hover_text(format!(
                 "{tag}  ·  可见 {} 张，本地共 {inventory} 张",
                 counts.total
@@ -168,7 +176,9 @@ impl BdmApp {
                 ui.weak("示例图库不联网");
                 return;
             }
-            if let Some(place)=self.queue_position(){ui.weak(format!("排队中 · 第 {place} 位"));}
+            if let Some(place) = self.queue_position() {
+                ui.weak(format!("排队中 · 第 {place} 位"));
+            }
             let minimum = self.prefs.minimum_short_side;
             for (min, label) in [
                 (minimum, format!("下载 · 短边 ≥ {minimum} px")),

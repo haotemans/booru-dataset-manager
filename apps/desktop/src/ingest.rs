@@ -17,15 +17,15 @@ use std::{
 };
 
 mod queue;
-use bdm_infrastructure::catalog::desktop_queue::{DesktopQueue,Intent};
+use bdm_infrastructure::catalog::desktop_queue::{DesktopQueue, Intent};
 use std::collections::VecDeque;
 
 struct Download {
-    collection:i64,
-    original:Option<IngestJob>,
-    cancel:Arc<AtomicBool>,
-    pause:Arc<AtomicBool>,
-    receiver:Receiver<IngestJob>,
+    collection: i64,
+    original: Option<IngestJob>,
+    cancel: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
+    receiver: Receiver<IngestJob>,
 }
 
 fn download_action(managed: bool, local_active: bool, state: &str) -> Option<&'static str> {
@@ -35,7 +35,7 @@ fn download_action(managed: bool, local_active: bool, state: &str) -> Option<&'s
         (true, "failed" | "deferred") => Some("重试"),
         (false, _) if local_active => None,
         (false, "cancelled" | "failed" | "deferred") => Some("重试"),
-        (false, "interrupted"|"paused") => Some("继续"),
+        (false, "interrupted" | "paused") => Some("继续"),
         (false, "queued") => Some("启动"),
         _ => None,
     }
@@ -129,7 +129,16 @@ impl BdmApp {
     }
     #[cfg(test)]
     pub(crate) fn pending_for_test(&mut self, receiver: Receiver<IngestJob>) {
-        self.ingest.downloads.insert(0, Download{collection:0,original:None,cancel:Default::default(),pause:Default::default(),receiver});
+        self.ingest.downloads.insert(
+            0,
+            Download {
+                collection: 0,
+                original: None,
+                cancel: Default::default(),
+                pause: Default::default(),
+                receiver,
+            },
+        );
     }
     pub fn reload_media(&mut self) -> Result<(), String> {
         if self.demo || self.is_capture() {
@@ -416,8 +425,8 @@ impl BdmApp {
 
     pub(crate) fn cancel_ingestion(&mut self) {
         self.ingest.waiting.clear();
-        for worker in self.ingest.downloads.values(){
-            worker.cancel.store(true,Ordering::Relaxed);
+        for worker in self.ingest.downloads.values() {
+            worker.cancel.store(true, Ordering::Relaxed);
         }
     }
 
@@ -448,7 +457,7 @@ impl BdmApp {
             return Err("正在生成修复预览，请等待或取消后再下载。".into());
         }
         self.queue_journal()?;
-        let mut repo=self.workflow_repo()?;
+        let mut repo = self.workflow_repo()?;
         let jobs = if let Some(id) = resume {
             vec![repo
                 .list_jobs()
@@ -494,7 +503,9 @@ impl BdmApp {
                 .collections(self.prefs.page)
                 .iter()
                 .filter(|c| ids.contains(&c.id))
-                .filter(|c| !self.has_download(c.id as i64,minimum,master_only,&root,c.provider))
+                .filter(|c| {
+                    !self.has_download(c.id as i64, minimum, master_only, &root, c.provider)
+                })
                 .map(|c| {
                     let mut job = repo
                         .new_job_with_transparency(
@@ -521,32 +532,39 @@ impl BdmApp {
                 })
                 .collect::<Result<Vec<_>, _>>()?
         };
-        if jobs.is_empty() {return Err("相同下载任务已提交，进度可在全部任务中查看。".into())}
-        for mut job in jobs{
-            if self.download_owned(job.id){return Err("此任务已在队列中。".into())}
-            self.queue_journal()?.put(true,job.id,Intent::Run)?;
-            job.state="queued".into();job.error=None;
-            bdm_ports::IngestRepository::save_job(&mut repo,&job).map_err(|e|e.to_string())?;
+        if jobs.is_empty() {
+            return Err("相同下载任务已提交，进度可在全部任务中查看。".into());
+        }
+        for mut job in jobs {
+            if self.download_owned(job.id) {
+                return Err("此任务已在队列中。".into());
+            }
+            self.queue_journal()?.put(true, job.id, Intent::Run)?;
+            job.state = "queued".into();
+            job.error = None;
+            bdm_ports::IngestRepository::save_job(&mut repo, &job).map_err(|e| e.to_string())?;
             self.record_download(job.clone());
             self.ingest.waiting.push_back(job);
         }
-        self.workflows.auto_analysis_enabled=true;
-        self.ingest.error=None;
+        self.workflows.auto_analysis_enabled = true;
+        self.ingest.error = None;
         self.pump_downloads(ctx);
-        self.log("INFO","图片下载任务已提交。");
+        self.log("INFO", "图片下载任务已提交。");
         Ok(())
     }
 
-    fn spawn_download(&self,ctx:&egui::Context,mut job:IngestJob)->Result<Download,String>{
-        if self.workflow_blocks_ingest(){return Err("正在写入去重结果，请稍后重试。".into())}
-        let mut repo=self.workflow_repo()?;
-        let collection=job.collection_id;
-        let original=Some(job.clone());
-        let credentials=self.saved_danbooru_credentials();
-        let gelbooru_credentials=self.saved_gelbooru_credentials();
-        let source_mode=job.source_mode;
-        let pause=Arc::new(AtomicBool::new(false));
-        let paused=pause.clone();
+    fn spawn_download(&self, ctx: &egui::Context, mut job: IngestJob) -> Result<Download, String> {
+        if self.workflow_blocks_ingest() {
+            return Err("正在写入去重结果，请稍后重试。".into());
+        }
+        let mut repo = self.workflow_repo()?;
+        let collection = job.collection_id;
+        let original = Some(job.clone());
+        let credentials = self.saved_danbooru_credentials();
+        let gelbooru_credentials = self.saved_gelbooru_credentials();
+        let source_mode = job.source_mode;
+        let pause = Arc::new(AtomicBool::new(false));
+        let paused = pause.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let signal = cancel.clone();
         let (sender, receiver) = mpsc::channel();
@@ -602,7 +620,11 @@ impl BdmApp {
                     };
                     if let Err(error) = result {
                         job.state = if error == bdm_ports::IngestError::Cancelled {
-                            if paused.load(Ordering::Acquire){"paused"}else{"cancelled"}
+                            if paused.load(Ordering::Acquire) {
+                                "paused"
+                            } else {
+                                "cancelled"
+                            }
                         } else {
                             "failed"
                         }
@@ -616,14 +638,23 @@ impl BdmApp {
                                 .unwrap_or_else(|| error.to_string())
                         ));
                         let _ = bdm_ports::IngestRepository::save_job(&mut repo, &job);
-                        if job.state=="paused"{job.error=None; let _=bdm_ports::IngestRepository::save_job(&mut repo,&job);}
+                        if job.state == "paused" {
+                            job.error = None;
+                            let _ = bdm_ports::IngestRepository::save_job(&mut repo, &job);
+                        }
                         let _ = sender.send(job);
                     }
                 }
                 repaint.request_repaint();
             })
             .map_err(|_| "无法启动下载线程。")?;
-        Ok(Download{collection,original,cancel,pause,receiver})
+        Ok(Download {
+            collection,
+            original,
+            cancel,
+            pause,
+            receiver,
+        })
     }
 
     pub fn poll_ingest(&mut self, ctx: &egui::Context) {
@@ -632,25 +663,34 @@ impl BdmApp {
 
     pub(crate) fn poll_ingest_at(&mut self, ctx: &egui::Context, now: std::time::Instant) {
         self.pump_downloads(ctx);
-        if self.ingest.downloads.is_empty(){return}
-        let mut updates=Vec::new();
-        let mut finished=Vec::new();
-        for (&id,worker) in &self.ingest.downloads {
+        if self.ingest.downloads.is_empty() {
+            return;
+        }
+        let mut updates = Vec::new();
+        let mut finished = Vec::new();
+        for (&id, worker) in &self.ingest.downloads {
             loop {
-                match worker.receiver.try_recv(){
-                    Ok(j)=>updates.push(j),
-                    Err(TryRecvError::Empty)=>break,
-                    Err(TryRecvError::Disconnected)=>{finished.push(id);break;}
+                match worker.receiver.try_recv() {
+                    Ok(j) => updates.push(j),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        finished.push(id);
+                        break;
+                    }
                 }
             }
         }
-        let changed=!updates.is_empty();
-        let done=!finished.is_empty();
-        for job in updates {self.record_download(job);}
-        for id in finished{
+        let changed = !updates.is_empty();
+        let done = !finished.is_empty();
+        for job in updates {
+            self.record_download(job);
+        }
+        for id in finished {
             self.ingest.downloads.remove(&id);
-            if let Some(schedule)=&self.schedule{
-                if let Err(e)=schedule.finish(true,id){self.ingest.error=Some(e);}
+            if let Some(schedule) = &self.schedule {
+                if let Err(e) = schedule.finish(true, id) {
+                    self.ingest.error = Some(e);
+                }
             }
         }
         self.pump_downloads(ctx);
@@ -751,11 +791,21 @@ impl BdmApp {
 
     /// `master_only` runs this one download without keeping the full originals.
     pub(crate) fn download_label(&self) -> &'static str {
-        if self.context.is_some_and(|id|self.ingest.downloads.values().any(|w|w.collection==id as i64)){
+        if self.context.is_some_and(|id| {
+            self.ingest
+                .downloads
+                .values()
+                .any(|w| w.collection == id as i64)
+        }) {
             "下载中"
-        }else if self.context.is_some_and(|id|self.ingest.waiting.iter().any(|w|w.collection_id==id as i64)){
+        } else if self.context.is_some_and(|id| {
+            self.ingest
+                .waiting
+                .iter()
+                .any(|w| w.collection_id == id as i64)
+        }) {
             "排队中"
-        }else if self.ingest.downloads.len()>=self.prefs.task_slots[0] {
+        } else if self.ingest.downloads.len() >= self.prefs.task_slots[0] {
             "加入队列"
         } else {
             "下载"
@@ -773,8 +823,13 @@ impl BdmApp {
     }
 
     pub(crate) fn cancel_batch_button(&mut self, ui: &mut egui::Ui) {
-        if self.ingest_active(){
-            let requested=self.ingest.waiting.is_empty()&&self.ingest.downloads.values().all(|worker| worker.cancel.load(Ordering::Relaxed));
+        if self.ingest_active() {
+            let requested = self.ingest.waiting.is_empty()
+                && self
+                    .ingest
+                    .downloads
+                    .values()
+                    .all(|worker| worker.cancel.load(Ordering::Relaxed));
             let label = if requested {
                 "取消中"
             } else {
@@ -788,8 +843,18 @@ impl BdmApp {
                 .on_hover_text("停止本批桌面下载，保留已入库的图片；不影响 Agent 任务。")
                 .clicked()
             {
-                let ids=self.ingest.downloads.keys().copied().chain(self.ingest.waiting.iter().map(|j|j.id)).collect::<Vec<_>>();
-                for id in ids{if let Err(error)=self.stop_download(id,false){self.ingest.error=Some(error);}}
+                let ids = self
+                    .ingest
+                    .downloads
+                    .keys()
+                    .copied()
+                    .chain(self.ingest.waiting.iter().map(|j| j.id))
+                    .collect::<Vec<_>>();
+                for id in ids {
+                    if let Err(error) = self.stop_download(id, false) {
+                        self.ingest.error = Some(error);
+                    }
+                }
             }
         }
     }
@@ -859,8 +924,12 @@ impl BdmApp {
                 let managed = catalog.as_ref().is_some_and(|repo| {
                     bdm_infrastructure::agent::jobs::managed_download(repo, job.id)
                 });
-                let owned=self.download_owned(job.id);
-                let action = if owned {Some("暂停")}else{download_action(managed, false, &job.state)};
+                let owned = self.download_owned(job.id);
+                let action = if owned {
+                    Some("暂停")
+                } else {
+                    download_action(managed, false, &job.state)
+                };
                 let mut clear = false;
                 let clicked = task_row(
                     ui,
@@ -951,7 +1020,9 @@ impl BdmApp {
                             self.ingest.error = Some(error);
                         }
                     } else if owned {
-                        if let Err(e)=self.stop_download(job.id,true){self.ingest.error=Some(e);}
+                        if let Err(e) = self.stop_download(job.id, true) {
+                            self.ingest.error = Some(e);
+                        }
                     } else if let Err(error) = self.start_ingest(ui.ctx(), Some(job.id)) {
                         self.ingest.error = Some(error);
                     }
@@ -1337,7 +1408,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         app.pending_for_test(receiver);
-        app.ingest.downloads.get_mut(&0).unwrap().cancel=cancel.clone();
+        app.ingest.downloads.get_mut(&0).unwrap().cancel = cancel.clone();
 
         let ctx = egui::Context::default();
         crate::theme::setup(&ctx);
@@ -1425,7 +1496,7 @@ mod tests {
         let error = app
             .start_workflow(&ctx, "optimize", vec![1], None)
             .unwrap_err();
-        assert!(error.contains("API 配置"),"{error}");
+        assert!(error.contains("API 配置"), "{error}");
         assert!(app.workflows.jobs.is_empty());
         std::fs::remove_file(path).unwrap();
     }

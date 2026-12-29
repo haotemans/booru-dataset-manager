@@ -75,15 +75,17 @@ pub(crate) fn pace(provider: bdm_domain::sources::SourceProvider) {
     static DANBOORU: Mutex<Option<Instant>> = Mutex::new(None);
     static GELBOORU: Mutex<Option<Instant>> = Mutex::new(None);
     static PIXIV: Mutex<Option<Instant>> = Mutex::new(None);
-    let (gate,ms) = match provider {
-        SourceProvider::Danbooru => (&DANBOORU,250),
-        SourceProvider::Gelbooru => (&GELBOORU,350),
-        SourceProvider::Pixiv => (&PIXIV,200),
+    let (gate, ms) = match provider {
+        SourceProvider::Danbooru => (&DANBOORU, 250),
+        SourceProvider::Gelbooru => (&GELBOORU, 350),
+        SourceProvider::Pixiv => (&PIXIV, 200),
     };
-    let now=Instant::now();
-    let mut next=gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let slot=next.unwrap_or(now).max(now);
-    *next=Some(slot+Duration::from_millis(ms));
+    let now = Instant::now();
+    let mut next = gate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let slot = next.unwrap_or(now).max(now);
+    *next = Some(slot + Duration::from_millis(ms));
     drop(next);
     std::thread::sleep(slot.saturating_duration_since(Instant::now()));
 }

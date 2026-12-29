@@ -45,8 +45,8 @@ impl DesktopQueue {
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
-        let identity = CatalogObserver::file_identity(path)
-            .ok_or("无法核实图库文件身份，未启动队列。")?;
+        let identity =
+            CatalogObserver::file_identity(path).ok_or("无法核实图库文件身份，未启动队列。")?;
         let db = Connection::open(Self::path(path)).map_err(|e| e.to_string())?;
         db.busy_timeout(std::time::Duration::from_millis(60))
             .map_err(|e| e.to_string())?;
@@ -70,38 +70,45 @@ impl DesktopQueue {
     }
 
     pub fn list(&self) -> Result<Vec<Ticket>, String> {
-        let mut q = self.db.prepare(
-            "SELECT download,id,intent FROM tickets WHERE catalog=?1 ORDER BY seq",
-        ).map_err(|e| e.to_string())?;
-        let rows = q.query_map([&self.identity], |row| {
-            Ok(Ticket {
-                download: row.get(0)?,
-                id: row.get(1)?,
-                intent: match row.get::<_, String>(2)?.as_str() {
-                    "run" => Intent::Run,
-                    "pause" => Intent::Pause,
-                    "cancel" => Intent::Cancel,
-                    _ => Intent::Confirm,
-                },
+        let mut q = self
+            .db
+            .prepare("SELECT download,id,intent FROM tickets WHERE catalog=?1 ORDER BY seq")
+            .map_err(|e| e.to_string())?;
+        let rows = q
+            .query_map([&self.identity], |row| {
+                Ok(Ticket {
+                    download: row.get(0)?,
+                    id: row.get(1)?,
+                    intent: match row.get::<_, String>(2)?.as_str() {
+                        "run" => Intent::Run,
+                        "pause" => Intent::Pause,
+                        "cancel" => Intent::Cancel,
+                        _ => Intent::Confirm,
+                    },
+                })
             })
-        }).map_err(|e| e.to_string())?;
-        rows.collect::<Result<_,_>>().map_err(|e|e.to_string())
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
     }
 
     pub fn put(&self, download: bool, id: i64, intent: Intent) -> Result<(), String> {
-        self.db.execute(
-            "INSERT INTO tickets(catalog,download,id,intent) VALUES(?1,?2,?3,?4)
+        self.db
+            .execute(
+                "INSERT INTO tickets(catalog,download,id,intent) VALUES(?1,?2,?3,?4)
              ON CONFLICT(catalog,download,id) DO UPDATE SET intent=excluded.intent",
-            params![self.identity,download,id,intent.name()],
-        ).map_err(|e| e.to_string())?;
+                params![self.identity, download, id, intent.name()],
+            )
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
     pub fn finish(&self, download: bool, id: i64) -> Result<(), String> {
-        self.db.execute(
-            "DELETE FROM tickets WHERE catalog=?1 AND download=?2 AND id=?3",
-            params![self.identity,download,id],
-        ).map_err(|e|e.to_string())?;
+        self.db
+            .execute(
+                "DELETE FROM tickets WHERE catalog=?1 AND download=?2 AND id=?3",
+                params![self.identity, download, id],
+            )
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 }
@@ -112,34 +119,44 @@ mod tests {
 
     #[test]
     fn paused_intent_survives_two_restarts_and_does_not_follow_a_copy() {
-        let home=tempfile::tempdir().unwrap();
-        let path=home.path().join("catalog.sqlite3");
-        std::fs::write(&path,b"identity fixture").unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("catalog.sqlite3");
+        std::fs::write(&path, b"identity fixture").unwrap();
         {
-            let q=DesktopQueue::open(&path).unwrap();
-            for id in 1..=5 {q.put(true,id,Intent::Run).unwrap();}
-            q.put(true,3,Intent::Pause).unwrap();
-            q.put(false,3,Intent::Confirm).unwrap();
+            let q = DesktopQueue::open(&path).unwrap();
+            for id in 1..=5 {
+                q.put(true, id, Intent::Run).unwrap();
+            }
+            q.put(true, 3, Intent::Pause).unwrap();
+            q.put(false, 3, Intent::Confirm).unwrap();
             assert!(DesktopQueue::open(&path).is_err());
         }
-        for _ in 0..2{
-            let q=DesktopQueue::open(&path).unwrap();
-            let rows=q.list().unwrap();
-            let running:Vec<_>=rows.iter().filter(|t|t.intent==Intent::Run).map(|t|t.id).collect();
-            assert_eq!(running,[1,2,4,5]);
-            assert_eq!(rows[2].intent,Intent::Pause);
-            assert_eq!(rows[5].intent,Intent::Confirm);
+        for _ in 0..2 {
+            let q = DesktopQueue::open(&path).unwrap();
+            let rows = q.list().unwrap();
+            let running: Vec<_> = rows
+                .iter()
+                .filter(|t| t.intent == Intent::Run)
+                .map(|t| t.id)
+                .collect();
+            assert_eq!(running, [1, 2, 4, 5]);
+            assert_eq!(rows[2].intent, Intent::Pause);
+            assert_eq!(rows[5].intent, Intent::Confirm);
         }
         {
-            let q=DesktopQueue::open(&path).unwrap();
-            q.put(true,3,Intent::Run).unwrap();
-            q.put(true,3,Intent::Run).unwrap();
-            q.finish(false,3).unwrap();
-            assert_eq!(q.list().unwrap().len(),5);
+            let q = DesktopQueue::open(&path).unwrap();
+            q.put(true, 3, Intent::Run).unwrap();
+            q.put(true, 3, Intent::Run).unwrap();
+            q.finish(false, 3).unwrap();
+            assert_eq!(q.list().unwrap().len(), 5);
         }
-        let copy=home.path().join("other.sqlite3");
-        std::fs::copy(&path,&copy).unwrap();
-        std::fs::copy(DesktopQueue::path(&path),DesktopQueue::path(&copy)).unwrap();
-        assert!(DesktopQueue::open(&copy).unwrap().list().unwrap().is_empty());
+        let copy = home.path().join("other.sqlite3");
+        std::fs::copy(&path, &copy).unwrap();
+        std::fs::copy(DesktopQueue::path(&path), DesktopQueue::path(&copy)).unwrap();
+        assert!(DesktopQueue::open(&copy)
+            .unwrap()
+            .list()
+            .unwrap()
+            .is_empty());
     }
 }

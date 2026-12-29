@@ -243,9 +243,7 @@ impl BdmApp {
                 choice = Some(false);
             }
             if ui
-                .add_enabled_ui(enabled, |ui| {
-                    primary(ui, "保存并下载")
-                })
+                .add_enabled_ui(enabled, |ui| primary(ui, "保存并下载"))
                 .inner
                 .clicked()
             {

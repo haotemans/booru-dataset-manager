@@ -103,7 +103,7 @@ impl ExportCheck {
 #[derive(Default)]
 pub struct WorkflowSettings {
     download_history: download_history::DownloadHistory,
-    processing:queue::Processing,
+    processing: queue::Processing,
     export_check: Option<ExportCheck>,
     pub overwrite_optimized: bool,
     pub optimize_hint: String,
@@ -253,7 +253,9 @@ impl BdmApp {
     }
 
     pub fn workflow_active(&self) -> bool {
-        self.workflows.pending.is_some() || self.workflows.processing.busy() || self.similarity_review.is_saving()
+        self.workflows.pending.is_some()
+            || self.workflows.processing.busy()
+            || self.similarity_review.is_saving()
     }
     pub fn workflow_blocks_ingest(&self) -> bool {
         self.similarity_review.is_saving()
@@ -353,7 +355,11 @@ impl BdmApp {
             return;
         }
         self.workflows.auto_analysis_waiting = true;
-        if self.demo || self.is_capture() || self.workflows.pending.is_some() || self.workflows.processing.dedup_pending() || self.ingest.stored.is_empty()
+        if self.demo
+            || self.is_capture()
+            || self.workflows.pending.is_some()
+            || self.workflows.processing.dedup_pending()
+            || self.ingest.stored.is_empty()
         {
             return;
         }
@@ -432,7 +438,7 @@ impl BdmApp {
         if self.demo || self.is_capture() {
             return Err("示例模式不执行后台任务。".into());
         }
-        if resume.is_some_and(|id|self.workflows.processing.owns(id)){
+        if resume.is_some_and(|id| self.workflows.processing.owns(id)) {
             return Err("此任务已在队列中。".into());
         }
         self.check_catalog_identity()?;
@@ -469,7 +475,11 @@ impl BdmApp {
                 ..Default::default()
             }
         };
-        if !matches!(job.kind.as_str(),"dedup"|"dedup-auto"|"export"|"optimize") ||job.dismissed {
+        if !matches!(
+            job.kind.as_str(),
+            "dedup" | "dedup-auto" | "export" | "optimize"
+        ) || job.dismissed
+        {
             return Err("此任务需由原处理程序恢复。".into());
         }
         if job.kind.starts_with("dedup") && job.state == "needs_model" {
@@ -623,12 +633,17 @@ impl BdmApp {
             None
         };
         if resume.is_none() {
-            if self.workflows.processing.duplicate(&job){return Err("相同的处理任务已提交。".into());}
-            job.id=repo.new_workflow(&job.kind,job.ids.clone()).map_err(|e|e.to_string())?.id;
+            if self.workflows.processing.duplicate(&job) {
+                return Err("相同的处理任务已提交。".into());
+            }
+            job.id = repo
+                .new_workflow(&job.kind, job.ids.clone())
+                .map_err(|e| e.to_string())?
+                .id;
         }
-        job.state="queued".into();
-        job.error=None;
-        self.queue_processing(ctx,&mut repo,job,profile)
+        job.state = "queued".into();
+        job.error = None;
+        self.queue_processing(ctx, &mut repo, job, profile)
     }
 
     pub fn image_upload_dialog(
@@ -964,7 +979,10 @@ impl BdmApp {
                 &j.state,
             )
         });
-        let has_active_row=jobs.iter().any(|j|self.workflows.processing.owns(j.id)||(j.state=="running"&&self.workflows.active_kind.as_deref()==Some(&j.kind)));
+        let has_active_row = jobs.iter().any(|j| {
+            self.workflows.processing.owns(j.id)
+                || (j.state == "running" && self.workflows.active_kind.as_deref() == Some(&j.kind))
+        });
         let pairs = if self.task_matches("dedup", "", "awaiting_approval") {
             self.pending_similarity_pairs()
         } else {
@@ -1011,17 +1029,24 @@ impl BdmApp {
                         error.clone()
                     }
                 });
-                let owned=self.workflows.processing.owns(job.id);
-                let active = owned || (self.workflows.pending.is_some()&&self.workflows.active_kind.as_deref()==Some(&job.kind)&&job.state=="running");
+                let owned = self.workflows.processing.owns(job.id);
+                let active = owned
+                    || (self.workflows.pending.is_some()
+                        && self.workflows.active_kind.as_deref() == Some(&job.kind)
+                        && job.state == "running");
                 let action = if job.kind == "agent-curation" {
                     if job.state == "running" {
                         Some("暂停")
                     } else {
                         Some("继续")
                     }
-                } else if active {Some("暂停")}
-                else if matches!(job.state.as_str(),"failed"|"deferred"){Some("重试")}
-                else{Some("继续")};
+                } else if active {
+                    Some("暂停")
+                } else if matches!(job.state.as_str(), "failed" | "deferred") {
+                    Some("重试")
+                } else {
+                    Some("继续")
+                };
                 let mut clear = false;
                 let clicked = task_row(
                     ui,
@@ -1096,7 +1121,9 @@ impl BdmApp {
                             self.workflows.error = Some(error);
                         }
                     } else if owned {
-                        if let Err(error)=self.pause_one(job.id){self.workflows.error=Some(error);}
+                        if let Err(error) = self.pause_one(job.id) {
+                            self.workflows.error = Some(error);
+                        }
                     } else if active {
                         self.pause_processing();
                     } else if let Err(error) =
@@ -1106,7 +1133,10 @@ impl BdmApp {
                     }
                 }
             }
-            if self.workflows.pending.is_some() && !has_active_row && self.task_matches("", "", "running") {
+            if self.workflows.pending.is_some()
+                && !has_active_row
+                && self.task_matches("", "", "running")
+            {
                 let clicked = task_row(
                     ui,
                     TaskRow {
@@ -1222,8 +1252,14 @@ impl BdmApp {
                         && !covered.get(&job.kind).is_some_and(|ids| ids.contains(id))
                 });
             if self.workflows.processing.owns(job.id)
-                || (self.surface.show_tasks && !matches!(job.state.as_str(),"completed"|"cancelled"))
-                || ((relevant || (self.workflow_active()&&self.workflows.active_kind.as_deref()==Some(&job.kind)&&job.state=="running")) && kinds.insert(job.kind.clone())){
+                || (self.surface.show_tasks
+                    && !matches!(job.state.as_str(), "completed" | "cancelled"))
+                || ((relevant
+                    || (self.workflow_active()
+                        && self.workflows.active_kind.as_deref() == Some(&job.kind)
+                        && job.state == "running"))
+                    && kinds.insert(job.kind.clone()))
+            {
                 visible.push(job.clone());
             }
         }

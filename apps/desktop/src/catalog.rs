@@ -226,7 +226,7 @@ impl BdmApp {
             return;
         }
         self.reset_catalog_projection();
-        self.schedule=None;
+        self.schedule = None;
         self.catalog.path = Some(path.to_owned());
         let mut detail = None;
         fn map_step<E: std::fmt::Display>(
@@ -266,7 +266,7 @@ impl BdmApp {
             self.attach_catalog(Box::new(repo))
         });
         if result.is_ok() {
-            if let Err(error) = self.reload_media().and_then(|_|self.restore_queue()) {
+            if let Err(error) = self.reload_media().and_then(|_| self.restore_queue()) {
                 self.ingest.error = Some(error);
             }
         }
