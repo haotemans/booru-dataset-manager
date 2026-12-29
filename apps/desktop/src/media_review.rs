@@ -479,11 +479,7 @@ impl BdmApp {
                                 && ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new(format!(
-                                                "待删除 {}",
-                                                self.pending_deletion.len()
-                                            ))
-                                            .color(DANGER),
+                                            RichText::new("核对待删除").color(DANGER),
                                         )
                                         .min_size(vec2(94.0, 36.0)),
                                     )

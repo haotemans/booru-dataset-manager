@@ -141,7 +141,8 @@ impl BdmApp {
                             ui.selectable_value(&mut self.surface.group, None, "全部画师");
                             for (i, name) in names {
                                 let role = if i < NEW { "新 · 50" } else { "老 · 20" };
-                                let label = format!("{role}   {name}");
+                                let display = name.strip_prefix("booru:").unwrap_or(&name);
+                                let label = format!("{role}   {display}");
                                 if ui
                                     .add(
                                         egui::Button::new(&label)
@@ -167,7 +168,11 @@ impl BdmApp {
                     let load: Vec<_> = window
                         .iter()
                         .copied()
-                        .filter(|id| self.can_display(*id) && versions.contains_key(id))
+                        .filter(|id| {
+                            self.can_display(*id)
+                                && versions.contains_key(id)
+                                && self.ingest.dashboard.index.data.get(*id).is_some()
+                        })
                         .collect();
                     if let Err(e) = self.cache_rows(&load) {
                         ui.colored_label(DANGER, e);
@@ -179,15 +184,19 @@ impl BdmApp {
                                 ui.vertical(|ui| {
                                     let (rect, _) =
                                         ui.allocate_exact_size(vec2(110., 104.), Sense::hover());
-                                    let known = self
-                                        .ingest
-                                        .stored
-                                        .get(&n)
-                                        .is_some_and(|m| versions.get(&n) == Some(&m.sha256));
+                                    let present = self.ingest.dashboard.index.data.get(n).is_some();
+                                    let known = present
+                                        && self
+                                            .ingest
+                                            .stored
+                                            .get(&n)
+                                            .is_some_and(|m| versions.get(&n) == Some(&m.sha256));
                                     if known && self.can_display(n) {
                                         self.paint_media(ui, rect, n)
                                     } else {
-                                        let label = if self.sfw && !self.can_display(n) {
+                                        let label = if !present {
+                                            "本地已不可用"
+                                        } else if self.sfw && !self.can_display(n) {
                                             "已隐藏"
                                         } else {
                                             "版本不可核验"

@@ -322,6 +322,48 @@ fn full_round_freezes_three_thousand_distinct_ids_and_rechecks_eligibility() {
 }
 
 #[test]
+fn full_history_uses_completed_pinned_members_even_when_media_no_longer_exists() {
+    let (f, _, _) = export_fixture();
+    let db = &f.repo.connection;
+    let artists: Vec<_> = (1..=132).map(|n| format!("booru:creator_{n}")).collect();
+    let ids: Vec<usize> = (10000..13000).collect();
+    let states = [
+        "completed",
+        "paused",
+        "failed",
+        "cancelled",
+        "completed",
+        "completed",
+    ];
+    for (index, state) in states.iter().enumerate() {
+        let mut metadata = serde_json::json!({
+            "state":state,"ids":ids,"accepted":ids,"full_artists":artists,
+            "dismissed":true,"mode":"tags","full_versions":{"10000":"frozen"}
+        });
+        match index {
+            4 => metadata["accepted"][0] = serde_json::json!(13001),
+            5 => metadata["full_artists"] = serde_json::json!([]),
+            _ => {}
+        }
+        db.execute(
+            "INSERT INTO workflow_jobs(kind,metadata) VALUES('export',?1)",
+            [metadata.to_string()],
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+        let inv = f.repo.desktop_inventory().unwrap();
+        assert_eq!(inv.rounds.len(), 1);
+        let r = &inv.rounds[0];
+        assert_eq!(r.artists, artists);
+        assert_eq!(r.ids, ids);
+        assert_eq!(r.versions[&10000], "frozen");
+        assert_eq!(inv.used.len(), 3000);
+        assert!(inv.get(10000).is_none());
+    }
+}
+
+#[test]
 fn full_preview_never_uses_an_occupied_folder_or_silently_exports_a_short_round() {
     let (f, job, root) = export_fixture();
     let error = full::preview(&f.repo, &job).err().unwrap().to_string();

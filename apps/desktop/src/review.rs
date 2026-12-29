@@ -4,7 +4,7 @@ use crate::{
     theme::*,
     widgets::*,
 };
-use eframe::egui::{self, vec2, RichText, Sense};
+use eframe::egui::{self, RichText};
 pub(crate) use recycle::RecyclePanel;
 
 impl BdmApp {
@@ -140,6 +140,11 @@ impl BdmApp {
         if !self.pending_deletion.is_empty() {
             self.form_error.clear();
             self.media_review.recycle = Default::default();
+            if return_media.is_some() && !self.review_order.is_empty() {
+                let mut scope = crate::gallery::selection::MediaSelection::default();
+                scope.extend(self.review_order.iter().copied());
+                self.media_review.recycle.selected = Some(scope);
+            }
             self.media_review.recycle.reviewed = self
                 .pending_deletion
                 .iter()
@@ -225,9 +230,6 @@ impl BdmApp {
                 for id in ids {
                     ui.push_id(id, |ui| {
                         ui.horizontal(|ui| {
-                            let (rect, _) =
-                                ui.allocate_exact_size(vec2(66.0, 48.0), Sense::hover());
-                            self.paint_media(ui, rect, id);
                             ui.label(self.media_name(id));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -292,6 +294,7 @@ impl BdmApp {
 mod tests {
     use super::*;
     use crate::model::{Page, Preferences};
+    use eframe::egui::vec2;
     use std::collections::BTreeSet;
 
     fn sample() -> BdmApp {

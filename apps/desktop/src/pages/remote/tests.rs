@@ -64,7 +64,7 @@ fn read_only_pages_verify_images_and_keep_cursor_on_disconnect() {
     deliver(&mut panel, &ctx, detail.execute(relay));
     assert_eq!(panel.detail.as_ref().unwrap().1.size(), [640, 320]);
     let output = ctx.run(Default::default(), |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| panel.controls(ui));
+        egui::CentralPanel::default().show(ctx, |ui| panel.controls(ui, false));
     });
     assert!(!output.shapes.is_empty());
     deliver(&mut panel, &ctx, Err(FAILURE));

@@ -7,7 +7,7 @@ use crate::{
     widgets::icon_button,
 };
 use bdm_infrastructure::agent::{AgentService, CatalogObserver};
-use eframe::egui::{self, vec2, RichText, Sense};
+use eframe::egui::{self, RichText};
 use serde_json::{json, Value};
 use std::{
     path::PathBuf,
@@ -36,7 +36,7 @@ pub(crate) struct RecyclePanel {
     preview: Option<Completed>,
     page: Value,
     error: Option<String>,
-    selected: Option<crate::gallery::selection::MediaSelection>,
+    pub(super) selected: Option<crate::gallery::selection::MediaSelection>,
     skip: std::collections::BTreeSet<usize>,
     /// The list the open dialog shows and checks, in queue order.
     scope: Vec<(i64, String)>,
@@ -517,15 +517,7 @@ impl BdmApp {
                 ui.colored_label(DANGER, error);
                 return ui.button("返回图库").clicked();
             }
-            let mut queue = self.hold_scope();
-            if return_media.is_some() && !self.review_order.is_empty() {
-                let set = self
-                    .review_order
-                    .iter()
-                    .copied()
-                    .collect::<std::collections::BTreeSet<_>>();
-                queue.retain(|id| set.contains(id));
-            }
+            let queue = self.hold_scope();
             if queue.is_empty() {
                 ui.weak("本批没有可处理的待删除图片。");
                 return ui.button("返回图库").clicked();
@@ -631,9 +623,6 @@ impl BdmApp {
                     let id = *id as usize;
                     ui.push_id(id, |ui| {
                         ui.horizontal(|ui| {
-                            let (rect, _) =
-                                ui.allocate_exact_size(vec2(66.0, 48.0), Sense::hover());
-                            self.paint_media(ui, rect, id);
                             ui.vertical(|ui| {
                                 ui.set_max_width(288.0);
                                 ui.add(egui::Label::new(self.media_name(id)).truncate());
