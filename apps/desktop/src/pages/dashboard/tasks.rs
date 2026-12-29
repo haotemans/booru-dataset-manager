@@ -350,7 +350,7 @@ impl BdmApp {
             }
             if held {
                 let expanded = &mut self.surface.show_waiting;
-                let arrow = if *expanded { "⌄" } else { "›" };
+                let arrow = if *expanded { "−" } else { "›" };
                 if ui
                     .selectable_label(*expanded, format!("{arrow}  等待继续  {}", group.len()))
                     .clicked()

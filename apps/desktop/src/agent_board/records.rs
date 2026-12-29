@@ -178,6 +178,9 @@ impl Records {
             }
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.spacing_mut().interact_size.y = 26.0;
+                ui.spacing_mut().button_padding.y = 3.0;
                 for item in rows {
                     let id = item.id;
                     let selected = self.expanded == Some(id);
@@ -191,7 +194,7 @@ impl Records {
                     };
                     ui.push_id(id, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            let arrow = if selected { "▾" } else { "›" };
+                            let arrow = if selected { "−" } else { "›" };
                             if ui
                                 .selectable_label(selected, arrow)
                                 .on_hover_text("查看处理摘要")

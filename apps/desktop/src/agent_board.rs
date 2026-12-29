@@ -688,7 +688,7 @@ impl BdmApp {
                             action=Some((batch.job,batch.key,verb));
                         }
                     }
-                    ui.menu_button("⋯", |ui| {
+                    ui.menu_button("更多", |ui| {
                         if limits::can_limit(batch) || batch.budget > 0 || batch.billing.attempts > 0 || batch.unconfirmed.is_some() {
                             if ui.selectable_label(board.records.fees,"费用与限额").clicked() {
                                 board.records.fees = !board.records.fees;
