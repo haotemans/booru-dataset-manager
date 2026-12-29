@@ -196,7 +196,10 @@ impl BdmApp {
     }
 
     pub(crate) fn remember_review_route(&mut self, scope: u64) {
-        if self.surface.style_members.is_some() || self.surface.tag_result.is_some() || !self.gallery {
+        if self.surface.style_members.is_some()
+            || self.surface.tag_result.is_some()
+            || !self.gallery
+        {
             return;
         }
         let page = self.prefs.page;

@@ -1,8 +1,8 @@
 mod private_import;
 mod standard;
 mod statistics;
-use bdm_infrastructure::catalog::projection::tag_counts::Samples;
 use crate::{app::BdmApp, model::*, theme::*, widgets::*};
+use bdm_infrastructure::catalog::projection::tag_counts::Samples;
 use eframe::egui::{self, vec2, RichText};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -284,7 +284,11 @@ impl BdmApp {
             }
         });
         if next != section && self.can_leave_member_caption() {
-            self.navigate(if next == 1 { Page::Downloads } else { Page::Tags });
+            self.navigate(if next == 1 {
+                Page::Downloads
+            } else {
+                Page::Tags
+            });
             self.tags.rules_view = next == 2;
             self.tags.page = 0;
             self.tag_tab = 0;

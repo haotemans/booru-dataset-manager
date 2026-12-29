@@ -105,8 +105,18 @@ impl TagIndex {
             let after = self.optimized.matches(word);
             let left: BTreeSet<_> = before.iter().copied().collect();
             same.extend(after.iter().filter(|id| left.contains(*id)).copied());
-            raw.extend(before.iter().filter(|id| self.optimized.ids.contains(*id)).copied());
-            optimized.extend(after.iter().filter(|id| self.raw.ids.contains(*id)).copied());
+            raw.extend(
+                before
+                    .iter()
+                    .filter(|id| self.optimized.ids.contains(*id))
+                    .copied(),
+            );
+            optimized.extend(
+                after
+                    .iter()
+                    .filter(|id| self.raw.ids.contains(*id))
+                    .copied(),
+            );
         }
         result.unchanged = same.len();
         result.renamed = raw.intersection(&optimized).count() - same.len();
@@ -168,7 +178,8 @@ impl SqliteCatalog {
                         .map(|warning| (id, warning)),
                 );
             }
-            if !media.keep || storage(row.get::<_, Option<String>>(3))?.as_deref() == Some("reject") {
+            if !media.keep || storage(row.get::<_, Option<String>>(3))?.as_deref() == Some("reject")
+            {
                 continue;
             }
             index.kept += 1;

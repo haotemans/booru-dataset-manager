@@ -300,7 +300,10 @@ impl BdmApp {
             }
             filtered.push(p.id);
         };
-        if let Some(members) = members.as_ref().or_else(|| self.surface.tag_result.as_ref().map(|(_, ids)| ids)) {
+        if let Some(members) = members
+            .as_ref()
+            .or_else(|| self.surface.tag_result.as_ref().map(|(_, ids)| ids))
+        {
             for &id in members {
                 if let Some(p) = index.data.get(id) {
                     accept(p)

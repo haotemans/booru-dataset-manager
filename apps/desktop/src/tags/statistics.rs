@@ -61,10 +61,15 @@ pub(super) fn sample(app: &BdmApp, scope: Scope) -> TagIndex {
         }
         index.kept += 1;
         index.raw.add(m.id, m.tags.iter().map(String::as_str));
-        if app.workflows.artifacts.get(&(m.id, "tags".into()))
+        if app
+            .workflows
+            .artifacts
+            .get(&(m.id, "tags".into()))
             .is_some_and(|artifact| artifact.is_generated_output() && artifact.state == "complete")
         {
-            index.optimized.add(m.id, app.review_text(m, 1).split([',', '\n']));
+            index
+                .optimized
+                .add(m.id, app.review_text(m, 1).split([',', '\n']));
         }
     }
     index
@@ -89,7 +94,8 @@ impl BdmApp {
                 (Page::Character, "角色"),
                 (Page::Downloads, "合集"),
             ] {
-                let selected = current.filter(|(p, _)| *p == page)
+                let selected = current
+                    .filter(|(p, _)| *p == page)
                     .and_then(|(_, id)| self.library.collection(page, id));
                 let label = selected.map_or_else(
                     || RichText::new(format!("{title} ▾")),
@@ -98,13 +104,26 @@ impl BdmApp {
                         if name.len() < c.tag.len() {
                             name.push('…');
                         }
-                        RichText::new(format!("{title} · {name} ▾")).color(ACCENT).strong()
+                        RichText::new(format!("{title} · {name} ▾"))
+                            .color(ACCENT)
+                            .strong()
                     },
                 );
                 ui.menu_button(label, |ui| {
                     ui.set_width(258.);
-                    search(ui, &mut self.tags.stats.search, &format!("搜索{title}"), 232.);
-                    let query = self.tags.stats.search.trim().replace('_', " ").to_lowercase();
+                    search(
+                        ui,
+                        &mut self.tags.stats.search,
+                        &format!("搜索{title}"),
+                        232.,
+                    );
+                    let query = self
+                        .tags
+                        .stats
+                        .search
+                        .trim()
+                        .replace('_', " ")
+                        .to_lowercase();
                     let mut cards = self.library.gallery_cards(page, &query);
                     if page == Page::Artist {
                         cards.retain(|c| !self.library.is_query(c.id));
@@ -122,9 +141,17 @@ impl BdmApp {
                         .show_rows(ui, 26., cards.len(), |ui, rows| {
                             for c in &cards[rows] {
                                 let value = Some((page, c.id));
-                                if ui.add_sized([250., 26.], egui::Button::new(&c.tag)
-                                    .selected(current == value).frame(false).truncate())
-                                    .on_hover_text(&c.tag).clicked() {
+                                if ui
+                                    .add_sized(
+                                        [250., 26.],
+                                        egui::Button::new(&c.tag)
+                                            .selected(current == value)
+                                            .frame(false)
+                                            .truncate(),
+                                    )
+                                    .on_hover_text(&c.tag)
+                                    .clicked()
+                                {
                                     next = value;
                                     ui.close_menu();
                                 }
@@ -150,7 +177,11 @@ impl BdmApp {
     }
 
     fn load_tag_index(&mut self, ctx: &egui::Context) -> Option<Arc<TagIndex>> {
-        let scope = if self.tags.rules_view { None } else { self.tags.stats.scope };
+        let scope = if self.tags.rules_view {
+            None
+        } else {
+            self.tags.stats.scope
+        };
         if self.tags.stats.error.is_some() {
             return None;
         }
@@ -173,7 +204,12 @@ impl BdmApp {
             }
             return self.tags.stats.index.clone();
         }
-        let Some(path) = self.catalog.path.clone().filter(|_| !self.demo && !self.is_capture()) else {
+        let Some(path) = self
+            .catalog
+            .path
+            .clone()
+            .filter(|_| !self.demo && !self.is_capture())
+        else {
             let index = Arc::new(sample(self, scope));
             self.tags.stats.index = Some(index.clone());
             return Some(index);
@@ -183,17 +219,26 @@ impl BdmApp {
         let active = Arc::new(());
         let cancel = Arc::downgrade(&active);
         let repaint = ctx.clone();
-        let thread = std::thread::Builder::new().name("tag-statistics".into()).spawn(move || {
-            let data = SqliteCatalog::connect_existing(&path, true)
-                .map_err(|e| e.to_string())
-                .and_then(|repo| repo.tag_index(scope.as_ref(), || cancel.strong_count() == 0)
-                    .map_err(|e| e.to_string()));
-            if send.send(data).is_ok() {
-                repaint.request_repaint();
-            }
-        });
+        let thread = std::thread::Builder::new()
+            .name("tag-statistics".into())
+            .spawn(move || {
+                let data = SqliteCatalog::connect_existing(&path, true)
+                    .map_err(|e| e.to_string())
+                    .and_then(|repo| {
+                        repo.tag_index(scope.as_ref(), || cancel.strong_count() == 0)
+                            .map_err(|e| e.to_string())
+                    });
+                if send.send(data).is_ok() {
+                    repaint.request_repaint();
+                }
+            });
         match thread {
-            Ok(_) => self.tags.stats.pending = Some(Pending { _active: active, result }),
+            Ok(_) => {
+                self.tags.stats.pending = Some(Pending {
+                    _active: active,
+                    result,
+                })
+            }
             Err(error) => self.tags.stats.error = Some(error.to_string()),
         }
         None
@@ -202,7 +247,12 @@ impl BdmApp {
     pub(super) fn tag_statistics(&mut self, ui: &mut egui::Ui) {
         let dictionary = self.tags.rules_view;
         if !dictionary {
-            if self.tags.stats.scope.is_some_and(|(page, id)| self.library.collection(page, id).is_none()) {
+            if self
+                .tags
+                .stats
+                .scope
+                .is_some_and(|(page, id)| self.library.collection(page, id).is_none())
+            {
                 self.select_tag_scope(None);
             }
             self.tag_scope_picker(ui);
@@ -227,20 +277,26 @@ impl BdmApp {
             self.tag_warnings(ui, &index);
         }
         if self.tags.summary.is_none() {
-            self.tags.summary = Some(Arc::new(TagSummary::from_samples(self, samples, dictionary)));
+            self.tags.summary = Some(Arc::new(TagSummary::from_samples(
+                self, samples, dictionary,
+            )));
         }
         let summary = self.tags.summary.as_ref().unwrap().clone();
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 search(ui, &mut self.query, "搜索标签", 200.);
-                for (i, label) in ["全部", "通用", "名称", "未解析"].into_iter().enumerate() {
+                for (i, label) in ["全部", "通用", "名称", "未解析"].into_iter().enumerate()
+                {
                     ui.selectable_value(&mut self.tag_tab, i, label);
                 }
                 if !dictionary {
                     ui.add_space(10.);
-                    ui.colored_label(MUTED, format!("有效 {} 张  /  已保留 {} 张", samples.ids.len(), index.kept))
-                        .on_hover_text("占比只按当前来源有有效标签的图片计算，每张图同一个词只计一次");
+                    ui.colored_label(
+                        MUTED,
+                        format!("有效 {} 张  /  已保留 {} 张", samples.ids.len(), index.kept),
+                    )
+                    .on_hover_text("占比只按当前来源有有效标签的图片计算，每张图同一个词只计一次");
                 }
                 if icon_button(ui, "reset", "刷新统计", false).clicked() {
                     self.tags.invalidate();

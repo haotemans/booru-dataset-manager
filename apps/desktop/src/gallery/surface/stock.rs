@@ -105,10 +105,7 @@ impl BdmApp {
             (0, 9, "有可见封面"),
             (0, 7, "缺自然语言"),
         ];
-        let artist_only = [
-            (0, 5, "Full 新画师缺口"),
-            (0, 6, "Full 老画师缺口"),
-        ];
+        let artist_only = [(0, 5, "Full 新画师缺口"), (0, 6, "Full 老画师缺口")];
         let extra = if self.prefs.page == Page::Artist {
             &artist_only[..]
         } else {
