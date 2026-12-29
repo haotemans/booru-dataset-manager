@@ -514,7 +514,7 @@ fn desktop_purge_binds_to_files_and_review_and_requires_write_access() {
         .metadata;
     assert_eq!(blocked["blocked"][0]["media_id"], m.id);
     assert!(m.path.exists() && extra.exists());
-    f.repo.ensure_download_allowed(&m.post,None).unwrap();
+    f.repo.ensure_download_allowed(&m.post, None).unwrap();
     fs::remove_file(extra).unwrap();
     let ok = writer
         .desktop_purge(&scope, false, fresh["plan_sha256"].as_str())
@@ -525,33 +525,54 @@ fn desktop_purge_binds_to_files_and_review_and_requires_write_access() {
     assert!(f.repo.media_by_id(m.id).unwrap().is_none());
 }
 #[test]
-fn review_purge_restores_no_deleted_download_and_blocks_only_committed_sources(){
+fn review_purge_restores_no_deleted_download_and_blocks_only_committed_sources() {
     use bdm_ports::IngestRepository;
-    let (mut f,_,m)=fixture();
-    let writer=service(&f,true);
-    let scope=[(m.id,m.sha256.clone())];
-    let not_reviewed=writer.desktop_purge_reviewed(&scope,None).unwrap().metadata;
+    let (mut f, _, m) = fixture();
+    let writer = service(&f, true);
+    let scope = [(m.id, m.sha256.clone())];
+    let not_reviewed = writer
+        .desktop_purge_reviewed(&scope, None)
+        .unwrap()
+        .metadata;
     assert!(not_reviewed["items"].as_array().unwrap().is_empty());
-    f.repo.review_from_desktop(m.id,&m.sha256,m.keep,false,false).unwrap();
-    let preview=writer.desktop_purge_reviewed(&scope,None).unwrap().metadata;
-    assert_eq!(preview["items"].as_array().unwrap().len(),1);
-    f.repo.ensure_download_allowed(&m.post,None).unwrap();
+    f.repo
+        .review_from_desktop(m.id, &m.sha256, m.keep, false, false)
+        .unwrap();
+    let preview = writer
+        .desktop_purge_reviewed(&scope, None)
+        .unwrap()
+        .metadata;
+    assert_eq!(preview["items"].as_array().unwrap().len(), 1);
+    f.repo.ensure_download_allowed(&m.post, None).unwrap();
     assert!(m.path.exists());
-    let done=writer.desktop_purge_reviewed(&scope,preview["plan_sha256"].as_str()).unwrap().metadata;
-    assert_eq!(done["items"].as_array().unwrap().len(),1,"{done}");
+    let done = writer
+        .desktop_purge_reviewed(&scope, preview["plan_sha256"].as_str())
+        .unwrap()
+        .metadata;
+    assert_eq!(done["items"].as_array().unwrap().len(), 1, "{done}");
     assert!(!m.path.exists());
-    let mut other=m.post.clone();
-    other.md5="1".repeat(32);
-    assert!(f.repo.ensure_download_allowed(&other,None).is_err());
-    other.provider=bdm_domain::sources::SourceProvider::Gelbooru;
-    f.repo.ensure_download_allowed(&other,None).unwrap();
-    other.md5=m.post.md5.clone();
-    assert!(f.repo.ensure_download_allowed(&other,None).is_err());
-    let root=f.directory.path().join("library");
-    let cancel=AtomicBool::new(false);
-    for err in [f.repo.import(&m.post,&root,f.collection,1,&cancel,&f.provider),
-        f.repo.import_training_master(&m.post,&root,f.collection,1,&cancel,&f.provider)] {
-        assert!(matches!(err,Err(bdm_ports::IngestError::Feedback{code:"previously_deleted",..})));
+    let mut other = m.post.clone();
+    other.md5 = "1".repeat(32);
+    assert!(f.repo.ensure_download_allowed(&other, None).is_err());
+    other.provider = bdm_domain::sources::SourceProvider::Gelbooru;
+    f.repo.ensure_download_allowed(&other, None).unwrap();
+    other.md5 = m.post.md5.clone();
+    assert!(f.repo.ensure_download_allowed(&other, None).is_err());
+    let root = f.directory.path().join("library");
+    let cancel = AtomicBool::new(false);
+    for err in [
+        f.repo
+            .import(&m.post, &root, f.collection, 1, &cancel, &f.provider),
+        f.repo
+            .import_training_master(&m.post, &root, f.collection, 1, &cancel, &f.provider),
+    ] {
+        assert!(matches!(
+            err,
+            Err(bdm_ports::IngestError::Feedback {
+                code: "previously_deleted",
+                ..
+            })
+        ));
     }
     assert!(f.repo.list_media().unwrap().is_empty());
 }

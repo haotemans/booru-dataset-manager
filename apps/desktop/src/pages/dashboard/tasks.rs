@@ -8,27 +8,41 @@ fn tab(state: &str) -> usize {
     }
 }
 
-fn skip_detail(app:&BdmApp,id:i64)->String{
-    if app.demo||app.is_capture(){return "示例任务".to_owned();}
-    let Some(path)=app.catalog.path.as_deref() else{return "本地数据库未打开".into()};
-    let Some(reasons)=bdm_infrastructure::catalog::SqliteCatalog::connect_existing_metadata(path,true).ok().and_then(|repo|repo.download_skip_reasons(id).ok()) else{
+fn skip_detail(app: &BdmApp, id: i64) -> String {
+    if app.demo || app.is_capture() {
+        return "示例任务".to_owned();
+    }
+    let Some(path) = app.catalog.path.as_deref() else {
+        return "本地数据库未打开".into();
+    };
+    let Some(reasons) =
+        bdm_infrastructure::catalog::SqliteCatalog::connect_existing_metadata(path, true)
+            .ok()
+            .and_then(|repo| repo.download_skip_reasons(id).ok())
+    else {
         return "未能读取跳过明细".into();
     };
-    if reasons.is_empty(){ return "该任务未留下逐图明细".into(); }
-    reasons.into_iter().map(|(reason,n)|{
-        let label=match reason.as_str(){
-            "source_unavailable"=>"来源不可用",
-            "resolution_below_minimum"=>"短边不足",
-            "previously_deleted"=>"曾永久删除",
-            "unsupported_media_type"=>"不支持的格式",
-            "animated_media"=>"动图",
-            "file_size_limit"=>"超过文件大小限制",
-            "invalid_media"=>"无效媒体",
-            "training_master_ineligible"=>"不符合训练成图条件",
-            _=>"其他"
-        };
-        format!("{label} {n}")
-    }).collect::<Vec<_>>().join("  ·  ")
+    if reasons.is_empty() {
+        return "该任务未留下逐图明细".into();
+    }
+    reasons
+        .into_iter()
+        .map(|(reason, n)| {
+            let label = match reason.as_str() {
+                "source_unavailable" => "来源不可用",
+                "resolution_below_minimum" => "短边不足",
+                "previously_deleted" => "曾永久删除",
+                "unsupported_media_type" => "不支持的格式",
+                "animated_media" => "动图",
+                "file_size_limit" => "超过文件大小限制",
+                "invalid_media" => "无效媒体",
+                "training_master_ineligible" => "不符合训练成图条件",
+                _ => "其他",
+            };
+            format!("{label} {n}")
+        })
+        .collect::<Vec<_>>()
+        .join("  ·  ")
 }
 
 fn title(kind: &str) -> &'static str {
@@ -265,16 +279,21 @@ impl BdmApp {
                 .iter()
                 .any(|(_, tag, state)| self.task_matches("style", tag, state));
             self.style_task_rows(ui);
-            let mut inspect=None;
-            let mut downloads=self.ingest.jobs.iter().filter(|j| {
-                self.task_matches(
-                    "download",
-                    &format!("{} {} {}", j.id, j.tag, j.source_label()),
-                    &j.state,
-                )
-            }).collect::<Vec<_>>();
-            downloads.sort_by_key(|j|std::cmp::Reverse(j.id));
-            for j in downloads{
+            let mut inspect = None;
+            let mut downloads = self
+                .ingest
+                .jobs
+                .iter()
+                .filter(|j| {
+                    self.task_matches(
+                        "download",
+                        &format!("{} {} {}", j.id, j.tag, j.source_label()),
+                        &j.state,
+                    )
+                })
+                .collect::<Vec<_>>();
+            downloads.sort_by_key(|j| std::cmp::Reverse(j.id));
+            for j in downloads {
                 found = true;
                 ui.horizontal(|ui| {
                     task_badge(ui, &j.state);
@@ -292,21 +311,43 @@ impl BdmApp {
                         ("检查", p.examined, MUTED),
                         ("入库", p.imported, ACCENT),
                         ("重复", p.duplicates, MUTED),
-                        ("跳过", p.skipped.saturating_sub(p.previously_deleted), if p.skipped > 0 { AMBER } else { MUTED }),
+                        (
+                            "跳过",
+                            p.skipped.saturating_sub(p.previously_deleted),
+                            if p.skipped > 0 { AMBER } else { MUTED },
+                        ),
                         ("失败", p.failed, if p.failed > 0 { DANGER } else { MUTED }),
                     ] {
                         ui.colored_label(color, format!("{label} {value}"));
                     }
-                    if p.previously_deleted>0 {ui.weak(format!("已删除跳过 {}",p.previously_deleted));}
-                    if p.skipped>0 && ui.link("跳过原因").clicked(){inspect=Some(j.id);}
+                    if p.previously_deleted > 0 {
+                        ui.weak(format!("已删除跳过 {}", p.previously_deleted));
+                    }
+                    if p.skipped > 0 && ui.link("跳过原因").clicked() {
+                        inspect = Some(j.id);
+                    }
                 });
-                if let Some((_,text))=self.surface.skip_detail.as_ref().filter(|(id,_)|*id==j.id){
+                if let Some((_, text)) = self
+                    .surface
+                    .skip_detail
+                    .as_ref()
+                    .filter(|(id, _)| *id == j.id)
+                {
                     ui.weak(text);
                 }
                 ui.add_space(8.);
             }
-            if let Some(id)=inspect {
-                self.surface.skip_detail=if self.surface.skip_detail.as_ref().is_some_and(|(previous,_)|*previous==id){None}else{Some((id,skip_detail(self,id)))};
+            if let Some(id) = inspect {
+                self.surface.skip_detail = if self
+                    .surface
+                    .skip_detail
+                    .as_ref()
+                    .is_some_and(|(previous, _)| *previous == id)
+                {
+                    None
+                } else {
+                    Some((id, skip_detail(self, id)))
+                };
             }
             for j in self
                 .workflows

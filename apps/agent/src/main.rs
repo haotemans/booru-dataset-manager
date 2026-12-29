@@ -93,20 +93,36 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         // this exact build together, even in a standalone installation.
         let bundle = tempfile::Builder::new().prefix("bdm-style-").tempdir()?;
         for (name, content) in [
-            ("artist_style.py",include_str!("../../../scripts/artist_style.py")),
-            ("artist_style_gallery.py",include_str!("../../../scripts/artist_style_gallery.py")),
-            ("artist_dataset_preflight.py",include_str!("../../../scripts/artist_dataset_preflight.py")),
-            ("artist_timeline.html",include_str!("../../../scripts/artist_timeline.html")),
+            (
+                "artist_style.py",
+                include_str!("../../../scripts/artist_style.py"),
+            ),
+            (
+                "artist_style_gallery.py",
+                include_str!("../../../scripts/artist_style_gallery.py"),
+            ),
+            (
+                "artist_dataset_preflight.py",
+                include_str!("../../../scripts/artist_dataset_preflight.py"),
+            ),
+            (
+                "artist_timeline.html",
+                include_str!("../../../scripts/artist_timeline.html"),
+            ),
         ] {
-            std::fs::write(bundle.path().join(name),content)?;
+            std::fs::write(bundle.path().join(name), content)?;
         }
-        let mut command=artist_python();
+        let mut command = artist_python();
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000);
         }
-        let status=command.args(["-E","-B","-X","utf8"]).arg(bundle.path().join("artist_style.py")).args(args).status()?;
+        let status = command
+            .args(["-E", "-B", "-X", "utf8"])
+            .arg(bundle.path().join("artist_style.py"))
+            .args(args)
+            .status()?;
         return Ok(status.success());
     }
     if operation == "trainer-records" {

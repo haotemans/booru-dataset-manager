@@ -139,8 +139,17 @@ impl BdmApp {
                 self.surface.threshold = 0;
                 self.page_number = 0;
             }
-            let label=match self.surface.stock_filter {
-                1=>"不足 20 张",2=>"有待审核",3=>"尚未入库",4=>"标签合集",5=>"新画师缺口",6=>"老画师缺口",7=>"缺自然语言",8=>"有本地图片",9=>"有可见封面",_=>"清除筛选"
+            let label = match self.surface.stock_filter {
+                1 => "不足 20 张",
+                2 => "有待审核",
+                3 => "尚未入库",
+                4 => "标签合集",
+                5 => "新画师缺口",
+                6 => "老画师缺口",
+                7 => "缺自然语言",
+                8 => "有本地图片",
+                9 => "有可见封面",
+                _ => "清除筛选",
             };
             if self.surface.stock_filter != 0 && ui.link(format!("{label} ×")).clicked() {
                 self.surface.stock_filter = 0;

@@ -138,14 +138,24 @@ impl AgentService {
         bin: bool,
         approval: Option<&str>,
     ) -> Result<ServiceReply> {
-        self.purge_impl(images,bin,approval,false)
+        self.purge_impl(images, bin, approval, false)
     }
 
-    pub fn desktop_purge_reviewed(&self,images:&[(i64,String)],approval:Option<&str>)->Result<ServiceReply> {
-        self.purge_impl(images,false,approval,true)
+    pub fn desktop_purge_reviewed(
+        &self,
+        images: &[(i64, String)],
+        approval: Option<&str>,
+    ) -> Result<ServiceReply> {
+        self.purge_impl(images, false, approval, true)
     }
 
-    fn purge_impl(&self,images:&[(i64,String)],bin:bool,approval:Option<&str>,require_rejection:bool)->Result<ServiceReply> {
+    fn purge_impl(
+        &self,
+        images: &[(i64, String)],
+        bin: bool,
+        approval: Option<&str>,
+        require_rejection: bool,
+    ) -> Result<ServiceReply> {
         validate_ids(&images.iter().map(|x| x.0).collect::<Vec<_>>(), usize::MAX)?;
         let write = approval.is_some();
         if write && !self.settings.writes {

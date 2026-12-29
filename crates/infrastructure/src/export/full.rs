@@ -31,6 +31,9 @@ fn pools(repo: &SqliteCatalog, job: &WorkflowJob) -> Result<Pools, IngestError> 
          FROM workflow_jobs WHERE kind='export' AND json_extract(metadata,'$.state')='completed'
            AND json_array_length(metadata,'$.full_artists')=?1
            AND json_array_length(metadata,'$.ids')=?2 AND json_array_length(metadata,'$.accepted')=?2
+           AND (SELECT count(DISTINCT value) FROM json_each(workflow_jobs.metadata,'$.ids'))=?2
+           AND NOT EXISTS(SELECT value FROM json_each(workflow_jobs.metadata,'$.ids')
+                          EXCEPT SELECT value FROM json_each(workflow_jobs.metadata,'$.accepted'))
          ORDER BY id DESC",
     ))?;
     let mut previous = storage(history.query([NEW + OLD, TOTAL]))?;
@@ -74,10 +77,16 @@ fn pools(repo: &SqliteCatalog, job: &WorkflowJob) -> Result<Pools, IngestError> 
              SELECT m.id, 0, 1 FROM json_each(?1) s CROSS JOIN media m ON m.id=s.value
              WHERE m.keep=1
                AND NOT EXISTS (SELECT 1 FROM agent_reviews r
-                               WHERE r.media_id=m.id AND r.decision='recycled')
+                               WHERE r.media_id=m.id AND (r.decision='recycled' OR
+                                     (r.decision='reject' AND r.image_sha256=json_extract(m.metadata,'$.sha256'))))
                AND EXISTS (SELECT 1 FROM text_artifacts t WHERE t.media_id=m.id
                            AND t.kind=?2 AND t.is_current=1 AND t.state='complete'
-                           AND trim(t.content)!='')
+                           AND t.provenance NOT IN ('','local-normalization-v1')
+                           AND trim(t.content,char(9,10,11,12,13,32))!='')
+               AND NOT EXISTS(SELECT 1 FROM media_quality version WHERE version.media_id=m.id
+                         AND json_extract(CASE WHEN json_valid(version.provenance) THEN version.provenance ELSE '{}' END,
+                                  CASE WHEN ?2='tags' THEN '$.tags_image_sha256' ELSE '$.image_sha256' END)
+                             <> json_extract(m.metadata,'$.sha256'))
          ), pool AS (
              SELECT id, max(last_job) AS last_job, max(eligible) AS eligible, count(DISTINCT nullif(last_job,0)) AS frequency
              FROM entries GROUP BY id
@@ -85,7 +94,7 @@ fn pools(repo: &SqliteCatalog, job: &WorkflowJob) -> Result<Pools, IngestError> 
          SELECT CASE WHEN c.provider='pixiv' THEN 'pixiv:' ELSE 'booru:' END || c.tag,
                 p.id, p.last_job, p.eligible, p.frequency, json_extract(m.metadata,'$.sha256'),
                 coalesce(json_extract(m.metadata,'$.post.created_at'),''),
-                CASE WHEN json_valid(q.provenance) AND json_extract(q.provenance,'$.image_sha256')=json_extract(m.metadata,'$.sha256')
+                CASE WHEN json_extract(CASE WHEN json_valid(q.provenance) THEN q.provenance ELSE '{}' END,'$.image_sha256')=json_extract(m.metadata,'$.sha256')
                       AND json_type(q.provenance,'$.aesthetics.rating.aesthetic_score') IN ('integer','real')
                      THEN json_extract(q.provenance,'$.aesthetics.rating.aesthetic_score')
                      WHEN json_valid(r.report) AND json_type(r.report,'$.aesthetic') IN ('integer','real')

@@ -137,7 +137,7 @@ impl BdmApp {
             // stays in this queue even after judging the final item.
             if !self.review_order.iter().any(|&id| self.pending_review(id)) {
                 self.prefs.review_positions.retain(|(key, _)| *key != scope);
-                self.prefs.review_routes.retain(|r|r.scope!=scope);
+                self.prefs.review_routes.retain(|r| r.scope != scope);
                 if !self.demo && !self.is_capture() && !session.undo.is_empty() {
                     self.surface.finished_review = self.review_order.iter().copied().collect();
                 }

@@ -108,9 +108,14 @@ impl DownloadHistory {
                         task_metric(ui, "检查", progress.examined, MUTED);
                         task_metric(ui, "入库", progress.imported, ACCENT);
                         task_metric(ui, "重复", progress.duplicates, MUTED);
-                        task_metric(ui, "跳过", progress.skipped.saturating_sub(progress.previously_deleted), MUTED);
-                        if progress.previously_deleted>0{
-                            task_metric(ui,"已删除跳过",progress.previously_deleted,MUTED);
+                        task_metric(
+                            ui,
+                            "跳过",
+                            progress.skipped.saturating_sub(progress.previously_deleted),
+                            MUTED,
+                        );
+                        if progress.previously_deleted > 0 {
+                            task_metric(ui, "已删除跳过", progress.previously_deleted, MUTED);
                         }
                         task_metric(
                             ui,

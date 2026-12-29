@@ -293,9 +293,12 @@ fn process_post(
                 job.progress.skipped += 1;
                 "training_master_ineligible"
             }
-            Err(IngestError::Feedback{code:"previously_deleted",..}) => {
-                job.progress.skipped+=1;
-                job.progress.previously_deleted+=1;
+            Err(IngestError::Feedback {
+                code: "previously_deleted",
+                ..
+            }) => {
+                job.progress.skipped += 1;
+                job.progress.previously_deleted += 1;
                 "previously_deleted"
             }
             Err(IngestError::InvalidMedia) => {

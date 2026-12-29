@@ -1029,25 +1029,27 @@ fn human_review_opens_a_checked_list_and_moves_or_restores_without_file_deletion
 
 #[test]
 fn recorded_review_uses_one_text_confirmation_and_cancel_preserves_the_mark() {
-    let mut f=fixture();
+    let mut f = fixture();
     crate::theme::setup(&f.ctx);
-    f.app.prefs.root=f._directory.path().join("library").display().to_string();
-    let id=f.media.id as usize;
-    f.repo.review_from_desktop(f.media.id,&f.media.sha256,f.media.keep,false,false).unwrap();
+    f.app.prefs.root = f._directory.path().join("library").display().to_string();
+    let id = f.media.id as usize;
+    f.repo
+        .review_from_desktop(f.media.id, &f.media.sha256, f.media.keep, false, false)
+        .unwrap();
     f.tick();
     assert!(f.app.agent_sync.is_agent_rejection(id));
     f.app.selected_media.insert(id);
     f.app.review_gallery_selection();
     recycle_settle(&mut f);
     assert!(f.media.path.exists());
-    assert!(recycle_frame(&mut f,vec![],"移入回收站 · 1 张").is_none());
-    recycle_click(&mut f,"取消永久删除");
+    assert!(recycle_frame(&mut f, vec![], "移入回收站 · 1 张").is_none());
+    recycle_click(&mut f, "取消永久删除");
     assert!(f.media.path.exists());
     assert!(f.app.pending_deletion.contains(&id));
     f.app.review_gallery_selection();
     recycle_settle(&mut f);
-    recycle_click(&mut f,"确认永久删除 · 1 张");
-    recycle_click(&mut f,"完成");
+    recycle_click(&mut f, "确认永久删除 · 1 张");
+    recycle_click(&mut f, "完成");
     assert!(!f.media.path.exists());
     assert!(f.repo.recycled_media_ids().unwrap().is_empty());
 }

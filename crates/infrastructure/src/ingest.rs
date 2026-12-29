@@ -339,11 +339,11 @@ impl SqliteCatalog {
             .collect()
     }
 
-    pub fn download_skip_reasons(&self,job:i64)->Result<Vec<(String,u64)>,IngestError>{
+    pub fn download_skip_reasons(&self, job: i64) -> Result<Vec<(String, u64)>, IngestError> {
         let mut stmt=storage(self.connection.prepare("SELECT outcome,count(*) FROM ingest_outcomes
         WHERE job_id=?1 AND outcome NOT IN ('imported','duplicate','failed') GROUP BY outcome ORDER BY count(*) DESC,outcome"))?;
-        let rows=storage(stmt.query_map([job],|r|Ok((r.get(0)?,r.get(1)?))))?;
-        storage(rows.collect::<Result<Vec<_>,_>>())
+        let rows = storage(stmt.query_map([job], |r| Ok((r.get(0)?, r.get(1)?))))?;
+        storage(rows.collect::<Result<Vec<_>, _>>())
     }
 
     pub fn download_skip_counts(&self, job: i64) -> Result<(u64, u64), IngestError> {
@@ -1166,7 +1166,7 @@ impl SqliteCatalog {
         {
             return Err(IngestError::Integrity);
         }
-        self.ensure_download_allowed(post,None)?;
+        self.ensure_download_allowed(post, None)?;
         if !training && self.has_source(post, collection)? {
             return Ok(false);
         }
@@ -1374,7 +1374,7 @@ impl SqliteCatalog {
         let _guard = lock.lock().map_err(|_| IngestError::Storage)?;
         if post.id != 0 {
             // A different worker can finish a deletion while a transfer is in progress.
-            self.ensure_download_allowed(post,Some(&source_sha256))?;
+            self.ensure_download_allowed(post, Some(&source_sha256))?;
             if let Some(MediaId(id)) = self.has_source_locked(post, collection, Some(&bytes))? {
                 let media = self.media_by_id(id)?.ok_or(IngestError::Storage)?;
                 return Ok((media, false));

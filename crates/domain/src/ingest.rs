@@ -244,7 +244,9 @@ pub struct RefreshWindow {
     pub after_post_id: i64,
 }
 
-fn no_deleted_skips(value:&u64)->bool{*value==0}
+fn no_deleted_skips(value: &u64) -> bool {
+    *value == 0
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IngestProgress {
@@ -258,7 +260,7 @@ pub struct IngestProgress {
     pub duplicates: u64,
     pub skipped: u64,
     /// A named subset of skipped, excluded from failure retries.
-    #[serde(default,skip_serializing_if="no_deleted_skips")]
+    #[serde(default, skip_serializing_if = "no_deleted_skips")]
     pub previously_deleted: u64,
     pub failed: u64,
 }

@@ -109,7 +109,7 @@ pub(crate) struct Surface {
     pub previous: Option<Batch>,
     pub tasks_tab: usize,
     pub task_query: String,
-    pub skip_detail:Option<(i64,String)>,
+    pub skip_detail: Option<(i64, String)>,
     pub task_members: Option<(String, u64, BTreeSet<usize>)>,
     pub task_type: usize,
     pub visible: Vec<usize>,

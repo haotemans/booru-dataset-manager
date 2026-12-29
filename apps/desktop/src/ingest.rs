@@ -955,8 +955,14 @@ impl BdmApp {
                             ("检查", job.progress.examined, MUTED),
                             ("入库", job.progress.imported, ACCENT),
                             ("复用", job.progress.duplicates, MUTED),
-                            ("跳过", job.progress.skipped.saturating_sub(job.progress.previously_deleted), MUTED),
-                            ("已删除跳过",job.progress.previously_deleted,MUTED),
+                            (
+                                "跳过",
+                                job.progress
+                                    .skipped
+                                    .saturating_sub(job.progress.previously_deleted),
+                                MUTED,
+                            ),
+                            ("已删除跳过", job.progress.previously_deleted, MUTED),
                             (
                                 "失败",
                                 job.progress.failed,
@@ -967,7 +973,9 @@ impl BdmApp {
                                 },
                             ),
                         ] {
-                            if label=="已删除跳过"&&value==0{continue;}
+                            if label == "已删除跳过" && value == 0 {
+                                continue;
+                            }
                             if label == "跳过" && value > 0 {
                                 ui.small(format!("跳过 {value}")).on_hover_ui(|ui| {
                                     let counts = catalog

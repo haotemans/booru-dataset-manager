@@ -19,7 +19,7 @@ enum Action {
     Page(i64),
     Hold(Vec<(i64, String)>),
     Purge(Vec<(i64, String)>, bool),
-    Reviewed(Vec<(i64,String)>),
+    Reviewed(Vec<(i64, String)>),
     RestoreItem(i64),
     RestoreBatch(String),
 }
@@ -102,7 +102,9 @@ impl BdmApp {
         if self.demo || self.is_capture() || self.media_review.recycle.busy() {
             return;
         }
-        if matches!(action, Action::Purge(..)|Action::Reviewed(_)) && crate::paths::viewing_received_catalog() {
+        if matches!(action, Action::Purge(..) | Action::Reviewed(_))
+            && crate::paths::viewing_received_catalog()
+        {
             self.media_review.recycle.error = Some("接收的图库为只读。".into());
             return;
         }
@@ -201,7 +203,8 @@ impl BdmApp {
             }
             Ok(done) if matches!(done.action, Action::Page(_)) => panel.page = done.response,
             Ok(done)
-                if matches!(done.action, Action::Purge(..)|Action::Reviewed(_)) && done.response["applied"] == true =>
+                if matches!(done.action, Action::Purge(..) | Action::Reviewed(_))
+                    && done.response["applied"] == true =>
             {
                 let count = done.response["items"].as_array().map_or(0, Vec::len);
                 let skipped = done.response["blocked"].as_array().map_or(0, Vec::len);
@@ -262,10 +265,10 @@ impl BdmApp {
 
     fn purge_dialog(&mut self, ui: &mut egui::Ui) -> Option<bool> {
         let done = self.media_review.recycle.preview.as_ref()?;
-        let (scope,bin,reviewed)=match &done.action {
-            Action::Purge(scope,bin)=>(scope,*bin,false),
-            Action::Reviewed(scope)=>(scope,false,true),
-            _=>return None
+        let (scope, bin, reviewed) = match &done.action {
+            Action::Purge(scope, bin) => (scope, *bin, false),
+            Action::Reviewed(scope) => (scope, false, true),
+            _ => return None,
         };
         let applied = done.response["applied"] == true;
         let items = done.response["items"].as_array()?;
@@ -327,7 +330,9 @@ impl BdmApp {
                             ""
                         }
                     ));
-                    if reviewed {continue;}
+                    if reviewed {
+                        continue;
+                    }
                     ui.label(row["path"].as_str().unwrap_or_default());
                     if let Some(files) = row["files"].as_object() {
                         ui.small(files.keys().cloned().collect::<Vec<_>>().join("、"));
@@ -350,9 +355,15 @@ impl BdmApp {
             }
         } else if ui.button("取消永久删除").clicked() {
             self.media_review.recycle.preview = None;
-            if reviewed { return Some(true); }
-        } else if reviewed && scope.iter().any(|(id,_)| !self.can_display(*id as usize) || !self.agent_sync.is_agent_rejection(*id as usize)) {
-            ui.colored_label(DANGER,"本批审核状态或显示范围已变化，请关闭后重新核对。");
+            if reviewed {
+                return Some(true);
+            }
+        } else if reviewed
+            && scope.iter().any(|(id, _)| {
+                !self.can_display(*id as usize) || !self.agent_sync.is_agent_rejection(*id as usize)
+            })
+        {
+            ui.colored_label(DANGER, "本批审核状态或显示范围已变化，请关闭后重新核对。");
         } else if !items.is_empty()
             && ui
                 .add_enabled(
@@ -372,13 +383,19 @@ impl BdmApp {
     }
 
     pub(crate) fn review_visible_rejections(&mut self) {
-        let mut selection=crate::gallery::selection::MediaSelection::default();
-        if let Some(ids)=self.installed_gallery_ids() {
-            selection.extend(ids.iter().copied().filter(|id|self.pending_deletion.contains(id)));
+        let mut selection = crate::gallery::selection::MediaSelection::default();
+        if let Some(ids) = self.installed_gallery_ids() {
+            selection.extend(
+                ids.iter()
+                    .copied()
+                    .filter(|id| self.pending_deletion.contains(id)),
+            );
         }
-        if selection.is_empty(){return;}
+        if selection.is_empty() {
+            return;
+        }
         self.open_deletion_review(None);
-        self.media_review.recycle.selected=Some(selection);
+        self.media_review.recycle.selected = Some(selection);
     }
 
     pub(crate) fn review_gallery_selection(&mut self) {
@@ -393,7 +410,8 @@ impl BdmApp {
             .iter()
             .filter(|id| {
                 self.can_display(**id)
-                    && (!self.media_review.recycle.reviewed || self.agent_sync.is_agent_rejection(**id))
+                    && (!self.media_review.recycle.reviewed
+                        || self.agent_sync.is_agent_rejection(**id))
                     && !self.media_review.recycle.skip.contains(id)
                     && self
                         .media_review
@@ -488,27 +506,43 @@ impl BdmApp {
             return close;
         }
         if self.media_review.recycle.reviewed {
-            if self.media_review.recycle.busy(){
-                ui.horizontal(|ui|{ui.spinner();ui.label("正在核验本批文件和审核状态…");});
+            if self.media_review.recycle.busy() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("正在核验本批文件和审核状态…");
+                });
                 return false;
             }
-            if let Some(error)=&self.media_review.recycle.error {
-                ui.colored_label(DANGER,error);
+            if let Some(error) = &self.media_review.recycle.error {
+                ui.colored_label(DANGER, error);
                 return ui.button("返回图库").clicked();
             }
-            let mut queue=self.hold_scope();
+            let mut queue = self.hold_scope();
             if return_media.is_some() && !self.review_order.is_empty() {
-                let set=self.review_order.iter().copied().collect::<std::collections::BTreeSet<_>>();
-                queue.retain(|id|set.contains(id));
+                let set = self
+                    .review_order
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>();
+                queue.retain(|id| set.contains(id));
             }
-            if queue.is_empty(){
+            if queue.is_empty() {
                 ui.weak("本批没有可处理的待删除图片。");
                 return ui.button("返回图库").clicked();
             }
-            if let Err(e)=self.cache_rows(&queue){self.media_review.recycle.error=Some(e);return false;}
-            let images:Vec<_>=queue.iter().filter_map(|id|self.ingest.stored.get(id).map(|m|(m.id,m.sha256.clone()))).collect();
-            if images.len()!=queue.len(){self.media_review.recycle.error=Some("图片已变化，请关闭后重新核对。".into());return false;}
-            self.start_recycle(ui.ctx(),Action::Reviewed(images),None);
+            if let Err(e) = self.cache_rows(&queue) {
+                self.media_review.recycle.error = Some(e);
+                return false;
+            }
+            let images: Vec<_> = queue
+                .iter()
+                .filter_map(|id| self.ingest.stored.get(id).map(|m| (m.id, m.sha256.clone())))
+                .collect();
+            if images.len() != queue.len() {
+                self.media_review.recycle.error = Some("图片已变化，请关闭后重新核对。".into());
+                return false;
+            }
+            self.start_recycle(ui.ctx(), Action::Reviewed(images), None);
             return false;
         }
         let queue = self.hold_scope();

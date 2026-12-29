@@ -285,6 +285,17 @@ fn full_round_freezes_three_thousand_distinct_ids_and_rechecks_eligibility() {
     assert_eq!((first.total, first.kept, first.eligible), (50, 50, 50));
     assert!(!first.old);
     assert_eq!(full::overview(&f.repo, false).unwrap().ready, [0, 0]);
+    db.execute(
+        "UPDATE text_artifacts SET provenance='local-normalization-v1' WHERE media_id=1001 AND kind='caption'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(full::overview(&f.repo, true).unwrap().ready, [11, 120]);
+    db.execute(
+        "UPDATE text_artifacts SET provenance='test' WHERE media_id=1001 AND kind='caption'",
+        [],
+    )
+    .unwrap();
     let checked = full::preview(&f.repo, &job).unwrap();
     assert!(checked.summary.contains("新图 1200 张，旧图 1200 张"));
     let selected = checked.full.unwrap();

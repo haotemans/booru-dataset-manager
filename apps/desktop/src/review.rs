@@ -140,7 +140,10 @@ impl BdmApp {
         if !self.pending_deletion.is_empty() {
             self.form_error.clear();
             self.media_review.recycle = Default::default();
-            self.media_review.recycle.reviewed=self.pending_deletion.iter().any(|id|self.agent_sync.is_agent_rejection(*id));
+            self.media_review.recycle.reviewed = self
+                .pending_deletion
+                .iter()
+                .any(|id| self.agent_sync.is_agent_rejection(*id));
             self.dialog = Some(Dialog::Delete { return_media });
         }
     }
