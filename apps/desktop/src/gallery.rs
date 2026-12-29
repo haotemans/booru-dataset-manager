@@ -3,6 +3,8 @@ use eframe::egui::{self, vec2, RichText, Sense, Stroke};
 use std::collections::BTreeSet;
 
 pub(crate) mod browse;
+pub(crate) mod inventory;
+pub(crate) mod surface;
 pub(crate) mod datasets;
 pub(crate) mod paged;
 pub(crate) mod selection;
@@ -55,7 +57,7 @@ impl Library {
         scope
     }
 
-    fn gallery_cards(&self, page: Page, query: &str) -> Vec<Collection> {
+    pub(crate) fn gallery_cards(&self, page: Page, query: &str) -> Vec<Collection> {
         let mut cards: Vec<_> = self
             .collections(page)
             .iter()
@@ -91,6 +93,7 @@ impl BdmApp {
     }
 
     pub fn collections_page(&mut self, ui: &mut egui::Ui) {
+        self.poll_inventory(ui.ctx());
         if self.prefs.page == Page::Character {
             self.character_relationships(ui);
         }
@@ -109,29 +112,24 @@ impl BdmApp {
         {
             self.cancel_collection_selection();
         }
-        ui.horizontal_wrapped(|ui| {
-            let hint = match self.prefs.page {
-                Page::Artist => "搜索画师 / 合集",
-                Page::Character => "搜索角色",
-                _ => "搜索标签合集",
-            };
-            if search(ui, &mut self.query, hint, 240.0).changed() {
-                self.page_number = 0;
-            }
-            self.character_parent_lookup(ui);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if matches!(self.prefs.page,Page::Artist|Page::Character){
+            self.stock_toolbar(ui);
+        }else{
+            ui.horizontal_wrapped(|ui|{
+                if search(ui,&mut self.query,"搜索标签合集",240.).changed(){self.page_number=0;}
                 self.action_buttons(ui);
             });
-        });
-        ui.add_space(12.0);
-        self.training_sets(ui);
-        let query = collection_search_key(&self.query);
-        let collections = self.library.gallery_cards(self.prefs.page, &query);
+        }
+        self.training_panel(ui);
+        let query=collection_search_key(&self.query);
+        let collections=self.stock_cards(&query);
         let total = collections.len();
         let pages = total.div_ceil(self.prefs.page_size).max(1);
         self.page_number = self.page_number.min(pages - 1);
         ui.horizontal(|ui| {
-            ui.colored_label(MUTED, format!("{total} 个收藏"));
+            ui.colored_label(MUTED, format!("{total} 个{}",self.prefs.page.title()));
+            if self.surface.threshold!=0 && ui.link(format!("已保留 ≥{} 张 ×",self.surface.threshold)).clicked(){self.surface.threshold=0;self.page_number=0;}
+            if self.surface.stock_filter!=0 && ui.link("清除筛选 ×").clicked(){self.surface.stock_filter=0;self.page_number=0;}
             if !self.selected.is_empty() {
                 ui.colored_label(ACCENT, format!("已选 {}", self.selected.len()));
                 if !self.collection_delete_mode
@@ -182,20 +180,21 @@ impl BdmApp {
                 });
             });
         } else {
-            let gap = 16.0;
-            let cols = ((ui.available_width() + gap) / 205.0).floor().max(1.0) as usize;
+            let gap=12.0;
+            let cols=((ui.available_width()+gap)/((ui.available_width()/5.).clamp(164.,218.))).floor().max(1.) as usize;
             let width = (ui.available_width() - gap * (cols - 1) as f32) / cols as f32;
             let visible: Vec<_> = collections
                 .into_iter()
                 .skip(self.page_number * self.prefs.page_size)
                 .take(self.prefs.page_size)
                 .collect();
-            if let Err(error) =
-                self.collection_window(&visible.iter().map(|c| c.id).collect::<Vec<_>>())
-            {
-                ui.colored_label(DANGER, error);
-                return;
-            }
+            let ready=self.ingest.dashboard.index.ready;
+            let covers=visible.iter().filter_map(|c| {
+                let stock=self.ingest.dashboard.index.stock(self.prefs.page,c.id);
+                if self.sfw {stock.safe_cover}else{stock.cover}
+            }).collect::<Vec<_>>();
+            let load=if ready {self.cache_rows(&covers)}else if self.sfw{Ok(())}else{self.collection_window(&visible.iter().map(|c|c.id).collect::<Vec<_>>())};
+            if let Err(error)=load{ ui.colored_label(DANGER,error);return; }
             for row in visible.chunks(cols) {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
@@ -236,11 +235,14 @@ impl BdmApp {
                         .show(ui, |ui| {
                             ui.set_width(width);
                             let (rect, response) = ui.allocate_exact_size(
-                                vec2(width, width * 1.08),
+                                vec2(width, width * 0.88),
                                 Sense::click(),
                             );
                             let scope = self.artist_scope(c.id);
-                            let (image_count, latest) = if self.demo || self.is_capture()
+                            let stock=self.ingest.dashboard.index.stock(self.prefs.page,c.id);
+                            let (image_count, latest) = if self.ingest.dashboard.index.ready {
+                                (stock.total,if self.sfw {stock.safe_cover}else{stock.cover})
+                            }else if self.demo || self.is_capture()
                                 || (self.ingest.pages.is_none() && scope.len() > 1)
                             {
                                 let images = self.associated_media(self.prefs.page, &scope);
@@ -297,10 +299,29 @@ impl BdmApp {
                                     self.selected.remove(&c.id);
                                 }
                             }
-                            ui.add_space(8.0);
+                            if stock.kept()>=20 {
+                                let badge=egui::Rect::from_min_size(rect.right_top()+vec2(-51.,7.),vec2(44.,21.));
+                                ui.painter().rect_filled(badge,7.,if stock.kept()>=50 {egui::Color32::from_rgb(34,123,103)}else{ACCENT});
+                                ui.painter().text(badge.center(),egui::Align2::CENTER_CENTER,if stock.kept()>=50 {"≥ 50"}else{"≥ 20"},egui::FontId::proportional(12.),egui::Color32::WHITE);
+                            }
+                            ui.add_space(6.0);
                             let title_text = c.tag.replace('_', " ");
                             let title = egui::Label::new(title_text);
-                            ui.add(if is_query { title.wrap() } else { title.truncate() }).on_hover_text(&c.tag);
+                            ui.add(title.truncate()).on_hover_text(&c.tag);
+                            if self.ingest.dashboard.index.ready && !is_query{
+                                ui.horizontal(|ui|{
+                                    ui.colored_label(ACCENT,format!("保留 {}",stock.kept()));
+                                    ui.colored_label(MUTED,format!("待审 {}",stock.review[2]));
+                                    if self.prefs.page==Page::Artist {
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                                            if ui.link("详情").clicked(){self.enter_collection_gallery(c.id);self.surface.artist_detail=true;}
+                                        });
+                                    }
+                                });
+                                let (bar,_)=ui.allocate_exact_size(vec2(width,3.),Sense::hover());
+                                ui.painter().rect_filled(bar,1.5,LINE);
+                                if stock.total>0{ui.painter().rect_filled(egui::Rect::from_min_size(bar.min,vec2(width*stock.kept() as f32/stock.total as f32,3.)),1.5,ACCENT);}
+                            }
                             ui.horizontal(|ui| {
                                 ui.colored_label(MUTED, image_count.to_string());
                                 let (icon_rect, response) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
@@ -422,6 +443,9 @@ impl BdmApp {
     }
 
     pub fn filtered_media(&self) -> Vec<&Media> {
+        if let Some(ids)=self.installed_gallery_ids(){
+            return ids.iter().filter_map(|&id|self.review_media(id)).collect()
+        }
         self.filtered_media_with_scope().1
     }
 
@@ -478,6 +502,7 @@ impl BdmApp {
 
     // The page owns only the displayed cards so that callbacks may mutate the
     // library. Selection still refers to the entire filtered scope, not the page.
+    #[cfg(test)]
     fn gallery_window(&self) -> (usize, usize, usize, Vec<GalleryCard>) {
         // The catalog projection keeps media in ascending row-ID order. A
         // normal unfiltered page needs only its visible slice, not a million
@@ -522,371 +547,13 @@ impl BdmApp {
         (scope_count, total, page, visible)
     }
 
-    pub fn gallery_page(&mut self, ui: &mut egui::Ui) {
-        let mut zoom = thumbnail_zoom::ThumbnailZoom::load(ui.ctx());
-        ui.horizontal_wrapped(|ui| {
-            if icon_button(ui, "back", "返回列表", false).clicked()
-                && self.can_leave_member_caption()
-            {
-                self.park_browse();
-                self.gallery = false;
-                self.context = None;
-                self.query.clear();
-                self.selected_media.clear();
-                self.page_number = 0;
-            }
-            let tag = self
-                .context
-                .and_then(|id| self.library.collection(self.prefs.page, id))
-                .map(|c| c.tag.clone())
-                .unwrap_or_else(|| "全部图片".into());
-            ui.colored_label(MUTED, tag);
-            self.style_button(ui);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.action_buttons(ui);
-            });
-        });
-        self.style_panel(ui);
-        ui.add_space(10.0);
-        egui::Frame::none().show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if search(ui, &mut self.query, "Tag", 260.0).changed() {
-                    if let Some(p) = &mut self.ingest.pages {
-                        p.debounce();
-                    }
-                    self.page_number = 0;
-                }
-                egui::ComboBox::from_id_salt("review_filter")
-                    .width(110.0)
-                    .selected_text(browse::STATES[self.review_filter])
-                    .show_ui(ui, |ui| {
-                        for (i, text) in browse::STATES.iter().enumerate() {
-                            if ui
-                                .selectable_value(&mut self.review_filter, i, *text)
-                                .changed()
-                            {
-                                self.page_number = 0;
-                            }
-                        }
-                    });
-                egui::ComboBox::from_id_salt("source_filter")
-                    .width(90.0)
-                    .selected_text(browse::SOURCES[self.source_filter])
-                    .show_ui(ui, |ui| {
-                        for (i, s) in browse::SOURCES.iter().enumerate() {
-                            if ui
-                                .selectable_value(&mut self.source_filter, i, *s)
-                                .changed()
-                            {
-                                self.page_number = 0;
-                            }
-                        }
-                    });
-                if ui
-                    .checkbox(&mut self.minimum_only, "≥ 1600 × 1600")
-                    .changed()
-                {
-                    self.page_number = 0;
-                }
-                self.filter_menu(ui);
-                if icon_button(ui, "reset", "重置筛选", false).clicked() {
-                    self.query.clear();
-                    self.review_filter = 0;
-                    self.source_filter = 0;
-                    self.minimum_only = false;
-                    self.page_number = 0;
-                }
-            });
-        });
-        ui.add_space(12.0);
-        self.training_sets(ui);
-        let (scope_count, total, page, visible) = if self.ingest.pages.is_some() {
-            match self.database_window(ui.ctx()) {
-                Ok(Some(w)) => w,
-                Ok(None) => {
-                    ui.colored_label(MUTED, "正在筛选…");
-                    return;
-                }
-                Err(e) => {
-                    ui.colored_label(DANGER, e);
-                    return;
-                }
-            }
-        } else {
-            self.gallery_window()
-        };
-        self.page_number = page;
-        self.bind_range_page(&visible);
-        self.browse.ready = true;
-        let mut select_visible = self.dialog.is_none()
-            && !ui.ctx().wants_keyboard_input()
-            && ui
-                .input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::A));
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("{total} / {scope_count}")).color(MUTED));
-            self.queue_button(ui);
-            if icon_button(ui, "check", "选择筛选结果", false).clicked() {
-                self.select_gallery_results();
-            }
-            {
-                if ui.button("选本页").clicked() {
-                    self.selected_media.extend(visible.iter().map(|m| m.id));
-                }
-                select_visible |= ui
-                    .button("选可见项")
-                    .on_hover_text("仅加入此刻可见的缩略图 · Ctrl + Shift + A")
-                    .clicked();
-            }
-            if !self.selected_media.is_empty() {
-                ui.colored_label(ACCENT, format!("已选 {}", self.selected_media.len()));
-                if icon_button(ui, "close", "清空选择", false).clicked() {
-                    self.browse.clear_range();
-                    self.selected_media.clear();
-                }
-                self.gallery_caption_handoff_button(ui);
-                if icon_button(ui, "trash", "移入回收站或永久删除所选图片", false).clicked()
-                {
-                    if self.ingest.pages.is_some() {
-                        self.pending_deletion
-                            .extend(self.selected_media.iter().copied());
-                    } else {
-                        for id in self.selected_media.iter().copied().collect::<Vec<_>>() {
-                            self.reject_media(id);
-                        }
-                    }
-                    self.review_gallery_selection();
-                }
-            }
-            self.deletion_queue_button(ui, None);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icon_button(
-                    ui,
-                    "masonry",
-                    "瀑布流",
-                    self.prefs.layout == GalleryLayout::Masonry,
-                )
-                .clicked()
-                {
-                    self.prefs.layout = GalleryLayout::Masonry;
-                }
-                if icon_button(ui, "grid", "网格", self.prefs.layout == GalleryLayout::Grid)
-                    .clicked()
-                {
-                    self.prefs.layout = GalleryLayout::Grid;
-                }
-                zoom.controls(ui);
-                egui::ComboBox::from_id_salt("media_sort")
-                    .width(100.0)
-                    .selected_text(browse::SORTS[self.sort])
-                    .show_ui(ui, |ui| {
-                        for (i, s) in browse::SORTS.iter().enumerate() {
-                            ui.selectable_value(&mut self.sort, i, *s);
-                        }
-                    });
-            });
-        });
-        ui.add_space(10.0);
-        if total == 0 {
-            card().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                empty(ui, "没有符合条件的图片", "", "image");
-            });
-            return;
-        }
-        let first_row = ui.cursor().top();
-        let columns = zoom.columns(ui.available_width());
-        let width = (ui.available_width() - 14.0 * (columns - 1) as f32) / columns as f32;
-        if self.prefs.layout == GalleryLayout::Grid {
-            for row in visible.chunks(columns) {
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    for m in row {
-                        if self.media_card(ui, m, width, width * 0.95) && select_visible {
-                            self.selected_media.insert(m.id);
-                        }
-                    }
-                });
-                ui.add_space(4.0);
-            }
-        } else {
-            let mut heights = vec![0.0_f32; columns];
-            let mut lanes = vec![Vec::new(); columns];
-            for m in &visible {
-                let lane = heights
-                    .iter()
-                    .enumerate()
-                    .min_by(|a, b| a.1.total_cmp(b.1))
-                    .map(|x| x.0)
-                    .unwrap_or(0);
-                let h = (width * m.height as f32 / m.width as f32).clamp(125.0, 340.0);
-                heights[lane] += h + 42.0;
-                lanes[lane].push((m, h));
-            }
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 14.0;
-                for lane in lanes {
-                    ui.vertical(|ui| {
-                        ui.set_width(width);
-                        for (m, h) in lane {
-                            if self.media_card(ui, m, width, h) && select_visible {
-                                self.selected_media.insert(m.id);
-                            }
-                            ui.add_space(4.0);
-                        }
-                    });
-                }
-            });
-        }
-        let photos =
-            egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), first_row..=ui.cursor().top());
-        if self.dialog.is_none() && ui.rect_contains_pointer(photos) {
-            zoom.apply_viewport_gesture(ui.ctx());
-        }
-        ui.add_space(14.0);
-        self.pagination(ui, total, "media_pagination");
-        ui.horizontal(|ui| self.jump_id(ui));
+    #[cfg(test)]
+    fn media_card(&mut self,ui:&mut egui::Ui,m:&GalleryCard,width:f32,height:f32)->bool{
+        let (rect,_)=ui.allocate_exact_size(vec2(width,height),Sense::hover());
+        self.thumbnail_card(ui,m,rect);
+        ui.is_rect_visible(rect)
     }
 
-    fn media_card(&mut self, ui: &mut egui::Ui, m: &GalleryCard, width: f32, height: f32) -> bool {
-        let mut on_screen = false;
-        ui.allocate_ui_with_layout(
-            vec2(width, 0.0),
-            egui::Layout::top_down(egui::Align::LEFT),
-            |ui| {
-                ui.push_id(("media", m.id), |ui| {
-                    egui::Frame::none()
-                        .fill(PANEL)
-                        .rounding(9.0)
-                        .stroke(Stroke::new(
-                            if self.selected_media.contains(&m.id) {
-                                2.0_f32
-                            } else {
-                                1.0_f32
-                            },
-                            if self.selected_media.contains(&m.id) {
-                                ACCENT
-                            } else {
-                                egui::Color32::TRANSPARENT
-                            },
-                        ))
-                        .inner_margin(0.0)
-                        .show(ui, |ui| {
-                            ui.set_width(width);
-                            let (rect, response) =
-                                ui.allocate_exact_size(vec2(width, height), Sense::click());
-                            on_screen = ui.is_rect_visible(rect);
-                            self.paint_media(ui, rect, m.id);
-                            if response.hovered() || response.has_focus() {
-                                ui.painter().rect_stroke(
-                                    rect,
-                                    7.0,
-                                    Stroke::new(
-                                        1.5_f32,
-                                        if response.has_focus() {
-                                            ACCENT
-                                        } else {
-                                            HOVER_LINE
-                                        },
-                                    ),
-                                );
-                            }
-                            if response
-                                .on_hover_ui(|ui| {
-                                    ui.label(format!(
-                                        "{} · {}",
-                                        self.media_name(m.id),
-                                        if !self.demo {
-                                            self.ingest
-                                                .stored
-                                                .get(&m.id)
-                                                .map_or("来源未知", |media| {
-                                                    media.post.provider.label()
-                                                })
-                                        } else if m.id.is_multiple_of(2) {
-                                            "Danbooru"
-                                        } else {
-                                            "Gelbooru"
-                                        }
-                                    ));
-                                })
-                                .clicked()
-                            {
-                                if ui.input(|i| {
-                                    i.modifiers.command || i.modifiers.ctrl || i.modifiers.shift
-                                }) {
-                                    self.card_selection(
-                                        m.id,
-                                        ui.input(|i| i.modifiers.shift),
-                                        !self.selected_media.contains(&m.id),
-                                    );
-                                } else {
-                                    self.open_media(m.id);
-                                }
-                            }
-                            let mut selected = self.selected_media.contains(&m.id);
-                            let mut check_ui = ui.new_child(egui::UiBuilder::new().max_rect(
-                                egui::Rect::from_min_size(
-                                    rect.left_top() + vec2(6.0, 6.0),
-                                    vec2(28.0, 28.0),
-                                ),
-                            ));
-                            if check_ui
-                                .checkbox(&mut selected, "")
-                                .on_hover_text("选择 · 按住 Shift 可扩选本页范围")
-                                .changed()
-                            {
-                                self.card_selection(
-                                    m.id,
-                                    ui.input(|i| i.modifiers.shift),
-                                    selected,
-                                );
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!("{} × {}", m.width, m.height))
-                                        .color(MUTED),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let (r, response) = ui
-                                            .allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                                        icon(
-                                            ui,
-                                            r,
-                                            if self.pending_deletion.contains(&m.id) {
-                                                "trash"
-                                            } else if m.keep {
-                                                "check"
-                                            } else {
-                                                "clock"
-                                            },
-                                            if self.pending_deletion.contains(&m.id) {
-                                                DANGER
-                                            } else if m.keep {
-                                                ACCENT
-                                            } else {
-                                                AMBER
-                                            },
-                                        );
-                                        response.on_hover_text(
-                                            if self.pending_deletion.contains(&m.id) {
-                                                "待回收 · 尚未确认"
-                                            } else if m.keep {
-                                                "已保留"
-                                            } else {
-                                                "待审核"
-                                            },
-                                        );
-                                    },
-                                );
-                            });
-                        });
-                });
-            },
-        );
-        on_screen
-    }
 }
 
 #[cfg(test)]

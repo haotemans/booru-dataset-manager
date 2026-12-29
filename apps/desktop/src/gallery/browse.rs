@@ -5,7 +5,7 @@ use crate::{app::BdmApp, model::Page};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
-pub(super) const STATES: [&str; 8] = [
+pub(super) const STATES: [&str; 9] = [
     "状态",
     "已保留",
     "待审核",
@@ -14,10 +14,11 @@ pub(super) const STATES: [&str; 8] = [
     "已有优化标签",
     "已有描述",
     "三份文本齐全",
+    "待删除",
 ];
 pub(super) const SOURCES: [&str; 3] = ["来源", "Danbooru", "Gelbooru"];
 // Both implementations order by media row ID, not a filename.
-pub(super) const SORTS: [&str; 4] = ["最新导入", "最早导入", "图片尺寸", "评分"];
+pub(super) const SORTS: [&str; 4] = ["最新导入", "最早导入", "图片尺寸", "美学评分"];
 const MAX_BOOKMARKS: usize = 8;
 const MAX_PARKED: usize = 4;
 
@@ -28,15 +29,18 @@ pub(crate) struct Filter {
     source: usize,
     minimum: bool,
     sort: usize,
+    #[serde(default)]
+    extra: super::surface::Extra,
 }
 impl Filter {
-    fn current(app: &BdmApp) -> Self {
+    pub(super) fn current(app: &BdmApp) -> Self {
         Self {
             query: app.query.clone(),
             review: app.review_filter,
             source: app.source_filter,
             minimum: app.minimum_only,
             sort: app.sort,
+            extra: app.surface.extra,
         }
     }
     fn apply(self, app: &mut BdmApp) {
@@ -45,9 +49,10 @@ impl Filter {
         app.source_filter = self.source;
         app.minimum_only = self.minimum;
         app.sort = self.sort;
+        app.surface.extra=self.extra;
     }
-    fn valid(&self) -> bool {
-        self.review < STATES.len()
+    pub(crate) fn valid(&self) -> bool {
+        self.extra.valid() && self.review < STATES.len()
             && self.source < SOURCES.len()
             && self.sort < SORTS.len()
             && self.query.len() <= 512
@@ -69,7 +74,9 @@ impl Filter {
         if self.sort != 0 || parts.is_empty() {
             parts.push(SORTS[self.sort]);
         }
-        parts.join(" · ")
+        let mut result=parts.join(" · ");
+        if self.extra.count()>0 { result.push_str(&format!(" · {} 条件",self.extra.count())); }
+        result
     }
 }
 
@@ -96,7 +103,6 @@ pub(crate) struct Browse {
     range: Option<RangePage>,
     pub(crate) scroll: f32,
     pub(crate) restore_scroll: Option<f32>,
-    pub(crate) ready: bool,
 }
 
 struct RangePage {
@@ -113,17 +119,6 @@ impl Browse {
         self.clear_range();
         self.scroll = 0.0;
         self.restore_scroll = Some(0.0);
-    }
-
-    pub(crate) fn begin_scroll(&mut self, browsing: bool) -> egui::ScrollArea {
-        self.ready = false;
-        let area = egui::ScrollArea::vertical();
-        if browsing {
-            if let Some(y) = self.restore_scroll {
-                return area.vertical_scroll_offset(y);
-            }
-        }
-        area
     }
 
     pub(crate) fn changed(&mut self, ids: impl Iterator<Item = usize>) {
@@ -145,6 +140,11 @@ impl Browse {
             view.selection.clear();
         }
     }
+    pub(crate) fn clear_selections(&mut self) {
+        self.range=None;
+        for view in &mut self.parked {view.selection.clear();}
+    }
+
     pub(crate) fn clear_range(&mut self) {
         self.range = None;
     }
@@ -167,7 +167,25 @@ impl BdmApp {
         }
     }
 
+    fn artist_filter_key(&self)->Option<u64>{
+        if self.prefs.page!=Page::Artist || self.demo || self.is_capture() {return None}
+        let c=self.library.artists.iter().find(|a|Some(a.id)==self.context)?;
+        Some(egui::Id::new((&self.catalog.path,c.provider.key()=="pixiv",&c.tag)).value())
+    }
+
+    pub(crate) fn remember_artist_filter(&mut self){
+        if self.gallery && !self.browse.transient {
+            if let Some(key)=self.artist_filter_key(){
+                let filter=Filter::current(self);
+                if filter.valid() {self.prefs.artist_filters.insert(key,filter);}
+            }
+        }
+    }
+
     pub(crate) fn park_browse(&mut self) {
+        self.remember_artist_filter();
+        let filter=Filter::current(self);
+        self.surface.leave_gallery();
         self.browse.clear_range();
         let transient = std::mem::take(&mut self.browse.transient);
         if !self.gallery || transient {
@@ -181,7 +199,7 @@ impl BdmApp {
         }
         let view = Parked {
             scope,
-            filter: Filter::current(self),
+            filter,
             page: self.page_number,
             selection: std::mem::take(&mut self.selected_media),
             scroll: self.browse.restore_scroll.unwrap_or(self.browse.scroll),
@@ -191,6 +209,9 @@ impl BdmApp {
     }
     pub(crate) fn resume_browse(&mut self) {
         self.browse.transient = false;
+        self.surface.leave_gallery();
+        self.sort=0;
+        self.surface.extra=Default::default();
         let scope = (self.prefs.page, self.context);
         self.browse.scroll = 0.0;
         self.browse.restore_scroll = Some(0.0);
@@ -200,6 +221,8 @@ impl BdmApp {
             self.page_number = view.page;
             self.selected_media = view.selection;
             self.browse.restore_scroll = Some(view.scroll);
+        }else if let Some(saved)=self.artist_filter_key().and_then(|key|self.prefs.artist_filters.get(&key).cloned()){
+            saved.apply(self);
         }
     }
     pub(super) fn bind_range_page(&mut self, visible: &[GalleryCard]) {

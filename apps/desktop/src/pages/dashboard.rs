@@ -3,7 +3,7 @@ use bdm_infrastructure::{
     catalog::SqliteCatalog,
     export::full::{self, ArtistStock, Overview, NEW, NEW_SIZE, OLD, OLD_SIZE},
 };
-use egui::{Align2, FontId, Rect, Response, Stroke, Ui};
+use egui::{Align2, FontId, Rect, Stroke, Ui};
 use std::{
     path::Path,
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -12,27 +12,20 @@ use std::{
 const TEAL: Color32 = Color32::from_rgb(26, 125, 112);
 const PURPLE: Color32 = Color32::from_rgb(112, 90, 169);
 
-#[derive(Clone, Copy, PartialEq)]
-enum Filter {
-    All,
-    Fifty,
-    New,
-    Old,
-}
-
 #[derive(Default)]
 pub(crate) struct Dashboard {
+    pub(crate) index:crate::gallery::inventory::Index,
     data: Option<Overview>,
     worker: Option<Receiver<Result<Overview, String>>>,
     dirty: bool,
     failed: bool,
     captions: bool,
-    filter: Option<Filter>,
-    search: String,
+    footprint:bool,
 }
 
 impl Dashboard {
     pub(crate) fn invalidate(&mut self) {
+        self.index.invalidate();
         self.dirty = true;
         self.failed = false;
     }
@@ -74,11 +67,6 @@ impl Dashboard {
         }
     }
 
-    fn show(&mut self, filter: Filter) {
-        self.search.clear();
-        self.filter = Some(filter);
-    }
-
     fn mode(&mut self, ui: &mut Ui) {
         let before = self.captions;
         egui::ComboBox::from_id_salt("overview-text")
@@ -99,96 +87,13 @@ impl Dashboard {
         }
     }
 
-    fn artist_list(&mut self, ctx: &egui::Context) -> Option<usize> {
-        let mut filter = self.filter?;
-        let mut open = true;
-        let mut clicked = None;
-        egui::Window::new("画师库存")
-            .open(&mut open)
-            .collapsible(false)
-            .default_width(640.0)
-            .min_width(530.0)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    for (group, title) in [
-                        (Filter::All, "全部"),
-                        (Filter::Fifty, "满 50 张"),
-                        (Filter::New, "新画师"),
-                        (Filter::Old, "老画师"),
-                    ] {
-                        ui.selectable_value(&mut filter, group, title);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        self.mode(ui);
-                    });
-                });
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("搜索画师")
-                        .desired_width(f32::INFINITY),
-                );
-                let Some(data) = &self.data else {
-                    ui.label("正在读取库存…");
-                    return;
-                };
-                let query = self.search.trim().to_lowercase().replace(' ', "_");
-                let mut rows: Vec<_> = data
-                    .artists
-                    .iter()
-                    .filter(|a| match filter {
-                        Filter::All => true,
-                        Filter::Fifty => a.total >= NEW_SIZE,
-                        Filter::New => !a.old,
-                        Filter::Old => a.old,
-                    })
-                    .filter(|a| query.is_empty() || a.tag.to_lowercase().contains(&query))
-                    .collect();
-                if matches!(filter, Filter::New | Filter::Old) {
-                    rows.sort_by_key(|a| std::cmp::Reverse(a.eligible));
-                }
-                let count = rows.len();
-                stock_row(
-                    ui,
-                    &format!("画师 · {count} 位"),
-                    ["库存", "已保留", "可用", "配额"],
-                );
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .max_height(ctx.screen_rect().height() * 0.45)
-                    .show_rows(ui, 26.0, count, |ui, range| {
-                        for a in &rows[range] {
-                            let (kind, size) = if a.old {
-                                ("老", OLD_SIZE)
-                            } else {
-                                ("新", NEW_SIZE)
-                            };
-                            let status = if a.eligible >= size {
-                                "达标".into()
-                            } else {
-                                format!("差 {}", size - a.eligible)
-                            };
-                            let fields = [
-                                a.total.to_string(),
-                                a.kept.to_string(),
-                                a.eligible.to_string(),
-                                status,
-                            ];
-                            let label = format!("{kind}   {}", a.tag);
-                            if stock_row(ui, &label, fields.each_ref().map(String::as_str))
-                                .on_hover_text(format!("查看 {} 的图库", a.tag))
-                                .clicked()
-                            {
-                                clicked = Some(a.collection);
-                            }
-                        }
-                    });
-                ui.small("成功导出过作品的画师算老画师。可用数按已保留且所选文本已完成预估。");
-            });
-        self.filter = (open && clicked.is_none()).then_some(filter);
-        clicked
+
+    pub(crate) fn full_gap(&self,c:&Collection,old:bool)->bool{
+        let record=self.data.as_ref().and_then(|d|d.artists.iter().find(|a|a.tag==c.tag &&
+            (a.collection==c.id || c.provider.key()!="pixiv")));
+        record.map_or(!old,|s|s.old==old&&s.eligible<if old{OLD_SIZE}else{NEW_SIZE})
     }
 }
-
 fn sample(library: &Library, captions: bool) -> Overview {
     let mut overview = Overview::default();
     for a in &library.artists {
@@ -216,117 +121,17 @@ fn sample(library: &Library, captions: bool) -> Overview {
     overview
 }
 
-fn stock_row(ui: &mut Ui, title: &str, fields: [&str; 4]) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
-    if response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(rect, 5.0, SOFT);
-    }
-    let mut name = rect;
-    name.max.x -= 320.0;
-    ui.painter_at(name).text(
-        rect.left_center() + vec2(6.0, 0.0),
-        Align2::LEFT_CENTER,
-        title,
-        FontId::proportional(13.0),
-        INK,
-    );
-    for (i, value) in fields.iter().rev().enumerate() {
-        ui.painter().text(
-            rect.right_center() - vec2(12.0 + 80.0 * i as f32, 0.0),
-            Align2::RIGHT_CENTER,
-            *value,
-            FontId::proportional(13.0),
-            if *value == "达标" { TEAL } else { MUTED },
-        );
-    }
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-fn tile(ui: &mut Ui, title: &str, kind: &str, value: Option<usize>, color: Color32) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 82.0), Sense::click());
-    let hover = response.hovered() || response.has_focus();
-    ui.painter().rect(
-        rect,
-        10.0,
-        if hover { SOFT } else { NAV },
-        Stroke::new(1.0_f32, if hover { HOVER_LINE } else { LINE }),
-    );
-    let origin = rect.min + vec2(16.0, 21.0);
-    icon(
-        ui,
-        Rect::from_center_size(origin + vec2(8.0, 0.0), vec2(16.0, 16.0)),
-        kind,
-        color,
-    );
-    ui.painter().text(
-        origin + vec2(24.0, 0.0),
-        Align2::LEFT_CENTER,
-        title,
-        FontId::proportional(13.0),
-        MUTED,
-    );
-    ui.painter().text(
-        origin + vec2(0.0, 33.0),
-        Align2::LEFT_CENTER,
-        value.map_or_else(|| "—".into(), |n| n.to_string()),
-        medium(26.0),
-        INK,
-    );
-    icon(
-        ui,
-        Rect::from_center_size(rect.right_bottom() - vec2(20.0, 26.0), vec2(13.0, 13.0)),
-        "forward",
-        if hover { ACCENT } else { MUTED },
-    );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
 fn ratio(count: usize, total: usize) -> f32 {
     count as f32 / total.max(1) as f32
 }
 
-fn meter(ui: &mut Ui, label: &str, count: usize, total: usize, tint: Color32) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-    let hover = response.hovered() || response.has_focus();
-    let fraction = ratio(count, total);
-    let track = Rect::from_min_max(
-        rect.left_center() + vec2(90.0, -3.0),
-        rect.right_center() - vec2(98.0, -3.0),
-    );
-    ui.painter().rect_filled(track, 3.0, LINE);
-    if fraction > 0.0 {
-        let filled = Rect::from_min_size(track.min, vec2(track.width() * fraction, 6.0));
-        ui.painter().rect_filled(filled, 3.0, tint);
-    }
-    ui.painter().text(
-        rect.left_center(),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(13.0),
-        if hover { ACCENT } else { INK },
-    );
-    let text = format!("{count} / {total}");
-    ui.painter().text(
-        rect.right_center(),
-        Align2::RIGHT_CENTER,
-        &text,
-        medium(13.0),
-        if hover { ACCENT } else { MUTED },
-    );
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{label} {text}"))
-    });
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
 fn ring(ui: &mut Ui, kept: usize, total: usize) {
-    let (rect, _) = ui.allocate_exact_size(vec2(124.0, 120.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(96.0, 102.0), Sense::hover());
     let center = rect.center();
     let fraction = ratio(kept, total);
-    let radius = 47.0;
+    let radius = 37.0;
     ui.painter()
-        .circle_stroke(center, radius, Stroke::new(10.0_f32, LINE));
+        .circle_stroke(center, radius, Stroke::new(7.0_f32, LINE));
     if kept > 0 {
         let points = (0..=100)
             .map(|i| {
@@ -335,184 +140,257 @@ fn ring(ui: &mut Ui, kept: usize, total: usize) {
             })
             .collect();
         ui.painter()
-            .add(egui::Shape::line(points, Stroke::new(10.0_f32, TEAL)));
+            .add(egui::Shape::line(points, Stroke::new(7.0_f32, TEAL)));
     }
     ui.painter().text(
         center - vec2(0.0, 8.0),
         Align2::CENTER_CENTER,
         format!("{:.0}%", fraction * 100.0),
-        medium(21.0),
+        medium(18.0),
         INK,
     );
     ui.painter().text(
         center + vec2(0.0, 15.0),
         Align2::CENTER_CENTER,
-        "已保留",
+        "已审核",
         FontId::proportional(12.0),
         MUTED,
     );
 }
 
-impl BdmApp {
-    pub(super) fn overview(&mut self, ui: &mut Ui, counts: [usize; 4], pending: usize) {
-        let path = if self.demo || self.is_capture() {
-            None
-        } else {
-            self.catalog.path.as_deref()
-        };
-        self.ingest.dashboard.poll(ui.ctx(), path, &self.library);
-        let dashboard = &self.ingest.dashboard;
-        let artists = dashboard.data.as_ref().map(|d| d.artists.len());
-        let fifty = dashboard.data.as_ref().map(|d| d.fifty);
-        let total = counts[0];
-        let kept = total.saturating_sub(pending);
-        ui.columns(4, |cols| {
-            if tile(&mut cols[0], "图库图片", "image", Some(total), ACCENT).clicked() {
-                self.open_global_gallery(Some(0));
-            }
-            if tile(&mut cols[1], "有图画师", "artist", artists, TEAL)
-                .on_hover_text("同名站点画师合并统计，点击查看库存")
-                .clicked()
-            {
-                self.ingest.dashboard.show(Filter::All);
-            }
-            if tile(&mut cols[2], "满 50 张画师", "layers", fifty, PURPLE)
-                .on_hover_text("每位画师至少有 50 张本地图片，包含待审核图片")
-                .clicked()
-            {
-                self.ingest.dashboard.show(Filter::Fifty);
-            }
-            let characters = self.library.characters.len();
-            if tile(
-                &mut cols[3],
-                "角色收藏",
-                "character",
-                Some(characters),
-                AMBER,
-            )
-            .clicked()
-            {
-                self.navigate(Page::Character);
-            }
+
+use crate::gallery::{inventory::Counts,surface::Extra};
+mod history;
+mod tasks;
+
+fn bytes(n:u64)->String{
+    if n>=1<<30 {format!("{:.2} GB",n as f64/(1_u64<<30)as f64)}
+    else if n>=1<<20 {format!("{:.1} MB",n as f64/(1_u64<<20)as f64)}
+    else{format!("{} KB",n.div_ceil(1024))}
+}
+fn panel(ui:&mut Ui,width:f32,height:f32,show:impl FnOnce(&mut Ui)){
+    ui.allocate_ui_with_layout(vec2(width,height),egui::Layout::top_down(egui::Align::LEFT),|ui|{
+        ui.set_width(width);
+        egui::Frame::none().fill(PANEL).stroke(Stroke::new(1.,LINE)).inner_margin(vec2(14.,11.)).rounding(12.).show(ui,|ui|{
+            ui.set_width((width-28.).max(60.));
+            ui.set_min_height((height-22.).max(1.));
+            ui.spacing_mut().button_padding=vec2(7.,4.);
+            ui.spacing_mut().item_spacing=vec2(5.,4.);
+            show(ui);
         });
-        ui.add_space(8.0);
-        ui.columns(2, |cols| {
-            card().inner_margin(16.0).show(&mut cols[0], |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.set_min_height(30.0);
-                    section(ui, "图片审核", "");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !self.demo
-                            && !self.is_capture()
-                            && tool_button(ui, "trash", "回收站", false).clicked()
-                        {
-                            self.open_recycle(ui.ctx());
-                        }
-                        if tool_button(ui, "checklist", "质量中心", false).clicked()
-                            && self.can_leave_member_caption()
-                        {
-                            self.open_quality(ui.ctx());
-                        }
-                    });
-                });
-                ui.horizontal(|ui| {
-                    let inset = (ui.available_width() * 0.12 - 30.0).max(0.0);
-                    ui.add_space(inset);
-                    ring(ui, kept, total);
-                    ui.add_space(inset + 10.0);
-                    ui.vertical(|ui| {
-                        ui.add_space(10.0);
-                        if ui.link(format!("已保留    {kept} 张")).clicked() {
-                            self.open_global_gallery(Some(1));
-                        }
-                        ui.colored_label(AMBER, format!("待审核    {pending} 张"));
-                        ui.add_enabled_ui(pending > 0, |ui| {
-                            if primary(ui, "继续审核").clicked() {
-                                self.open_global_gallery(Some(2));
-                                self.media_review.session.start_on_gallery = self.gallery;
-                            }
-                        });
-                    });
-                });
+    });
+}
+
+fn headline(ui:&mut Ui,title:&str){
+    ui.label(RichText::new(title).size(16.).strong().color(INK));
+}
+fn metric(ui:&mut Ui,label:&str,value:&str,kind:&str,tint:Color32)->bool{
+    let (r,response)=ui.allocate_exact_size(vec2(ui.available_width(),52.),Sense::click());
+    let painter=ui.painter();
+    let circle=r.right_top()+vec2(-14.,14.);
+    painter.circle_filled(circle,14.,tint.linear_multiply(0.09));
+    icon(ui,Rect::from_center_size(circle,vec2(17.,17.)),kind,tint);
+    painter.text(r.min,Align2::LEFT_TOP,label,FontId::proportional(13.),MUTED);
+    painter.text(r.left_bottom(),Align2::LEFT_BOTTOM,value,medium(if value.len()>8{20.}else{24.}),if response.hovered(){tint}else{INK});
+    response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,true,format!("{label} {value}")));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+fn short_link(ui:&mut Ui,label:&str,tint:Color32)->bool{
+    ui.add(egui::Label::new(RichText::new(label).color(tint).size(12.5)).selectable(false).sense(Sense::click()))
+        .on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+impl BdmApp{
+    pub fn dashboard(&mut self,ui:&mut Ui){
+        self.poll_inventory(ui.ctx());
+        let path=if self.demo||self.is_capture(){None}else{self.catalog.path.as_deref()};
+        self.ingest.dashboard.poll(ui.ctx(),path,&self.library);
+        if self.surface.show_tasks{self.tasks_page(ui);return}
+        if self.surface.show_rounds{self.rounds_page(ui);return}
+        let index=&self.ingest.dashboard.index;
+        let all=index.totals;
+        let counts=if self.sfw{index.public}else{all};
+        let ready=index.ready;
+        let usage=index.usage;
+        let stats=[Page::Artist,Page::Character].map(|page|{
+            let mut n=[0;3];
+            for c in self.library.gallery_cards(page,""){
+                if self.library.is_query(c.id){continue}
+                let item=index.stock(page,c.id);
+                n[0]+=1;
+                n[1]+=usize::from(item.kept()>=20);
+                n[2]+=usize::from(item.kept()>=50);
+            }
+            n
+        });
+        ui.horizontal(|ui|{
+            ui.heading("总览");
+            if !ready {
+                if let Some(error)=self.ingest.dashboard.index.error.clone(){
+                    if ui.link("统计失败 · 重试").on_hover_text(error).clicked(){self.ingest.dashboard.invalidate();}
+                }else{ui.spinner();ui.weak("正在统计库存");}
+            }else if all.total==0 && ui.button("＋ 添加画师").clicked(){self.navigate(Page::Artist);self.begin_add_collection();}
+        });
+        ui.add_space(7.);
+        let w=ui.available_width();
+        let gap=11.;
+        let tile=(w-3.*gap)*0.25;
+        ui.horizontal_top(|ui|{
+            ui.spacing_mut().item_spacing.x=gap;
+            panel(ui,tile,99.,|ui|{
+                if metric(ui,"图库图片",&if ready{all.total.to_string()}else{"—".into()},"image",ACCENT){self.dashboard_gallery(0,Extra::default());}
+                if short_link(ui,&format!("当前可见 {} 张",counts.total),ACCENT){self.dashboard_gallery(0,Extra::default());}
             });
-            card().inner_margin(16.0).show(&mut cols[1], |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.set_min_height(30.0);
-                    section(ui, "标注覆盖", "");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if tool_button(ui, "text", "缺描述", false).clicked() {
-                            self.open_global_gallery(Some(4));
-                        }
-                        if tool_button(ui, "tag", "缺标签", false).clicked() {
-                            self.open_global_gallery(Some(3));
+            for (i,page) in [Page::Artist,Page::Character].into_iter().enumerate(){
+                panel(ui,tile,99.,|ui|{
+                    let tint=if i==0{TEAL}else{PURPLE};
+                    if metric(ui,page.title(),&if ready{stats[i][0].to_string()}else{"—".into()},page.icon(),tint){
+                        self.open_stock(page,0);
+                    }
+                    ui.horizontal(|ui|{
+                        for (j,n) in [20,50].into_iter().enumerate(){
+                            if j==1{ui.colored_label(LINE,"│");}
+                            let label=format!("≥{n}  {}",stats[i][j+1]);
+                            if ui.add(egui::Label::new(RichText::new(label).color(tint).size(12.5)).selectable(false).sense(Sense::click())).on_hover_text(format!("已保留 ≥{n} 张的{}",page.title())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked(){
+                                self.open_stock(page,n);
+                            }
                         }
                     });
                 });
-                for (i, (label, filter, tint)) in [
-                    ("原始标签", 0, ACCENT),
-                    ("优化标签", 5, PURPLE),
-                    ("自然语言", 6, ACCENT),
-                    ("三份齐全", 7, TEAL),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let percent = ratio(counts[i], total) * 100.0;
-                    if meter(ui, label, counts[i], total, tint)
-                        .on_hover_text(format!("{percent:.1}% · 含待确认结果，点击查看图片"))
-                        .clicked()
-                    {
-                        self.open_global_gallery(Some(filter));
+            }
+            panel(ui,tile,99.,|ui|{
+                let text=usage.map_or_else(||"—".to_owned(),|s|bytes(s.images+s.previews+s.database));
+                if metric(ui,"图库占用",&text,"folder",AMBER)||short_link(ui,"查看明细  ›",AMBER){self.ingest.dashboard.footprint=true;}
+            });
+        });
+        ui.add_space(7.);
+        let left=(w*0.40).clamp(262.,440.);
+        ui.horizontal_top(|ui|{
+            ui.spacing_mut().item_spacing.x=gap;
+            panel(ui,left,176.,|ui|self.review_summary(ui,counts));
+            panel(ui,w-left-gap,176.,|ui|self.annotation_summary(ui,counts));
+        });
+        ui.add_space(7.);
+        let right=(w*0.33).clamp(263.,386.);
+        ui.horizontal_top(|ui|{
+            ui.spacing_mut().item_spacing.x=gap;
+            panel(ui,w-right-gap,156.,|ui|self.task_summary(ui));
+            panel(ui,right,156.,|ui|self.full_card(ui));
+        });
+        if self.ingest.dashboard.footprint{
+            let mut open=true;
+            egui::Window::new("图库占用").open(&mut open).collapsible(false).resizable(false).show(ui.ctx(),|ui|{
+                if let Some(s)=usage{
+                    ui.set_min_width(260.);
+                    for (title,size)in [("本地图片",s.images),("缩略图",s.previews),("数据库及日志",s.database)]{
+                        ui.horizontal(|ui|{ui.label(title);ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.strong(bytes(size));});});
                     }
+                    if s.missing>0{ui.weak(format!("{} 个文件未能读取，未计入",s.missing));}
+                    ui.weak("按实际文件大小统计，不包含导出、备份和模型。");
+                }else{ui.weak("暂无文件统计");}
+                if ui.button("刷新占用").clicked(){self.ingest.dashboard.index.refresh_usage(ui.ctx());}
+            });
+            self.ingest.dashboard.footprint=open;
+        }
+    }
+    fn dashboard_gallery(&mut self,review:usize,extra:Extra){
+        self.open_global_gallery(Some(review));
+        self.surface.extra=extra;
+        self.surface.back_home=true;
+    }
+    fn review_summary(&mut self,ui:&mut Ui,n:Counts){
+        ui.horizontal(|ui|{
+            headline(ui,"图片审核");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                if ui.add_enabled(n.review[2]>0,egui::Button::new(RichText::new("继续审核  ›").color(Color32::WHITE)).fill(ACCENT).rounding(7.)).clicked(){
+                    self.dashboard_gallery(2,Extra::default());self.media_review.session.start_on_gallery=true;
                 }
             });
         });
-        if let Some(id) = self.ingest.dashboard.artist_list(ui.ctx()) {
-            self.open_global_gallery(Some(0));
-            self.context = Some(id);
+        ui.add_space(6.);
+        ui.horizontal(|ui|{
+            ring(ui,n.kept()+n.review[3],n.total);
+            ui.add_space(7.);
+            ui.vertical(|ui|{
+                for (title,count,mark,tint) in [("已保留",n.kept(),1,TEAL),("待审核",n.review[2],2,ACCENT),("待删除",n.review[3],8,DANGER),("今日已审",n.today,0,PURPLE)]{
+                    let (r,resp)=ui.allocate_exact_size(vec2(ui.available_width(),21.),Sense::click());
+                    ui.painter().circle_filled(r.left_center()+vec2(4.,0.),3.2,tint);
+                    ui.painter().text(r.left_center()+vec2(14.,0.),Align2::LEFT_CENTER,title,FontId::proportional(13.),MUTED);
+                    ui.painter().text(r.right_center(),Align2::RIGHT_CENTER,count.to_string(),medium(14.),if resp.hovered(){tint}else{INK});
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked(){self.dashboard_gallery(mark,Extra{today:mark==0,..Extra::default()});}
+                }
+            });
+        });
+    }
+    fn annotation_summary(&mut self,ui:&mut Ui,n:Counts){
+        let kept=n.kept();
+        ui.horizontal(|ui|{
+            headline(ui,"标注覆盖");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.weak(format!("已保留 {kept} 张"));});
+        });
+        if kept==0{ui.add_space(30.);ui.vertical_centered(|ui|{ui.weak("暂无已保留图片");});return}
+        ui.add_space(7.);
+        for (kind,name,counts,tint) in [(0,"优化标签",n.tags,ACCENT),(1,"自然语言",n.captions,TEAL),(2,"美学评分",[kept-n.scored,n.scored,0],PURPLE)]{
+            let frac=ratio(counts[1],kept);
+            ui.horizontal(|ui|{
+                ui.label(RichText::new(name).size(13.5));
+                let mut go=None;
+                let first=if kind==2{"已评分"}else{"完成"};
+                if short_link(ui,&format!("{first} {}  {:.0}%",counts[1],100.*frac),tint){go=Some(1);}
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                    let missing=if kind==2{"未评分"}else{"未标注"};
+                    if short_link(ui,&format!("{missing} {}",counts[0]),MUTED){go=Some(3);}
+                    if kind<2 && short_link(ui,&format!("待复核 {}",counts[2]),AMBER){go=Some(2);}
+                });
+                if let Some(mark)=go{
+                    let mut extra=Extra::default();
+                    match kind{0=>extra.tags=mark,1=>extra.caption=mark,_=>extra.aesthetic=if mark==1{1}else{2}}
+                    self.dashboard_gallery(1,extra);
+                }
+            });
+            let (bar,_)=ui.allocate_exact_size(vec2(ui.available_width(),5.),Sense::hover());
+            ui.painter().rect_filled(bar,2.5,LINE);
+            if frac>0.{ui.painter().rect_filled(Rect::from_min_size(bar.min,vec2(bar.width()*frac,5.)),2.5,tint);}
+            ui.add_space(3.);
         }
     }
 
-    pub(super) fn full_card(&mut self, ui: &mut Ui) {
-        let mut export = false;
-        let dashboard = &mut self.ingest.dashboard;
-        card().inner_margin(14.0).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                section(ui, "Full 训练", "");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    export = tool_icon(ui, "export", "Full 导出 · 3000 张", false).clicked();
-                    dashboard.mode(ui);
+    fn full_card(&mut self,ui:&mut Ui){
+        ui.horizontal(|ui|{
+            headline(ui,"Full 训练");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                self.ingest.dashboard.mode(ui);
+            });
+        });
+        let rounds=self.ingest.dashboard.index.data.rounds.len();
+        if self.ingest.dashboard.failed{
+            if ui.link("库存读取失败 · 重试").clicked(){self.ingest.dashboard.invalidate();}
+        }else if let Some(data)=&self.ingest.dashboard.data{
+            let ready=data.ready;
+            let available=ready[0]*NEW_SIZE+ready[1]*OLD_SIZE;
+            for (label,target,number,index) in [("新画师",NEW,NEW_SIZE,0),("老画师",OLD,OLD_SIZE,1)]{
+                ui.horizontal(|ui|{
+                    ui.label(format!("{label} × {number}"));
+                    let gap=target.saturating_sub(ready[index]);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                        if ui.link(format!("{} / {target}",ready[index])).on_hover_text(format!("还缺 {gap} 位 · 查看文本或审核缺口")).clicked(){
+                            self.open_stock(Page::Artist,0);self.surface.stock_filter=index+5;
+                        }
+                    });
+                });
+            }
+            ui.horizontal(|ui|{
+                ui.label(RichText::new(format!("{available} / 3,000 张")).strong().color(TEAL));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                    if ui.link(if available>=full::TOTAL{"预览导出"}else{"查看缺口"}).clicked(){
+                        if available>=full::TOTAL {self.open_full_export();}
+                        else{self.open_stock(Page::Artist,0);self.surface.stock_filter=if ready[0]<NEW{5}else{6};}
+                    }
                 });
             });
-            if dashboard.failed {
-                if ui.link("读取库存失败，点击重试").clicked() {
-                    dashboard.invalidate();
-                }
-            } else if let Some(data) = &dashboard.data {
-                let ready = data.ready;
-                let rows = [
-                    (Filter::New, "新画师 · 50 张", NEW, ACCENT),
-                    (Filter::Old, "老画师 · 20 张", OLD, TEAL),
-                ];
-                for (i, (filter, label, target, tint)) in rows.into_iter().enumerate() {
-                    if meter(ui, label, ready[i], target, tint)
-                        .on_hover_text("按已保留且文本完成预估，导出时核对文件。点击查看画师。")
-                        .clicked()
-                    {
-                        dashboard.show(filter);
-                    }
-                }
-            } else {
-                ui.small("正在统计画师库存…");
-                ui.add_space(30.0);
-            }
-        });
-        if export {
-            self.open_full_export();
-        }
+        }else{ui.weak("正在计算可用库存…");}
+        if ui.link(format!("已导出 {rounds} 轮  ›")).clicked(){self.surface.show_rounds=true;}
     }
 
     fn open_full_export(&mut self) {

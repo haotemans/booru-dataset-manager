@@ -91,197 +91,6 @@ fn settings_nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Re
 }
 
 impl BdmApp {
-    pub fn dashboard(&mut self, ui: &mut egui::Ui) {
-        let counts = self
-            .ingest
-            .pages
-            .as_ref()
-            .map_or_else(|| self.library.coverage(), |p| p.coverage());
-        if let Some(pages) = &self.ingest.pages {
-            let recent = pages
-                .active
-                .iter()
-                .rev()
-                .take(6)
-                .copied()
-                .collect::<Vec<_>>();
-            if let Err(err) = self.cache_rows(&recent) {
-                ui.colored_label(DANGER, err);
-                return;
-            }
-        }
-        let pending = self.ingest.pages.as_ref().map_or_else(
-            || self.library.media.iter().filter(|m| !m.keep).count(),
-            |p| p.pending_count(),
-        );
-        self.overview(ui, counts, pending);
-        ui.add_space(14.0);
-        let gap = 24.0;
-        let viewport_height = crate::window_chrome::content_rect(ui.ctx()).height();
-        // Use the viewport and the space actually occupied by the header and
-        // cards. A fixed allowance made the idle page scroll at smaller sizes.
-        let page_top = ui.min_rect().top();
-        let viewport = ui.clip_rect().height();
-        let width = ui.available_width();
-        let right = (width * 0.36).clamp(352.0, 460.0);
-        let left = width - gap - right;
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            ui.allocate_ui_with_layout(
-                vec2(left, 0.0),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    ui.set_width(left);
-                    ui.horizontal(|ui| {
-                        section(ui, "最近入库", "");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if tool_icon(ui, "forward", "查看全部图片", false).clicked() {
-                                self.open_global_gallery(None);
-                            }
-                        });
-                    });
-                    ui.add_space(14.0);
-                    if self.library.media.is_empty() {
-                        egui::Frame::none()
-                            .stroke(egui::Stroke::new(1.0_f32, LINE))
-                            .rounding(8.0)
-                            .show(ui, |ui| {
-                                ui.set_width(left - 2.0);
-                                empty(ui, "收藏你的第一位画师", "", "image");
-                                ui.vertical_centered(|ui| {
-                                    if primary(ui, "+ 添加画师").clicked() {
-                                        self.navigate(Page::Artist);
-                                        self.begin_add_collection();
-                                    }
-                                    ui.add_space(28.0);
-                                });
-                            });
-                    } else {
-                        let columns = if left >= 470.0 { 3 } else { 2 };
-                        let cell = (left - 16.0 * (columns - 1) as f32) / columns as f32;
-                        let remaining = viewport - (ui.cursor().top() - page_top);
-                        let row_height = ((remaining - 36.0) / 2.0).clamp(76.0, 192.0);
-                        let height = (cell * 0.85).min(row_height);
-                        let ids: Vec<_> = self
-                            .library
-                            .media
-                            .iter()
-                            .rev()
-                            .take(columns * 2)
-                            .map(|m| m.id)
-                            .collect();
-                        let rows: Vec<_> = ids.chunks(columns).collect();
-                        for (row_index, row) in rows.iter().enumerate() {
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = 16.0;
-                                for id in *row {
-                                    ui.allocate_ui_with_layout(
-                                        vec2(cell, 0.0),
-                                        egui::Layout::top_down(egui::Align::LEFT),
-                                        |ui| {
-                                            let (rect, response) = ui.allocate_exact_size(
-                                                vec2(cell, height),
-                                                Sense::click(),
-                                            );
-                                            self.paint_media(ui, rect, *id);
-                                            if response.hovered() || response.has_focus() {
-                                                ui.painter().rect_stroke(
-                                                    rect,
-                                                    4.0,
-                                                    egui::Stroke::new(
-                                                        1.5_f32,
-                                                        if response.has_focus() {
-                                                            ACCENT
-                                                        } else {
-                                                            HOVER_LINE
-                                                        },
-                                                    ),
-                                                );
-                                            }
-                                            let name = self.media_name(*id);
-                                            response.widget_info(|| {
-                                                egui::WidgetInfo::labeled(
-                                                    egui::WidgetType::Button,
-                                                    ui.is_enabled(),
-                                                    &name,
-                                                )
-                                            });
-                                            if response.on_hover_text(name).clicked() {
-                                                self.open_media(*id);
-                                            }
-                                        },
-                                    );
-                                }
-                            });
-                            if row_index + 1 < rows.len() {
-                                ui.add_space(12.0);
-                            }
-                        }
-                    }
-                },
-            );
-            ui.allocate_ui_with_layout(
-                vec2(right, 0.0),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    ui.set_width(right);
-                    let top = ui.cursor().top();
-                    egui::Frame::none()
-                        .inner_margin(egui::Margin {
-                            left: 20.0,
-                            right: 0.0,
-                            top: 0.0,
-                            bottom: 0.0,
-                        })
-                        .show(ui, |ui| {
-                            ui.set_width(right - 20.0);
-                            let empty = !self
-                                .ingest
-                                .jobs
-                                .iter()
-                                .any(|job| !job.dismissed && job.state != "completed")
-                                && !self.ingest_active()
-                                && self.actionable_workflows().is_empty()
-                                && !self.workflows.deferred_pairs
-                                && self.pending_similarity_pairs().is_empty()
-                                && !self.workflows.metadata_active
-                                && !self.workflow_active();
-                            if empty {
-                                self.full_card(ui);
-                                ui.add_space(12.0);
-                            }
-                            section(ui, "任务", "");
-                            ui.add_space(6.0);
-                            self.task_cleanup_controls(ui);
-                            let height = (viewport_height - 500.0).clamp(220.0, 440.0);
-                            egui::ScrollArea::vertical()
-                                .id_salt("dashboard-tasks")
-                                .auto_shrink([false, true])
-                                .min_scrolled_height(if empty { 64.0 } else { height })
-                                .max_height(height)
-                                .show(ui, |ui| {
-                                    self.ingestion_status(ui);
-                                    self.workflow_status(ui);
-                                    if empty {
-                                        icon_label(ui, "check", "暂无进行中的任务", "");
-                                        ui.add_space(16.0);
-                                    }
-                                });
-                            if !empty {
-                                ui.add_space(12.0);
-                                self.full_card(ui);
-                            }
-                        });
-                    ui.painter().vline(
-                        ui.min_rect().left(),
-                        top..=ui.min_rect().bottom(),
-                        egui::Stroke::new(1.0_f32, LINE),
-                    );
-                },
-            );
-        });
-    }
-
     pub fn api_page(&mut self, ui: &mut egui::Ui) {
         if self.prefs.profiles.is_empty() {
             empty(ui, "暂无配置", "", "api");
@@ -826,10 +635,10 @@ mod tests {
         optimize.error = Some("API content_filter：未生成成功".into());
         let source = app.library.media.clone();
         for page in [Page::Dashboard, Page::Artist, Page::Character] {
-            for gallery in [false, true] {
-                if page == Page::Dashboard && gallery {
-                    continue;
-                }
+            for expanded in [false, true] {
+                let gallery=expanded && page!=Page::Dashboard;
+                app.surface.show_tasks=expanded&&page==Page::Dashboard;
+                app.surface.tasks_tab=1;
                 app.prefs.page = page;
                 app.gallery = gallery;
                 app.context = if gallery {
@@ -861,25 +670,17 @@ mod tests {
                 for shape in output.shapes {
                     texts(&shape.shape, &mut visible);
                 }
-                for label in [
-                    "质量中心",
-                    "图片下载",
-                    "dashboard_download_fixture",
-                    "已中断",
-                    "已暂停",
-                    "去重",
-                    "文本优化",
-                    "导出",
-                    "自然语言",
-                    "成功 0 / 2",
-                    "待重试 2",
-                    "最近失败：API content_filter：未生成成功",
-                ] {
-                    assert_eq!(
-                        visible.iter().any(|text| text == label),
-                        page == Page::Dashboard,
-                        "task label {label} on {page:?} gallery={gallery}"
-                    );
+                let summary=page==Page::Dashboard&&!expanded;
+                assert_eq!(visible.iter().any(|t|t.contains("全部任务")),page==Page::Dashboard);
+                if summary {
+                    assert!(visible.iter().any(|s|s.contains("需处理")));
+                    for absent in ["质量中心","最近入库","回收站","成功 0 / 2"]{
+                        assert!(!visible.iter().any(|s|s.contains(absent)),"{absent}");
+                    }
+                }
+                for label in ["图片下载","dashboard_download_fixture","自然语言","成功 0 / 2","待重试 2","最近失败：API content_filter：未生成成功"] {
+                    assert_eq!(visible.iter().any(|text| text == label),app.surface.show_tasks,
+                        "detailed task label {label} on {page:?} gallery={gallery}");
                 }
                 assert_eq!(app.ingest.jobs.len(), 1);
                 assert_eq!(app.workflows.jobs.len(), 3);

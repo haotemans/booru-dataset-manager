@@ -28,7 +28,8 @@ impl ThumbnailZoom {
     }
 
     pub(super) fn columns(self, available_width: f32) -> usize {
-        ((available_width + 14.0) / (205.0 * self.0))
+        let base=(available_width/5.0).clamp(148.0,205.0);
+        ((available_width + 14.0) / (base * self.0))
             .floor()
             .max(1.0) as usize
     }

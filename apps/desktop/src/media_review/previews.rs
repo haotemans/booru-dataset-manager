@@ -60,12 +60,13 @@ impl BdmApp {
             if let Some(at) = self.review_position(id) {
                 for index in [at + 1, at + 2, at.wrapping_sub(1)] {
                     if let Some(&other) = self.review_order.get(index) {
-                        ids.push(other);
+                        if self.can_display(other){ids.push(other);}
                     }
                 }
             }
             // A neighbor disappearing during prefetch must not block this frame.
             let _ = self.cache_rows(&ids);
+            ids.retain(|id|self.can_display(*id));
             let cache = &mut self.media_review.previews;
             for old in std::mem::take(&mut cache.window) {
                 if !ids.contains(&old) {

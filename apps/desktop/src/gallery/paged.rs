@@ -29,6 +29,7 @@ const OPT_BIT: u8 = 2;
 const CAP_BIT: u8 = 4;
 const BOTH_BITS: u8 = OPT_BIT | CAP_BIT;
 type Rank = (i64, usize);
+#[cfg(test)]
 type Window = (usize, usize, usize, Vec<super::GalleryCard>);
 struct Pending {
     query: GalleryQuery,
@@ -468,7 +469,7 @@ impl Pages {
             .collect()
     }
 
-    fn ordered(&self, ascending: bool) -> Vec<usize> {
+    pub(super) fn ordered(&self, ascending: bool) -> Vec<usize> {
         self.window_ids(0, self.len(), ascending)
     }
 
@@ -601,7 +602,7 @@ impl BdmApp {
                 .split_whitespace()
                 .map(str::to_lowercase)
                 .collect(),
-            review: self.review_filter,
+            review: if self.review_filter<=7{self.review_filter}else{0},
             minimum: self.minimum_only,
             area: self.sort == 2,
             rating: self.sort == 3,
@@ -610,7 +611,7 @@ impl BdmApp {
 
     /// Filter scans run on a read-only connection, never the UI thread.
     /// Replay IDs arriving during a scan before installing its rank list.
-    fn prepare_results(&mut self, ctx: &egui::Context) -> Result<bool, String> {
+    pub(super) fn prepare_results(&mut self, ctx: &egui::Context) -> Result<bool, String> {
         let query = self.gallery_query();
         let Some(pages) = &mut self.ingest.pages else {
             return Ok(true);
@@ -675,6 +676,9 @@ impl BdmApp {
     /// Never let an incidental extra cached page expand a quality review.
     pub(crate) fn displayed_ids(&self) -> Option<Vec<usize>> {
         let p = self.ingest.pages.as_ref()?;
+        if self.installed_gallery_ids().is_some(){
+            return Some(if self.prefs.gallery_paged {self.surface.page.clone()}else{self.surface.visible.clone()});
+        }
         let size = self.prefs.page_size.clamp(1, 100);
         if !self.gallery {
             return Some(p.active.iter().rev().take(size).copied().collect());
@@ -696,6 +700,12 @@ impl BdmApp {
     /// The toolbar adds the exact installed result to the current selection.
     /// Never resolve a pending filter against the unfiltered directory.
     pub(super) fn select_gallery_results(&mut self) {
+        if let Some(results)=self.installed_gallery_ids(){
+            let mut sorted=results.to_vec();
+            sorted.sort_unstable();
+            self.selected_media.include_directory(Arc::new(sorted));
+            return;
+        }
         let Some(pages) = &self.ingest.pages else {
             self.selected_media.extend(self.ordered_gallery_ids());
             return;
@@ -720,6 +730,7 @@ impl BdmApp {
     }
 
     pub(crate) fn ordered_gallery_ids(&self) -> Vec<usize> {
+        if let Some(ids)=self.installed_gallery_ids(){return ids.to_vec()}
         if let Some(pages) = &self.ingest.pages {
             if self.gallery {
                 pages.ordered(self.sort == 1)
@@ -753,25 +764,17 @@ impl BdmApp {
         if ui.button("定位").clicked()
             || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
         {
-            let pos = p
-                .jump
-                .trim()
-                .parse::<usize>()
-                .ok()
-                .and_then(|id| match &p.results {
-                    Some((_, r)) => r.iter().position(|&(_, i)| i == id),
-                    None => p.active.binary_search(&id).ok(),
-                });
-            if let Some(i) = pos {
-                self.page_number =
-                    if self.sort == 1 { i } else { p.len() - 1 - i } / self.prefs.page_size.max(1);
-                ui.ctx().request_repaint();
+            let id=p.jump.trim().parse::<usize>().ok();
+            if let Some(id)=id.filter(|v|self.surface.ids().is_some_and(|ids|ids.contains(v))){
+                self.surface.desired=Some(id);
+                ui.close_menu(); ui.ctx().request_repaint();
             } else {
                 self.notify(ui.ctx(), "当前结果中没有该 ID。");
             }
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn database_window(
         &mut self,
         ctx: &egui::Context,

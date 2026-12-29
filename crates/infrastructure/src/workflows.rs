@@ -44,6 +44,9 @@ pub struct WorkflowJob {
     /// Ordered Full groups, matching the frozen ID chunks. Empty for ordinary exports.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub full_artists: Vec<String>,
+    /// Bind historical previews to the image bytes accepted for this round.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub full_versions: std::collections::BTreeMap<i64, String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub export_fingerprint: String,
     #[serde(skip_serializing_if = "String::is_empty")]

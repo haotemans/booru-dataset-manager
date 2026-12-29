@@ -128,6 +128,8 @@ impl BdmApp {
     /// Same transition as clicking an ordinary collection card. Never expand
     /// a selection or destructive scope to all members of a character family.
     pub(crate) fn enter_collection_gallery(&mut self, id: usize) {
+        if self.gallery {self.park_browse();}
+        else { self.surface.list_position=Some((self.query.clone(),self.page_number)); }
         self.gallery = true;
         self.context = Some(id);
         self.query.clear();

@@ -19,6 +19,7 @@ use rusqlite::{params, Connection};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod gallery;
+pub mod inventory;
 pub use gallery::{GalleryActivity, GalleryQuery};
 const PAGE: usize = 256;
 

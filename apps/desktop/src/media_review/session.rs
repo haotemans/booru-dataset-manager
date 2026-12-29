@@ -41,6 +41,8 @@ impl BdmApp {
                 self.review_filter
             },
             self.source_filter,
+            self.sfw,
+            self.surface.extra,
             self.minimum_only,
             self.sort,
         ))
@@ -93,6 +95,7 @@ impl BdmApp {
 
     fn start_review_queue(&mut self, ctx: &egui::Context, scope: u64, bookmark: Option<usize>) {
         let mut order = self.ordered_gallery_ids();
+        order.retain(|&id|self.can_display(id));
         order.retain(|&id| self.pending_review(id));
         let Some(&first) = order.first() else {
             self.prefs.review_positions.retain(|(key, _)| *key != scope);
@@ -143,6 +146,7 @@ impl BdmApp {
     }
 
     fn project_decision(&mut self, id: usize, keep: bool, pending: bool, queued: bool) {
+        self.ingest.dashboard.index.update_review(id, keep, pending);
         self.ingest.dashboard.invalidate();
         self.agent_sync.record_review(id, queued);
         if pending {
@@ -160,6 +164,46 @@ impl BdmApp {
             pages.set_keep(id, keep);
         }
         self.form_error.clear();
+    }
+
+    pub(crate) fn mark_selected(&mut self,ctx:&egui::Context,review:u8){
+        use bdm_infrastructure::catalog::projection::inventory::{KEPT,REJECTED};
+        let ids:Vec<_>=self.selected_media.iter().filter_map(|&id|{
+            let p=self.ingest.dashboard.index.data.get(id)?;
+            (self.can_display(id)&&p.review!=review).then_some((id,p.stamp,p.review==KEPT,p.review==REJECTED))
+        }).collect();
+        if ids.is_empty(){self.notify(ctx,"选中的图片已经是这个状态。");return}
+        let real=!self.demo&&!self.is_capture();
+        let receipts=if real {
+            let decision=match review{KEPT=>Some(true),REJECTED=>Some(false),_=>None};
+            match self.decision_repo().and_then(|db|db.batch_desktop_review(&ids,decision).map_err(|e|e.to_string())){
+                Ok(receipts)=>receipts,
+                Err(e)=>{self.notify(ctx,&format!("整批未更改 · {e}"));self.ingest.dashboard.invalidate();return;}
+            }
+        } else {vec![]};
+        for &(id,..) in &ids{self.project_decision(id,review==KEPT,review==REJECTED,real&&review==REJECTED);}
+        self.selected_media.clear();
+        self.notify(ctx,&format!("已更新 {} 张 · 按 Z 撤销本批",ids.len()));
+        self.surface.previous=Some(crate::gallery::surface::Batch{before:ids,receipts});
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn undo_selected(&mut self,ctx:&egui::Context){
+        let Some(batch)=self.surface.previous.take() else{return};
+        let real=!self.demo&&!self.is_capture();
+        if batch.before.iter().any(|(id,..)|!self.can_display(*id)){
+            self.surface.previous=Some(batch);
+            self.notify(ctx,"请回到原显示范围再撤销。");
+            return;
+        }
+        if real{
+            if let Err(e)=self.decision_repo().and_then(|db|db.undo_desktop_batch(&batch.receipts).map_err(|e|e.to_string())){
+                self.surface.previous=Some(batch);
+                self.notify(ctx,&format!("未撤销 · {e}"));self.ingest.dashboard.invalidate();return;
+            }
+        }
+        for (id,_,keep,pending) in batch.before{self.project_decision(id,keep,pending,real&&pending);}
+        self.notify(ctx,"已恢复本批原有审核状态。");
     }
 
     pub(super) fn save_review_decision(&mut self, id: usize, keep: bool) -> Result<(), String> {

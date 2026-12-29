@@ -576,6 +576,25 @@ impl BdmApp {
             .is_none_or(caption::Editor::can_leave)
     }
 
+    pub(super) fn open_training_panel(&mut self){
+        if self.demo||self.is_capture()||self.catalog.error.is_some()||crate::paths::viewing_received_catalog()||!self.can_leave_member_caption(){return}
+        if self.dataset_panel.is_none(){
+            if let Some(path)=&self.catalog.path {
+                self.dataset_panel=Some(Panel::new(Scope{catalog:path.clone(),library:self.prefs.root.clone().into()}));
+            }
+        }
+    }
+
+    pub(super) fn training_panel(&mut self, ui:&mut egui::Ui) {
+        if let Some(mut panel) = self.dataset_panel.take() {
+            if self.catalog.path.as_ref()==Some(&panel.scope.catalog) && panel.scope.library==std::path::PathBuf::from(&self.prefs.root) && !self.demo && !self.is_capture(){
+                ui.push_id("training-sets",|ui|panel.show(self,ui));
+                self.dataset_panel=Some(panel);
+                ui.add_space(6.);
+            }
+        }
+    }
+
     pub(super) fn training_sets(&mut self, ui: &mut egui::Ui) {
         let Some(path) = self.catalog.path.as_ref() else {
             self.dataset_panel = None;
@@ -608,7 +627,7 @@ impl BdmApp {
                     || p.intake.as_ref().is_some_and(intake::Editor::busy)
             });
             ui.add_enabled_ui(!busy, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
                     if ui
                         .selectable_label(self.dataset_panel.is_some() && !exporting, "虚拟训练集")
                         .on_hover_text("管理图片引用，不复制原图")
@@ -638,10 +657,7 @@ impl BdmApp {
                     }
                 });
             });
-            if let Some(mut panel) = self.dataset_panel.take() {
-                panel.show(self, ui);
-                self.dataset_panel = Some(panel);
-            }
+
         });
         ui.add_space(6.);
     }

@@ -52,7 +52,7 @@ pub struct IngestSettings {
     pub detail_error: Option<(usize, String)>,
     detail_pending: Option<(usize, Receiver<Result<egui::ColorImage, String>>)>,
     pending: Option<Receiver<IngestJob>>,
-    cancel: Option<Arc<AtomicBool>>,
+    pub(crate) cancel: Option<Arc<AtomicBool>>,
     refresh_pending: bool,
     last_refresh: Option<std::time::Instant>,
 }
@@ -269,6 +269,7 @@ impl BdmApp {
     }
 
     pub fn paint_media(&mut self, ui: &egui::Ui, rect: egui::Rect, id: usize) {
+        if !self.can_display(id) { ui.painter().rect_filled(rect,7.0,BG);return; }
         if !ui.is_rect_visible(rect) {
             return;
         }
@@ -734,7 +735,11 @@ impl BdmApp {
     }
 
     /// `master_only` runs this one download without keeping the full originals.
-    fn start_download(&mut self, ctx: &egui::Context, master_only: bool, minimum: u32) {
+    pub(crate) fn download_label(&self)->&'static str{
+        if self.ingest_active() {"加入队列"}else{"下载"}
+    }
+
+    pub(crate) fn start_download(&mut self, ctx: &egui::Context, master_only: bool, minimum: u32) {
         match self.start_ingest_policy(ctx, None, master_only, minimum) {
             Ok(()) => self.notify(ctx, "下载任务已启动，可在总览查看进度。"),
             Err(error) => {
@@ -742,6 +747,27 @@ impl BdmApp {
                 self.ingest.error = Some(error);
             }
         }
+    }
+
+    pub(crate) fn cancel_batch_button(&self,ui:&mut egui::Ui){
+                if let Some(cancel) = &self.ingest.cancel {
+                    let requested = cancel.load(Ordering::Relaxed);
+                    let label = if requested {
+                        "取消中"
+                    } else {
+                        "取消本批"
+                    };
+                    if ui
+                        .add_enabled(
+                            !requested && !self.demo && !self.is_capture(),
+                            egui::Button::new(label).small(),
+                        )
+                        .on_hover_text("停止本批桌面下载，保留已入库的图片；不影响 Agent 任务。")
+                        .clicked()
+                    {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                }
     }
 
     pub fn ingestion_status(&mut self, ui: &mut egui::Ui) {
@@ -778,37 +804,20 @@ impl BdmApp {
             .ingest
             .jobs
             .iter()
-            .filter(|job| !job.dismissed && job.state != "completed")
+            .filter(|job| !job.dismissed && job.state != "completed" && self.task_matches("download",&job.tag,&job.state))
             .cloned()
             .collect();
-        if jobs.is_empty() && !self.ingest_active() {
+        if jobs.is_empty() && (!self.ingest_active() || !self.task_matches("download","","running")) {
             return;
         }
         egui::Frame::none().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new("图片下载").size(12.0).color(MUTED));
-                if let Some(cancel) = &self.ingest.cancel {
-                    let requested = cancel.load(Ordering::Relaxed);
-                    let label = if requested {
-                        "取消中"
-                    } else {
-                        "取消本批"
-                    };
-                    if ui
-                        .add_enabled(
-                            !requested && !self.demo && !self.is_capture(),
-                            egui::Button::new(label).small(),
-                        )
-                        .on_hover_text("停止本批桌面下载，保留已入库的图片；不影响 Agent 任务。")
-                        .clicked()
-                    {
-                        cancel.store(true, Ordering::Relaxed);
-                    }
-                }
+                self.cancel_batch_button(ui);
             });
             ui.add_space(10.0);
-            for (index, job) in jobs.into_iter().rev().take(6).enumerate() {
+            for (index, job) in jobs.into_iter().rev().enumerate() {
                 if index > 0 {
                     ui.separator();
                     ui.add_space(6.0);

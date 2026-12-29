@@ -291,7 +291,7 @@ impl BdmApp {
         Ok(())
     }
 
-    fn load_task_history(&mut self) -> Result<(), String> {
+    pub(crate) fn load_task_history(&mut self) -> Result<(), String> {
         let repo = self.pager_repo()?;
         let jobs = repo.list_jobs().map_err(|e| e.to_string())?;
         let workflows = repo.list_workflows().map_err(|e| e.to_string())?;
@@ -1000,11 +1000,12 @@ impl BdmApp {
         if let Some(error) = &self.workflows.error {
             ui.add(egui::Label::new(RichText::new(error).color(AMBER)).wrap());
         }
-        let jobs = self.actionable_workflows();
+        let mut jobs = self.actionable_workflows();
+        jobs.retain(|j| self.task_matches(&j.kind,&format!("{} {}",j.id,j.full_artists.join(" ")),&j.state));
         let has_active_row = jobs.iter().any(|job| {
             job.state == "running" && self.workflows.active_kind.as_deref() == Some(&job.kind)
         });
-        let pairs = self.pending_similarity_pairs();
+        let pairs = if self.task_matches("dedup","","awaiting_approval"){self.pending_similarity_pairs()}else{Vec::new()};
         if jobs.is_empty()
             && pairs.is_empty()
             && !self.workflows.metadata_active
@@ -1145,7 +1146,7 @@ impl BdmApp {
                     }
                 }
             }
-            if self.workflow_active() && !has_active_row {
+            if self.workflow_active() && !has_active_row && self.task_matches("","","running") {
                 let clicked = task_row(
                     ui,
                     TaskRow {

@@ -702,7 +702,7 @@ impl BdmApp {
                 false,
                 format!("全部 · {}", self.action_snapshot.len()),
             )
-            .on_hover_text("当前范围全部图片，不受搜索筛选影响");
+            .on_hover_text("本次操作锁定的图片范围，不包含后来新增的图片");
             ui.add_enabled_ui(selected_count > 0, |ui| {
                 ui.radio_value(
                     &mut self.action_selected,

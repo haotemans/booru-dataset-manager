@@ -1,0 +1,142 @@
+use super::*;
+
+fn tab(state:&str)->usize{
+    match state{
+        "running"|"queued"|"pending"|"prepare"|"screen"|"pausing"=>0,
+        "completed"|"cancelled"|"empty"=>2,
+        _=>1,
+    }
+}
+
+fn title(kind:&str)->&'static str{
+    match kind{
+        "export"=>"导出",
+        "optimize"=>"AI 标注 · 文本优化",
+        "download"=>"图片下载",
+        k if k.starts_with("dedup")=>"去重",
+        _=>"Agent 数据处理",
+    }
+}
+
+impl BdmApp{
+    pub(crate) fn task_matches(&self,kind:&str,label:&str,state:&str)->bool{
+        if !self.surface.show_tasks{return true}
+        let t=title(kind);
+        self.surface.tasks_tab==tab(state)
+            && (self.surface.task_type==0||t.contains(["","下载","标注","去重","导出","Agent"][self.surface.task_type]))
+            && format!("{t} {label} {}",task_label(state)).to_lowercase().contains(&self.surface.task_query.trim().to_lowercase())
+    }
+    pub(crate) fn open_tasks(&mut self,tab:usize){
+        if self.prefs.page!=Page::Dashboard || self.gallery {self.navigate(Page::Dashboard);}
+        self.surface.show_tasks=true;
+        self.surface.tasks_tab=tab;
+        self.surface.task_query.clear();
+        self.surface.task_type=0;
+    }
+    pub(super) fn task_summary(&mut self,ui:&mut Ui){
+        let mut counts=[0;3];
+        let mut rows=Vec::new();
+        for j in self.ingest.jobs.iter().filter(|j|!j.dismissed&&tab(&j.state)!=2){
+            counts[tab(&j.state)]+=1;
+            rows.push((tab(&j.state),format!("下载 · {}",j.tag),j.state.clone()));
+        }
+        for j in self.actionable_workflows().iter().filter(|j|tab(&j.state)!=2){
+            counts[tab(&j.state)]+=1;
+            rows.push((tab(&j.state),format!("{}  #{}",title(&j.kind),j.id),j.state.clone()));
+        }
+        if self.workflow_active()&&!rows.iter().any(|row|row.0==0){
+            counts[0]+=1;
+            rows.push((0,"数据处理".into(),"running".into()));
+        }
+        let pairs=self.pending_similarity_pairs().len();
+        if pairs>0{
+            counts[1]+=1;
+            rows.push((1,format!("去重 · {pairs} 组"),"awaiting_approval".into()));
+        }
+        ui.horizontal(|ui|{
+            headline(ui,"任务");
+            if counts[0]>0{badge(ui,&format!("进行中 {}",counts[0]),ACCENT);}
+            if counts[1]>0{badge(ui,&format!("需处理 {}",counts[1]),AMBER);}
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                if ui.link("全部任务  ›").clicked(){self.open_tasks(usize::from(counts[0]==0 && counts[1]>0));}
+            });
+        });
+        ui.add_space(3.);
+        if self.ingest_active()&&self.ingest.cancel.is_some() {
+            ui.horizontal(|ui|{
+                ui.label("图片下载");
+                self.cancel_batch_button(ui);
+            });
+        }else if rows.is_empty(){
+            if let Some(j)=self.ingest.jobs.iter().rev().find(|j|!j.dismissed&&j.state=="cancelled"){
+                let id=j.id;
+                ui.horizontal(|ui|{
+                    task_badge(ui,"cancelled");
+                    if ui.small_button("重试").clicked(){
+                        if let Err(e)=self.start_ingest(ui.ctx(),Some(id)){self.ingest.error=Some(e);}
+                    }
+                });
+            }else if let Some(e)=self.ingest.error.as_ref().or(self.workflows.error.as_ref()){
+                ui.add(egui::Label::new(RichText::new(e).color(DANGER)).truncate()).on_hover_text(e);
+            }else{
+                ui.add_space(15.);
+                ui.weak("暂无进行中的任务");
+            }
+        }
+        rows.sort_by_key(|r|r.0);
+        for (t,name,state) in rows.into_iter().take(if self.ingest.cancel.is_some(){2}else{3}){
+            ui.horizontal(|ui|{
+                task_badge(ui,&state);
+                let label=egui::Label::new(name.as_str()).selectable(false).truncate().sense(Sense::click());
+                if ui.add(label).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked(){self.open_tasks(t);}
+            });
+        }
+    }
+
+    pub(super) fn tasks_page(&mut self,ui:&mut Ui){
+        ui.horizontal(|ui|{
+            if ui.button("‹ 总览").clicked(){self.surface.show_tasks=false;}
+            ui.heading("全部任务");
+        });
+        ui.add_space(10.);
+        ui.horizontal_wrapped(|ui|{
+            for (i,label) in ["进行中","需处理","历史"].into_iter().enumerate(){ui.selectable_value(&mut self.surface.tasks_tab,i,label);}
+            ui.separator();
+            let categories=["全部类型","下载","标注","去重","导出","Agent"];
+            egui::ComboBox::from_id_salt("task_type").width(88.).selected_text(categories[self.surface.task_type]).show_ui(ui,|ui|{
+                for (i,label)in categories.into_iter().enumerate(){ui.selectable_value(&mut self.surface.task_type,i,label);}
+            });
+            ui.add(egui::TextEdit::singleline(&mut self.surface.task_query).hint_text("搜索画师或任务").desired_width(180.));
+            if ui.small_button("重置").clicked(){self.surface.task_type=0;self.surface.task_query.clear();}
+        });
+        ui.add_space(10.);
+        if self.surface.tasks_tab==2{
+            if self.workflows.older_records&&ui.button("载入全部历史记录").clicked(){
+                if let Err(e)=self.load_task_history(){self.workflows.error=Some(e);}
+            }
+            let mut found=false;
+            for j in self.ingest.jobs.iter().rev().filter(|j|self.task_matches("download",&j.tag,&j.state)){
+                found=true;
+                ui.horizontal(|ui|{
+                    task_badge(ui,&j.state);
+                    ui.label(format!("#{}  下载 · {}",j.id,j.tag));
+                });
+            }
+            for j in self.workflows.jobs.iter().rev().filter(|j|self.task_matches(&j.kind,&format!("{} {}",j.id,j.full_artists.join(" ")),&j.state)){
+                found=true;
+                ui.horizontal(|ui|{
+                    task_badge(ui,&j.state);
+                    ui.label(format!("#{}  {} · {} / {}",j.id,title(&j.kind),j.accepted.len(),j.ids.len()));
+                });
+            }
+            if !found{ui.weak("没有匹配的历史记录");}
+        }else{
+            let y=ui.cursor().top();
+            self.ingestion_status(ui);
+            self.workflow_status(ui);
+            if ui.cursor().top()-y<2.{ui.weak(if self.surface.tasks_tab==0{"暂无进行中的任务"}else{"暂无需要处理的任务"});}
+        }
+        ui.add_space(8.);
+        self.task_cleanup_controls(ui);
+    }
+}

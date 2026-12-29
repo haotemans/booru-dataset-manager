@@ -33,7 +33,7 @@ impl BdmApp {
     ) {
         let questions: std::collections::BTreeMap<_, _> = items
             .iter()
-            .filter(|item| !item.active && !item.changed)
+            .filter(|item| !item.active && !item.changed && self.can_display(item.id))
             .filter_map(|item| Some((item.id, item.review_reason.clone()?)))
             .collect();
         let order: Vec<_> = questions.keys().copied().collect();
@@ -51,6 +51,8 @@ impl BdmApp {
 
     pub(crate) fn open_review_order(&mut self, id: usize, order: Vec<usize>) {
         crate::diagnostics::event(format!("review_open media={id}"));
+        let mut order=order;
+        order.retain(|&candidate|self.can_display(candidate));
         if !order.contains(&id) {
             return;
         }
@@ -110,6 +112,7 @@ impl BdmApp {
                 position - 1
             };
             let candidate = self.review_order[position];
+            if !self.can_display(candidate){continue;}
             if self.ingest.pages.as_ref().is_some_and(|p| p.has(candidate)) {
                 if let Err(e) = self.cache_rows(&[id, candidate]) {
                     self.form_error = e;

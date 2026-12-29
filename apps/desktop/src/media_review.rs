@@ -304,6 +304,20 @@ impl BdmApp {
     }
 
     pub(crate) fn show_media_review(&mut self, ctx: &egui::Context, id: usize) -> bool {
+        if !self.can_display(id){
+            let mut close=false;
+            egui::Area::new("hidden_review".into()).anchor(egui::Align2::CENTER_CENTER,egui::Vec2::ZERO).show(ctx,|ui|{
+                ui.vertical_centered(|ui|{
+                    ui.weak("当前图片已隐藏");
+                    if self.image_editor.has_draft(id)||self.media_review.region_editor_open(){
+                        ui.weak("已保留编辑草稿，恢复显示后可继续编辑。");
+                    }else{
+                        close=ui.button("返回图库").clicked()||ctx.input(|i|i.key_pressed(egui::Key::Escape));
+                    }
+                });
+            });
+            return close;
+        }
         let Some(media) = self.review_media(id).cloned() else {
             return true;
         };

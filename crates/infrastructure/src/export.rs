@@ -199,6 +199,9 @@ pub fn run(
                         &manifest,
                     )?;
                 }
+                if !job.full_artists.is_empty() {
+                    job.full_versions.insert(id, media.sha256.clone());
+                }
                 job.accepted.insert(id);
                 job.cursor += 1;
                 repo.save_workflow(job)?;

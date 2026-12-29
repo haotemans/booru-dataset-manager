@@ -56,8 +56,8 @@ impl Page {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GalleryLayout {
-    #[default]
     Grid,
+    #[default]
     Masonry,
 }
 
@@ -100,6 +100,9 @@ pub struct Preferences {
     pub page: Page,
     pub layout: GalleryLayout,
     pub page_size: usize,
+    pub gallery_paged: bool,
+    pub layout_version:u8,
+    pub(crate) artist_filters: std::collections::BTreeMap<u64, crate::gallery::browse::Filter>,
     pub(crate) gallery_bookmarks: Vec<crate::gallery::browse::Filter>,
     pub root: String,
     pub model_path: String,
@@ -134,6 +137,9 @@ impl Default for Preferences {
             page: Page::default(),
             layout: GalleryLayout::default(),
             page_size: 50,
+            layout_version:0,
+            gallery_paged:false,
+            artist_filters:Default::default(),
             gallery_bookmarks: Vec::new(),
             root: String::new(),
             model_path: String::new(),
@@ -157,6 +163,8 @@ impl Default for Preferences {
 }
 impl Preferences {
     pub fn normalize(&mut self) {
+        if self.layout_version==0 { self.layout=GalleryLayout::Masonry; self.layout_version=1; }
+        self.artist_filters.retain(|_,f|f.valid());
         crate::gallery::browse::normalize_bookmarks(&mut self.gallery_bookmarks);
         if !self.review_similarity.is_finite() {
             self.review_similarity = 0.95;

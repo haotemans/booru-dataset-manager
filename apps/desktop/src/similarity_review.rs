@@ -181,6 +181,7 @@ impl BdmApp {
                 pair.state == if ignored { "rejected" } else { "pending" }
                     && contains(pair.first)
                     && contains(pair.second)
+                    && self.can_display(pair.first as usize)&&self.can_display(pair.second as usize)
             })
             .cloned()
             .collect();
@@ -759,6 +760,7 @@ impl BdmApp {
     }
 
     fn comparison_image(&mut self, ui: &mut egui::Ui, panel: Rect, index: usize, id: i64) {
+        if !self.can_display(id as usize){return}
         let stage = Rect::from_min_max(panel.min + vec2(0.0, 46.0), panel.max - vec2(0.0, 28.0));
         #[cfg(test)]
         {

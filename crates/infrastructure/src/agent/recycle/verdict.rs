@@ -121,23 +121,50 @@ impl SqliteCatalog {
             &self.connection,
             TransactionBehavior::Immediate,
         ))?;
-        let before = read(&tx, id)?;
+        let result=self.review_in_transaction(&tx,id,displayed_sha,was_kept,was_rejected,Some(keep))?;
+        storage(tx.commit())?;
+        Ok(result)
+    }
+
+    /// One atomic verdict and one receipt set. No image is moved or unlinked.
+    pub fn batch_desktop_review(&self, ids:&[(usize,u64,bool,bool)], decision:Option<bool>) ->Result<Vec<DesktopDecision>>{
+        let _guard=self.media_lock.lock().map_err(|_|bdm_ports::IngestError::Storage)?;
+        let tx=storage(Transaction::new_unchecked(&self.connection,TransactionBehavior::Immediate))?;
+        let mut receipts=Vec::with_capacity(ids.len());
+        for &(key,stamp,keep,rejected) in ids{
+            let id=key as i64;
+            let current=read(&tx,id)?;
+            if current.sha.get(..16).and_then(|s|u64::from_str_radix(s,16).ok())!=Some(stamp) {return Err(conflict())}
+            receipts.push(self.review_in_transaction(&tx,id,&current.sha,keep,rejected,decision)?);
+        }
+        storage(tx.commit())?;
+        Ok(receipts)
+    }
+    fn review_in_transaction(&self,tx:&Transaction<'_>,id:i64,displayed_sha:&str,was_kept:bool,was_rejected:bool,decision:Option<bool>)->Result<DesktopDecision>{
+        let before = read(tx, id)?;
         if before.sha != displayed_sha
             || before.keep != was_kept
             || before.rejected() != was_rejected
         {
             return Err(conflict());
         }
+        let Some(keep)=decision else{
+            super::check_scope(tx,&[id],false,true)?;
+            storage(tx.execute("UPDATE media SET keep=0 WHERE id=?1",[id]))?;
+            storage(tx.execute("DELETE FROM agent_reviews WHERE media_id=?1 AND image_sha256=?2 AND decision IN ('keep','reject')",params![id,displayed_sha]))?;
+            self.audit("desktop_review_reset",&id.to_string())?;
+            return Ok(DesktopDecision{id,before,after:read(tx,id)?});
+        };
         if !keep {
-            super::jobs::defer_rejected(&tx, id)?;
-            super::check_scope(&tx, &[id], false, true)?;
+            super::jobs::defer_rejected(tx, id)?;
+            super::check_scope(tx, &[id], false, true)?;
         }
         storage(tx.execute(
             "UPDATE media SET keep=?2 WHERE id=?1 AND keep<>?2",
             params![id, keep],
         ))?;
         if keep {
-            if !Self::record_curation_override(&tx, id, "keep")? {
+            if !Self::record_curation_override(tx, id, "keep")? {
                 let mut report = before
                     .report
                     .as_ref()
@@ -164,8 +191,7 @@ impl SqliteCatalog {
             crate::agent::state::save_review(self, id, displayed_sha, "reject", &report, None)?;
             self.audit("desktop_reject", &id.to_string())?;
         }
-        let after = read(&tx, id)?;
-        storage(tx.commit())?;
+        let after = read(tx, id)?;
         Ok(DesktopDecision { id, before, after })
     }
 
@@ -178,13 +204,25 @@ impl SqliteCatalog {
             &self.connection,
             TransactionBehavior::Immediate,
         ))?;
+        self.restore_receipt(&tx,change)?;
+        storage(tx.commit())
+    }
+
+    pub fn undo_desktop_batch(&self,changes:&[DesktopDecision])->Result<()>{
+        let _guard=self.media_lock.lock().map_err(|_|bdm_ports::IngestError::Storage)?;
+        let tx=storage(Transaction::new_unchecked(&self.connection,TransactionBehavior::Immediate))?;
+        for change in changes.iter().rev(){self.restore_receipt(&tx,change)?;}
+        storage(tx.commit())
+    }
+
+    fn restore_receipt(&self,tx:&Transaction<'_>,change:&DesktopDecision)->Result<()>{
         let id = change.id;
-        if read(&tx, id)? != change.after {
+        if read(tx, id)? != change.after {
             return Err(conflict());
         }
         if change.before.rejected() {
-            super::jobs::defer_rejected(&tx, id)?;
-            super::check_scope(&tx, &[id], false, true)?;
+            super::jobs::defer_rejected(tx, id)?;
+            super::check_scope(tx, &[id], false, true)?;
         }
         storage(tx.execute(
             "UPDATE media SET keep=?2 WHERE id=?1 AND keep<>?2",
@@ -199,8 +237,7 @@ impl SqliteCatalog {
         } else {
             storage(tx.execute("DELETE FROM agent_reviews WHERE media_id=?1", [id]))?;
         }
-        self.audit("desktop_review_undo", &id.to_string())?;
-        storage(tx.commit())
+        self.audit("desktop_review_undo", &id.to_string())
     }
 }
 
