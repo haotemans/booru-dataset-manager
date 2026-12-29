@@ -94,6 +94,7 @@ fn catalog_scale_v7_to_change_feed() {
 
         // Read the legacy schema directly for this controlled pre-migration baseline.
         let old = SqliteCatalog {
+            annotation_source: Default::default(),
             connection: rusqlite::Connection::open(&path).unwrap(),
             media_lock: crate::coordination::media_lock(&path),
             style_notes: Default::default(),
