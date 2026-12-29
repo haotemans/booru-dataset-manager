@@ -1295,6 +1295,9 @@ impl SqliteCatalog {
                  WHERE survivor_id=?1 AND decision<>'recycled'",
                 [item.id],
             ))?;
+            if check.is_some(){
+                crate::ingest::deleted::remember(&tx,&item)?;
+            }
             storage(tx.execute("DELETE FROM media WHERE id=?1", [item.id]))?;
             storage(tx.execute("DELETE FROM deletion_journal WHERE media_id=?1", [item.id]))?;
             // A deferred constraint can still abort COMMIT. Keep the whole

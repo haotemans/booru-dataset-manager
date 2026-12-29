@@ -211,7 +211,7 @@ impl Panel {
         }
     }
 
-    pub(crate) fn card(&mut self, ui: &mut Ui, sfw:bool) {
+    pub(crate) fn card(&mut self, ui: &mut Ui, sfw: bool) {
         self.poll(ui.ctx());
         ui.label(egui::RichText::new("远程图库 · 只读").size(14.0).strong())
             .on_hover_text(
@@ -225,10 +225,10 @@ impl Panel {
         if let Some(error) = self.error {
             ui.colored_label(AMBER, error);
         }
-        ui.add_enabled_ui(!busy, |ui| self.controls(ui,sfw));
+        ui.add_enabled_ui(!busy, |ui| self.controls(ui, sfw));
     }
 
-    fn controls(&mut self, ui: &mut Ui, sfw:bool) {
+    fn controls(&mut self, ui: &mut Ui, sfw: bool) {
         let Some(page) = &self.page else {
             ui.horizontal_wrapped(|ui| {
                 ui.add(
@@ -274,8 +274,11 @@ impl Panel {
         });
         if sfw {
             ui.weak("远程图片没有可核验的本地分级，预览已隐藏。");
-            if close { *self=Self::default(); }
-            else if let Some(task)=task { self.start(ui.ctx(),task); }
+            if close {
+                *self = Self::default();
+            } else if let Some(task) = task {
+                self.start(ui.ctx(), task);
+            }
             return;
         }
         if page.images.is_empty() {

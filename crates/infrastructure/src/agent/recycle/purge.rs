@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 pub(crate) struct Check<'a> {
     pub(crate) id: i64,
     bin: bool,
+    require_rejection: bool,
     service: &'a AgentService,
     token: String,
     files: Value,
@@ -87,6 +88,11 @@ impl Check<'_> {
             .optional(),
         )?;
         let decision = review.as_ref().map(|r| r.0.as_str());
+        if self.require_rejection && (decision!=Some("reject") || !storage(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_reviews WHERE media_id=?1 AND image_sha256=?2 AND decision='reject')",
+            rusqlite::params![id,item.sha256],|r|r.get::<_,bool>(0)))?) {
+            return Err(conflict());
+        }
         if held != journaled
             || (self.bin && decision != Some(if journaled { "defer" } else { "recycled" }))
             || (!self.bin && decision == Some("recycled"))
@@ -132,6 +138,14 @@ impl AgentService {
         bin: bool,
         approval: Option<&str>,
     ) -> Result<ServiceReply> {
+        self.purge_impl(images,bin,approval,false)
+    }
+
+    pub fn desktop_purge_reviewed(&self,images:&[(i64,String)],approval:Option<&str>)->Result<ServiceReply> {
+        self.purge_impl(images,false,approval,true)
+    }
+
+    fn purge_impl(&self,images:&[(i64,String)],bin:bool,approval:Option<&str>,require_rejection:bool)->Result<ServiceReply> {
         validate_ids(&images.iter().map(|x| x.0).collect::<Vec<_>>(), usize::MAX)?;
         let write = approval.is_some();
         if write && !self.settings.writes {
@@ -174,6 +188,7 @@ impl AgentService {
                 let mut check = Check {
                     id: *id,
                     bin,
+                    require_rejection,
                     service: self,
                     files,
                     token: String::new(),

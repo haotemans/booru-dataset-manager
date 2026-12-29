@@ -57,6 +57,8 @@ impl BdmApp {
             Dialog::Delete { .. } => {
                 if self.demo || self.is_capture() {
                     "确认删除示例"
+                } else if self.media_review.recycle.reviewed {
+                    "核对本批待删除图片"
                 } else {
                     "移入回收站"
                 }

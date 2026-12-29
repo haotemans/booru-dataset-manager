@@ -132,6 +132,10 @@ impl BdmApp {
                         self.review_filter = 8;
                         ui.close_menu();
                     }
+                    if ready && self.review_filter==8 && total>0 && ui.button(format!("核对待删除清单 · {total} 张")).clicked(){
+                        self.review_visible_rejections();
+                        ui.close_menu();
+                    }
                     if ui.button("旧回收站").clicked() {
                         self.open_recycle(ui.ctx());
                         ui.close_menu();

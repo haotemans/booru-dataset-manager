@@ -2467,7 +2467,7 @@ mod tests {
         let gallery = shell_frame(&mut app, None);
         assert!(app.dialog.is_none() && app.gallery);
         assert!(has_painted_text(&gallery, |label| label == "已选 2"));
-        assert_eq!(app.installed_gallery_ids().unwrap().len(),30);
+        assert_eq!(app.installed_gallery_ids().unwrap().len(), 30);
         assert_eq!(app.page_number, 1);
         assert_eq!(app.query, "workspace_probe");
         assert_eq!(app.selected_media, picked);

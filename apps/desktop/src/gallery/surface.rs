@@ -109,7 +109,8 @@ pub(crate) struct Surface {
     pub previous: Option<Batch>,
     pub tasks_tab: usize,
     pub task_query: String,
-    pub task_members: Option<(String,u64,BTreeSet<usize>)>,
+    pub skip_detail:Option<(i64,String)>,
+    pub task_members: Option<(String, u64, BTreeSet<usize>)>,
     pub task_type: usize,
     pub visible: Vec<usize>,
     pub page: Vec<usize>,
@@ -403,11 +404,15 @@ impl BdmApp {
             let inventory = results.inventory;
             ui.add_space(30.);
             ui.vertical_centered(|ui| {
-                if inventory==0 {ui.heading("暂无本地图片");}
-                else if self.sfw && counts.total==0 {ui.heading(format!("当前可见 0 张，本地共 {inventory} 张"));}
-                else {ui.heading(format!("匹配 0 张，共 {inventory} 张"));}
+                if inventory == 0 {
+                    ui.heading("暂无本地图片");
+                } else if self.sfw && counts.total == 0 {
+                    ui.heading(format!("当前可见 0 张，本地共 {inventory} 张"));
+                } else {
+                    ui.heading(format!("匹配 0 张，共 {inventory} 张"));
+                }
                 ui.add_space(10.);
-                if counts.total>0 && ui.button("清除筛选").clicked() {
+                if counts.total > 0 && ui.button("清除筛选").clicked() {
                     self.clear_gallery_filters();
                     self.remember_artist_filter();
                 }

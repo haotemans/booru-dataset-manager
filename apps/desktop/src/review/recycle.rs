@@ -19,6 +19,7 @@ enum Action {
     Page(i64),
     Hold(Vec<(i64, String)>),
     Purge(Vec<(i64, String)>, bool),
+    Reviewed(Vec<(i64,String)>),
     RestoreItem(i64),
     RestoreBatch(String),
 }
@@ -30,6 +31,7 @@ struct Completed {
 #[derive(Default)]
 pub(crate) struct RecyclePanel {
     pub(crate) applied: bool,
+    pub(crate) reviewed: bool,
     pending: Option<Receiver<Result<Completed, String>>>,
     preview: Option<Completed>,
     page: Value,
@@ -76,6 +78,7 @@ impl RecyclePanel {
 
 fn run(service: &AgentService, action: Action, plan: Option<String>) -> Result<Completed, String> {
     let output=match &action {
+        Action::Reviewed(items)=>service.desktop_purge_reviewed(items,plan.as_deref()).map_err(|e|format!("永久删除核验失败。{e}"))?,
         Action::Purge(items, bin)=>service.desktop_purge(items,*bin,plan.as_deref()).map_err(|e|format!("永久删除核验失败。{e}"))?,
         Action::Page(n) => service.execute("recycle",json!({"action":"list","after_id":n,"limit":24})),
         Action::Hold(items)=> match plan {
@@ -99,7 +102,7 @@ impl BdmApp {
         if self.demo || self.is_capture() || self.media_review.recycle.busy() {
             return;
         }
-        if matches!(action, Action::Purge(..)) && crate::paths::viewing_received_catalog() {
+        if matches!(action, Action::Purge(..)|Action::Reviewed(_)) && crate::paths::viewing_received_catalog() {
             self.media_review.recycle.error = Some("接收的图库为只读。".into());
             return;
         }
@@ -198,7 +201,7 @@ impl BdmApp {
             }
             Ok(done) if matches!(done.action, Action::Page(_)) => panel.page = done.response,
             Ok(done)
-                if matches!(done.action, Action::Purge(..)) && done.response["applied"] == true =>
+                if matches!(done.action, Action::Purge(..)|Action::Reviewed(_)) && done.response["applied"] == true =>
             {
                 let count = done.response["items"].as_array().map_or(0, Vec::len);
                 let skipped = done.response["blocked"].as_array().map_or(0, Vec::len);
@@ -259,10 +262,11 @@ impl BdmApp {
 
     fn purge_dialog(&mut self, ui: &mut egui::Ui) -> Option<bool> {
         let done = self.media_review.recycle.preview.as_ref()?;
-        let Action::Purge(scope, bin) = &done.action else {
-            return None;
+        let (scope,bin,reviewed)=match &done.action {
+            Action::Purge(scope,bin)=>(scope,*bin,false),
+            Action::Reviewed(scope)=>(scope,false,true),
+            _=>return None
         };
-        let bin = *bin;
         let applied = done.response["applied"] == true;
         let items = done.response["items"].as_array()?;
         let blocked = done.response["blocked"].as_array()?;
@@ -281,6 +285,9 @@ impl BdmApp {
             ));
         } else {
             ui.colored_label(DANGER,"永久删除不可撤销。受管图片、保留原图、预览和标注文件将从磁盘删除，所有集合都会失去这些图片。若其他图库共用此目录，请先取消并核对。");
+            if reviewed {
+                ui.weak("仅处理本批已标记的图片。删除后自动跳过相同来源和相同文件。");
+            }
             ui.label(format!(
                 "将删除 {} 张 · 跳过 {} 张",
                 items.len(),
@@ -320,6 +327,7 @@ impl BdmApp {
                             ""
                         }
                     ));
+                    if reviewed {continue;}
                     ui.label(row["path"].as_str().unwrap_or_default());
                     if let Some(files) = row["files"].as_object() {
                         ui.small(files.keys().cloned().collect::<Vec<_>>().join("、"));
@@ -342,6 +350,9 @@ impl BdmApp {
             }
         } else if ui.button("取消永久删除").clicked() {
             self.media_review.recycle.preview = None;
+            if reviewed { return Some(true); }
+        } else if reviewed && scope.iter().any(|(id,_)| !self.can_display(*id as usize) || !self.agent_sync.is_agent_rejection(*id as usize)) {
+            ui.colored_label(DANGER,"本批审核状态或显示范围已变化，请关闭后重新核对。");
         } else if !items.is_empty()
             && ui
                 .add_enabled(
@@ -360,6 +371,16 @@ impl BdmApp {
         Some(false)
     }
 
+    pub(crate) fn review_visible_rejections(&mut self) {
+        let mut selection=crate::gallery::selection::MediaSelection::default();
+        if let Some(ids)=self.installed_gallery_ids() {
+            selection.extend(ids.iter().copied().filter(|id|self.pending_deletion.contains(id)));
+        }
+        if selection.is_empty(){return;}
+        self.open_deletion_review(None);
+        self.media_review.recycle.selected=Some(selection);
+    }
+
     pub(crate) fn review_gallery_selection(&mut self) {
         self.open_deletion_review(None);
         self.media_review.recycle.selected = Some(self.selected_media.clone());
@@ -371,7 +392,9 @@ impl BdmApp {
             .pending_deletion
             .iter()
             .filter(|id| {
-                !self.media_review.recycle.skip.contains(id)
+                self.can_display(**id)
+                    && (!self.media_review.recycle.reviewed || self.agent_sync.is_agent_rejection(**id))
+                    && !self.media_review.recycle.skip.contains(id)
                     && self
                         .media_review
                         .recycle
@@ -463,6 +486,30 @@ impl BdmApp {
                     .retain(|id| !stored.get(id).is_some_and(|m| m.keep));
             }
             return close;
+        }
+        if self.media_review.recycle.reviewed {
+            if self.media_review.recycle.busy(){
+                ui.horizontal(|ui|{ui.spinner();ui.label("正在核验本批文件和审核状态…");});
+                return false;
+            }
+            if let Some(error)=&self.media_review.recycle.error {
+                ui.colored_label(DANGER,error);
+                return ui.button("返回图库").clicked();
+            }
+            let mut queue=self.hold_scope();
+            if return_media.is_some() && !self.review_order.is_empty() {
+                let set=self.review_order.iter().copied().collect::<std::collections::BTreeSet<_>>();
+                queue.retain(|id|set.contains(id));
+            }
+            if queue.is_empty(){
+                ui.weak("本批没有可处理的待删除图片。");
+                return ui.button("返回图库").clicked();
+            }
+            if let Err(e)=self.cache_rows(&queue){self.media_review.recycle.error=Some(e);return false;}
+            let images:Vec<_>=queue.iter().filter_map(|id|self.ingest.stored.get(id).map(|m|(m.id,m.sha256.clone()))).collect();
+            if images.len()!=queue.len(){self.media_review.recycle.error=Some("图片已变化，请关闭后重新核对。".into());return false;}
+            self.start_recycle(ui.ctx(),Action::Reviewed(images),None);
+            return false;
         }
         let queue = self.hold_scope();
         if let Err(error) = self.cache_rows(&queue) {

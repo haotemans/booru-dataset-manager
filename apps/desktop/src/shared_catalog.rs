@@ -306,7 +306,7 @@ impl SharedCatalog {
         self.previews.poll(ctx, &mut self.textures);
     }
 
-    pub fn show_inline(&mut self, ui: &mut egui::Ui, sfw:bool) {
+    pub fn show_inline(&mut self, ui: &mut egui::Ui, sfw: bool) {
         if !self.open {
             return;
         }
@@ -324,11 +324,11 @@ impl SharedCatalog {
             if let Some(error) = &self.error {
                 ui.label(error);
             }
-            ui.add_enabled_ui(!self.busy(), |ui| self.contents(ui,sfw));
+            ui.add_enabled_ui(!self.busy(), |ui| self.contents(ui, sfw));
         });
     }
 
-    fn contents(&mut self, ui: &mut egui::Ui, sfw:bool) {
+    fn contents(&mut self, ui: &mut egui::Ui, sfw: bool) {
         ui.horizontal_wrapped(|ui| {
             for (action, label) in [("view", "刷新本地"), ("pull", "拉取"), ("push", "推送")]
             {
@@ -361,7 +361,7 @@ impl SharedCatalog {
         }
         ui.columns(2, |columns| {
             self.show_entries(&mut columns[0]);
-            self.show_editor(&mut columns[1],sfw);
+            self.show_editor(&mut columns[1], sfw);
         });
         ui.separator();
         self.show_history(ui);
@@ -452,9 +452,11 @@ impl SharedCatalog {
         }
     }
 
-    fn show_editor(&mut self, ui: &mut egui::Ui, sfw:bool) {
+    fn show_editor(&mut self, ui: &mut egui::Ui, sfw: bool) {
         let id = self.selection.clone();
-        if !sfw { self.show_preview(ui); }
+        if !sfw {
+            self.show_preview(ui);
+        }
         ui.label(if id.is_some() {
             "编辑条目"
         } else {

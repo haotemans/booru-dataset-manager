@@ -433,44 +433,44 @@ mod tests {
 
     #[test]
     fn first_visit_is_clean_and_persisted_artist_filters_survive_reset_and_restart() {
-        fn with_artists(prefs:crate::model::Preferences) -> BdmApp {
-            let mut app=BdmApp::from_preferences(prefs,false,None);
-            app.library=crate::model::Library::demo();
-            app.catalog.path=Some("temp-filter-catalog.sqlite3".into());
+        fn with_artists(prefs: crate::model::Preferences) -> BdmApp {
+            let mut app = BdmApp::from_preferences(prefs, false, None);
+            app.library = crate::model::Library::demo();
+            app.catalog.path = Some("temp-filter-catalog.sqlite3".into());
             app.navigate(Page::Artist);
             app
         }
-        let mut app=with_artists(Default::default());
+        let mut app = with_artists(Default::default());
         app.enter_collection_gallery(0);
-        app.review_filter=2;
-        app.query="scenery".into();
-        app.source_filter=1;
-        app.minimum_only=true;
-        app.surface.extra.caption=3;
+        app.review_filter = 2;
+        app.query = "scenery".into();
+        app.source_filter = 1;
+        app.minimum_only = true;
+        app.surface.extra.caption = 3;
         app.enter_collection_gallery(1);
-        assert_eq!(Filter::current(&app),Filter::default());
-        app.review_filter=1;
-        app.surface.extra.aesthetic=2;
+        assert_eq!(Filter::current(&app), Filter::default());
+        app.review_filter = 1;
+        app.surface.extra.aesthetic = 2;
         app.enter_collection_gallery(0);
-        assert_eq!(app.review_filter,2);
-        assert_eq!(app.surface.extra.caption,3);
-        assert_eq!(app.query,"scenery");
+        assert_eq!(app.review_filter, 2);
+        assert_eq!(app.surface.extra.caption, 3);
+        assert_eq!(app.query, "scenery");
         app.clear_gallery_filters();
         app.navigate(Page::Dashboard);
         app.open_global_gallery(Some(2));
         app.navigate(Page::Artist);
-        let saved=serde_json::to_string(&app.prefs).unwrap();
-        let mut next=with_artists(serde_json::from_str(&saved).unwrap());
+        let saved = serde_json::to_string(&app.prefs).unwrap();
+        let mut next = with_artists(serde_json::from_str(&saved).unwrap());
         next.enter_collection_gallery(0);
-        assert_eq!(Filter::current(&next),Filter::default());
+        assert_eq!(Filter::current(&next), Filter::default());
         next.enter_collection_gallery(1);
-        assert_eq!(next.review_filter,1);
-        assert_eq!(next.surface.extra.aesthetic,2);
+        assert_eq!(next.review_filter, 1);
+        assert_eq!(next.surface.extra.aesthetic, 2);
         next.navigate(Page::Artist);
-        next.catalog.path=Some("another-catalog.sqlite3".into());
-        next.browse=Default::default();
+        next.catalog.path = Some("another-catalog.sqlite3".into());
+        next.browse = Default::default();
         next.enter_collection_gallery(1);
-        assert_eq!(Filter::current(&next),Filter::default());
+        assert_eq!(Filter::current(&next), Filter::default());
     }
 
     #[test]

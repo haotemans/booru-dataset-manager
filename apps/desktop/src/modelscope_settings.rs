@@ -783,7 +783,9 @@ impl BdmApp {
         });
         let shared_enabled =
             !self.modelscope.confirming_upload && self.modelscope.connection_blocker().is_none();
-        ui.add_enabled_ui(shared_enabled, |ui| self.modelscope.shared.show_inline(ui,self.sfw));
+        ui.add_enabled_ui(shared_enabled, |ui| {
+            self.modelscope.shared.show_inline(ui, self.sfw)
+        });
         if open_settings {
             self.modelscope.config_open = true;
             self.open_settings_section(crate::pages::SettingsSection::Sources);

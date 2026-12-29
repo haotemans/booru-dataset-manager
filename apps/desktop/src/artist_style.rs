@@ -256,7 +256,11 @@ impl BdmApp {
                         let (n, g, pending, skip) = (r.images, r.groups, r.review, r.skipped);
                         ui.label(format!("{n} 张 · {g} 组 · 待复核 {pending} · 跳过 {skip}"));
                         let file = r.output.join("timeline.html");
-                        if ui.add_enabled(!self.sfw,egui::Button::new("打开交互报告")).on_disabled_hover_text("交互报告包含未过滤的图片。").clicked() {
+                        if ui
+                            .add_enabled(!self.sfw, egui::Button::new("打开交互报告"))
+                            .on_disabled_hover_text("交互报告包含未过滤的图片。")
+                            .clicked()
+                        {
                             if let Ok(url) = url::Url::from_file_path(&file) {
                                 let target = egui::OpenUrl::new_tab(url.to_string());
                                 ui.ctx().open_url(target);
