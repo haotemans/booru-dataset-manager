@@ -853,7 +853,9 @@ impl BdmApp {
         ui.add_space(16.0);
         if kind == "去重" {
             ui.checkbox(&mut self.prefs.similar_image_review, "补查差分和相似图")
-                .on_hover_text("同画师差分会参考版本标签和局部变化，单独筛查。仅生成候选，不自动删除。");
+                .on_hover_text(
+                    "同画师差分会参考版本标签和局部变化，单独筛查。仅生成候选，不自动删除。",
+                );
             ui.add_enabled_ui(self.prefs.similar_image_review, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("一般相似图门槛");
