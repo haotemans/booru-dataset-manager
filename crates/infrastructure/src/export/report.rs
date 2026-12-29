@@ -175,7 +175,9 @@ pub(super) fn requested_text(
     if kind.structured() {
         let mut data = annotations::checked_details(repo, m, rules)?.and_then(|d| d.training);
         if kind == full::Text::Style
-            && data.as_ref().is_none_or(|d| d.style_tags.is_empty() && d.style_caption.is_none())
+            && data
+                .as_ref()
+                .is_none_or(|d| d.style_tags.is_empty() && d.style_caption.is_none())
         {
             if let Some(mut note) = repo.style_notes().current(repo, m.id) {
                 note.cropped_out = data.and_then(|d| d.cropped_out);
@@ -391,7 +393,11 @@ impl Plan {
             .filter(|r| r.text_kind == "unknown")
             .count();
         let review = self.rows.iter().filter(|r| r.needs_review).count();
-        let missing = self.rows.iter().filter(|r| r.reason == "缺少对应训练标注").count();
+        let missing = self
+            .rows
+            .iter()
+            .filter(|r| r.reason == "缺少对应训练标注")
+            .count();
         let detail = if missing > 0 {
             format!(" · 缺少对应标注 {missing}")
         } else {

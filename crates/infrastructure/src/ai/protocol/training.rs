@@ -228,8 +228,14 @@ impl TrainingAnnotation {
         };
         if self.short_caption.as_ref().is_some_and(|s| !prose(s, 2048))
             || self.long_caption.as_ref().is_some_and(|s| !prose(s, 8192))
-            || self.short_complement.as_ref().is_some_and(|s| !prose(s, 2048))
-            || self.long_complement.as_ref().is_some_and(|s| !prose(s, 8192))
+            || self
+                .short_complement
+                .as_ref()
+                .is_some_and(|s| !prose(s, 2048))
+            || self
+                .long_complement
+                .as_ref()
+                .is_some_and(|s| !prose(s, 8192))
             || self.style_caption.as_ref().is_some_and(|s| !prose(s, 2048))
         {
             return Err("invalid_training_caption");

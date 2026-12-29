@@ -1150,7 +1150,9 @@ pub fn run(
                                 let training = joint.training.as_deref().cloned();
                                 if let Some(bundle) = &training {
                                     if bundle.validate(media, &rules).is_err()
-                                        || bundle.core_tags.iter()
+                                        || bundle
+                                            .core_tags
+                                            .iter()
                                             .chain(&bundle.style_tags)
                                             .chain(bundle.instances.iter().flat_map(|i| &i.tags))
                                             .any(|tag| !tags.contains(tag))

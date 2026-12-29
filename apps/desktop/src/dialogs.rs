@@ -693,9 +693,11 @@ impl BdmApp {
                 ui.horizontal(|ui| {
                     for mode in row {
                         let selected = self.action_mode == mode as usize;
-                        let label = RichText::new(mode.label())
-                            .size(13.0)
-                            .color(if selected { ACCENT } else { INK });
+                        let label = RichText::new(mode.label()).size(13.0).color(if selected {
+                            ACCENT
+                        } else {
+                            INK
+                        });
                         let button = egui::Button::new(label)
                             .fill(if selected { SOFT } else { PANEL })
                             .stroke(egui::Stroke::new(1.0, if selected { ACCENT } else { LINE }))
@@ -711,7 +713,9 @@ impl BdmApp {
             self.reset_export_check();
             self.workflows.error = None;
         }
-        let Some(mode) = Text::ALL.get(self.action_mode) else { return };
+        let Some(mode) = Text::ALL.get(self.action_mode) else {
+            return;
+        };
         ui.add_space(6.0);
         let hint = match mode {
             Text::Bbox => {
@@ -719,7 +723,9 @@ impl BdmApp {
                 "全局描述和每个人物框的完整描述写入同一个 TXT。仅支持原尺寸或 Full。"
             }
             Text::Core => "画师、角色和核心视觉标签。缺少核心标签时跳过。",
-            Text::MixedShort | Text::MixedLong => "核心标签与对应的互补描述一起导出。缺少任一项时跳过。",
+            Text::MixedShort | Text::MixedLong => {
+                "核心标签与对应的互补描述一起导出。缺少任一项时跳过。"
+            }
             Text::Style => "画师、角色及画风标签与画风描述。支持已核对的历史画风记录。",
             Text::Short | Text::Long => "使用独立生成的完整描述。缺失时跳过，不截取原有自然语言。",
             Text::Caption => "导出已有的完整自然语言正文。",

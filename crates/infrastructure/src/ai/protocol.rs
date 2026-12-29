@@ -553,11 +553,16 @@ fn parse_joint_row(row: &Value) -> Option<(i64, JointResult)> {
             let mut data: TrainingAnnotation = serde_json::from_value(value.clone()).ok()?;
             if data.cropped_out.is_some()
                 || !data.expression_sheet.is_empty()
-                || data.instances.iter().any(|i| i.character_tag.is_some() || i.variant_tag.is_some())
+                || data
+                    .instances
+                    .iter()
+                    .any(|i| i.character_tag.is_some() || i.variant_tag.is_some())
             {
                 return None;
             }
-            for tag in data.core_tags.iter_mut()
+            for tag in data
+                .core_tags
+                .iter_mut()
                 .chain(&mut data.style_tags)
                 .chain(data.instances.iter_mut().flat_map(|i| i.tags.iter_mut()))
             {

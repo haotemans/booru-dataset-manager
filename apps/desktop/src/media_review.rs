@@ -2071,6 +2071,9 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let visible = render(&mut app);
+        for tab in training::TABS {
+            assert!(visible.iter().any(|label| label == tab), "{visible:?}");
+        }
         // The label appears once in the legend and once in the painter.
         for id in ["left", "right"] {
             assert_eq!(
@@ -2092,7 +2095,10 @@ mod tests {
             "invalid" | "duplicate" | "ambiguous_a" | "ambiguous_b"
         ) || s.contains("gloves")
             || s.contains("hat_")));
-        for (tab, body) in [(3, "Two versions"), (4, "Two versions of a character wearing hats.")] {
+        for (tab, body) in [
+            (3, "Two versions"),
+            (4, "Two versions of a character wearing hats."),
+        ] {
             app.media_review.tab = tab;
             assert!(render(&mut app).iter().any(|s| s == body));
         }
@@ -2113,6 +2119,16 @@ mod tests {
         assert!(!render(&mut app)
             .iter()
             .any(|s| s == "left" || s == "Two versions"));
+        app.workflows.annotation_details.clear();
+        for (tab, label) in training::TABS.iter().enumerate().skip(3) {
+            app.media_review.tab = tab;
+            let missing = render(&mut app);
+            assert!(missing.iter().any(|s| s == *label));
+            assert!(!missing.iter().any(|s| s == "复制 TXT"));
+            assert!(missing
+                .iter()
+                .any(|s| s.contains('尚') || s.contains('暂') || s.contains("没有")));
+        }
     }
 
     fn sample() -> BdmApp {

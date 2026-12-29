@@ -140,7 +140,8 @@ impl BdmApp {
         let text = bdm_infrastructure::export::full::Text::ALL
             .get(self.action_mode)
             .ok_or("请选择有效的导出文本。")?;
-        if !self.workflows.export_full && self.workflows.export_multires
+        if !self.workflows.export_full
+            && self.workflows.export_multires
             && *text == bdm_infrastructure::export::full::Text::Bbox
         {
             return Err("BBox 坐标对应当前画面，请使用原尺寸或 Full 导出。".into());
@@ -1946,6 +1947,27 @@ mod tests {
     use super::*;
     use bdm_ports::{CollectionRepository, IngestRepository, MediaProvider};
     use md5::{Digest, Md5};
+
+    #[test]
+    fn regular_export_accepts_every_inspector_mode_without_resetting_it() {
+        use bdm_infrastructure::export::full::Text;
+        let mut app = BdmApp::from_preferences(crate::model::Preferences::default(), true, None);
+        app.workflows.export_root = std::env::temp_dir().display().to_string();
+        for text in Text::ALL {
+            app.action_mode = text as usize;
+            for full in [true, false] {
+                app.workflows.export_full = full;
+                let mut job = WorkflowJob::default();
+                app.configure_export(&mut job).unwrap();
+                assert_eq!(job.mode, text.key());
+                assert_eq!(job.export_layout, "flat");
+            }
+            app.workflows.export_multires = true;
+            let mut job = WorkflowJob::default();
+            assert_eq!(app.configure_export(&mut job).is_err(), text == Text::Bbox);
+            app.workflows.export_multires = false;
+        }
+    }
 
     struct PipelineFixture {
         path: PathBuf,

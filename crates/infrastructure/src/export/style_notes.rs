@@ -45,7 +45,10 @@ impl Receipt {
         {
             return None;
         }
-        let path = root.join("backups").join(&self.session).join("additions.json");
+        let path = root
+            .join("backups")
+            .join(&self.session)
+            .join("additions.json");
         let mut bytes = Vec::new();
         const LIMIT: u64 = 32 * 1024 * 1024;
         guard::open(&path)
@@ -53,7 +56,9 @@ impl Receipt {
             .take(LIMIT + 1)
             .read_to_end(&mut bytes)
             .ok()?;
-        if bytes.len() as u64 > LIMIT || format!("{:x}", Sha256::digest(&bytes)) != self.changes_sha256 {
+        if bytes.len() as u64 > LIMIT
+            || format!("{:x}", Sha256::digest(&bytes)) != self.changes_sha256
+        {
             return None;
         }
         let additions: Additions = serde_json::from_slice(&bytes).ok()?;
@@ -67,16 +72,20 @@ pub struct StyleNotes(Arc<BTreeMap<i64, Note>>);
 impl SqliteCatalog {
     /// Only consulted when a style view or export is requested.
     pub fn style_notes(&self) -> &StyleNotes {
-        self.style_notes.get_or_init(|| StyleNotes::load(self).unwrap_or_default())
+        self.style_notes
+            .get_or_init(|| StyleNotes::load(self).unwrap_or_default())
     }
 }
 
 impl StyleNotes {
     fn load(repo: &SqliteCatalog) -> Option<Self> {
         let root = Path::new(repo.connection.path()?).parent()?;
-        let mut query = repo.connection.prepare(
-            "SELECT metadata FROM audit_log WHERE action='style_annotation_append' ORDER BY id",
-        ).ok()?;
+        let mut query = repo
+            .connection
+            .prepare(
+                "SELECT metadata FROM audit_log WHERE action='style_annotation_append' ORDER BY id",
+            )
+            .ok()?;
         let receipts = query.query_map([], |r| r.get::<_, String>(0)).ok()?;
         let mut notes = BTreeMap::new();
         for value in receipts.flatten() {
@@ -110,12 +119,19 @@ impl StyleNotes {
             || !caption.trim_end().ends_with(&note.caption_added)
             || note.caption_added.trim().is_empty()
             || note.caption_added.chars().any(char::is_control)
-            || note.tags_added.iter().any(|t| t.chars().any(char::is_control))
+            || note
+                .tags_added
+                .iter()
+                .any(|t| t.chars().any(char::is_control))
         {
             return None;
         }
         Some(TrainingAnnotation {
-            style_tags: note.tags_added.iter().map(|t| t.replace('_', " ")).collect(),
+            style_tags: note
+                .tags_added
+                .iter()
+                .map(|t| t.replace('_', " "))
+                .collect(),
             style_caption: Some(note.caption_added.clone()),
             ..Default::default()
         })
@@ -129,12 +145,23 @@ impl StyleNotes {
              JOIN text_artifacts c ON c.media_id=m.id AND c.kind='caption' AND c.is_current=1
              WHERE m.id=?1 AND c.state='complete'",
         ).ok()?;
-        query.query_row(params![id], |r| {
-            Ok(self.verified(id, &r.get::<_, String>(0)?, &r.get::<_, String>(1)?, &r.get::<_, String>(2)?))
-        }).ok()?
+        query
+            .query_row(params![id], |r| {
+                Ok(self.verified(
+                    id,
+                    &r.get::<_, String>(0)?,
+                    &r.get::<_, String>(1)?,
+                    &r.get::<_, String>(2)?,
+                ))
+            })
+            .ok()?
     }
 
     pub(super) fn current_ids(&self, repo: &SqliteCatalog) -> Vec<i64> {
-        self.0.keys().copied().filter(|&id| self.current(repo, id).is_some()).collect()
+        self.0
+            .keys()
+            .copied()
+            .filter(|&id| self.current(repo, id).is_some())
+            .collect()
     }
 }

@@ -9,9 +9,15 @@ use bdm_infrastructure::{
 use eframe::egui::{self, RichText};
 
 pub(crate) const TABS: [&str; 9] = [
-    "原始标签", "优化标签", "自然语言",
-    "短描述", "长描述", "互补描述",
-    "画风", "BBox", "美学",
+    "原始标签",
+    "优化标签",
+    "自然语言",
+    "短描述",
+    "长描述",
+    "互补描述",
+    "画风",
+    "BBox",
+    "美学",
 ];
 
 fn prose(ui: &mut egui::Ui, text: &str) {
@@ -23,20 +29,32 @@ fn prose(ui: &mut egui::Ui, text: &str) {
 }
 
 fn copy(ui: &mut egui::Ui, text: &str) {
-    if ui.small_button("复制 TXT").on_hover_text("包含画师和角色前缀").clicked() {
+    if ui
+        .small_button("复制 TXT")
+        .on_hover_text("包含画师和角色前缀")
+        .clicked()
+    {
         ui.output_mut(|o| o.copied_text = text.to_owned());
     }
 }
 
 fn aesthetic(ui: &mut egui::Ui, details: Option<&AnnotationDetails>) {
-    let Some(rating) = details.and_then(|d| d.aesthetics.as_ref()).map(|a| &a.rating).filter(|r| r.valid()) else {
+    let Some(rating) = details
+        .and_then(|d| d.aesthetics.as_ref())
+        .map(|a| &a.rating)
+        .filter(|r| r.valid())
+    else {
         ui.weak("当前图片还没有美学评分。");
         return;
     };
     review_ui::section().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{:.1}", rating.aesthetic_score)).size(24.0).color(ACCENT));
+            ui.label(
+                RichText::new(format!("{:.1}", rating.aesthetic_score))
+                    .size(24.0)
+                    .color(ACCENT),
+            );
             ui.weak("/ 10");
         });
         ui.horizontal_wrapped(|ui| {
@@ -72,7 +90,10 @@ fn regions(
         if can_edit {
             edit = ui.button("编辑人物区域与服装").clicked();
             if !details.locked_instances.is_empty() {
-                ui.weak(format!("人工锁定 · {}", details.locked_instances.join("、")));
+                ui.weak(format!(
+                    "人工锁定 · {}",
+                    details.locked_instances.join("、")
+                ));
             }
         }
         if !data.instances.is_empty() {
@@ -114,7 +135,12 @@ impl BdmApp {
         )
     }
 
-    pub(in crate::media_review) fn training_panel(&mut self, ui: &mut egui::Ui, id: usize, height: f32) {
+    pub(in crate::media_review) fn training_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: usize,
+        height: f32,
+    ) {
         let tab = self.media_review.tab;
         let mode = match tab {
             3 => Text::Short,
@@ -136,14 +162,24 @@ impl BdmApp {
             7 => Text::Bbox,
             _ => Text::Caption,
         };
-        if mode == Text::Style && self.workflows.style_notes.is_none() && !self.demo && !self.is_capture() {
-            self.workflows.style_notes = Some(self.pager_repo().map(|r| r.style_notes().clone()).unwrap_or_default());
+        if mode == Text::Style
+            && self.workflows.style_notes.is_none()
+            && !self.demo
+            && !self.is_capture()
+        {
+            self.workflows.style_notes = Some(
+                self.pager_repo()
+                    .map(|r| r.style_notes().clone())
+                    .unwrap_or_default(),
+            );
         }
         let details = self.current_review_details(id);
         let live = details.and_then(|d| d.training.as_ref());
-        let preview = self.image_editor.visible && self.image_editor.show_preview
+        let preview = self.image_editor.visible
+            && self.image_editor.show_preview
             && (self.image_editor.preview.is_some() || self.image_editor.texture.is_some());
-        let archived = if mode == Text::Style && !preview
+        let archived = if mode == Text::Style
+            && !preview
             && live.is_none_or(|d| d.style_tags.is_empty() && d.style_caption.is_none())
         {
             self.archived_style(id).map(|mut note| {
@@ -155,11 +191,17 @@ impl BdmApp {
         };
         let data = archived.as_ref().or(live);
         let stored = self.ingest.stored.get(&id);
-        let stale = self.workflows.annotation_details.get(&id)
+        let stale = self
+            .workflows
+            .annotation_details
+            .get(&id)
             .is_some_and(|d| d.image_sha256.is_some() && details.is_none());
         let pending = details.is_some_and(|d| !d.review_reasons.is_empty());
         let text = stored.zip(data).and_then(|(m, d)| {
-            if pending || stale || live.is_some_and(|t| t.validate(m, &self.workflows.rules).is_err()) {
+            if pending
+                || stale
+                || live.is_some_and(|t| t.validate(m, &self.workflows.rules).is_err())
+            {
                 return None;
             }
             training_text(mode, m, &self.workflows.rules, d)
@@ -192,8 +234,14 @@ impl BdmApp {
                 }
                 if let Some(txt) = &text {
                     ui.horizontal(|ui| {
-                        ui.weak(if archived.is_some() { "已核对画风记录" } else { mode.label() });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| copy(ui, txt));
+                        ui.weak(if archived.is_some() {
+                            "已核对画风记录"
+                        } else {
+                            mode.label()
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            copy(ui, txt)
+                        });
                     });
                     ui.add_space(6.0);
                     if mode == Text::Bbox {
@@ -239,7 +287,12 @@ impl BdmApp {
                 }
                 if mode == Text::Bbox {
                     if let Some(d) = details {
-                        edit = regions(ui, d, &mut show_boxes, !self.demo && !self.is_capture() && !self.image_editor.visible);
+                        edit = regions(
+                            ui,
+                            d,
+                            &mut show_boxes,
+                            !self.demo && !self.is_capture() && !self.image_editor.visible,
+                        );
                     }
                 }
             });

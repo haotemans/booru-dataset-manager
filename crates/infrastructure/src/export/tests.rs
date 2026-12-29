@@ -882,22 +882,41 @@ fn regular_and_full_text_match_for_every_training_mode() {
         (Text::Long, "A standalone view of a distant valley."),
         (Text::Core, "scenery"),
         (Text::MixedShort, "scenery. Mist gathers."),
-        (Text::MixedLong, "scenery. Mist gathers low along the far slope."),
+        (
+            Text::MixedLong,
+            "scenery. Mist gathers low along the far slope.",
+        ),
         (Text::Style, "lineart. The contours taper."),
-        (Text::Bbox, "scenery. Mist gathers.\n<box>12,23,654,987</box> A hiker faces the valley."),
+        (
+            Text::Bbox,
+            "scenery. Mist gathers.\n<box>12,23,654,987</box> A hiker faces the valley.",
+        ),
     ] {
         let txt = training_text(mode, &media, &rules, &bundle).unwrap();
         assert_eq!(txt, format!("@artist, character, {body}"));
-        assert_eq!(full::overview_for(&f.repo, mode).unwrap().artists[0].eligible, 1);
+        assert_eq!(
+            full::overview_for(&f.repo, mode).unwrap().artists[0].eligible,
+            1
+        );
         let mut export = f.repo.new_workflow("export", vec![media.id]).unwrap();
         export.mode = mode.key().into();
         export.export_layout = "flat".into();
         let folder = root.join(mode.key());
         export.destination = folder.display().to_string();
         export.export_fingerprint = preview(&f.repo, &export).unwrap().fingerprint;
-        run(&mut f.repo, &mut export, &folder, &AtomicBool::new(false), |_| {}).unwrap();
+        run(
+            &mut f.repo,
+            &mut export,
+            &folder,
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
         assert_eq!(export.accepted.len(), 1);
-        assert_eq!(fs::read_to_string(folder.join(format!("media_{}.txt", media.id))).unwrap(), txt);
+        assert_eq!(
+            fs::read_to_string(folder.join(format!("media_{}.txt", media.id))).unwrap(),
+            txt
+        );
     }
 }
 
@@ -912,7 +931,14 @@ fn missing_training_does_not_substitute_a_caption_or_reuse_an_old_file() {
     job.mode = "bbox".into();
     job.export_layout = "multi-resolution".into();
     assert!(preview(&f.repo, &job).is_err());
-    assert!(run(&mut f.repo, &mut job, &root, &AtomicBool::new(false), |_| {}).is_err());
+    assert!(run(
+        &mut f.repo,
+        &mut job,
+        &root,
+        &AtomicBool::new(false),
+        |_| {}
+    )
+    .is_err());
     assert_eq!(fs::read_to_string(&file).unwrap(), "Hand edited");
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
 }
@@ -924,8 +950,12 @@ fn audited_style_additions_require_unchanged_source_and_both_current_texts() {
     let m = f.repo.media_by_id(job.ids[0]).unwrap().unwrap();
     let tags = "scenery, soft_edges";
     let caption = "A landscape. Soft contours dissolve in the mist.";
-    f.repo.write_artifact(&m, "tags", tags, "local-normalization-v1", "needs_review").unwrap();
-    f.repo.write_artifact(&m, "caption", caption, "test", "complete").unwrap();
+    f.repo
+        .write_artifact(&m, "tags", tags, "local-normalization-v1", "needs_review")
+        .unwrap();
+    f.repo
+        .write_artifact(&m, "caption", caption, "test", "complete")
+        .unwrap();
     let session = "style-append-test";
     let path = f.directory.path().join("backups").join(session);
     fs::create_dir_all(&path).unwrap();
@@ -933,26 +963,52 @@ fn audited_style_additions_require_unchanged_source_and_both_current_texts() {
         "media_id":m.id,"image_sha256":m.sha256,
         "new_sha256":{"tags":report::text_hash(tags),"caption":report::text_hash(caption)},
         "tags_added":["soft_edges"],"caption_added":"Soft contours dissolve in the mist."
-    }]}).to_string();
+    }]})
+    .to_string();
     fs::write(path.join("additions.json"), &batch).unwrap();
     let receipt = json!({"session":session,"changes_sha256":report::text_hash(&batch)});
-    f.repo.connection.execute(
-        "INSERT INTO audit_log(action,metadata) VALUES('style_annotation_append',?1)",
-        [receipt.to_string()],
-    ).unwrap();
+    f.repo
+        .connection
+        .execute(
+            "INSERT INTO audit_log(action,metadata) VALUES('style_annotation_append',?1)",
+            [receipt.to_string()],
+        )
+        .unwrap();
     let notes = f.repo.style_notes().clone();
     assert!(notes.verified(m.id, "old-crop", tags, caption).is_none());
-    assert!(notes.verified(m.id, &m.sha256, "different", caption).is_none());
+    assert!(notes
+        .verified(m.id, &m.sha256, "different", caption)
+        .is_none());
     assert!(notes.verified(m.id, &m.sha256, tags, "different").is_none());
-    assert_eq!(full::overview_for(&f.repo, full::Text::Style).unwrap().artists[0].eligible, 1);
+    assert_eq!(
+        full::overview_for(&f.repo, full::Text::Style)
+            .unwrap()
+            .artists[0]
+            .eligible,
+        1
+    );
     job.mode = "style".into();
     job.export_fingerprint = preview(&f.repo, &job).unwrap().fingerprint;
-    run(&mut f.repo, &mut job, &root, &AtomicBool::new(false), |_| {}).unwrap();
+    run(
+        &mut f.repo,
+        &mut job,
+        &root,
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
     let txt = fs::read_to_string(root.join(format!("media_{}.txt", m.id))).unwrap();
-    assert_eq!(txt, "@artist, character, soft edges. Soft contours dissolve in the mist.");
+    assert_eq!(
+        txt,
+        "@artist, character, soft edges. Soft contours dissolve in the mist."
+    );
     fs::write(path.join("additions.json"), format!("{batch} ")).unwrap();
-    let db = SqliteCatalog::connect_existing(&f.directory.path().join("catalog.sqlite3"), true).unwrap();
-    assert!(db.style_notes().verified(m.id, &m.sha256, tags, caption).is_none());
+    let db =
+        SqliteCatalog::connect_existing(&f.directory.path().join("catalog.sqlite3"), true).unwrap();
+    assert!(db
+        .style_notes()
+        .verified(m.id, &m.sha256, tags, caption)
+        .is_none());
 }
 
 #[test]

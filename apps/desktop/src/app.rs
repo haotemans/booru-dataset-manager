@@ -1164,6 +1164,7 @@ impl BdmApp {
                             },
                         );
                         self.open_media(2);
+                        self.media_review.sidebar = true;
                         self.media_review.tab = 2;
                     }
                     32 => {
@@ -1188,6 +1189,7 @@ impl BdmApp {
                     }
                     34 => self.media_review.tab = 2,
                     35 => {
+                        self.media_review.sidebar = false;
                         self.image_editor.visible = true;
                         self.image_editor.tool = crate::image_editor::Tool::Rectangle;
                         self.image_editor.regions =

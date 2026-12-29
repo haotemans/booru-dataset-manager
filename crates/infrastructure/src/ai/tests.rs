@@ -1037,7 +1037,10 @@ fn v4_joint_inference_produces_both_caption_and_space_tags_with_bbox_in_one_call
     assert_eq!(bundle.instances[0].bbox_1000_xyxy, [100, 40, 900, 990]);
     assert!(bundle.short_caption.is_some() && bundle.long_caption.is_some());
     assert!(bundle.short_complement.is_some() && bundle.long_complement.is_some());
-    assert!(requests[0]["messages"][0]["content"].as_str().unwrap().contains("short_complement"));
+    assert!(requests[0]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("short_complement"));
     let review = media_details.aesthetics.as_ref().unwrap();
     let (_, signature) = caption.provenance.split_once(":cache=").unwrap();
     let cached = results::cached(&f.repo, &media, "joint", signature)

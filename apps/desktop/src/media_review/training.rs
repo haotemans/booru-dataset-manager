@@ -1,9 +1,9 @@
 //! Final-image training details. The existing TXT approval is separate.
 pub(super) mod editor;
 mod panel;
-pub(super) use panel::TABS;
 use super::{egui, RichText, ACCENT, INK, MUTED};
 use bdm_infrastructure::ai::{SubjectInstance, TrainingAnnotation};
+pub(super) use panel::TABS;
 
 pub(super) fn subjects(training: &TrainingAnnotation) -> impl Iterator<Item = &SubjectInstance> {
     // Imported records need not have passed the current writer. Malformed
