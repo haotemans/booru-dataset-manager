@@ -118,8 +118,19 @@ pub fn describe(field: Field, value: &Value) -> String {
         return s.to_owned();
     }
     if field == Field::Style {
-        return [value["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
-            value["description"].as_str().unwrap_or_default().to_owned()].join("\n").trim().to_owned();
+        return [
+            value["tags"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
+            value["description"].as_str().unwrap_or_default().to_owned(),
+        ]
+        .join("\n")
+        .trim()
+        .to_owned();
     }
     serde_json::to_string_pretty(value).unwrap_or_default()
 }
@@ -156,21 +167,37 @@ impl Snapshot {
         let (sha, raw, score): (String, Option<String>, Option<f64>) = storage(db.query_row(
             "SELECT json_extract(m.metadata,'$.sha256'),q.provenance,q.aesthetic
              FROM media m LEFT JOIN media_quality q ON q.media_id=m.id WHERE m.id=?1",
-            [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         ))?;
-        let details = raw.as_deref().and_then(|s| serde_json::from_str::<AnnotationDetails>(s).ok()).unwrap_or_default();
+        let details = raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<AnnotationDetails>(s).ok())
+            .unwrap_or_default();
         let t = details.training.clone().unwrap_or_default();
         let mut fields = BTreeMap::from([
             (Field::Tags, Value::Null),
             (Field::Caption, Value::Null),
             (Field::Short, json!(t.short_caption)),
             (Field::Long, json!(t.long_caption)),
-            (Field::Complement, json!([t.short_complement, t.long_complement])),
+            (
+                Field::Complement,
+                json!([t.short_complement, t.long_complement]),
+            ),
             (Field::Core, json!(t.core_tags)),
-            (Field::Style, json!({"tags":t.style_tags,"description":t.style_caption})),
-            (Field::Boxes, json!({"instances":t.instances,"layout":t.expression_sheet,
-                "text":details.text_regions,"visual":details.visual_regions,"special":details.special_elements})),
-            (Field::Aesthetic, json!({"score":score,"review":details.aesthetics})),
+            (
+                Field::Style,
+                json!({"tags":t.style_tags,"description":t.style_caption}),
+            ),
+            (
+                Field::Boxes,
+                json!({"instances":t.instances,"layout":t.expression_sheet,
+                "text":details.text_regions,"visual":details.visual_regions,"special":details.special_elements}),
+            ),
+            (
+                Field::Aesthetic,
+                json!({"score":score,"review":details.aesthetics}),
+            ),
         ]);
         let mut query = storage(db.prepare(
             "SELECT kind,content,state,reviewed,provenance FROM text_artifacts WHERE media_id=?1 AND is_current=1",
@@ -182,15 +209,24 @@ impl Snapshot {
                 "caption" => Field::Caption,
                 _ => continue,
             };
-            fields.insert(key,json!({"content":storage(r.get::<_,String>(1))?,
+            fields.insert(
+                key,
+                json!({"content":storage(r.get::<_,String>(1))?,
                 "state":storage(r.get::<_,String>(2))?, "reviewed":storage(r.get::<_,bool>(3))?,
-                "provenance":storage(r.get::<_,String>(4))?}));
+                "provenance":storage(r.get::<_,String>(4))?}),
+            );
         }
-        Ok(Self {id,sha,fields,details,score})
+        Ok(Self {
+            id,
+            sha,
+            fields,
+            details,
+            score,
+        })
     }
 
     pub(crate) fn record(self, db: &Connection, source: &Source) -> Result<usize> {
-        let new = Self::read(db,self.id)?;
+        let new = Self::read(db, self.id)?;
         if self.sha != new.sha || db.is_autocommit() {
             return Err(IngestError::Integrity);
         }
@@ -203,10 +239,18 @@ impl Snapshot {
             if count == 0 {
                 storage(db.execute_batch(SCHEMA))?;
             }
-            if lock_state(db,self.id,field)?.0 {
-                return Err(super::contract::feedback("annotation_conflict","This field is locked. Leave it unchanged.",None));
+            if lock_state(db, self.id, field)?.0 {
+                return Err(super::contract::feedback(
+                    "annotation_conflict",
+                    "This field is locked. Leave it unchanged.",
+                    None,
+                ));
             }
-            let actor = if source.actor.is_empty() { "本地修改" } else { &source.actor };
+            let actor = if source.actor.is_empty() {
+                "本地修改"
+            } else {
+                &source.actor
+            };
             storage(db.execute("INSERT INTO annotation_versions(media_id,sha,job,actor,automated,field,previous,saved,operation)
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![self.id,self.sha,source.job,actor,source.automated,field.key(),
                 old.to_string(),value.to_string(),source.operation]))?;
@@ -217,23 +261,38 @@ impl Snapshot {
 }
 
 fn lock_state(db: &Connection, id: i64, field: Field) -> Result<(bool, i64)> {
-    Ok(storage(db.query_row(
-        "SELECT locked,revision FROM annotation_locks WHERE media_id=?1 AND field=?2",
-        params![id,field.key()],|r| Ok((r.get(0)?,r.get(1)?))
-    ).optional())?.unwrap_or_default())
+    Ok(storage(
+        db.query_row(
+            "SELECT locked,revision FROM annotation_locks WHERE media_id=?1 AND field=?2",
+            params![id, field.key()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional(),
+    )?
+    .unwrap_or_default())
 }
 
-pub fn set_lock(repo: &mut SqliteCatalog, id: i64, sha: &str, field: Field, locked: bool, revision: i64) -> Result<()> {
-    let tx=storage(repo.connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+pub fn set_lock(
+    repo: &mut SqliteCatalog,
+    id: i64,
+    sha: &str,
+    field: Field,
+    locked: bool,
+    revision: i64,
+) -> Result<()> {
+    let tx = storage(
+        repo.connection
+            .transaction_with_behavior(TransactionBehavior::Immediate),
+    )?;
     storage(tx.execute_batch(SCHEMA))?;
-    super::recycle::require_active(&tx,id)?;
-    if Snapshot::read(&tx,id)?.sha!=sha || lock_state(&tx,id,field)?.1!=revision {
+    super::recycle::require_active(&tx, id)?;
+    if Snapshot::read(&tx, id)?.sha != sha || lock_state(&tx, id, field)?.1 != revision {
         return Err(IngestError::Integrity);
     }
     storage(tx.execute(
         "INSERT INTO annotation_locks VALUES(?1,?2,?3,1) ON CONFLICT(media_id,field)
          DO UPDATE SET locked=excluded.locked,revision=revision+1 WHERE locked!=excluded.locked",
-        params![id,field.key(),locked]
+        params![id, field.key(), locked],
     ))?;
     storage(tx.commit())
 }
@@ -257,18 +316,34 @@ fn versions(db: &Connection, filter: &str, id: i64) -> Result<Vec<Version>> {
     if !installed(db)? {
         return Ok(Vec::new());
     }
-    let mut q=storage(db.prepare(&format!("SELECT seq,media_id,sha,job,actor,automated,field,previous,saved,operation,at
-         FROM annotation_versions WHERE {filter}=?1 ORDER BY seq DESC")))?;
-    let mut rows=storage(q.query([id]))?;
+    let mut q = storage(db.prepare(&format!(
+        "SELECT seq,media_id,sha,job,actor,automated,field,previous,saved,operation,at
+         FROM annotation_versions WHERE {filter}=?1 ORDER BY seq DESC"
+    )))?;
+    let mut rows = storage(q.query([id]))?;
     let mut result = Vec::new();
-    while let Some(r)=storage(rows.next())?{
-        let key=storage(r.get::<_,String>(6))?;
-        let field=FIELDS.iter().find(|f|f.key()==key).copied().ok_or(IngestError::Integrity)?;
-        let parse = |i:usize| -> Result<Value> { storage(serde_json::from_str(&storage(r.get::<_,String>(i))?)) };
+    while let Some(r) = storage(rows.next())? {
+        let key = storage(r.get::<_, String>(6))?;
+        let field = FIELDS
+            .iter()
+            .find(|f| f.key() == key)
+            .copied()
+            .ok_or(IngestError::Integrity)?;
+        let parse = |i: usize| -> Result<Value> {
+            storage(serde_json::from_str(&storage(r.get::<_, String>(i))?))
+        };
         result.push(Version {
-            seq:storage(r.get(0))?,media:storage(r.get(1))?,sha:storage(r.get(2))?,
-            job:storage(r.get(3))?,actor:storage(r.get(4))?,automated:storage(r.get(5))?,field,
-            before:parse(7)?,saved:parse(8)?,operation:storage(r.get(9))?,at:storage(r.get(10))?,
+            seq: storage(r.get(0))?,
+            media: storage(r.get(1))?,
+            sha: storage(r.get(2))?,
+            job: storage(r.get(3))?,
+            actor: storage(r.get(4))?,
+            automated: storage(r.get(5))?,
+            field,
+            before: parse(7)?,
+            saved: parse(8)?,
+            operation: storage(r.get(9))?,
+            at: storage(r.get(10))?,
         });
     }
     Ok(result)
@@ -278,18 +353,23 @@ pub struct Timeline {
     pub changes: Vec<Version>,
     pub sha: String,
     pub current: BTreeMap<Field, Value>,
-    pub locks: BTreeMap<Field, (bool,i64)>,
+    pub locks: BTreeMap<Field, (bool, i64)>,
 }
 
-pub fn timeline(repo: &SqliteCatalog,id:i64) -> Result<Timeline> {
-    let tx=storage(repo.connection.unchecked_transaction())?;
-    let changes=versions(&tx,"media_id",id)?;
-    let snapshot=Snapshot::read(&tx,id)?;
-    let mut locks=BTreeMap::new();
+pub fn timeline(repo: &SqliteCatalog, id: i64) -> Result<Timeline> {
+    let tx = storage(repo.connection.unchecked_transaction())?;
+    let changes = versions(&tx, "media_id", id)?;
+    let snapshot = Snapshot::read(&tx, id)?;
+    let mut locks = BTreeMap::new();
     if installed(&tx)? {
         for field in FIELDS {
-            locks.insert(field,lock_state(&tx,id,field)?);
+            locks.insert(field, lock_state(&tx, id, field)?);
         }
     }
-    Ok(Timeline { changes,sha:snapshot.sha,current:snapshot.fields,locks })
+    Ok(Timeline {
+        changes,
+        sha: snapshot.sha,
+        current: snapshot.fields,
+        locks,
+    })
 }

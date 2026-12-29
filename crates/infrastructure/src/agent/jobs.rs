@@ -1419,7 +1419,11 @@ fn work(
         params![id, request, fingerprint, proof],
     ))?;
     let human = human_turn(&tx, job_id)?;
-    let actor: String = storage(tx.query_row("SELECT coalesce(owner,'Agent') FROM agent_work WHERE id=?1",[id],|r|r.get(0)))?;
+    let actor: String = storage(tx.query_row(
+        "SELECT coalesce(owner,'Agent') FROM agent_work WHERE id=?1",
+        [id],
+        |r| r.get(0),
+    ))?;
     storage(tx.commit())?;
     let previous_source = std::mem::replace(
         &mut repo.annotation_source,

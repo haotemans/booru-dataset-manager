@@ -263,7 +263,10 @@ impl Guard {
                 params![caption, tags, json],
             ))?;
         }
-        before.record(&tx, &crate::agent::history::Source::job(job.id, "BDM 标注", true))?;
+        before.record(
+            &tx,
+            &crate::agent::history::Source::job(job.id, "BDM 标注", true),
+        )?;
         storage(tx.commit())?;
         for (temp, path) in staged {
             storage(temp.persist(path))?;
