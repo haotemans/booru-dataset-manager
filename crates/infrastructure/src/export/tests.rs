@@ -866,9 +866,8 @@ fn full_descriptions_count_only_current_text_and_preserve_identities_and_whole_b
              INSERT INTO collection_media SELECT 100,id FROM media;",
         )
         .unwrap();
-    let eligible = |repo: &SqliteCatalog, kind| {
-        full::overview_for(repo, kind).unwrap().artists[0].eligible
-    };
+    let eligible =
+        |repo: &SqliteCatalog, kind| full::overview_for(repo, kind).unwrap().artists[0].eligible;
     let text = |repo: &SqliteCatalog, kind: Text| {
         report::requested_text(repo, &media, kind.key(), &rules)
             .unwrap()

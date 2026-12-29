@@ -75,7 +75,10 @@ impl Entry {
             prior["sha256"].as_str()
         };
         if matches
-            && prior["text_kind"].as_str().and_then(full::Text::from_key).is_some()
+            && prior["text_kind"]
+                .as_str()
+                .and_then(full::Text::from_key)
+                .is_some()
             && source != self.source_sha256.as_deref()
             && self.requested_sha256.as_ref() != Some(&hash)
         {

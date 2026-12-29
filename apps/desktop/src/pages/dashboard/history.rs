@@ -108,9 +108,9 @@ impl BdmApp {
         let r = &rounds[*number];
         self.surface.round = Some(r.job);
         let mode = full::Text::from_key(&r.mode)
-                    .map(full::Text::label)
-                    .unwrap_or("未知文本");
-                let job = r.job;
+            .map(full::Text::label)
+            .unwrap_or("未知文本");
+        let job = r.job;
         let versions = r.versions.clone();
         let names: Vec<_> = found.iter().map(|&i| (i, r.artists[i].clone())).collect();
         let ids: Vec<_> = found

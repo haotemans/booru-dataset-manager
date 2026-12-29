@@ -285,10 +285,14 @@ impl BdmApp {
             if self.library.is_query(c.id) {
                 continue;
             }
-            let scope = self.library.gallery_scope(Page::Artist, &BTreeSet::from([c.id]));
+            let scope = self
+                .library
+                .gallery_scope(Page::Artist, &BTreeSet::from([c.id]));
             let mut ids = scope.iter().filter_map(|key| data.links.get(key)).flatten();
             if ids.clone().any(|id| changed.contains(id))
-                && ids.clone().any(|id| data.get(*id).is_some_and(|p| p.review == KEPT))
+                && ids
+                    .clone()
+                    .any(|id| data.get(*id).is_some_and(|p| p.review == KEPT))
                 && ids.all(|id| data.get(*id).is_some_and(|p| p.review != PENDING))
             {
                 ready.insert(c.id);
@@ -301,7 +305,10 @@ impl BdmApp {
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            ui.strong(format!("{} 位画师已审完", self.surface.finished_review.len()));
+            ui.strong(format!(
+                "{} 位画师已审完",
+                self.surface.finished_review.len()
+            ));
             if ui
                 .button("完成审核")
                 .on_hover_text("保存本轮结果，为已审完的画师自动聚类。待删除清单单独确认。")
