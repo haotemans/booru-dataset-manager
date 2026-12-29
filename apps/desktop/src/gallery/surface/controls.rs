@@ -329,16 +329,16 @@ impl BdmApp {
                     if tool_icon(ui, "search", "搜索当前图库", false).clicked() {
                         self.surface.search_open = true;
                     }
-                    if filters > 0 && ui.available_width() > 98. {
-                        if ui
+                    if filters > 0
+                        && ui.available_width() > 98.
+                        && ui
                             .link(format!("匹配 {total} 张"))
                             .on_hover_text("清除附加筛选")
                             .clicked()
-                        {
-                            self.surface.extra = Extra::default();
-                            self.source_filter = 0;
-                            self.minimum_only = false;
-                        }
+                    {
+                        self.surface.extra = Extra::default();
+                        self.source_filter = 0;
+                        self.minimum_only = false;
                     }
                 }
             });

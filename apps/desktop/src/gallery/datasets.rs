@@ -601,7 +601,7 @@ impl BdmApp {
         }
         if let Some(mut panel) = self.dataset_panel.take() {
             if self.catalog.path.as_ref() == Some(&panel.scope.catalog)
-                && panel.scope.library == std::path::PathBuf::from(&self.prefs.root)
+                && panel.scope.library == std::path::Path::new(&self.prefs.root)
                 && !self.demo
                 && !self.is_capture()
             {
