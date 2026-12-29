@@ -223,7 +223,7 @@ mod tests {
             "vision_context":{"stage":work["stage"],"routes":{"screening":{"prompt_version":"v1"}}},
             "display_preview":{"byte_length":1}
         });
-        let prepare = |h| s.prepare_vision_attempt(&work, h, 1, 2, &[]).unwrap();
+        let prepare = |h: &serde_json::Value| s.prepare_vision_attempt(&work, h, 1, 2, &[]).unwrap();
         assert_eq!(prepare(&header), Dispatch::NoQuote);
         header["max_cost_microusd"] = json!(101);
         assert_eq!(prepare(&header), Dispatch::CostLimit);
