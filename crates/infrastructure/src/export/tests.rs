@@ -856,16 +856,10 @@ fn incremental_index_replaces_changed_extensions_and_preserves_other_layouts() {
 #[test]
 fn full_descriptions_count_only_current_text_and_preserve_identities_and_whole_boxes() {
     use full::Text;
-    let (mut f, job, _) = export_fixture();
+    let (f, job, _) = export_fixture();
     let media = f.repo.media_by_id(job.ids[0]).unwrap().unwrap();
     let rules = f.repo.tag_rules().unwrap();
-    f.repo
-        .connection
-        .execute_batch(
-            "INSERT INTO collections(id,category,tag) VALUES(100,1,'artist');
-             INSERT INTO collection_media SELECT 100,id FROM media;",
-        )
-        .unwrap();
+    // The importer already associated the source artist with this character import.
     let eligible =
         |repo: &SqliteCatalog, kind| full::overview_for(repo, kind).unwrap().artists[0].eligible;
     let text = |repo: &SqliteCatalog, kind: Text| {

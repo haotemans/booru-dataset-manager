@@ -315,6 +315,9 @@ impl BdmApp {
                 .clicked()
             {
                 for id in self.surface.finished_review.clone() {
+                    if self.timelines.paused.contains(&id) {
+                        continue;
+                    }
                     if let Err(e) = self.timeline_queue(id) {
                         self.notify(ui.ctx(), &e);
                         return;

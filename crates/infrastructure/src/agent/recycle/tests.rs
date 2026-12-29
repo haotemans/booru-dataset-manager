@@ -578,6 +578,70 @@ fn review_purge_restores_no_deleted_download_and_blocks_only_committed_sources()
 }
 
 #[test]
+fn reopened_download_skips_a_deleted_page_without_fetching_it_and_imports_the_next() {
+    use bdm_domain::ingest::SourcePost;
+    use bdm_ports::{IngestError, MediaProvider};
+    use md5::{Digest, Md5};
+
+    struct Pages(crate::workflow_tests::Provider);
+    impl MediaProvider for Pages {
+        fn posts(&self, tag: &str, before: Option<i64>) -> Result<Vec<SourcePost>, IngestError> {
+            let mut page = self.0.posts(tag, before)?;
+            page.truncate(1);
+            Ok(page)
+        }
+
+        fn download(
+            &self,
+            post: &SourcePost,
+            path: &std::path::Path,
+            cancel: &AtomicBool,
+        ) -> Result<(), IngestError> {
+            assert_eq!(post.id, 99);
+            self.0.download(post, path, cancel)
+        }
+    }
+
+    let (mut f, settings, media) = fixture();
+    let writer = service(&f, true);
+    f.repo
+        .review_from_desktop(media.id, &media.sha256, media.keep, false, false)
+        .unwrap();
+    let scope = [(media.id, media.sha256)];
+    let plan = writer.desktop_purge_reviewed(&scope, None).unwrap();
+    writer
+        .desktop_purge_reviewed(&scope, plan.metadata["plan_sha256"].as_str())
+        .unwrap();
+    drop(writer);
+    drop(f.repo);
+    let database = f.directory.path().join("catalog.sqlite3");
+    let mut repo = crate::catalog::SqliteCatalog::open(&database).unwrap();
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(800, 800)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    f.provider.bytes = bytes.into_inner();
+    f.provider.calls.set(0);
+    let mut next = f.post;
+    next.id = 99;
+    next.md5 = format!("{:x}", Md5::digest(&f.provider.bytes));
+    next.file_size = f.provider.bytes.len() as u64;
+    f.provider.posts.push(next);
+    let pages = Pages(f.provider);
+    let mut job = repo
+        .new_job(f.collection, "character".into(), settings.library_root, 800)
+        .unwrap();
+    let cancel = AtomicBool::new(false);
+    bdm_application::ingest::run(&pages, &mut repo, &mut job, &cancel, |_| {}).unwrap();
+    assert_eq!(pages.0.calls.get(), 1);
+    assert_eq!(job.progress.examined, 2);
+    assert_eq!(job.progress.previously_deleted, 1);
+    assert_eq!(job.progress.imported, 1);
+    assert!(job.failed_posts.is_empty());
+    assert_eq!(repo.list_media().unwrap()[0].post.id, 99);
+}
+
+#[test]
 fn desktop_purge_from_bin_skips_stale_item_and_removes_only_confirmed_files() {
     let (f, _, m) = fixture();
     let writer = service(&f, true);

@@ -1046,11 +1046,21 @@ fn recorded_review_uses_one_text_confirmation_and_cancel_preserves_the_mark() {
     recycle_click(&mut f, "取消永久删除");
     assert!(f.media.path.exists());
     assert!(f.app.pending_deletion.contains(&id));
-    f.app.review_gallery_selection();
+    // Outside the current review there is another persisted rejection.
+    let other = import_sibling(&mut f, 100, 90);
+    f.repo
+        .review_from_desktop(other.id, &other.sha256, other.keep, false, false)
+        .unwrap();
+    f.tick();
+    assert!(f.app.pending_deletion.contains(&(other.id as usize)));
+    f.app.review_order = vec![id];
+    f.app.open_deletion_review(Some(id));
     recycle_settle(&mut f);
     recycle_click(&mut f, "确认永久删除 · 1 张");
     recycle_click(&mut f, "完成");
     assert!(!f.media.path.exists());
+    assert!(other.path.exists());
+    assert!(f.app.pending_deletion.contains(&(other.id as usize)));
     assert!(f.repo.recycled_media_ids().unwrap().is_empty());
 }
 
@@ -1141,6 +1151,9 @@ fn approved_images_are_counted_apart_and_never_moved_by_the_batch() {
     // A gallery rejection only proposes. It never overrules an approval.
     f.app.reject_media(id);
     f.app.reject_media(other.id as usize);
+    // Both proposals belong to this review. New imports are not automatically
+    // added to the frozen review order.
+    f.app.review_order = vec![id, other.id as usize];
     f.app.open_deletion_review(Some(id));
     recycle_settle(&mut f);
     assert!(recycle_frame(&mut f, vec![], "另有 1 张已通过，未改动。").is_some());
