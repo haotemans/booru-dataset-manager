@@ -44,6 +44,11 @@ CREATE TABLE IF NOT EXISTS agent_vision_attempts(
  preview_bytes INTEGER NOT NULL, preparation_ms INTEGER NOT NULL, ready_wait_ms INTEGER NOT NULL,
  started_at INTEGER NOT NULL, state TEXT NOT NULL, outcome TEXT,
  UNIQUE(job_id,work_id,stage,generation));
+CREATE TABLE IF NOT EXISTS agent_vision_limits(
+ job_id INTEGER PRIMARY KEY REFERENCES agent_jobs(id), revision INTEGER NOT NULL,
+ calls INTEGER CHECK(calls>=0), microusd INTEGER CHECK(microusd>=0));
+CREATE TABLE IF NOT EXISTS agent_vision_reservations(
+ request_id TEXT PRIMARY KEY REFERENCES agent_vision_attempts(request_id), microusd INTEGER NOT NULL CHECK(microusd>=0));
 CREATE TABLE IF NOT EXISTS agent_claims(request_id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,response TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS desktop_edit_guard(media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,owner TEXT NOT NULL,expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS agent_handoffs(job_id INTEGER PRIMARY KEY REFERENCES agent_jobs(id), human INTEGER NOT NULL CHECK(human IN (0,1)));
@@ -1188,6 +1193,7 @@ fn work(
         || expires <= at
         || busy != 0
         || job_state != "running"
+        || handoff::target(&repo.connection, job_id)?.is_some()
     {
         return Err(error(
             "lease_lost",
@@ -1390,7 +1396,8 @@ fn work(
     let claimed = storage(tx.execute(
         "UPDATE agent_work SET busy=1,expires=?4
          WHERE id=?1 AND lease=?2 AND generation=?3 AND busy=0 AND expires>?5
-         AND stage=?6 AND sha=?7 AND viewed=?7 AND preview IS ?8",
+         AND stage=?6 AND sha=?7 AND viewed=?7 AND preview IS ?8
+         AND NOT EXISTS(SELECT 1 FROM agent_handoff_wait h WHERE h.job_id=agent_work.job_id)",
         params![id, token, generation, at + 300, at, stage, sha, preview],
     ))?;
     if claimed != 1 {

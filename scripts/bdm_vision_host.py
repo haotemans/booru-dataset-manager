@@ -42,7 +42,8 @@ def _absolute(path):
 
 
 def run(*, bdm, catalog, project_root, library_root, job_id, run_id, model,
-        max_calls, approve, infer, timeout_seconds=120, joint_finish=False):
+        max_calls, approve, infer, timeout_seconds=120, joint_finish=False,
+        max_cost_microusd=None):
     """Run one narrowly scoped serial batch in the user's trusted host.
 
     approve(scope) must present this exact batch and require fresh approval.
@@ -50,9 +51,13 @@ def run(*, bdm, catalog, project_root, library_root, job_id, run_id, model,
     inspect the given current image and return the actual protocol response
     including request ID and inspected SHA. The host retains its own credentials
     and must implement its own cancellation, provider timeout and deduplication.
+    max_cost_microusd is a per-call upper bound the host must enforce,
+    including a joint response. Omit it if the host cannot guarantee a cap.
     Exceptions abort the session without automatic retry.
     """
     if (type(job_id) is not int or job_id < 1 or type(max_calls) is not int
+            or (max_cost_microusd is not None and (
+                type(max_cost_microusd) is not int or not 0 <= max_cost_microusd <= 4294967295))
             or not 1 <= max_calls <= 10000 or type(timeout_seconds) is not int
             or not 1 <= timeout_seconds <= 300 or type(joint_finish) is not bool
             or not isinstance(run_id, str) or not isinstance(model, str)
@@ -80,10 +85,12 @@ def run(*, bdm, catalog, project_root, library_root, job_id, run_id, model,
     status = json.loads(probe.stdout)
     if (status.get("job_id") != job_id or status.get("state") != "running"
             or status.get("handoff") != "agent"
+            or status.get("handoff_pending") is not None
             or status["plan"]["mode"] not in ("curate", "annotate")):
         raise ValueError("A running Agent-owned visual job is required")
     confirm_identity()
     scope = dict(job_id=job_id, run_id=run_id, catalog=str(db), model=model,
+                 max_cost_microusd=max_cost_microusd,
                  max_calls=max_calls, joint_finish=joint_finish, cost=None,
                  purpose=status["plan"]["mode"], outputs=status["plan"]["outputs"],
                  overwrite=status["plan"]["overwrite"], effects=status["plan"]["effects"],
@@ -108,8 +115,10 @@ def run(*, bdm, catalog, project_root, library_root, job_id, run_id, model,
                 if (policy["event"] != "policy" or policy["schema"] != "bdm-vision-host-v1"
                         or policy["prefix_sha256"] != prefix):
                     raise RuntimeError("Unexpected policy")
-                _send(child.stdin, dict(prefix_sha256=prefix, available_models=[model],
-                                        joint_finish=joint_finish))
+                hello = dict(prefix_sha256=prefix, available_models=[model], joint_finish=joint_finish)
+                if max_cost_microusd is not None:
+                    hello["max_cost_microusd_by_model"] = {model: max_cost_microusd}
+                _send(child.stdin, hello)
                 seen = set()
                 while True:
                     header = _read(child.stdout)
@@ -120,6 +129,7 @@ def run(*, bdm, catalog, project_root, library_root, job_id, run_id, model,
                     if header["event"] == "receipt":
                         continue
                     if (header["event"] != "infer" or header["job_id"] != job_id
+                            or header.get("max_cost_microusd") != max_cost_microusd
                             or header["model"] != model or len(seen) >= max_calls
                             or header["request_id"] in seen
                             or header["vision_context"]["prefix_sha256"] != prefix

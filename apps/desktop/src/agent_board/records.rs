@@ -41,6 +41,8 @@ pub(super) struct Records {
     pub(super) preview: bool,
     following: Option<usize>,
     pub(super) fees: bool,
+    pub(super) editor: Option<super::limits::Editor>,
+    pub(super) cancel: bool,
     pub(super) search: String,
     pub(super) pending_only: bool,
     expanded: Option<usize>,
@@ -98,7 +100,9 @@ impl Records {
         let current = self.following;
         self.following = items
             .iter()
-            .filter(|i| (i.active || i.writing) && !i.review() && i.stage != "completed" && visible(i))
+            .filter(|i| {
+                (i.active || i.writing) && !i.review() && i.stage != "completed" && visible(i)
+            })
             .min_by_key(|item| {
                 let rank = self.recent.get(&item.id).copied().unwrap_or_default();
                 (current != Some(item.id), std::cmp::Reverse(rank))
@@ -188,10 +192,17 @@ impl Records {
                     ui.push_id(id, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             let arrow = if selected { "▾" } else { "›" };
-                            if ui.selectable_label(selected, arrow).on_hover_text("查看处理摘要").clicked() {
+                            if ui
+                                .selectable_label(selected, arrow)
+                                .on_hover_text("查看处理摘要")
+                                .clicked()
+                            {
                                 self.expanded = (!selected).then_some(id);
                             }
-                            if ui.selectable_label(preview == Some(id), format!("#{id}")).clicked() {
+                            if ui
+                                .selectable_label(preview == Some(id), format!("#{id}"))
+                                .clicked()
+                            {
                                 if self.preview && !item.changed && app.can_display(id) {
                                     self.locked = Some(id);
                                 } else {
@@ -285,7 +296,16 @@ mod tests {
         assert_eq!(state.follow(&app, &images), None);
         images[0].active = true;
         assert_eq!(state.follow(&app, &images), Some(0));
-        let old = [Item { active: true, ..Default::default() }, Item { id: 1, ..Default::default() }];
+        let old = [
+            Item {
+                active: true,
+                ..Default::default()
+            },
+            Item {
+                id: 1,
+                ..Default::default()
+            },
+        ];
         images[1].active = true;
         state.observe(&old, &images);
         state.observe(&images, &images);

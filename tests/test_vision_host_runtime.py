@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -46,6 +47,34 @@ class HostRuntime(unittest.TestCase):
                                 capture_output=True, timeout=30, check=True,
                                 input=json.dumps(payload).encode())
         return json.loads(result.stdout)
+
+    def test_amount_and_calls_are_reserved_before_any_preview(self):
+        with sqlite3.connect(self.config["catalog"]) as db:
+            db.execute("INSERT INTO agent_vision_limits VALUES(?,1,2,100)",
+                       (self.config["job_id"],))
+        db.close()
+        for n, quote, expected in [(0, None, "job_cost_unverifiable"),
+                                   (1, 101, "job_cost_limit")]:
+            config = dict(self.config, run_id=f"attempt-{n}", max_cost_microusd=quote)
+            summary = host.run(**config, approve=lambda scope: True,
+                               infer=lambda *_: self.fail("overspend"))
+            self.assertEqual(summary["reason"], expected)
+            self.assertEqual(summary["dispatched"], 0)
+
+        def infer(policy, frame, image):
+            self.assertEqual(frame["max_cost_microusd"], 100)
+            return dict(request_id=frame["request_id"], model="fixture-host",
+                        model_version="synthetic", cost_microusd=38,
+                        inspected_preview_sha256=hashlib.sha256(image).hexdigest(),
+                        payload=dict(decision="keep", style="flat", retained_elements=[],
+                                     reason="test fixture"),
+                        annotation=dict(caption="A solid square with a flat fill.", reason="test"))
+
+        summary = host.run(**self.config, max_cost_microusd=100,
+                           approve=lambda scope: scope["max_cost_microusd"] == 100, infer=infer)
+        self.assertEqual(summary["completed_items"], 1)
+        usage = self.cli("job_status", dict(job_id=self.config["job_id"], include_usage=True))["host_usage"]
+        self.assertEqual(usage["dispatches"]["metrics"]["cost_microusd"], 38)
 
     def test_denial_does_not_claim_then_authorized_joint_step_records_once(self):
         def infer(policy, frame, image):

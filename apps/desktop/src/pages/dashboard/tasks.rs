@@ -163,13 +163,23 @@ impl BdmApp {
             let t = agent_tab(row);
             if t < 2 {
                 counts[t] += 1;
-                rows.push((t, task_name(row), row.batch.state.clone(), Some(row.batch.key)));
+                rows.push((
+                    t,
+                    task_name(row),
+                    row.batch.state.clone(),
+                    Some(row.batch.key),
+                ));
             }
         }
         for (_, name, state) in self.style_jobs() {
             if tab(state) != 2 {
                 counts[tab(state)] += 1;
-                rows.push((tab(state), format!("画风聚类 · {name}"), state.to_owned(), None));
+                rows.push((
+                    tab(state),
+                    format!("画风聚类 · {name}"),
+                    state.to_owned(),
+                    None,
+                ));
             }
         }
         for j in self
@@ -179,7 +189,12 @@ impl BdmApp {
             .filter(|j| !j.dismissed && tab(&j.state) != 2 && !index.has_download(j.id))
         {
             counts[tab(&j.state)] += 1;
-            rows.push((tab(&j.state), format!("下载 · {}", j.tag), j.state.clone(), None));
+            rows.push((
+                tab(&j.state),
+                format!("下载 · {}", j.tag),
+                j.state.clone(),
+                None,
+            ));
         }
         for j in self
             .workflows
@@ -202,7 +217,12 @@ impl BdmApp {
         let pairs = self.pending_similarity_pairs().len();
         if pairs > 0 {
             counts[1] += 1;
-            rows.push((1, format!("去重 · {pairs} 组"), "awaiting_approval".into(), None));
+            rows.push((
+                1,
+                format!("去重 · {pairs} 组"),
+                "awaiting_approval".into(),
+                None,
+            ));
         }
         ui.horizontal(|ui| {
             headline(ui, "任务");

@@ -16,6 +16,7 @@ use std::{
 
 mod center;
 mod gallery_handoff;
+mod limits;
 mod recipe;
 mod records;
 pub(crate) mod subscriptions;
@@ -23,7 +24,6 @@ pub(crate) mod subscriptions;
 pub(crate) use center::{task_name, TaskIndex};
 
 const PAGE_SIZE: usize = 24;
-
 
 type BoardRead = Result<(Snapshot, Option<recipe::CatalogBinding>), String>;
 
@@ -414,7 +414,6 @@ impl Board {
 }
 
 impl BdmApp {
-
     pub(crate) fn capture_board(&mut self) {
         let items = (0..24)
             .map(|id| {
@@ -588,6 +587,7 @@ impl BdmApp {
         }
         ui.add_space(6.0);
         let mut action = None;
+        let mut budget_update = None;
         let mut manual_open = None;
         let mut selection = board.pinned;
         if let Some(status) = &board.manual_status {
@@ -647,19 +647,6 @@ impl BdmApp {
                     ).on_hover_text("直接查看这批图片和 Agent 给出的原因").clicked() {
                         self.open_agent_questions(items);
                     }
-                    if batch.budget > 0 || batch.billing.attempts > 0 || batch.unconfirmed.is_some() {
-                        let budget = if batch.budget > 0 {
-                            format!("Google 余 {} 次",batch.budget.saturating_sub(batch.uploads))
-                        } else {
-                            format!("视觉调用 {} 次",batch.billing.attempts)
-                        };
-                        ui.toggle_value(&mut board.records.fees,budget).on_hover_text("查看本批调用与费用记录");
-                    }
-                    if let Some(job) = curation_job(batch) {
-                        if ui.button(format!("任务 #{job}")).on_hover_text("复制审图任务 ID，用于批次导出").clicked() {
-                            ui.ctx().copy_text(job.to_string());
-                        }
-                    }
                     if ui.button("复制接手").on_hover_text("复制接手指令，粘贴给 Agent 接着当前进度处理").clicked(){
                         let scope=if batch.key>0{format!("download_id={}",batch.key)}else{format!("job_id={}",-batch.key)};
                         ui.ctx().copy_text(format!("接手 BDM {scope}，先查状态，沿用原任务和预算继续。不要重复下载或重试未确认的付费请求，遇到暂停或待复核项先告诉我。"));
@@ -700,7 +687,40 @@ impl BdmApp {
                             action=Some((batch.job,batch.key,verb));
                         }
                     }
+                    ui.menu_button("⋯", |ui| {
+                        if limits::can_limit(batch) || batch.budget > 0 || batch.billing.attempts > 0 || batch.unconfirmed.is_some() {
+                            if ui.selectable_label(board.records.fees,"费用与限额").clicked() {
+                                board.records.fees = !board.records.fees;
+                                board.records.editor = None;
+                                ui.close_menu();
+                            }
+                        }
+                        if let Some(job) = batch.job {
+                            if ui.button(format!("复制任务编号  #{job}")).clicked() {
+                                ui.ctx().copy_text(job.to_string());
+                                ui.close_menu();
+                            }
+                            if live && board.error.is_none() && board.manual.is_none()
+                                && matches!(batch.state.as_str(),"queued"|"running"|"paused")
+                                && ui.button("取消任务").clicked() {
+                                board.records.cancel = true;
+                                ui.close_menu();
+                            }
+                        }
+                    });
                 });
+                if board.records.cancel {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(AMBER, format!("取消 {} 的剩余任务？已完成的结果和记录会保留。", name(batch)));
+                        if ui.button("保留任务").clicked() {
+                            board.records.cancel=false;
+                        }
+                        if ui.add_enabled(live && board.manual.is_none() && batch.job.is_some(), egui::Button::new("确认取消")).clicked() {
+                            action=Some((batch.job,batch.key,"cancel"));
+                            board.records.cancel=false;
+                        }
+                    });
+                }
                 if !items.is_empty(){
                     let total=items.len();
                     let n=if batch.phase=="screen" {checked}else{done+review};
@@ -726,6 +746,9 @@ impl BdmApp {
                 if let Some(message)=&batch.problem{ui.colored_label(DANGER,message);}
                 if board.records.fees {
                     records::billing(ui,batch,cached);
+                    if let Some(next) = limits::show(ui,batch,&mut board.records.editor,live && board.error.is_none()) {
+                        budget_update = batch.job.map(|job| (batch.key,job,next));
+                    }
                 }
                 if !batch.billing.uncertain.is_empty() {
                     let count=batch.billing.uncertain.len();
@@ -884,6 +907,25 @@ impl BdmApp {
                 }
             });
         }
+        if let Some((key, job, next)) = budget_update {
+            let updated = self.catalog.path.as_deref()
+                .filter(|_| selection == board.pinned && board.data.selected == Some(key))
+                .filter(|path| board.bound_to(Some(path)))
+                .and_then(|path| {
+                    let mut repo = SqliteCatalog::connect_existing(path, false).ok()?;
+                    if !board.bound_to(Some(path)) {
+                        return None;
+                    }
+                    bdm_infrastructure::agent::budget::save(&mut repo, job, next).ok()
+                });
+            if updated == Some(true) {
+                self.notify(ui.ctx(), "本批调用限额已更新。");
+                board.control_error = None;
+            } else {
+                board.control_error = Some("未改动限额，请刷新后核对批次与额度。".into());
+            }
+            refresh = true;
+        }
         if (manual_open.is_some() || action.is_some())
             && (selection != board.pinned || !board.bound_to(self.catalog.path.as_deref()))
         {
@@ -945,7 +987,14 @@ impl BdmApp {
                     }
                 } else {
                     board.data.human_turn = human;
-                    self.notify(ui.ctx(), if human { "已交给你，进度已保留。" } else { "已交给 Agent，进度已保留。" });
+                    self.notify(
+                        ui.ctx(),
+                        if human {
+                            "已交给你，进度已保留。"
+                        } else {
+                            "已交给 Agent，进度已保留。"
+                        },
+                    );
                 }
                 board.manual_status = None;
             }

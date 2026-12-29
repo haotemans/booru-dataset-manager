@@ -1,4 +1,5 @@
 //! Read-only projection for the desktop. Never expose lease tokens, credentials or raw requests.
+use super::budget::{read as billing, Billing};
 use super::jobs;
 use crate::ingest::storage;
 use bdm_ports::IngestError;
@@ -33,14 +34,6 @@ pub struct Batch {
     pub handoff_pending: Option<bool>,
 }
 
-#[derive(Clone, Default)]
-pub struct Billing {
-    pub attempts: usize,
-    pub reported: usize,
-    pub microusd: u64,
-    pub in_flight: usize,
-    pub uncertain: std::collections::BTreeSet<usize>,
-}
 
 #[derive(Clone, Default)]
 pub struct TaskSummary {
@@ -191,7 +184,9 @@ fn batches(
                 minimum: r.get(10)?,
                 problem: r.get(11)?,
                 billing: Billing::default(),
-                handoff_pending: r.get::<_, Option<i64>>(3)?.and_then(|id| pending.get(&id).copied()),
+                handoff_pending: r
+                    .get::<_, Option<i64>>(3)?
+                    .and_then(|id| pending.get(&id).copied()),
             })
         })
         .and_then(|rows| rows.collect()),
@@ -234,45 +229,6 @@ pub fn task_index(path: &Path, history: bool) -> Result<Vec<TaskSummary>, Ingest
     Ok(result)
 }
 
-fn billing(db: &Connection, job: i64) -> Result<Billing, IngestError> {
-    let mut bill = Billing::default();
-    let present: bool = storage(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_vision_attempts')",
-        [],
-        |r| r.get(0),
-    ))?;
-    if !present {
-        return Ok(bill);
-    }
-    let mut stmt = storage(db.prepare(
-        "SELECT w.media_id,a.state,json_extract(a.outcome,'$.usage.cost_microusd'),
-                w.lease IS NOT NULL AND w.expires>?2 AND w.generation=a.generation,
-                NOT EXISTS(SELECT 1 FROM agent_vision_attempts b WHERE b.job_id=a.job_id
-                    AND b.work_id=a.work_id AND b.stage=a.stage AND b.generation>a.generation)
-         FROM agent_vision_attempts a LEFT JOIN agent_work w ON w.id=a.work_id AND w.job_id=a.job_id
-         WHERE a.job_id=?1",
-    ))?;
-    let mut rows = storage(stmt.query(params![job, jobs::now()]))?;
-    while let Some(row) = storage(rows.next())? {
-        bill.attempts += 1;
-        if let Some(cost) = storage(row.get::<_, Option<u64>>(2))? {
-            bill.reported += 1;
-            bill.microusd = bill.microusd.saturating_add(cost);
-        }
-        let state: String = storage(row.get(1))?;
-        let sending = matches!(state.as_str(), "prepared" | "sent");
-        if sending && storage(row.get::<_, bool>(3))? {
-            bill.in_flight += 1;
-        } else if (sending || matches!(state.as_str(), "unconfirmed" | "host_timeout"))
-            && storage(row.get::<_, bool>(4))?
-        {
-            if let Some(media) = storage(row.get(0))? {
-                bill.uncertain.insert(media);
-            }
-        }
-    }
-    Ok(bill)
-}
 
 pub fn read(path: &Path, selected: Option<i64>) -> Result<Snapshot, IngestError> {
     let mut db = open(path)?;

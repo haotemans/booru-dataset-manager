@@ -114,6 +114,28 @@ class PortableBatchTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT event_id FROM desktop_artifact_cursor").fetchone(), (99,))
             self.assertEqual(db.execute("SELECT media_id FROM desktop_edit_guard").fetchone(), (1,))
 
+    def test_only_unused_allowances_move_without_local_receipts(self):
+        with closing(sqlite3.connect(self.catalog)) as db, db:
+            for sql in V3_LOCAL_TABLES.values():
+                db.execute(sql)
+            db.execute("INSERT INTO agent_handoff_wait VALUES (9, 0)")
+            db.execute("INSERT INTO agent_vision_limits VALUES (9,2,4,100),(10,3,7,900)")
+            db.execute("INSERT INTO agent_vision_attempts VALUES("
+                       "'proof',9,22,3,'final','test','caption','v1',10,0,0,0,'accepted',?)",
+                       (json.dumps({"usage": {"cost_microusd": 35}}),))
+            db.execute("INSERT INTO agent_vision_reservations VALUES ('proof',55)")
+        with self.assertRaisesRegex(BackupError, "pending handoff"):
+            export_batch(self.data, 9, self.bundle)
+        with closing(sqlite3.connect(self.catalog)) as db, db:
+            db.execute("DELETE FROM agent_handoff_wait")
+        export_batch(self.data, 9, self.bundle)
+        with closing(sqlite3.connect(self.bundle / DATABASE)) as db:
+            self.assertEqual(db.execute("SELECT * FROM agent_vision_limits").fetchall(), [(9, 2, 3, 65)])
+            self.assertEqual(db.execute("SELECT * FROM agent_vision_reservations").fetchall(), [])
+        with closing(sqlite3.connect(self.catalog)) as db:
+            self.assertEqual(db.execute("SELECT calls,microusd FROM agent_vision_limits WHERE job_id=9").fetchone(),
+                             (4, 100))
+
     def test_imitation_v3_table_does_not_gain_portable_trust(self):
         with closing(sqlite3.connect(self.catalog)) as db, db:
             db.execute("CREATE TABLE desktop_artifact_cursor (id INTEGER PRIMARY KEY, arbitrary TEXT)")

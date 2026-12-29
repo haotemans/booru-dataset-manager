@@ -2,6 +2,7 @@
 //! successful response delivery grant approval to modify media. Record before
 //! touching the pipe, then separately acknowledge delivery and the outcome.
 use super::identifier;
+use crate::agent::budget::{self, Dispatch};
 use crate::{
     agent::{jobs::now, AgentService},
     ingest::storage,
@@ -64,8 +65,7 @@ pub enum VisionOutcome {
 }
 
 impl AgentService {
-    /// Returns false when a previous ambiguous attempt must be reconciled
-    /// against the host ledger before paying to retry this work and stage.
+    /// Reserve the cost and call together, before any request bytes are sent.
     pub fn prepare_vision_attempt(
         &self,
         work: &Value,
@@ -73,7 +73,7 @@ impl AgentService {
         preparation_ms: u64,
         ready_wait_ms: u64,
         approved_retries: &[String],
-    ) -> Result<bool, IngestError> {
+    ) -> Result<Dispatch, IngestError> {
         let mut repo = self.connection(false)?;
         let tx = storage(
             repo.connection
@@ -102,7 +102,14 @@ impl AgentService {
                 "prepared" | "sent" | "unconfirmed" | "host_timeout"
             ) && !approved_retries.contains(&request)
         }) {
-            return Ok(false);
+            return Ok(Dispatch::NeedsReview);
+        }
+        let quote = header["max_cost_microusd"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok());
+        let decision = budget::check(&tx, job, quote)?;
+        if decision != Dispatch::Ready {
+            return Ok(decision);
         }
         let inserted = storage(tx.execute(
             "INSERT INTO agent_vision_attempts
@@ -139,8 +146,14 @@ impl AgentService {
         if inserted != 1 {
             return Err(IngestError::Storage);
         }
+        if let Some(maximum) = quote {
+            storage(tx.execute(
+                "INSERT INTO agent_vision_reservations(request_id,microusd) VALUES(?1,?2)",
+                params![header["request_id"].as_str(), maximum],
+            ))?;
+        }
         storage(tx.commit())?;
-        Ok(true)
+        Ok(Dispatch::Ready)
     }
 
     pub fn mark_vision_sent(&self, request: &str) -> Result<(), IngestError> {

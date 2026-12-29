@@ -1,5 +1,6 @@
 //! Local stdio MCP adapter. The client supplies the vision/reasoning model.
 mod admission;
+pub mod budget;
 mod changes;
 mod collection_scope;
 mod composite;

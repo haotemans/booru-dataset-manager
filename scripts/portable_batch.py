@@ -55,6 +55,14 @@ V3_LOCAL_TABLES = {
         id INTEGER PRIMARY KEY CHECK(id=1), event_id INTEGER NOT NULL CHECK(event_id>=0))""",
     "desktop_repair_cursor": """CREATE TABLE desktop_repair_cursor (
         id INTEGER PRIMARY KEY CHECK(id=1), audit_id INTEGER NOT NULL CHECK(audit_id>=0))""",
+    "agent_handoff_wait": """CREATE TABLE agent_handoff_wait(
+        job_id INTEGER PRIMARY KEY REFERENCES agent_jobs(id), human INTEGER NOT NULL CHECK(human IN (0,1)))""",
+    "agent_vision_limits": """CREATE TABLE agent_vision_limits(
+        job_id INTEGER PRIMARY KEY REFERENCES agent_jobs(id), revision INTEGER NOT NULL,
+        calls INTEGER CHECK(calls>=0), microusd INTEGER CHECK(microusd>=0))""",
+    "agent_vision_reservations": """CREATE TABLE agent_vision_reservations(
+        request_id TEXT PRIMARY KEY REFERENCES agent_vision_attempts(request_id),
+        microusd INTEGER NOT NULL CHECK(microusd>=0))""",
     "agent_vision_attempts": """CREATE TABLE agent_vision_attempts(
         request_id TEXT PRIMARY KEY NOT NULL, job_id INTEGER NOT NULL REFERENCES agent_jobs(id),
         work_id INTEGER NOT NULL, generation INTEGER NOT NULL, stage TEXT NOT NULL,
@@ -144,6 +152,32 @@ def connect(path, *, readonly=False):
     return db
 
 
+def transfer_limits(db, present, job):
+    """Drop host receipts on the copy without replenishing either allowance."""
+    if "agent_vision_limits" not in present:
+        return
+    db.execute("DELETE FROM agent_vision_limits WHERE job_id<>?", (job,))
+    caps = db.execute("SELECT calls,microusd FROM agent_vision_limits WHERE job_id=?", (job,)).fetchone()
+    if caps is None:
+        return
+    if not {"agent_vision_reservations", "agent_vision_attempts"} <= present:
+        raise BackupError("Incomplete visual budget records.")
+    calls, amount = caps
+    for cost, bound in db.execute(
+        "SELECT json_extract(a.outcome,'$.usage.cost_microusd'),r.microusd "
+        "FROM agent_vision_attempts a LEFT JOIN agent_vision_reservations r USING(request_id) "
+        "WHERE a.job_id=?", (job,),
+    ):
+        if calls is not None:
+            calls = max(0, calls - 1)
+        if amount is not None:
+            used = cost if cost is not None else bound
+            if type(used) is not int or used < 0 or (bound is not None and used > bound):
+                raise BackupError("Reconcile the visual cost before transferring this batch.")
+            amount = max(0, amount - used)
+    db.execute("UPDATE agent_vision_limits SET calls=?,microusd=? WHERE job_id=?", (calls, amount, job))
+
+
 def select_batch(db, job):
     present = tables(db)
     if not {"agent_jobs", "agent_work", "media"} <= present:
@@ -162,6 +196,11 @@ def select_batch(db, job):
         (job,),
     ).fetchone():
         raise BackupError("Reconcile unresolved visual dispatches before transferring this batch.")
+    if "agent_handoff_wait" in present and db.execute(
+        "SELECT 1 FROM agent_handoff_wait WHERE job_id=?", (job,),
+    ).fetchone():
+        raise BackupError("Finish or cancel the pending handoff before transferring this batch.")
+    transfer_limits(db, present, job)
     db.execute("CREATE TEMP TABLE keep_media (id INTEGER PRIMARY KEY)")
     db.execute("CREATE TEMP TABLE keep_runs (id INTEGER PRIMARY KEY)")
     db.execute("INSERT INTO keep_media SELECT DISTINCT media_id FROM agent_work WHERE job_id=?", (job,))
@@ -187,7 +226,8 @@ def prune_snapshot(db, job, present, state):
 
     for table in (REFRESH_SCHEDULE_TABLE, "agent_claims", "agent_daemon", "agent_screen_cache",
                   "agent_upload_intent", "api_rate_state", "agent_receipts", *V3_LOCAL_TABLES):
-        keep(table, "0")
+        if table != "agent_vision_limits":
+            keep(table, "0")
     for table, column in MEDIA_TABLES.items():
         keep(table, f"{column} IN keep_media")
     keep("duplicate_candidates", "first_id IN keep_media AND second_id IN keep_media")

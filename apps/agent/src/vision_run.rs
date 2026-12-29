@@ -2,7 +2,7 @@
 //! only BDM can hold the lease, choose the operation or submit a write.
 mod pipe;
 use bdm_infrastructure::agent::{
-    operation_schema, AgentService, ServiceReply, VisionOutcome, VisionTelemetry,
+    budget::Dispatch, operation_schema, AgentService, ServiceReply, VisionOutcome, VisionTelemetry,
 };
 use pipe::Pipe;
 use serde::Deserialize;
@@ -34,6 +34,8 @@ struct Config {
 struct Hello {
     prefix_sha256: String,
     available_models: Vec<String>,
+    #[serde(default)]
+    max_cost_microusd_by_model: BTreeMap<String, u32>,
     #[serde(default)]
     joint_finish: bool,
 }
@@ -358,7 +360,7 @@ impl Runner<'_> {
         {
             return Err("lease_lost");
         }
-        let header = json!({"event":"infer","request_id":request_id,"operation":operation,
+        let mut header = json!({"event":"infer","request_id":request_id,"operation":operation,
             "task":task,"covered_tasks":covered,"model":model,"vision_context":context,
             "joint_finish":!joint.is_empty(),"joint_annotation_tasks":joint,
             "job_id":self.config.job_id,"work_id":envelope["work_id"],"generation":envelope["generation"],
@@ -369,8 +371,11 @@ impl Runner<'_> {
             "remaining_calls_after_dispatch":self.config.max_calls-stats.offered-1});
         // The intent must commit before the host sees even the first byte.
         let retry = &self.config.retry_unconfirmed_request_ids;
+        if let Some(quote) = self.host.max_cost_microusd_by_model.get(&model) {
+            header["max_cost_microusd"] = json!(quote);
+        }
         let frame = Pipe::encode(header, Some(image))?;
-        if !self
+        match self
             .service
             .prepare_vision_attempt(
                 &envelope,
@@ -381,7 +386,11 @@ impl Runner<'_> {
             )
             .map_err(|_| "dispatch_journal_failed")?
         {
-            return Err("unconfirmed_dispatch_requires_review");
+            Dispatch::Ready => {}
+            Dispatch::NeedsReview => return Err("unconfirmed_dispatch_requires_review"),
+            Dispatch::CallLimit => return Err("job_call_limit"),
+            Dispatch::CostLimit => return Err("job_cost_limit"),
+            Dispatch::NoQuote => return Err("job_cost_unverifiable"),
         }
         self.pipe.write_encoded(frame.1)?;
         self.service
@@ -601,6 +610,7 @@ pub(super) fn run(
     let status = service.execute("job_status", json!({"job_id":config.job_id,"limit":1}));
     if status.is_error
         || status.metadata["handoff"] != "agent"
+        || !status.metadata["handoff_pending"].is_null()
         || status.metadata["state"] != "running"
         || !matches!(
             status.metadata["plan"]["mode"].as_str(),
@@ -619,6 +629,10 @@ pub(super) fn run(
     let host: Hello = pipe.read_until(Instant::now() + Duration::from_secs(30))?;
     if host.prefix_sha256 != policy["vision_agent"]["prefix_sha256"]
         || !(1..=32).contains(&host.available_models.len())
+        || host
+            .max_cost_microusd_by_model
+            .keys()
+            .any(|model| !host.available_models.contains(model))
         || host
             .available_models
             .iter()

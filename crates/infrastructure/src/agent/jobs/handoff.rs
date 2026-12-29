@@ -108,9 +108,8 @@ pub(in crate::agent) fn settle(tx: &Transaction<'_>, id: i64) -> Result<(), Inge
 }
 
 pub(super) fn settle_ready(tx: &Transaction<'_>, target_job: i64) -> Result<(), IngestError> {
-    let mut query = storage(tx.prepare(
-        "SELECT job_id FROM agent_handoff_wait WHERE ?1=0 OR job_id=?1",
-    ))?;
+    let mut query =
+        storage(tx.prepare("SELECT job_id FROM agent_handoff_wait WHERE ?1=0 OR job_id=?1"))?;
     let ids: Vec<i64> = storage(
         query
             .query_map([target_job], |row| row.get(0))
@@ -144,13 +143,20 @@ mod tests {
         assert_eq!(state["handoff"], "agent");
         assert_eq!(state["handoff_pending"], "human");
         let generation: i64 = db
-            .query_row("SELECT generation FROM agent_work WHERE job_id=?1", [id], |r| r.get(0))
+            .query_row(
+                "SELECT generation FROM agent_work WHERE job_id=?1",
+                [id],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(generation, item["generation"].as_i64().unwrap());
         cancel(&mut f.repo, id).unwrap();
         assert_eq!(target(&f.repo.connection, id).unwrap(), None);
         ok(&s, "job_control", action);
-        f.repo.connection.execute("UPDATE agent_work SET busy=0 WHERE job_id=?1", [id]).unwrap();
+        f.repo
+            .connection
+            .execute("UPDATE agent_work SET busy=0 WHERE job_id=?1", [id])
+            .unwrap();
         let claim = ok(&s, "work_claim", json!({"owner":"original","job_id":id}));
         assert_eq!(claim["items"], json!([]));
         assert!(human_turn(&f.repo.connection, id).unwrap());
@@ -162,12 +168,16 @@ mod tests {
         let (f, _, media) = fixture();
         let (s, _, id) = start_work(&f, media.id, "curate");
         let db = &f.repo.connection;
-        db.execute("UPDATE agent_work SET busy=1 WHERE job_id=?1", [id]).unwrap();
+        db.execute("UPDATE agent_work SET busy=1 WHERE job_id=?1", [id])
+            .unwrap();
         for action in ["handoff_human", "pause"] {
             ok(&s, "job_control", json!({"job_id":id,"action":action}));
         }
         assert_eq!(target(db, id).unwrap(), None);
         assert!(!human_turn(db, id).unwrap());
-        assert_eq!(ok(&s, "job_status", json!({"job_id":id}))["state"], "paused");
+        assert_eq!(
+            ok(&s, "job_status", json!({"job_id":id}))["state"],
+            "paused"
+        );
     }
 }
