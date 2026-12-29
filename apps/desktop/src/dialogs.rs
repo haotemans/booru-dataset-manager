@@ -695,19 +695,24 @@ impl BdmApp {
                 ui.label(RichText::new("范围").font(medium(13.0)));
                 ui.add_space(12.0);
             }
-            ui.radio_value(
-                &mut self.action_selected,
-                false,
-                format!("全部 · {}", self.action_snapshot.len()),
-            )
-            .on_hover_text("本次操作锁定的图片范围，不包含后来新增的图片");
-            ui.add_enabled_ui(selected_count > 0, |ui| {
+            if self.gallery && self.installed_gallery_ids().is_some() {
+                let label=if self.action_selected { "已选" } else { "筛选结果" };
+                ui.strong(format!("{label} · {} 张",self.action_snapshot.len())).on_hover_text("以打开时的图片为准，后续入库不会自动加入。");
+            }else{
                 ui.radio_value(
                     &mut self.action_selected,
-                    true,
-                    format!("已选 · {selected_count}"),
-                );
-            });
+                    false,
+                    format!("全部 · {}", self.action_snapshot.len()),
+                )
+                .on_hover_text("本次操作锁定的图片范围，不包含后来新增的图片");
+                ui.add_enabled_ui(selected_count > 0, |ui| {
+                    ui.radio_value(
+                        &mut self.action_selected,
+                        true,
+                        format!("已选 · {selected_count}"),
+                    );
+                });
+            }
         });
         ui.add_space(16.0);
         ui.separator();

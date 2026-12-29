@@ -308,6 +308,31 @@ impl BdmApp {
 mod tests {
     use super::*;
     #[test]
+    fn safe_mode_fails_closed_during_load_and_changes_and_never_hides_totals() {
+        let mut app=BdmApp::from_preferences(Default::default(),false,None);
+        app.sfw=true;
+        assert!(!app.can_display(1));
+        let mut raw=Inventory::default();
+        for id in 1..=4 {
+            raw.photos.push(Photo{id,review:KEPT,general:id==1,..Default::default()});
+        }
+        raw.links.insert(0,vec![1,2,3,4]);
+        app.library=Library::demo();
+        app.ingest.dashboard.index.install(raw,&app.library,false);
+        assert!(app.can_display(1));
+        assert!(!app.can_display(2));
+        assert!(!app.can_display(5));
+        let stock=app.ingest.dashboard.index.stock(Page::Artist,0);
+        assert_eq!((stock.kept(),stock.safe_cover),(4,Some(1)));
+        app.ingest.dashboard.index.stale.insert(1);
+        assert!(!app.can_display(1));
+        app.sfw=false;
+        assert!(app.can_display(2));
+        app.sfw=true;
+        assert!(!app.can_display(2));
+    }
+
+    #[test]
     fn thresholds_count_kept_distinct_members_for_both_pages() {
         let mut lib = Library::demo();
         lib.artists[1].tag = lib.artists[0].tag.clone();
@@ -339,6 +364,20 @@ mod tests {
                 assert_eq!((stock.total, stock.kept(), stock.tags[1]), (80, kept, 30));
                 assert_eq!(stock.kept() >= 50, kept == 50);
                 assert!(stock.kept() >= 20);
+                let mut app=BdmApp::from_preferences(Default::default(),false,None);
+                app.library=Library::demo();
+                app.library.artists[1].tag=app.library.artists[0].tag.clone();
+                app.ingest.dashboard.index.install(raw.clone(),&app.library,false);
+                for n in [20,50]{
+                    app.query="leftover".into();
+                    app.page_number=88;
+                    app.open_stock(page,n);
+                    assert!(app.query.is_empty());
+                    assert_eq!(app.page_number,0);
+                    let expected=app.library.gallery_cards(page,"").iter()
+                        .filter(|c|index.stock(page,c.id).kept()>=n).count();
+                    assert_eq!(app.stock_cards("").len(),expected);
+                }
             }
         }
     }

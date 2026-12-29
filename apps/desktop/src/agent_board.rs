@@ -73,6 +73,14 @@ fn reply_error(reply: &bdm_infrastructure::agent::ServiceReply) -> String {
         .to_owned()
 }
 
+fn manual_visible(app: &BdmApp, lease: &serde_json::Value) -> bool {
+    if !app.sfw {return true}
+    let Some(id)=lease["media_id"].as_u64().map(|v|v as usize) else{return false};
+    app.can_display(id) && app.ingest.dashboard.index.data.get(id).is_some_and(|p|
+        lease["expected_sha256"].as_str().and_then(|s|s.get(..16))
+        .and_then(|s|u64::from_str_radix(s,16).ok())==Some(p.stamp))
+}
+
 fn open_manual(
     app: &BdmApp,
     ctx: &egui::Context,
@@ -96,6 +104,7 @@ fn open_manual(
         .cloned()
         .ok_or("没有可领取的初审或裁后复查；可以交回 Agent 继续裁剪或标注。")?;
     let prepared = (|| {
+        if !manual_visible(app,&lease) {return Err("当前显示范围不含这张图，已归还审核任务。".into())}
         let view = service.execute("work_view", lease.clone());
         if view.is_error {
             return Err(reply_error(&view));
@@ -532,7 +541,10 @@ impl BdmApp {
             ui.colored_label(ACCENT, status);
         }
         if let Some(manual) = &mut board.manual {
-            let (save, release) = manual.ui(ui);
+            let (save, release) = if manual_visible(self,&manual.lease){ manual.ui(ui) }else{
+                ui.weak("当前图片已隐藏，审核草稿已保留。");
+                (false,ui.button("归还审核任务").clicked())
+            };
             if save {
                 match manual.submit() {
                     Ok(()) => {

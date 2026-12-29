@@ -896,7 +896,7 @@ impl BdmApp {
             .filter(|job| {
                 !job.dismissed
                     && job.state != "completed"
-                    && self.task_matches("download", &job.tag, &job.state)
+                    && self.task_matches("download", &format!("{} {} {}",job.id,job.tag,job.source_label()), &job.state)
             })
             .cloned()
             .collect();

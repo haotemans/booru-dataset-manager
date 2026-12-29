@@ -381,6 +381,42 @@ impl BdmApp {
 mod tests {
     use super::*;
     #[test]
+    fn dragging_across_photos_never_opens_the_editor_and_actions_freeze_the_selection() {
+        let ctx=egui::Context::default();
+        crate::theme::setup(&ctx);
+        let mut app=BdmApp::from_preferences(Default::default(),true,None);
+        app.open_global_gallery(Some(0));
+        let before=app.library.media.iter().map(|m|m.keep).collect::<Vec<_>>();
+        let frame=|app:&mut BdmApp,events| {
+            let _=ctx.run(egui::RawInput{
+                screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(1050.,720.))),
+                events,..Default::default()
+            }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| app.gallery_page(ui)); });
+        };
+        frame(&mut app,vec![]);
+        let from=egui::pos2(80.,139.);
+        let to=egui::pos2(330.,166.);
+        let click=|pos,pressed|egui::Event::PointerButton{pos,pressed,button:egui::PointerButton::Primary,modifiers:Default::default()};
+        frame(&mut app,vec![egui::Event::PointerMoved(from),click(from,true)]);
+        frame(&mut app,vec![egui::Event::PointerMoved(to)]);
+        assert!(app.selected_media.is_empty());
+        frame(&mut app,vec![click(to,false)]);
+        assert_eq!(app.selected_media,BTreeSet::from([22,23]));
+        assert!(app.dialog.is_none());
+        assert!(app.pending_deletion.is_empty());
+        assert_eq!(before,app.library.media.iter().map(|m|m.keep).collect::<Vec<_>>());
+        app.open_action("优化");
+        assert_eq!(app.action_ids(),vec![23,22]);
+        app.dialog=None;
+        app.selected_media.clear();
+        app.review_filter=2;
+        frame(&mut app,vec![]);
+        app.open_action("导出");
+        assert_eq!(app.action_ids().len(),6);
+        assert!(app.action_ids().iter().all(|i|i%4==0));
+    }
+
+    #[test]
     fn masonry_preserves_ratio_and_queries_only_intersecting_tiles() {
         let mut wall = Wall::default();
         let cards = (0..30000)

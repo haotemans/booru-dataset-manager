@@ -87,7 +87,7 @@ fn no_automatic_ssh_and_no_out_of_protocol_request() {
     let mut panel = Panel::default();
     let ctx = Context::default();
     let _ = ctx.run(Default::default(), |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| panel.card(ui));
+        egui::CentralPanel::default().show(ctx, |ui| panel.card(ui, false));
     });
     assert!(panel.pending.is_none());
     assert!(panel.page.is_none());

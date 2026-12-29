@@ -342,7 +342,7 @@ impl BdmApp {
             ui.add_space(18.0);
             ui.separator();
             ui.add_space(14.0);
-            self.remote.card(ui);
+            self.remote.card(ui,self.sfw);
         }
     }
 

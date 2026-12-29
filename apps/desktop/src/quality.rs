@@ -584,7 +584,9 @@ impl BdmApp {
             exit = icon_button(ui, "back", "返回", false).clicked();
             ui.heading("数据集质量中心");
             let scope = if self.ingest.pages.is_some() {
-                if self.gallery {
+                if self.gallery && self.installed_gallery_ids().is_some() && !self.prefs.gallery_paged {
+                    "打开时可见的图片"
+                } else if self.gallery {
                     "当前图库页"
                 } else {
                     "最近入库页"

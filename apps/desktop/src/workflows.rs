@@ -972,13 +972,7 @@ impl BdmApp {
             ui.add(egui::Label::new(RichText::new(error).color(AMBER)).wrap());
         }
         let mut jobs = self.actionable_workflows();
-        jobs.retain(|j| {
-            self.task_matches(
-                &j.kind,
-                &format!("{} {}", j.id, j.full_artists.join(" ")),
-                &j.state,
-            )
-        });
+        jobs.retain(|j| self.workflow_matches(j));
         let has_active_row = jobs.iter().any(|j| {
             self.workflows.processing.owns(j.id)
                 || (j.state == "running" && self.workflows.active_kind.as_deref() == Some(&j.kind))

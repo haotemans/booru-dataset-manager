@@ -34,6 +34,28 @@ impl BdmApp {
                 .to_lowercase()
                 .contains(&self.surface.task_query.trim().to_lowercase())
     }
+    fn refresh_task_members(&mut self) {
+        let query=self.surface.task_query.trim().to_lowercase();
+        let index=&self.ingest.dashboard.index;
+        if query.is_empty(){
+            self.surface.task_members=None;
+        }else if !self.surface.task_members.as_ref().is_some_and(|(q,rev,_)|q==&query && *rev==index.revision){
+            let members=self.library.artists.iter().chain(&self.library.characters)
+                .filter(|c|c.tag.to_lowercase().contains(&query))
+                .filter_map(|c| index.data.links.get(&c.id))
+                .flatten().copied().collect();
+            self.surface.task_members=Some((query,index.revision,members));
+        }
+    }
+
+    pub(crate) fn workflow_matches(&self,j:&bdm_infrastructure::workflows::WorkflowJob)->bool {
+        if !self.surface.show_tasks{return true}
+        if self.task_matches(&j.kind,&format!("{} {}",j.id,j.full_artists.join(" ")),&j.state){return true}
+        if self.surface.tasks_tab!=tab(&j.state) {return false;}
+        let Some((query,_,ids))=&self.surface.task_members else{return false};
+        self.task_matches(&j.kind,query,&j.state) && j.ids.iter().any(|&id|ids.contains(&(id as usize)))
+    }
+
     pub(crate) fn open_tasks(&mut self, tab: usize) {
         if self.prefs.page != Page::Dashboard || self.gallery {
             self.navigate(Page::Dashboard);
@@ -62,9 +84,9 @@ impl BdmApp {
             rows.push((tab(&j.state), format!("下载 · {}", j.tag), j.state.clone()));
         }
         for j in self
-            .actionable_workflows()
+            .workflows.jobs
             .iter()
-            .filter(|j| tab(&j.state) != 2)
+            .filter(|j| !j.dismissed && tab(&j.state) != 2)
         {
             counts[tab(&j.state)] += 1;
             rows.push((
@@ -182,6 +204,7 @@ impl BdmApp {
                 self.surface.task_query.clear();
             }
         });
+        self.refresh_task_members();
         ui.add_space(10.);
         if self.surface.tasks_tab == 2 {
             if self.workflows.older_records && ui.button("载入全部历史记录").clicked() {
@@ -199,21 +222,26 @@ impl BdmApp {
                 .jobs
                 .iter()
                 .rev()
-                .filter(|j| self.task_matches("download", &j.tag, &j.state))
+                .filter(|j| self.task_matches("download", &format!("{} {} {}",j.id,j.tag,j.source_label()), &j.state))
             {
                 found = true;
                 ui.horizontal(|ui| {
                     task_badge(ui, &j.state);
-                    ui.label(format!("#{}  下载 · {}", j.id, j.tag));
+                    ui.label(format!("#{}  下载 · {}  ·  {}  ·  短边 ≥ {} px", j.id, j.tag,j.source_label(),j.minimum_short_side));
                 });
+                let p=&j.progress;
+                ui.horizontal_wrapped(|ui|{
+                    for (label,value,color) in [
+                        ("检查",p.examined,MUTED),("入库",p.imported,ACCENT),("重复",p.duplicates,MUTED),
+                        ("跳过",p.skipped,if p.skipped>0{ AMBER }else{ MUTED }),
+                        ("失败",p.failed,if p.failed>0{ DANGER }else{ MUTED })
+                    ]{
+                        ui.colored_label(color,format!("{label} {value}"));
+                    }
+                });
+                ui.add_space(8.);
             }
-            for j in self.workflows.jobs.iter().rev().filter(|j| {
-                self.task_matches(
-                    &j.kind,
-                    &format!("{} {}", j.id, j.full_artists.join(" ")),
-                    &j.state,
-                )
-            }) {
+            for j in self.workflows.jobs.iter().rev().filter(|j| self.workflow_matches(j)) {
                 found = true;
                 ui.horizontal(|ui| {
                     task_badge(ui, &j.state);

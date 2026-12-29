@@ -288,7 +288,15 @@ impl BdmApp {
         self.action_mode = if kind == "优化" { 2 } else { 0 };
         self.action_selected = false;
         self.workflows.optimize_hint.clear();
-        self.action_snapshot = if let Some(pages) = &self.ingest.pages {
+        self.action_snapshot = if let Some(ids)=self.installed_gallery_ids(){
+            let selection=!self.selected_media.is_empty();
+            let snapshot=ids.iter().copied().filter(|id|!selection||self.selected_media.contains(id)).collect();
+            self.action_selected=selection;
+            snapshot
+        }else if self.gallery && (self.ingest.dashboard.index.ready || self.surface.extra.count()>0 || self.surface.style_members.is_some()) {
+            self.form_error="图库范围正在更新，请稍后重试。".into();
+            return;
+        }else if let Some(pages) = &self.ingest.pages {
             let scope = if self.gallery || self.prefs.page == Page::Dashboard {
                 self.context.map(|id| self.artist_scope(id))
             } else if !self.selected.is_empty() {
@@ -337,16 +345,6 @@ impl BdmApp {
             .map(|m| m.id)
             .collect()
         };
-        if self.gallery {
-            if let Some(ids) = self.installed_gallery_ids() {
-                self.action_snapshot = ids
-                    .iter()
-                    .copied()
-                    .filter(|id| self.selected_media.is_empty() || self.selected_media.contains(id))
-                    .collect();
-                self.action_selected = !self.selected_media.is_empty();
-            }
-        }
         if self.sfw && self.prefs.page != Page::Dashboard {
             let ids = std::mem::take(&mut self.action_snapshot);
             self.action_snapshot = ids.into_iter().filter(|id| self.can_display(*id)).collect();
@@ -954,7 +952,7 @@ impl BdmApp {
                 if library {
                     match self.capture_step {
                         1 => self.open_global_gallery(Some(0)),
-                        2 => self.selected_media.extend([0, 1, 2]),
+                        2 => self.selected_media.extend(self.surface.visible.iter().take(3).copied()),
                         3 => self.navigate(Page::Artist),
                         4 => {
                             self.gallery = true;
@@ -1583,9 +1581,12 @@ mod tests {
         assert_eq!(app.prefs.page, Page::Artist);
         app.query = "mountain".into();
         app.browse.restore_scroll = Some(230.);
-        app.selected_media.insert(7);
+        app.selected_media.extend([7,8]);
         press(&mut app, egui::Key::Enter);
         assert_eq!(app.query, "mountain");
+        // 7 is ocean and must not leak into a filtered batch.
+        assert!(!app.selected_media.contains(&7));
+        assert!(app.selected_media.contains(&8));
 
         let saved_y = app.browse.scroll;
         assert!(
@@ -1601,7 +1602,8 @@ mod tests {
         navigation_response(&ctx, "image").request_focus();
         press(&mut app, egui::Key::Enter);
         assert_eq!(app.query, "mountain");
-        assert!(app.selected_media.contains(&7));
+        assert!(app.selected_media.contains(&8));
+        assert!(!app.selected_media.contains(&7));
         assert!(
             (app.browse.scroll - saved_y).abs() < 1.0,
             "{} vs {saved_y}",
