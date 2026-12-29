@@ -582,6 +582,7 @@ fn reopened_download_skips_a_deleted_page_without_fetching_it_and_imports_the_ne
     use bdm_domain::ingest::SourcePost;
     use bdm_ports::{IngestError, MediaProvider};
     use md5::{Digest, Md5};
+    use std::result::Result;
 
     struct Pages(crate::workflow_tests::Provider);
     impl MediaProvider for Pages {
